@@ -1293,7 +1293,7 @@ test "e2e: MLP forward, train step, and BMDL tamper rejection" {
     t_check_all_kernels_ok(tplan)
 
     // BMDL encode/decode roundtrip + 1-bit tamper rejection via BLAKE3
-    let bundle = export_bmdl(plan, "blood-0.0.20")
+    let bundle = export_bmdl(plan, "blood-0.0.21")
     assert bmdl_summary(bundle).contains("mlp")
     let encoded = encode_bmdl(bundle)?
     let decoded = decode_bmdl(encoded)?
