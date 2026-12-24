@@ -1,0 +1,2243 @@
+namespace blood_metal_graph
+
+/// Configuration for reverse-mode automatic differentiation (`grad`).
+@derive(Copy, Eq, Hash, Show)
+pub struct DiffConfig {
+    pub allow_unused: bool = true
+    pub enable_remat: bool = true
+    pub grad_accum_f32: bool = false
+}
+
+/// Returns the default `DiffConfig` (`allow_unused: true`, `enable_remat: true`, `grad_accum_f32: false`).
+pub fn DiffConfig.default() -> DiffConfig {
+    DiffConfig {}
+}
+
+/// Result of differentiating a scalar loss with respect to a set of `wrt` nodes.
+pub struct DiffGraph {
+    pub graph: Graph
+    pub loss: NodeId
+    pub grads: Map<u32, NodeId>
+    pub grad_names: Map<str, NodeId>
+    pub remat_recomputed: u32
+    pub remat_nodes_cloned: u32
+}
+
+/// Returns the gradient `NodeId` computed for `id`, or `.None` if `id` was unused or absent.
+pub fn DiffGraph.grad_of(dg: DiffGraph, id: NodeId) -> Option<NodeId> {
+    if dg.grads.get_view(id.idx) is .Some(v) {
+        return .Some(NodeId { idx: v.idx })
+    }
+    .None
+}
+
+priv fn ad_clone_graph(g: Graph) -> Graph {
+    let out = Graph.new(g.name)
+    out.next_remat_id = g.next_remat_id
+    out.active_remat = g.active_remat
+    out.remat_stack = g.remat_stack.clone()
+    for i in 0..g.nodes.len() { out.nodes.push(g.nodes[i].clone()) }
+    for i in 0..g.inputs.len() { out.inputs.push(g.inputs[i]) }
+    for i in 0..g.params.len() { out.params.push(g.params[i]) }
+    for i in 0..g.outputs.len() { out.outputs.push(g.outputs[i]) }
+    for i in 0..g.states.len() { out.states.push(g.states[i].clone()) }
+    let pkeys = g.param_index.keys_view()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if g.param_index.get_view(k) is .Some(v) {
+            out.param_index.insert(k.clone(), NodeId { idx: v.idx })
+        }
+    }
+    out
+}
+
+priv fn ad_clone_env(env: EvalEnv) -> EvalEnv {
+    let out = EvalEnv.new()
+    let tkeys = env.tensors.keys_view()
+    for i in 0..tkeys.len() {
+        let k = tkeys[i]
+        if env.tensors.get_view(k) is .Some(v) {
+            let cp: Vec<f64> = Vec.with_capacity(v.len())
+            for j in 0..v.len() { cp.push(v[j]) }
+            out.tensors.insert(k, move cp)
+        }
+    }
+    let skeys = env.states.keys_view()
+    for i in 0..skeys.len() {
+        let k = skeys[i]
+        if env.states.get_view(k) is .Some(v) {
+            let cp: Vec<f64> = Vec.with_capacity(v.len())
+            for j in 0..v.len() { cp.push(v[j]) }
+            out.states.insert(k, move cp)
+        }
+    }
+    out
+}
+
+priv fn ad_const(mut g: Graph, val: f64, dt: DType) -> NodeId {
+    g.const_scalar(encode_scalar_bits(val, dt), dt)
+}
+
+priv fn ad_fill(mut g: Graph, val: f64, dt: DType, sh: Shape) -> NodeId {
+    g.fill(encode_scalar_bits(val, dt), dt, sh)
+}
+
+priv fn ad_grad_meta(dt: DType, sh: Shape) -> TensorMeta {
+    TensorMeta.contiguous(dt, sh, .Grad)
+}
+
+priv fn ad_cast_if(mut g: Graph, id: NodeId, dt: DType) -> NodeId {
+    if g.dtype_of(id) == dt { id } else { g.cast(id, dt) }
+}
+
+priv fn ad_map_get_u32(m: Map<u32, NodeId>, k: u32) -> Option<NodeId> {
+    if m.get_view(k) is .Some(v) { return .Some(NodeId { idx: v.idx }) }
+    .None
+}
+
+priv fn ad_map_get_u64(m: Map<u64, NodeId>, k: u64) -> Option<NodeId> {
+    if m.get_view(k) is .Some(v) { return .Some(NodeId { idx: v.idx }) }
+    .None
+}
+
+/// Reduces broadcasted leading axes (`keep_dim = false`) and size-1 broadcasted axes
+/// (`keep_dim = true`) of `grad_node` via `Reduce(.Sum)` until it matches `target`.
+pub fn unbroadcast(mut g: Graph, grad_node: NodeId, target: Shape) -> NodeId {
+    let cur = grad_node
+    let sh = g.shape_of(cur)
+    if sh == target { return cur }
+    while sh.rank() > target.rank() {
+        cur = g.reduce(.Sum, cur, 0, false)
+        sh = g.shape_of(cur)
+    }
+    let r = target.rank()
+    for ax in 0..r {
+        if ax < sh.rank() && target.dims[ax] == 1 && sh.dims[ax] != 1 {
+            cur = g.reduce(.Sum, cur, ax.to_i32(), true)
+            sh = g.shape_of(cur)
+        }
+    }
+    if sh != target && sh.numel() == target.numel() {
+        cur = g.reshape(cur, target)
+    }
+    cur
+}
+
+priv fn ad_accum(
+    mut g: Graph,
+    mut grads: Map<u32, NodeId>,
+    target_id: NodeId,
+    contrib: NodeId,
+    grad_accum_f32: bool,
+) {
+    let tgt_sh = g.shape_of(target_id)
+    let tgt_dt = g.dtype_of(target_id)
+    let acc_dt: DType = if grad_accum_f32 && tgt_dt.is_float() { .F32 } else { tgt_dt }
+    let c = ad_cast_if(mut g, contrib, acc_dt)
+    c = unbroadcast(mut g, c, tgt_sh)
+    if ad_map_get_u32(grads, target_id.idx) is .Some(prev) {
+        let summed = g.add(prev, c)
+        grads.insert(target_id.idx, summed)
+    } else {
+        grads.insert(target_id.idx, c)
+    }
+}
+
+priv fn ad_accum_aux(
+    mut g: Graph,
+    mut aux_grads: Map<u64, NodeId>,
+    src_id: NodeId,
+    slot: u8,
+    contrib: NodeId,
+) {
+    let key = aux_key(src_id, slot)
+    if ad_map_get_u64(aux_grads, key) is .Some(prev) {
+        let summed = g.add(prev, contrib)
+        aux_grads.insert(key, summed)
+    } else {
+        aux_grads.insert(key, contrib)
+    }
+}
+
+priv fn ad_input_is_diff(op: Op, arg_idx: u64) -> bool {
+    match op {
+        .Detach => false
+        .Embedding => arg_idx == 0
+        .Gather { .. } => arg_idx == 0
+        .ScatterAdd { .. } => arg_idx == 0 || arg_idx == 2
+        .Where => arg_idx == 1 || arg_idx == 2
+        .RoPE(_) => arg_idx == 0
+        .CrossEntropy(_) => arg_idx == 0
+        .ChunkedCrossEntropy(_) => arg_idx == 0 || arg_idx == 1
+        .MoEDispatch(_) => arg_idx == 0
+        .MoECombine(_) => arg_idx == 0 || arg_idx == 1
+        .GroupedMatMulQ { .. } => arg_idx == 0 || arg_idx == 1
+        .LinearQ(attr) => {
+            if arg_idx == 0 || arg_idx == 1 { return true }
+            let bias_idx: u64 = 2 + (if attr.has_scales { 1 } else { 0 }) + (if attr.has_qbias { 1 } else { 0 })
+            attr.has_bias && arg_idx == bias_idx
+        }
+        .SDPA(attr) => {
+            if arg_idx <= 2 { return true }
+            let sink_idx: u64 = 3 + (if attr.has_mask_tensor { 1 } else { 0 })
+            attr.has_sinks && arg_idx == sink_idx
+        }
+        .Conv2d(attr) => arg_idx == 0 || arg_idx == 1 || (attr.has_bias && arg_idx == 2)
+        .Pool2d(_) => arg_idx == 0
+        .GridSample2d(_) => arg_idx == 0 || arg_idx == 1
+        .Resize2d(_) | .Rfft2 { .. } | .Irfft2 { .. } | .OrderStat { .. }
+            | .Flip { .. } | .CumSum { .. } | .Unfold2d(_) | .Fold2d(_) => arg_idx == 0
+        .Binary(b) => !binary_op_is_cmp(b)
+        .Unary(u) => !(u is .Floor | .Ceil | .Round | .Sign | .LogicalNot | .IsFinite)
+        .Reduce { kind, .. } => !(kind is .ArgMax | .ArgMin | .Any | .All)
+        .Cast { to } => to.is_float()
+        .TupleGet { .. } => true
+        _ => op_supports_backward(op)
+    }
+}
+
+priv fn ad_remat_key(rid: u32, orig_id: NodeId) -> u64 {
+    (rid.to_u64() << 32) | orig_id.to_u64()
+}
+
+priv fn ad_resolve_fwd(
+    mut g: Graph,
+    fwd: Graph,
+    topo: [NodeId],
+    fid: NodeId,
+    enable_remat: bool,
+    mut remat_cache: Map<u64, NodeId>,
+    mut remat_done: Set<u32>,
+    mut stats: Vec<u32>,
+    remat_end_of: Map<u32, NodeId>,
+    loss: NodeId,
+) -> NodeId {
+    if !enable_remat { return fid }
+    let fnd = fwd.nodes[fid.to_u64()]
+    let rid = fnd.remat_region
+    if rid == 0 { return fid }
+    if fnd.op is .Input | .Param | .StateRead { .. } | .RematBegin { .. } | .RematEnd { .. } { return fid }
+    if !op_is_pure(fnd.op) || op_is_stateful(fnd.op) { return fid }
+    let key = ad_remat_key(rid, fid)
+    if ad_map_get_u64(remat_cache, key) is .Some(cloned) {
+        return cloned
+    }
+    if !remat_done.contains(rid) {
+        remat_done.insert(rid)
+        let saved_active = g.active_remat
+        let saved_stack = g.remat_stack.clone()
+        g.active_remat = 0
+        g.remat_stack = []
+        let dep_end = ad_map_get_u32(remat_end_of, rid) ?? loss
+        let cloned_cnt: u32 = 0
+        for i in 0..topo.len() {
+            let oid = topo[i]
+            let ond = fwd.nodes[oid.to_u64()]
+            if ond.remat_region != rid { continue }
+            if ond.op is .Input | .Param | .StateRead { .. } | .RematBegin { .. } | .RematEnd { .. } { continue }
+            if !op_is_pure(ond.op) || op_is_stateful(ond.op) { continue }
+            // Read op/meta/aux_metas from `g` so SDPA `return_lse = true` updates carry over.
+            let g_op = g.nodes[oid.to_u64()].op.clone()
+            let g_meta = TensorMeta.with_grad(g.nodes[oid.to_u64()].meta.clone(), false)
+            let g_aux = g.nodes[oid.to_u64()].aux_metas.clone()
+            let new_ins: Vec<NodeId> = Vec.with_capacity(ond.inputs.len())
+            let has_remat_parent = false
+            for j in 0..ond.inputs.len() {
+                let u = ond.inputs[j]
+                if fwd.nodes[u.to_u64()].remat_region == rid {
+                    if ad_map_get_u64(remat_cache, ad_remat_key(rid, u)) is .Some(cu) {
+                        new_ins.push(cu)
+                        has_remat_parent = true
+                    } else {
+                        new_ins.push(u)
+                    }
+                } else {
+                    new_ins.push(u)
+                }
+            }
+            let nid = if g_aux.is_empty() {
+                g.add_node(move g_op, move new_ins, move g_meta, "")
+            } else {
+                g.add_node_aux(move g_op, move new_ins, move g_meta, move g_aux, "")
+            }
+            g.nodes[nid.to_u64()].aux_output_idx = ond.aux_output_idx
+            // Pin entry nodes of the rematerialized region strictly after `RematEnd` / `loss`.
+            if !has_remat_parent {
+                if dep_end.is_some() {
+                    g.nodes[nid.to_u64()].control_deps.push(dep_end)
+                }
+                if loss.is_some() && loss != dep_end {
+                    g.nodes[nid.to_u64()].control_deps.push(loss)
+                }
+            }
+            remat_cache.insert(ad_remat_key(rid, oid), nid)
+            cloned_cnt += 1
+        }
+        g.active_remat = saved_active
+        g.remat_stack = saved_stack
+        if cloned_cnt > 0 {
+            stats[0] += 1
+            stats[1] += cloned_cnt
+        }
+    }
+    ad_map_get_u64(remat_cache, key) ?? fid
+}
+
+priv fn ad_expand_reduced(mut g: Graph, node: NodeId, src_sh: Shape, ax: u64, keep_dim: bool) -> NodeId {
+    if keep_dim { return node }
+    let dims: Vec<u64> = Vec.with_capacity(src_sh.rank())
+    for i in 0..src_sh.rank() {
+        if i == ax { dims.push(1) } else { dims.push(src_sh.dims[i]) }
+    }
+    g.reshape(node, Shape { dims })
+}
+
+priv fn ad_silu_vjp(mut g: Graph, dy: NodeId, x: NodeId, dt: DType) -> NodeId {
+    let one = ad_const(mut g, 1.0, dt)
+    let s = g.sigmoid(x)
+    let om = g.sub(one, s)
+    let inner = g.add(one, g.mul(x, om))
+    g.mul(dy, g.mul(s, inner))
+}
+
+priv fn ad_unary_vjp(mut g: Graph, u: UnaryOp, dy: NodeId, x: NodeId, y: NodeId) -> Option<NodeId> {
+    let dt = g.dtype_of(dy)
+    let one = ad_const(mut g, 1.0, dt)
+    match u {
+        .Neg => .Some(g.neg(dy))
+        .Abs => .Some(g.mul(dy, g.unary(.Sign, x)))
+        .Exp => .Some(g.mul(dy, y))
+        .Exp2 => {
+            let ln2 = ad_const(mut g, 0.69314718055994530942, dt)
+            .Some(g.mul(dy, g.mul(y, ln2)))
+        }
+        .Ln => .Some(g.div(dy, x))
+        .Log2 => {
+            let ln2 = ad_const(mut g, 0.69314718055994530942, dt)
+            .Some(g.div(dy, g.mul(x, ln2)))
+        }
+        .Log10 => {
+            let ln10 = ad_const(mut g, 2.30258509299404568402, dt)
+            .Some(g.div(dy, g.mul(x, ln10)))
+        }
+        .Sqrt => {
+            let half = ad_const(mut g, 0.5, dt)
+            .Some(g.div(g.mul(dy, half), y))
+        }
+        .Rsqrt => {
+            let mh = ad_const(mut g, -0.5, dt)
+            let y2 = g.mul(y, y)
+            .Some(g.mul(dy, g.mul(mh, g.mul(y2, y))))
+        }
+        .Recip => {
+            let y2 = g.mul(y, y)
+            .Some(g.neg(g.mul(dy, y2)))
+        }
+        .Square => {
+            let two = ad_const(mut g, 2.0, dt)
+            .Some(g.mul(dy, g.mul(two, x)))
+        }
+        .Sin => .Some(g.mul(dy, g.unary(.Cos, x)))
+        .Cos => .Some(g.neg(g.mul(dy, g.unary(.Sin, x))))
+        .Tanh => .Some(g.mul(dy, g.sub(one, g.square(y))))
+        .Sigmoid => .Some(g.mul(dy, g.mul(y, g.sub(one, y))))
+        .SiLU => .Some(ad_silu_vjp(mut g, dy, x, dt))
+        .GeLU => {
+            let inv_s2 = ad_const(mut g, 0.70710678118654752440, dt)
+            let inv_s2pi = ad_const(mut g, 0.39894228040143267794, dt)
+            let half = ad_const(mut g, 0.5, dt)
+            let mh = ad_const(mut g, -0.5, dt)
+            let cdf = g.mul(half, g.add(one, g.unary(.Erf, g.mul(x, inv_s2))))
+            let pdf = g.mul(inv_s2pi, g.exp(g.mul(mh, g.square(x))))
+            .Some(g.mul(dy, g.add(cdf, g.mul(x, pdf))))
+        }
+        .GeLUTanh => {
+            let k = ad_const(mut g, 0.79788456080286535588, dt)
+            let c = ad_const(mut g, 0.044715, dt)
+            let c3 = ad_const(mut g, 0.134145, dt)
+            let half = ad_const(mut g, 0.5, dt)
+            let x2 = g.square(x)
+            let x3 = g.mul(x2, x)
+            let inner = g.mul(k, g.add(x, g.mul(c, x3)))
+            let th = g.tanh(inner)
+            let sech2 = g.sub(one, g.square(th))
+            let dinner = g.mul(k, g.add(one, g.mul(c3, x2)))
+            let term = g.add(g.add(one, th), g.mul(x, g.mul(sech2, dinner)))
+            .Some(g.mul(dy, g.mul(half, term)))
+        }
+        .ReLU => {
+            let zero = ad_const(mut g, 0.0, g.dtype_of(x))
+            let mask = g.cast(g.binary(.Gt, x, zero), dt)
+            .Some(g.mul(dy, mask))
+        }
+        .Softplus => .Some(g.mul(dy, g.sigmoid(x)))
+        .Erf => {
+            let c = ad_const(mut g, 1.12837916709551257390, dt)
+            .Some(g.mul(dy, g.mul(c, g.exp(g.neg(g.square(x))))))
+        }
+        .LogSigmoid => .Some(g.mul(dy, g.sigmoid(g.neg(x))))
+        .Floor | .Ceil | .Round | .Sign | .LogicalNot | .IsFinite => .None
+    }
+}
+
+priv fn ad_matmul_vjp(
+    mut g: Graph,
+    dy: NodeId,
+    a: NodeId,
+    b: NodeId,
+    sa: Shape,
+    sb: Shape,
+    trans_a: bool,
+    trans_b: bool,
+    need_a: bool,
+    need_b: bool,
+) -> (Option<NodeId>, Option<NodeId>) {
+    let ra = sa.rank()
+    let rb = sb.rank()
+    let a2 = if ra == 1 { g.reshape(a, Shape.d2(1, sa.dims[0])) } else { a }
+    let b2 = if rb == 1 { g.reshape(b, Shape.d2(sb.dims[0], 1)) } else { b }
+    let ta = if ra == 1 { false } else { trans_a }
+    let tb = if rb == 1 { false } else { trans_b }
+    let dy2: NodeId = if ra == 1 && rb == 1 {
+        g.reshape(dy, Shape.d2(1, 1))
+    } else if ra == 1 && rb >= 2 {
+        let n = if tb { sb.dims[rb - 2] } else { sb.dims[rb - 1] }
+        let dims: Vec<u64> = []
+        for i in 0..(rb - 2) { dims.push(sb.dims[i]) }
+        dims.push(1)
+        dims.push(n)
+        g.reshape(dy, Shape { dims })
+    } else if ra >= 2 && rb == 1 {
+        let m = if ta { sa.dims[ra - 1] } else { sa.dims[ra - 2] }
+        let dims: Vec<u64> = []
+        for i in 0..(ra - 2) { dims.push(sa.dims[i]) }
+        dims.push(m)
+        dims.push(1)
+        g.reshape(dy, Shape { dims })
+    } else {
+        dy
+    }
+    let da_opt: Option<NodeId> = if need_a {
+        let raw = if !ta { g.bmm(dy2, b2, false, !tb) } else { g.bmm(b2, dy2, tb, true) }
+        let shaped = if ra == 1 { g.reshape(unbroadcast(mut g, raw, Shape.d2(1, sa.dims[0])), sa) } else { raw }
+        .Some(shaped)
+    } else {
+        .None
+    }
+    let db_opt: Option<NodeId> = if need_b {
+        let raw = if !tb { g.bmm(a2, dy2, !ta, false) } else { g.bmm(dy2, a2, true, ta) }
+        let shaped = if rb == 1 { g.reshape(unbroadcast(mut g, raw, Shape.d2(sb.dims[0], 1)), sb) } else { raw }
+        .Some(shaped)
+    } else {
+        .None
+    }
+    (da_opt, db_opt)
+}
+
+priv fn ad_emit_rmsnorm_bwd(mut g: Graph, dy: NodeId, x: NodeId, w_opt: Option<NodeId>, attr: NormAttr) -> (NodeId, NodeId) {
+    let dt = g.dtype_of(x)
+    let sx = g.shape_of(x)
+    let d = sx.last()
+    let ins: Vec<NodeId> = [ad_cast_if(mut g, dy, dt), x]
+    if w_opt is .Some(w) { ins.push(w) }
+    let dx_m = ad_grad_meta(dt, sx)
+    let dw_m = ad_grad_meta(dt, Shape.d1(d))
+    let bwd = g.add_node_aux(.RmsNormBackward(attr), move ins, move dx_m, [dw_m], "")
+    (g.tuple_get(bwd, 0), g.tuple_get(bwd, 1))
+}
+
+priv fn ad_emit_ce_bwd(mut g: Graph, dloss: NodeId, logits: NodeId, targets: NodeId, attr: CrossEntropyAttr) -> NodeId {
+    let dt = g.dtype_of(logits)
+    let dl_m = ad_grad_meta(dt, g.shape_of(logits))
+    g.add_node(.CrossEntropyBackward(attr), [ad_cast_if(mut g, dloss, .F32), logits, targets], move dl_m, "")
+}
+
+priv fn ad_flip_fft_norm(n: FftNorm) -> FftNorm {
+    match n {
+        .Backward => .Forward
+        .Forward => .Backward
+        .Ortho => .Ortho
+    }
+}
+
+priv fn ad_rfft2_apply_mask(mut g: Graph, spec: NodeId, w: u64, interior_val: f64, dt: DType) -> NodeId {
+    let w_spec = w / 2 + 1
+    let last_is_one = (w % 2) == 0
+    if w_spec <= 1 || (w_spec == 2 && last_is_one) {
+        return spec
+    }
+    let interior_len = if last_is_one { w_spec - 2 } else { w_spec - 1 }
+    let mid = ad_fill(mut g, interior_val, dt, Shape.d1(interior_len))
+    let before_v: Vec<u64> = [1]
+    let after_v: Vec<u64> = [if last_is_one { 1 } else { 0 }]
+    let mask_1d = g.pad(mid, before_v, after_v, encode_scalar_bits(1.0, dt))
+    let spec_r = g.shape_of(spec).rank()
+    let m_dims: Vec<u64> = Vec.with_capacity(spec_r)
+    for d in 0..spec_r {
+        if spec_r >= 2 && d == spec_r - 2 {
+            m_dims.push(w_spec)
+        } else {
+            m_dims.push(1)
+        }
+    }
+    let mask = g.reshape(mask_1d, Shape { dims: m_dims })
+    g.mul(spec, mask)
+}
+
+/// Builds a reverse-mode automatic differentiation graph for scalar `loss` with respect to `wrt`.
+///
+/// Backward macro-op input/output contracts emitted by `grad`:
+/// - `CrossEntropyBackward`: `[dloss, logits, targets]` -> slot `0` `dlogits`.
+/// - `RmsNormBackward`: `[dy, x, w?]` -> slot `0` `dx`, slot `1` `dw`.
+/// - `LayerNormBackward`: `[dy, x, w?]` -> slot `0` `dx`, slot `1` `dw`, slot `2` `db`.
+/// - `RopeBackward`: `[dy, positions]` -> slot `0` `dx`.
+/// - `GatedGluBackward`: `[dy, gate, up]` -> slot `0` `dgate`, slot `1` `dup`.
+/// - `SoftmaxBackward`: `[dy, y]` -> slot `0` `dx`.
+/// - `PadBackward`: `[dy]` -> slot `0` `dx` (`x.shape`).
+/// - `SliceBackward`: `[dy]` -> slot `0` `dx` (`x.shape`).
+/// - `Conv2dBackward`: `[dy, x, w]` -> slot `0` `dx`, slot `1` `dw`, slot `2` `db` (when `has_bias`).
+/// - `Pool2dBackward`: `[dy]` (`Avg`) or `[dy, indices]` (`Max`) -> slot `0` `dx`.
+/// - `Resize2dBackward`: `[dy]` -> slot `0` `dx`.
+/// - `GridSample2dBackward`: `[dy, x, grid]` -> slot `0` `dx`, slot `1` `dgrid`.
+/// - `SdpaBackward`: `[d_out, q, k, v, o, lse, mask?, sinks?, sparse_idx?]` -> `0` `dq`, `1` `dk`, `2` `dv`, `3` `dsinks?`.
+/// - `CausalConv1dBackward`: `[d_out, x, w, bias?, state_in?, dstate_out?]` -> `0` `dx`, `1` `dw`, `2` `db`, `3` `dstate_in?`.
+/// - `RecurrenceSsdBackward`: `[d_out, x, dt_a, b_mat, c_mat, state_in?, dstate_out?]` -> `0` `dx`, `1` `da`, `2` `db`, `3` `dc`, `4` `dstate_init`.
+/// - `RecurrenceDeltaBackward`: `[d_out, q, k, v, beta, alpha?, state_in?, dstate_out?]` -> `0` `dq`, `1` `dk`, `2` `dv`, `3` `dstate_init`, `4` `dbeta`, `5` `dalpha?`.
+pub fn grad(fwd: Graph, loss: NodeId, wrt: [NodeId], cfg: DiffConfig) -> DiffGraph fails { GraphError } {
+    let n = fwd.nodes.len()
+    if loss.is_none() || loss.to_u64() >= n {
+        fail graph_err("invalid_loss", "loss node %${loss.idx} out of range")
+    }
+    let loss_sh = fwd.shape_of(loss)
+    if !loss_sh.is_scalar() && loss_sh.numel() != 1 {
+        fail graph_err("non_scalar_loss", "grad requires a scalar or 1-element loss, got shape ${loss_sh.format()}")
+    }
+    for i in 0..wrt.len() {
+        let w = wrt[i]
+        if w.is_none() || w.to_u64() >= n {
+            fail graph_err("invalid_wrt", "wrt node %${w.idx} out of range")
+        }
+    }
+
+    let topo = toposort(fwd)?
+
+    // Reverse-reachable from loss (following differentiable edges).
+    let rev: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { rev.push(false) }
+    rev[loss.to_u64()] = true
+    let ti = topo.len()
+    while ti > 0 {
+        ti -= 1
+        let id = topo[ti]
+        if !rev[id.to_u64()] { continue }
+        let nd = fwd.nodes[id.to_u64()]
+        for j in 0..nd.inputs.len() {
+            if ad_input_is_diff(nd.op, j) {
+                rev[nd.inputs[j].to_u64()] = true
+            }
+        }
+    }
+
+    // Forward-reachable from wrt (following differentiable edges).
+    let needs_grad: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { needs_grad.push(false) }
+    for i in 0..wrt.len() {
+        let w = wrt[i]
+        if !rev[w.to_u64()] && !cfg.allow_unused {
+            let nm = fwd.nodes[w.to_u64()].name
+            fail graph_err("unused_wrt", "wrt node %${w.idx} ('$nm') does not contribute to loss %${loss.idx}")
+        }
+        needs_grad[w.to_u64()] = true
+    }
+    for i in 0..topo.len() {
+        let id = topo[i]
+        let nd = fwd.nodes[id.to_u64()]
+        if needs_grad[id.to_u64()] { continue }
+        for j in 0..nd.inputs.len() {
+            if ad_input_is_diff(nd.op, j) && needs_grad[nd.inputs[j].to_u64()] {
+                needs_grad[id.to_u64()] = true
+                break
+            }
+        }
+    }
+
+    let g = ad_clone_graph(fwd)
+    g.active_remat = 0
+    g.remat_stack = []
+    let remat_end_of: Map<u32, NodeId> = Map.new()
+    for i in 0..topo.len() {
+        let tid = topo[i]
+        if fwd.nodes[tid.to_u64()].op is .RematEnd { region_id } {
+            if region_id != 0 {
+                remat_end_of.insert(region_id, tid)
+            }
+        }
+    }
+
+    // Ensure every active forward SDPA emits LSE in slot 1 for SdpaBackward.
+    for i in 0..topo.len() {
+        let id = topo[i]
+        let iu = id.to_u64()
+        if !rev[iu] || !needs_grad[iu] { continue }
+        let upd_sdpa: Option<SdpaAttr> = match g.nodes[iu].op {
+            .SDPA(attr) => if !attr.return_lse {
+                .Some(SdpaAttr {
+                    num_q_heads: attr.num_q_heads
+                    num_kv_heads: attr.num_kv_heads
+                    head_dim_qk: attr.head_dim_qk
+                    head_dim_v: attr.head_dim_v
+                    scale_bits: attr.scale_bits
+                    mask_kind: attr.mask_kind
+                    window: attr.window
+                    chunk_size: attr.chunk_size
+                    softcap_bits: attr.softcap_bits
+                    pos_temp_beta_bits: attr.pos_temp_beta_bits
+                    valid_kv_len: attr.valid_kv_len
+                    has_sinks: attr.has_sinks
+                    has_mask_tensor: attr.has_mask_tensor
+                    has_sparse_idx: attr.has_sparse_idx
+                    is_gated_out: attr.is_gated_out
+                    return_lse: true
+                })
+            } else { .None }
+            _ => .None
+        }
+        if upd_sdpa is .Some(fixed) {
+            let q_id = g.nodes[iu].inputs[0]
+            let sq = g.shape_of(q_id)
+            let b = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+            let hq = if sq.rank() >= 2 { sq.dims[1] } else { fixed.num_q_heads.to_u64() }
+            let tq = if sq.rank() >= 3 { sq.dims[2] } else { 1 }
+            g.nodes[iu].op = .SDPA(fixed)
+            if g.nodes[iu].aux_metas.is_empty() {
+                g.nodes[iu].aux_metas.push(TensorMeta.contiguous(.F32, Shape.d3(b, hq, tq), .Intermediate))
+            }
+        }
+    }
+
+    let acc_grads: Map<u32, NodeId> = Map.new()
+    let aux_grads: Map<u64, NodeId> = Map.new()
+    let remat_cache: Map<u64, NodeId> = Map.new()
+    let remat_done: Set<u32> = Set.new()
+    let remat_stats: Vec<u32> = [0, 0]
+
+    let loss_dt = g.dtype_of(loss)
+    let seed = ad_fill(mut g, 1.0, loss_dt, loss_sh)
+    acc_grads.insert(loss.idx, seed)
+
+    let ri = topo.len()
+    while ri > 0 {
+        ri -= 1
+        let id = topo[ri]
+        let iu = id.to_u64()
+        if !rev[iu] || !needs_grad[iu] { continue }
+        let dy_opt = ad_map_get_u32(acc_grads, id.idx)
+        let dy1_opt = ad_map_get_u64(aux_grads, aux_key(id, 1))
+        if dy_opt.is_none() && dy1_opt.is_none() { continue }
+
+        let nd = fwd.nodes[iu]
+        let out_dt = nd.meta.dtype
+        let out_sh = nd.meta.shape.clone()
+
+        match nd.op {
+            .Input | .Param | .StateRead { .. } | .ConstScalar { .. } | .Fill { .. } | .Detach => ()
+            .Copy | .RematBegin { .. } | .RematEnd { .. } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, dy, cfg.grad_accum_f32) }
+                }
+            }
+            .TupleGet { index } => {
+                if dy_opt is .Some(dy) {
+                    let src = nd.inputs[0]
+                    if needs_grad[src.to_u64()] {
+                        if index == 0 {
+                            ad_accum(mut g, mut acc_grads, src, dy, cfg.grad_accum_f32)
+                        } else {
+                            ad_accum_aux(mut g, mut aux_grads, src, index, dy)
+                        }
+                    }
+                }
+            }
+            .Cast { to } => {
+                if dy_opt is .Some(dy) && to.is_float() {
+                    let x = nd.inputs[0]
+                    let x_dt = fwd.dtype_of(x)
+                    if needs_grad[x.to_u64()] && x_dt.is_float() {
+                        let dx = ad_cast_if(mut g, dy, x_dt)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Reshape => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dx = g.reshape(dy, fwd.shape_of(x))
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .BroadcastTo => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dx = unbroadcast(mut g, dy, fwd.shape_of(x))
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Transpose { perm } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let inv: Vec<u32> = Vec.with_capacity(perm.len())
+                        for _ in 0..perm.len() { inv.push(0) }
+                        for i in 0..perm.len() { inv[perm[i].to_u64()] = i.to_u32() }
+                        let dx = g.transpose(dy, inv)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Slice { starts, steps, .. } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        let r = sx.rank()
+                        let all_unit = true
+                        let st_vec: Vec<u64> = Vec.with_capacity(r)
+                        let sp_vec: Vec<u64> = Vec.with_capacity(r)
+                        for d in 0..r {
+                            if d < steps.len() && steps[d] == 0 {
+                                fail graph_err("unsupported_grad", "Slice backward axis $d has step 0")
+                            }
+                            let sp = if d < steps.len() { steps[d] } else { 1 }
+                            let dim = sx.dims[d]
+                            let raw_st = if d < starts.len() { starts[d] } else { 0 }
+                            let st = if raw_st <= dim { raw_st } else { dim }
+                            if sp != 1 { all_unit = false }
+                            st_vec.push(st)
+                            sp_vec.push(sp)
+                        }
+                        if all_unit {
+                            let before: Vec<u64> = Vec.with_capacity(r)
+                            let after: Vec<u64> = Vec.with_capacity(r)
+                            for d in 0..r {
+                                let dim = sx.dims[d]
+                                let st = st_vec[d]
+                                let out_len = out_sh.dims[d]
+                                let after_d: u64 = if out_len <= dim - st { dim - st - out_len } else { 0 }
+                                before.push(st)
+                                after.push(after_d)
+                            }
+                            let dx = g.pad(dy, before, after, encode_scalar_bits(0.0, g.dtype_of(dy)))
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        } else {
+                            let x_dt = fwd.dtype_of(x)
+                            let dx = g.add_node(
+                                .SliceBackward { starts: st_vec, steps: sp_vec },
+                                [ad_cast_if(mut g, dy, x_dt)],
+                                ad_grad_meta(x_dt, sx),
+                                "",
+                            )
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        }
+                    }
+                }
+            }
+            .Concat { axis } => {
+                if dy_opt is .Some(dy) {
+                    let ax = axis.to_u64()
+                    let r = out_sh.rank()
+                    let off: u64 = 0
+                    for j in 0..nd.inputs.len() {
+                        let x = nd.inputs[j]
+                        let sx = fwd.shape_of(x)
+                        let len = sx.dims[ax]
+                        if needs_grad[x.to_u64()] {
+                            let starts: Vec<u64> = Vec.with_capacity(r)
+                            let ends: Vec<u64> = Vec.with_capacity(r)
+                            let steps: Vec<u64> = Vec.with_capacity(r)
+                            for d in 0..r {
+                                if d == ax {
+                                    starts.push(off)
+                                    ends.push(off + len)
+                                } else {
+                                    starts.push(0)
+                                    ends.push(out_sh.dims[d])
+                                }
+                                steps.push(1)
+                            }
+                            let dx = g.slice(dy, starts, ends, steps)
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        }
+                        off += len
+                    }
+                }
+            }
+            .Pad { mode, before, after, .. } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        if mode is .Constant {
+                            let r = sx.rank()
+                            let starts: Vec<u64> = Vec.with_capacity(r)
+                            let ends: Vec<u64> = Vec.with_capacity(r)
+                            let steps: Vec<u64> = Vec.with_capacity(r)
+                            for d in 0..r {
+                                let bf = if d < before.len() { before[d] } else { 0 }
+                                starts.push(bf)
+                                ends.push(bf + sx.dims[d])
+                                steps.push(1)
+                            }
+                            let dx = g.slice(dy, starts, ends, steps)
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        } else {
+                            let x_dt = fwd.dtype_of(x)
+                            let dx = g.add_node(
+                                .PadBackward { mode, before: before.clone(), after: after.clone() },
+                                [ad_cast_if(mut g, dy, x_dt)],
+                                ad_grad_meta(x_dt, sx),
+                                "",
+                            )
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        }
+                    }
+                }
+            }
+            .Flip { axes } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dx = g.flip(dy, axes)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .CumSum { axis, exclusive, reverse } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dx = g.cumsum(dy, axis, exclusive, !reverse)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .OrderStat { axis, keep_dim, .. } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        let x_dt = fwd.dtype_of(x)
+                        let ax = normalize_axis(axis, sx.rank())?
+                        let dy_c = ad_cast_if(mut g, dy, x_dt)
+                        let dy_exp = ad_expand_reduced(mut g, dy_c, sx.clone(), ax, keep_dim)
+                        let of_node = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let idx = g.tuple_get(of_node, 1)
+                        let idx_exp = ad_expand_reduced(mut g, idx, sx.clone(), ax, keep_dim)
+                        let zeros = ad_fill(mut g, 0.0, x_dt, sx)
+                        let dx = g.scatter_add(zeros, idx_exp, dy_exp, ax.to_u32())
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Conv2d(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let w = nd.inputs[1]
+                    let b_opt: Option<NodeId> = if attr.has_bias && nd.inputs.len() >= 3 { .Some(nd.inputs[2]) } else { .None }
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let wf = ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let sw = fwd.shape_of(w)
+                    let co = if sw.rank() >= 1 { sw.dims[0] } else { 0 }
+                    let aux_m: Vec<TensorMeta> = [ad_grad_meta(fwd.dtype_of(w), sw)]
+                    if b_opt is .Some(b) {
+                        aux_m.push(ad_grad_meta(fwd.dtype_of(b), Shape.d1(co)))
+                    } else if attr.has_bias {
+                        aux_m.push(ad_grad_meta(out_dt, Shape.d1(co)))
+                    }
+                    let bwd = g.add_node_aux(.Conv2dBackward(attr), [dy_c, xf, wf], ad_grad_meta(fwd.dtype_of(x), fwd.shape_of(x)), move aux_m, "")
+                    if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                    if needs_grad[w.to_u64()] { ad_accum(mut g, mut acc_grads, w, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                    if b_opt is .Some(b) && needs_grad[b.to_u64()] { ad_accum(mut g, mut acc_grads, b, g.tuple_get(bwd, 2), cfg.grad_accum_f32) }
+                }
+            }
+            .Pool2d(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let x_dt = fwd.dtype_of(x)
+                        let sx = fwd.shape_of(x)
+                        let dy_c = ad_cast_if(mut g, dy, x_dt)
+                        let dx = if attr.kind is .Max {
+                            let pf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let indices = g.tuple_get(pf, 1)
+                            g.add_node(.Pool2dBackward(attr), [dy_c, indices], ad_grad_meta(x_dt, sx), "")
+                        } else {
+                            g.add_node(.Pool2dBackward(attr), [dy_c], ad_grad_meta(x_dt, sx), "")
+                        }
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Resize2d(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let x_dt = fwd.dtype_of(x)
+                        let dx = g.add_node(.Resize2dBackward(attr), [ad_cast_if(mut g, dy, x_dt)], ad_grad_meta(x_dt, fwd.shape_of(x)), "")
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .GridSample2d(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let grid = nd.inputs[1]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let gf = ad_resolve_fwd(mut g, fwd, topo, grid, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let bwd = g.add_node_aux(
+                        .GridSample2dBackward(attr),
+                        [dy_c, xf, gf],
+                        ad_grad_meta(fwd.dtype_of(x), fwd.shape_of(x)),
+                        [ad_grad_meta(fwd.dtype_of(grid), fwd.shape_of(grid))],
+                        "",
+                    )
+                    if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                    if needs_grad[grid.to_u64()] { ad_accum(mut g, mut acc_grads, grid, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                }
+            }
+            .Rfft2 { norm } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        if sx.rank() < 2 || sx.dims[sx.rank() - 1] == 0 {
+                            fail graph_err("rfft2", "Rfft2 backward requires rank >= 2 and W >= 1")
+                        }
+                        let w = sx.dims[sx.rank() - 1]
+                        let x_dt = fwd.dtype_of(x)
+                        let dy_c = ad_cast_if(mut g, dy, x_dt)
+                        let masked = ad_rfft2_apply_mask(mut g, dy_c, w, 0.5, x_dt)
+                        let dx = g.irfft2(masked, ad_flip_fft_norm(norm), w.to_u32())
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Irfft2 { norm, out_w } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        if out_w == 0 {
+                            fail graph_err("irfft2", "Irfft2 backward requires out_w >= 1")
+                        }
+                        let x_dt = fwd.dtype_of(x)
+                        let dy_c = ad_cast_if(mut g, dy, x_dt)
+                        let spec = g.rfft2(dy_c, ad_flip_fft_norm(norm))
+                        let dx = ad_rfft2_apply_mask(mut g, spec, out_w.to_u64(), 2.0, x_dt)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Unfold2d(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        if sx.rank() != 4 {
+                            fail graph_err("unfold2d", "Unfold2d backward requires 4D input")
+                        }
+                        let x_dt = fwd.dtype_of(x)
+                        let dx = g.fold2d(ad_cast_if(mut g, dy, x_dt), sx.dims[2], sx.dims[3], attr)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Fold2d(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let x_dt = fwd.dtype_of(x)
+                        let dx = g.unfold2d(ad_cast_if(mut g, dy, x_dt), attr)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Unary(u) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dy_c = ad_cast_if(mut g, dy, out_dt)
+                        let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let yf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        if ad_unary_vjp(mut g, u, dy_c, xf, yf) is .Some(dx) {
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        }
+                    }
+                }
+            }
+            .UnaryClamp { lo_bits, hi_bits } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dy_c = ad_cast_if(mut g, dy, out_dt)
+                        let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let x_dt = fwd.dtype_of(x)
+                        let lo = ad_const(mut g, f32_from_bits(lo_bits).to_f64(), x_dt)
+                        let hi = ad_const(mut g, f32_from_bits(hi_bits).to_f64(), x_dt)
+                        let m = g.binary(.LogicalAnd, g.binary(.Ge, xf, lo), g.binary(.Le, xf, hi))
+                        let dx = g.mul(dy_c, g.cast(m, out_dt))
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .UnaryScaleBias { scale_bits, .. } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dx = g.scale_bias(dy, f32_from_bits(scale_bits), 0.0)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Binary(bop) => {
+                if dy_opt is .Some(dy) && !binary_op_is_cmp(bop) {
+                    let a = nd.inputs[0]
+                    let b = nd.inputs[1]
+                    let na = needs_grad[a.to_u64()]
+                    let nb = needs_grad[b.to_u64()]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    match bop {
+                        .Add => {
+                            if na { ad_accum(mut g, mut acc_grads, a, dy_c, cfg.grad_accum_f32) }
+                            if nb { ad_accum(mut g, mut acc_grads, b, dy_c, cfg.grad_accum_f32) }
+                        }
+                        .Sub => {
+                            if na { ad_accum(mut g, mut acc_grads, a, dy_c, cfg.grad_accum_f32) }
+                            if nb { ad_accum(mut g, mut acc_grads, b, g.neg(dy_c), cfg.grad_accum_f32) }
+                        }
+                        .Mul => {
+                            if na {
+                                let bf = ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                ad_accum(mut g, mut acc_grads, a, g.mul(dy_c, bf), cfg.grad_accum_f32)
+                            }
+                            if nb {
+                                let af = ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                ad_accum(mut g, mut acc_grads, b, g.mul(dy_c, af), cfg.grad_accum_f32)
+                            }
+                        }
+                        .Div => {
+                            let bf = ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            if na { ad_accum(mut g, mut acc_grads, a, g.div(dy_c, bf), cfg.grad_accum_f32) }
+                            if nb {
+                                let af = ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let db = g.div(g.neg(g.mul(dy_c, af)), g.square(bf))
+                                ad_accum(mut g, mut acc_grads, b, db, cfg.grad_accum_f32)
+                            }
+                        }
+                        .Max | .Min => {
+                            let af = ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let bf = ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let cmp: BinaryOp = if bop is .Max { .Gt } else { .Lt }
+                            let half = ad_const(mut g, 0.5, out_dt)
+                            let one = ad_const(mut g, 1.0, out_dt)
+                            let wa = g.add(g.cast(g.binary(cmp, af, bf), out_dt), g.mul(half, g.cast(g.binary(.Eq, af, bf), out_dt)))
+                            if na { ad_accum(mut g, mut acc_grads, a, g.mul(dy_c, wa), cfg.grad_accum_f32) }
+                            if nb { ad_accum(mut g, mut acc_grads, b, g.mul(dy_c, g.sub(one, wa)), cfg.grad_accum_f32) }
+                        }
+                        .Pow => {
+                            let af = ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let bf = ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let zero = ad_const(mut g, 0.0, out_dt)
+                            let one = ad_const(mut g, 1.0, out_dt)
+                            if na {
+                                let b_nz = g.binary(.Ne, bf, zero)
+                                let a_zero = g.binary(.Eq, af, zero)
+                                let b_one = g.binary(.Eq, bf, one)
+                                let safe_a = g.where_op(a_zero, one, af)
+                                let raw_da = g.mul(dy_c, g.mul(bf, g.binary(.Pow, safe_a, g.sub(bf, one))))
+                                let da_nz = g.where_op(a_zero, g.where_op(b_one, dy_c, zero), raw_da)
+                                let da = g.where_op(b_nz, da_nz, zero)
+                                ad_accum(mut g, mut acc_grads, a, da, cfg.grad_accum_f32)
+                            }
+                            if nb {
+                                let yf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let a_pos = g.binary(.Gt, af, zero)
+                                let safe_a = g.where_op(a_pos, af, one)
+                                let db = g.where_op(a_pos, g.mul(dy_c, g.mul(yf, g.ln(safe_a))), zero)
+                                ad_accum(mut g, mut acc_grads, b, db, cfg.grad_accum_f32)
+                            }
+                        }
+                        .Mod => {
+                            if nb {
+                                fail graph_err("unsupported_grad", "Mod backward with respect to divisor (arg 1) is not supported")
+                            }
+                            if na { ad_accum(mut g, mut acc_grads, a, dy_c, cfg.grad_accum_f32) }
+                        }
+                        .Atan2 => {
+                            let yf = ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let xf = ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let denom = g.add(g.square(xf), g.square(yf))
+                            let zero = ad_const(mut g, 0.0, out_dt)
+                            let one = ad_const(mut g, 1.0, out_dt)
+                            let is_zero = g.binary(.Eq, denom, zero)
+                            let safe_denom = g.where_op(is_zero, one, denom)
+                            if na {
+                                let dy_out = g.where_op(is_zero, zero, g.div(g.mul(dy_c, xf), safe_denom))
+                                ad_accum(mut g, mut acc_grads, a, dy_out, cfg.grad_accum_f32)
+                            }
+                            if nb {
+                                let dx_out = g.where_op(is_zero, zero, g.div(g.neg(g.mul(dy_c, yf)), safe_denom))
+                                ad_accum(mut g, mut acc_grads, b, dx_out, cfg.grad_accum_f32)
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            .Where => {
+                if dy_opt is .Some(dy) {
+                    let c = nd.inputs[0]
+                    let a = nd.inputs[1]
+                    let b = nd.inputs[2]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let zero = ad_const(mut g, 0.0, out_dt)
+                    if needs_grad[a.to_u64()] || needs_grad[b.to_u64()] {
+                        let cf = ad_resolve_fwd(mut g, fwd, topo, c, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        if needs_grad[a.to_u64()] { ad_accum(mut g, mut acc_grads, a, g.where_op(cf, dy_c, zero), cfg.grad_accum_f32) }
+                        if needs_grad[b.to_u64()] { ad_accum(mut g, mut acc_grads, b, g.where_op(cf, zero, dy_c), cfg.grad_accum_f32) }
+                    }
+                }
+            }
+            .Softmax { axis } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dy_c = ad_cast_if(mut g, dy, out_dt)
+                        let yf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let dx_m = ad_grad_meta(out_dt, out_sh)
+                        let dx = g.add_node(.SoftmaxBackward { axis }, [dy_c, yf], move dx_m, "")
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Reduce { kind, axis, keep_dim } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        let ax = normalize_axis(axis, sx.rank())?
+                        let ax_len = sx.dims[ax]
+                        let dy_c = ad_cast_if(mut g, dy, out_dt)
+                        let dy_e = ad_expand_reduced(mut g, dy_c, sx.clone(), ax, keep_dim)
+                        match kind {
+                            .Sum => {
+                                let dx = g.broadcast_to(dy_e, sx)
+                                ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                            }
+                            .Mean => {
+                                let inv = ad_const(mut g, 1.0 / ax_len.to_f64(), out_dt)
+                                let dx = g.broadcast_to(g.mul(dy_e, inv), sx)
+                                ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                            }
+                            .Max | .Min => {
+                                let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let yf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let y_e = ad_expand_reduced(mut g, yf, sx, ax, keep_dim)
+                                let mask = g.cast(g.binary(.Eq, xf, y_e), out_dt)
+                                let cnt = g.reduce(.Sum, mask, ax.to_i32(), true)
+                                let dx = g.mul(dy_e, g.div(mask, cnt))
+                                ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                            }
+                            .LogSumExp => {
+                                let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let dx = g.mul(dy_e, g.softmax(xf, ax.to_i32()))
+                                ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                            }
+                            .Prod => {
+                                let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let yf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                let y_e = ad_expand_reduced(mut g, yf, sx, ax, keep_dim)
+                                let zero = ad_const(mut g, 0.0, out_dt)
+                                let one = ad_const(mut g, 1.0, out_dt)
+                                let is_zero = g.binary(.Eq, xf, zero)
+                                let z_cnt = g.reduce(.Sum, g.cast(is_zero, out_dt), ax.to_i32(), true)
+                                let safe_x = g.where_op(is_zero, one, xf)
+                                let prod_nz = g.reduce(.Prod, safe_x, ax.to_i32(), true)
+                                let no_zeros = g.binary(.Eq, z_cnt, zero)
+                                let one_zero = g.binary(.Eq, z_cnt, one)
+                                let grad_no_z = g.div(y_e, safe_x)
+                                let grad_one_z = g.where_op(is_zero, prod_nz, zero)
+                                let excl = g.where_op(no_zeros, grad_no_z, g.where_op(one_zero, grad_one_z, zero))
+                                let dx = g.mul(dy_e, excl)
+                                ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            .LinearQ(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let w = nd.inputs[1]
+                    let nx = needs_grad[x.to_u64()]
+                    let nw = needs_grad[w.to_u64()]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let is_quant = !(attr.quant is .None) || attr.has_scales || attr.has_qbias
+                    if is_quant {
+                        if nw {
+                            fail graph_err("unsupported_grad", "LinearQ weight gradient is not supported for quantized weights")
+                        }
+                        if nx {
+                            if attr.trans_a {
+                                fail graph_err("unsupported_grad", "quantized LinearQ backward with trans_a=true is not supported")
+                            }
+                            let wf = ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let cur_q: u64 = 2
+                            let sc_opt: Option<NodeId> = if attr.has_scales && cur_q < nd.inputs.len() {
+                                let s = ad_resolve_fwd(mut g, fwd, topo, nd.inputs[cur_q], cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                                cur_q += 1
+                                .Some(s)
+                            } else { .None }
+                            let qb_opt: Option<NodeId> = if attr.has_qbias && cur_q < nd.inputs.len() {
+                                .Some(ad_resolve_fwd(mut g, fwd, topo, nd.inputs[cur_q], cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                            } else { .None }
+                            let bwd_attr = LinearQAttr {
+                                trans_a: false
+                                trans_b: !attr.trans_b
+                                has_bias: false
+                                quant: attr.quant
+                                has_scales: sc_opt.is_some()
+                                has_qbias: qb_opt.is_some()
+                                accum_dtype: attr.accum_dtype
+                            }
+                            let dx = g.linear_q(dy_c, wf, sc_opt, qb_opt, .None, bwd_attr)
+                            ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                        }
+                    } else if nx || nw {
+                        let xf = if nw { ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss) } else { x }
+                        let wf = if nx { ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss) } else { w }
+                        let (dx_opt, dw_opt) = ad_matmul_vjp(mut g, dy_c, xf, wf, fwd.shape_of(x), fwd.shape_of(w), attr.trans_a, attr.trans_b, nx, nw)
+                        if dx_opt is .Some(dx) { ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32) }
+                        if dw_opt is .Some(dw) { ad_accum(mut g, mut acc_grads, w, dw, cfg.grad_accum_f32) }
+                    }
+                    if attr.has_bias {
+                        let b_idx: u64 = 2 + (if attr.has_scales { 1 } else { 0 }) + (if attr.has_qbias { 1 } else { 0 })
+                        if b_idx < nd.inputs.len() {
+                            let b = nd.inputs[b_idx]
+                            if needs_grad[b.to_u64()] {
+                                ad_accum(mut g, mut acc_grads, b, dy_c, cfg.grad_accum_f32)
+                            }
+                        }
+                    }
+                }
+            }
+            .BatchMatMul { trans_a, trans_b } => {
+                if dy_opt is .Some(dy) {
+                    let a = nd.inputs[0]
+                    let b = nd.inputs[1]
+                    let na = needs_grad[a.to_u64()]
+                    let nb = needs_grad[b.to_u64()]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    if na || nb {
+                        let af = if nb { ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss) } else { a }
+                        let bf = if na { ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss) } else { b }
+                        let (da_opt, db_opt) = ad_matmul_vjp(mut g, dy_c, af, bf, fwd.shape_of(a), fwd.shape_of(b), trans_a, trans_b, na, nb)
+                        if da_opt is .Some(da) { ad_accum(mut g, mut acc_grads, a, da, cfg.grad_accum_f32) }
+                        if db_opt is .Some(db) { ad_accum(mut g, mut acc_grads, b, db, cfg.grad_accum_f32) }
+                    }
+                }
+            }
+            .GroupedMatMulQ { trans_b, quant, num_experts } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let w = nd.inputs[1]
+                    let offs = nd.inputs[2]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    if needs_grad[x.to_u64()] {
+                        let wf = ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let offsf = ad_resolve_fwd(mut g, fwd, topo, offs, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let sc: Option<NodeId> = if nd.inputs.len() >= 4 {
+                            .Some(ad_resolve_fwd(mut g, fwd, topo, nd.inputs[3], cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                        } else { .None }
+                        let dx = g.grouped_matmul_q(dy_c, wf, offsf, sc, !trans_b, quant, num_experts)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                    if needs_grad[w.to_u64()] {
+                        fail graph_err("unsupported_grad", "GroupedMatMulQ weight gradient for num_experts=$num_experts is not yet supported")
+                    }
+                }
+            }
+            .Embedding => {
+                if dy_opt is .Some(dy) {
+                    let w = nd.inputs[0]
+                    let idxs = nd.inputs[1]
+                    if needs_grad[w.to_u64()] {
+                        let idxsf = ad_resolve_fwd(mut g, fwd, topo, idxs, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let sw = fwd.shape_of(w)
+                        let si = fwd.shape_of(idxs)
+                        let w_dt = fwd.dtype_of(w)
+                        let d = sw.last()
+                        let n_idx = si.numel()
+                        let flat_i = if si.rank() == 1 { idxsf } else { g.reshape(idxsf, Shape.d1(n_idx)) }
+                        let flat_dy = g.reshape(ad_cast_if(mut g, dy, w_dt), Shape.d2(n_idx, d))
+                        let zeros = ad_fill(mut g, 0.0, w_dt, sw)
+                        let dw = g.scatter_add(zeros, flat_i, flat_dy, 0)
+                        ad_accum(mut g, mut acc_grads, w, dw, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .Gather { axis } => {
+                if dy_opt is .Some(dy) {
+                    let src = nd.inputs[0]
+                    let idxs = nd.inputs[1]
+                    if needs_grad[src.to_u64()] {
+                        let idxsf = ad_resolve_fwd(mut g, fwd, topo, idxs, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let s_dt = fwd.dtype_of(src)
+                        let zeros = ad_fill(mut g, 0.0, s_dt, fwd.shape_of(src))
+                        let dsrc = g.scatter_add(zeros, idxsf, ad_cast_if(mut g, dy, s_dt), axis)
+                        ad_accum(mut g, mut acc_grads, src, dsrc, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .ScatterAdd { axis } => {
+                if dy_opt is .Some(dy) {
+                    let dst = nd.inputs[0]
+                    let idxs = nd.inputs[1]
+                    let src = nd.inputs[2]
+                    if needs_grad[dst.to_u64()] { ad_accum(mut g, mut acc_grads, dst, dy, cfg.grad_accum_f32) }
+                    if needs_grad[src.to_u64()] {
+                        let idxsf = ad_resolve_fwd(mut g, fwd, topo, idxs, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let dsrc = g.gather(dy, idxsf, axis)
+                        ad_accum(mut g, mut acc_grads, src, dsrc, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .RMSNorm(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let w_opt: Option<NodeId> = if !(attr.kind is .RmsUnit) && nd.inputs.len() >= 2 { .Some(nd.inputs[1]) } else { .None }
+                    let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let wf_opt: Option<NodeId> = if w_opt is .Some(w) {
+                        .Some(ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    } else { .None }
+                    let (dx, dw) = ad_emit_rmsnorm_bwd(mut g, dy, xf, wf_opt, attr)
+                    if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32) }
+                    if w_opt is .Some(w) && needs_grad[w.to_u64()] { ad_accum(mut g, mut acc_grads, w, dw, cfg.grad_accum_f32) }
+                }
+            }
+            .RMSNormGated(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let gate = nd.inputs[1]
+                    let w_opt: Option<NodeId> = if !(attr.kind is .RmsUnit) && nd.inputs.len() >= 3 { .Some(nd.inputs[2]) } else { .None }
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let gf = ad_resolve_fwd(mut g, fwd, topo, gate, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let wf_opt: Option<NodeId> = if w_opt is .Some(w) {
+                        .Some(ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    } else { .None }
+                    let norm_only = NormAttr { kind: attr.kind, eps_bits: attr.eps_bits, has_gate: false, gate_silu: false }
+                    let need_w = if w_opt is .Some(w) { needs_grad[w.to_u64()] } else { false }
+                    if needs_grad[x.to_u64()] || need_w {
+                        let g_act = if attr.gate_silu { g.silu(gf) } else { gf }
+                        let dnorm = g.mul(dy_c, g_act)
+                        let (dx, dw) = ad_emit_rmsnorm_bwd(mut g, dnorm, xf, wf_opt, norm_only)
+                        if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32) }
+                        if w_opt is .Some(w) && needs_grad[w.to_u64()] { ad_accum(mut g, mut acc_grads, w, dw, cfg.grad_accum_f32) }
+                    }
+                    if needs_grad[gate.to_u64()] {
+                        let normed = g.rmsnorm(xf, wf_opt, norm_only)
+                        let dg_act = g.mul(dy_c, normed)
+                        let dgate = if attr.gate_silu { ad_silu_vjp(mut g, dg_act, gf, out_dt) } else { dg_act }
+                        ad_accum(mut g, mut acc_grads, gate, dgate, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .ResidualRmsNorm(attr) => {
+                let x = nd.inputs[0]
+                let res_in = nd.inputs[1]
+                let w_opt: Option<NodeId> = if !(attr.kind is .RmsUnit) && nd.inputs.len() >= 3 { .Some(nd.inputs[2]) } else { .None }
+                let dres_opt: Option<NodeId> = dy1_opt
+                if dy_opt is .Some(dy0) {
+                    let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let rf = ad_resolve_fwd(mut g, fwd, topo, res_in, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let sum_xr = g.add(xf, rf)
+                    let wf_opt: Option<NodeId> = if w_opt is .Some(w) {
+                        .Some(ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    } else { .None }
+                    let (dnorm, dw) = ad_emit_rmsnorm_bwd(mut g, dy0, sum_xr, wf_opt, attr)
+                    if w_opt is .Some(w) && needs_grad[w.to_u64()] { ad_accum(mut g, mut acc_grads, w, dw, cfg.grad_accum_f32) }
+                    dres_opt = if dres_opt is .Some(d1) { .Some(g.add(dnorm, ad_cast_if(mut g, d1, g.dtype_of(dnorm)))) } else { .Some(dnorm) }
+                }
+                if dres_opt is .Some(dres) {
+                    if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, dres, cfg.grad_accum_f32) }
+                    if needs_grad[res_in.to_u64()] { ad_accum(mut g, mut acc_grads, res_in, dres, cfg.grad_accum_f32) }
+                }
+            }
+            .LayerNorm { eps_bits, has_bias } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let n_in = nd.inputs.len()
+                    let has_w = n_in >= 3 || (n_in == 2 && !has_bias)
+                    let w_opt: Option<NodeId> = if has_w { .Some(nd.inputs[1]) } else { .None }
+                    let b_idx: u64 = if has_w { 2 } else { 1 }
+                    let b_opt: Option<NodeId> = if has_bias && n_in >= 2 { .Some(nd.inputs[b_idx]) } else { .None }
+                    let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let x_dt = fwd.dtype_of(x)
+                    let ins: Vec<NodeId> = [ad_cast_if(mut g, dy, x_dt), xf]
+                    if w_opt is .Some(w) {
+                        ins.push(ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    }
+                    let d = fwd.shape_of(x).last()
+                    let bwd = g.add_node_aux(
+                        .LayerNormBackward { eps_bits },
+                        move ins,
+                        ad_grad_meta(x_dt, fwd.shape_of(x)),
+                        [ad_grad_meta(x_dt, Shape.d1(d)), ad_grad_meta(x_dt, Shape.d1(d))],
+                        "",
+                    )
+                    if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                    if w_opt is .Some(w) && needs_grad[w.to_u64()] { ad_accum(mut g, mut acc_grads, w, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                    if b_opt is .Some(b) && needs_grad[b.to_u64()] { ad_accum(mut g, mut acc_grads, b, g.tuple_get(bwd, 2), cfg.grad_accum_f32) }
+                }
+            }
+            .L2Norm { eps_bits } => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let dy_c = ad_cast_if(mut g, dy, out_dt)
+                        let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let yf = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let eps_c = ad_const(mut g, f32_from_bits(eps_bits).to_f64(), out_dt)
+                        let r = g.rsqrt(g.add(g.reduce(.Sum, g.square(xf), -1, true), eps_c))
+                        let dot = g.reduce(.Sum, g.mul(dy_c, yf), -1, true)
+                        let dx = g.mul(r, g.sub(dy_c, g.mul(yf, dot)))
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .RoPE(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    let pos = nd.inputs[1]
+                    if needs_grad[x.to_u64()] {
+                        let posf = ad_resolve_fwd(mut g, fwd, topo, pos, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let dx = g.add_node(.RopeBackward(attr), [ad_cast_if(mut g, dy, out_dt), posf], ad_grad_meta(out_dt, out_sh), "")
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .GatedGLU(attr) => {
+                if dy_opt is .Some(dy) {
+                    let gate = nd.inputs[0]
+                    let up = nd.inputs[1]
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let gf = ad_resolve_fwd(mut g, fwd, topo, gate, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let uf = ad_resolve_fwd(mut g, fwd, topo, up, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let bwd = g.add_node_aux(
+                        .GatedGluBackward(attr),
+                        [dy_c, gf, uf],
+                        ad_grad_meta(fwd.dtype_of(gate), fwd.shape_of(gate)),
+                        [ad_grad_meta(fwd.dtype_of(up), fwd.shape_of(up))],
+                        "",
+                    )
+                    if needs_grad[gate.to_u64()] { ad_accum(mut g, mut acc_grads, gate, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                    if needs_grad[up.to_u64()] { ad_accum(mut g, mut acc_grads, up, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                }
+            }
+            .SDPA(_) => {
+                if dy1_opt.is_some() {
+                    fail graph_err("unsupported_grad", "SDPA backward with respect to LSE (slot 1) is not supported")
+                }
+                if dy_opt is .Some(dy) {
+                    let bwd_attr: SdpaAttr = match g.nodes[iu].op {
+                        .SDPA(a) => a
+                        _ => fail graph_err("internal", "expected SDPA op")
+                    }
+                    let expected_in: u64 = 3
+                        + (if bwd_attr.has_mask_tensor { 1 } else { 0 })
+                        + (if bwd_attr.has_sinks { 1 } else { 0 })
+                        + (if bwd_attr.has_sparse_idx { 1 } else { 0 })
+                    if bwd_attr.is_gated_out && nd.inputs.len() > expected_in {
+                        fail graph_err("unsupported_grad", "SDPA backward with fused trailing gate tensor is not supported")
+                    }
+                    let q = nd.inputs[0]
+                    let k = nd.inputs[1]
+                    let v = nd.inputs[2]
+                    let qf = ad_resolve_fwd(mut g, fwd, topo, q, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let kf = ad_resolve_fwd(mut g, fwd, topo, k, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let vf = ad_resolve_fwd(mut g, fwd, topo, v, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let of_node = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let lse = g.tuple_get(of_node, 1)
+                    let ins: Vec<NodeId> = [ad_cast_if(mut g, dy, out_dt), qf, kf, vf, of_node, lse]
+                    let cur: u64 = 3
+                    if bwd_attr.has_mask_tensor && cur < nd.inputs.len() {
+                        ins.push(ad_resolve_fwd(mut g, fwd, topo, nd.inputs[cur], cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                        cur += 1
+                    }
+                    let sink_opt: Option<NodeId> = if bwd_attr.has_sinks && cur < nd.inputs.len() {
+                        let s = nd.inputs[cur]
+                        ins.push(ad_resolve_fwd(mut g, fwd, topo, s, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                        cur += 1
+                        .Some(s)
+                    } else { .None }
+                    if bwd_attr.has_sparse_idx && cur < nd.inputs.len() {
+                        ins.push(ad_resolve_fwd(mut g, fwd, topo, nd.inputs[cur], cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    }
+                    let aux_m: Vec<TensorMeta> = [
+                        ad_grad_meta(fwd.dtype_of(k), fwd.shape_of(k)),
+                        ad_grad_meta(fwd.dtype_of(v), fwd.shape_of(v)),
+                    ]
+                    if sink_opt is .Some(s) {
+                        aux_m.push(ad_grad_meta(fwd.dtype_of(s), fwd.shape_of(s)))
+                    }
+                    let bwd = g.add_node_aux(.SdpaBackward(bwd_attr), move ins, ad_grad_meta(fwd.dtype_of(q), fwd.shape_of(q)), move aux_m, "")
+                    if needs_grad[q.to_u64()] { ad_accum(mut g, mut acc_grads, q, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                    if needs_grad[k.to_u64()] { ad_accum(mut g, mut acc_grads, k, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                    if needs_grad[v.to_u64()] { ad_accum(mut g, mut acc_grads, v, g.tuple_get(bwd, 2), cfg.grad_accum_f32) }
+                    if sink_opt is .Some(s) && needs_grad[s.to_u64()] { ad_accum(mut g, mut acc_grads, s, g.tuple_get(bwd, 3), cfg.grad_accum_f32) }
+                }
+            }
+            .CausalConv1d(attr) => {
+                let x = nd.inputs[0]
+                let w = nd.inputs[1]
+                let dy0 = if dy_opt is .Some(d) { ad_cast_if(mut g, d, out_dt) } else { ad_fill(mut g, 0.0, out_dt, out_sh.clone()) }
+                let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let wf = ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let ins: Vec<NodeId> = [dy0, xf, wf]
+                let cur: u64 = 2
+                let b_opt: Option<NodeId> = if attr.has_bias && cur < nd.inputs.len() {
+                    let b = nd.inputs[cur]
+                    ins.push(ad_resolve_fwd(mut g, fwd, topo, b, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    cur += 1
+                    .Some(b)
+                } else { .None }
+                let st_opt: Option<NodeId> = if cur < nd.inputs.len() {
+                    let st = nd.inputs[cur]
+                    ins.push(ad_resolve_fwd(mut g, fwd, topo, st, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                    .Some(st)
+                } else { .None }
+                if dy1_opt is .Some(d1) {
+                    ins.push(d1)
+                }
+                let sw = fwd.shape_of(w)
+                let c_out = if sw.rank() >= 1 { sw.dims[0] } else { fwd.shape_of(x).dims[1] }
+                let aux_m: Vec<TensorMeta> = [
+                    ad_grad_meta(fwd.dtype_of(w), sw),
+                    ad_grad_meta(out_dt, Shape.d1(c_out)),
+                ]
+                if st_opt is .Some(st) {
+                    aux_m.push(ad_grad_meta(fwd.dtype_of(st), fwd.shape_of(st)))
+                }
+                let bwd = g.add_node_aux(.CausalConv1dBackward(attr), move ins, ad_grad_meta(fwd.dtype_of(x), fwd.shape_of(x)), move aux_m, "")
+                if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                if needs_grad[w.to_u64()] { ad_accum(mut g, mut acc_grads, w, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                if b_opt is .Some(b) && needs_grad[b.to_u64()] { ad_accum(mut g, mut acc_grads, b, g.tuple_get(bwd, 2), cfg.grad_accum_f32) }
+                if st_opt is .Some(st) && needs_grad[st.to_u64()] { ad_accum(mut g, mut acc_grads, st, g.tuple_get(bwd, 3), cfg.grad_accum_f32) }
+            }
+            .RecurrenceSSD(attr) => {
+                let x = nd.inputs[0]
+                let dt_a = nd.inputs[1]
+                let bm = nd.inputs[2]
+                let cm = nd.inputs[3]
+                let st_opt: Option<NodeId> = .None
+                if attr.has_state {
+                    if nd.inputs.len() < 5 {
+                        fail graph_err("ssd", "RecurrenceSSD %${id.idx} has_state=true but missing state input")
+                    }
+                    st_opt = .Some(nd.inputs[4])
+                }
+                let dy0 = if dy_opt is .Some(d) { ad_cast_if(mut g, d, out_dt) } else { ad_fill(mut g, 0.0, out_dt, out_sh.clone()) }
+                let xf = ad_resolve_fwd(mut g, fwd, topo, x, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let af = ad_resolve_fwd(mut g, fwd, topo, dt_a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let bf = ad_resolve_fwd(mut g, fwd, topo, bm, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let cf = ad_resolve_fwd(mut g, fwd, topo, cm, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let sx = fwd.shape_of(x)
+                let b_cnt = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+                let st_sh = Shape.d4(b_cnt, attr.num_v_heads.to_u64(), attr.head_dim_k.to_u64(), attr.head_dim_v.to_u64())
+                let ins: Vec<NodeId> = [dy0, xf, af, bf, cf]
+                let bwd_has_st = st_opt.is_some() || dy1_opt.is_some()
+                if st_opt is .Some(st) {
+                    ins.push(ad_resolve_fwd(mut g, fwd, topo, st, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                } else if dy1_opt.is_some() {
+                    ins.push(ad_fill(mut g, 0.0, .F32, st_sh.clone()))
+                }
+                if dy1_opt is .Some(d1) {
+                    ins.push(ad_cast_if(mut g, d1, .F32))
+                }
+                let bwd_attr = RecurrenceAttr {
+                    kind: attr.kind
+                    num_k_heads: attr.num_k_heads
+                    num_v_heads: attr.num_v_heads
+                    head_dim_k: attr.head_dim_k
+                    head_dim_v: attr.head_dim_v
+                    chunk_size: attr.chunk_size
+                    l2_norm_qk: attr.l2_norm_qk
+                    is_decode: attr.is_decode
+                    is_verify: attr.is_verify
+                    has_alpha: false
+                    has_state: bwd_has_st
+                    layout_bht: attr.layout_bht
+                }
+                let aux_m: Vec<TensorMeta> = [
+                    ad_grad_meta(fwd.dtype_of(dt_a), fwd.shape_of(dt_a)),
+                    ad_grad_meta(fwd.dtype_of(bm), fwd.shape_of(bm)),
+                    ad_grad_meta(fwd.dtype_of(cm), fwd.shape_of(cm)),
+                    ad_grad_meta(.F32, st_sh),
+                ]
+                let bwd = g.add_node_aux(.RecurrenceSsdBackward(bwd_attr), move ins, ad_grad_meta(fwd.dtype_of(x), sx), move aux_m, "")
+                if needs_grad[x.to_u64()] { ad_accum(mut g, mut acc_grads, x, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                if needs_grad[dt_a.to_u64()] { ad_accum(mut g, mut acc_grads, dt_a, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                if needs_grad[bm.to_u64()] { ad_accum(mut g, mut acc_grads, bm, g.tuple_get(bwd, 2), cfg.grad_accum_f32) }
+                if needs_grad[cm.to_u64()] { ad_accum(mut g, mut acc_grads, cm, g.tuple_get(bwd, 3), cfg.grad_accum_f32) }
+                if st_opt is .Some(st) && needs_grad[st.to_u64()] { ad_accum(mut g, mut acc_grads, st, g.tuple_get(bwd, 4), cfg.grad_accum_f32) }
+            }
+            .RecurrenceDelta(attr) => {
+                let q = nd.inputs[0]
+                let k = nd.inputs[1]
+                let v = nd.inputs[2]
+                let beta = nd.inputs[3]
+                let sq = fwd.shape_of(q)
+                let sv = fwd.shape_of(v)
+                let b_cnt = if sv.rank() >= 1 { sv.dims[0] } else { 1 }
+                let hv = if sv.rank() >= 2 { sv.dims[1] } else { attr.num_v_heads.to_u64() }
+                let dk = if sq.rank() >= 4 { sq.dims[3] } else { attr.head_dim_k.to_u64() }
+                let dv = if sv.rank() >= 4 { sv.dims[3] } else { attr.head_dim_v.to_u64() }
+                let cur_r: u64 = 4
+                let alpha_opt: Option<NodeId> = .None
+                let st_opt: Option<NodeId> = .None
+                if attr.has_alpha {
+                    if cur_r >= nd.inputs.len() {
+                        fail graph_err("delta", "RecurrenceDelta %${id.idx} has_alpha=true but missing alpha input")
+                    }
+                    alpha_opt = .Some(nd.inputs[cur_r])
+                    cur_r += 1
+                }
+                if attr.has_state {
+                    if cur_r >= nd.inputs.len() {
+                        fail graph_err("delta", "RecurrenceDelta %${id.idx} has_state=true but missing state input")
+                    }
+                    st_opt = .Some(nd.inputs[cur_r])
+                }
+                let dy0 = if dy_opt is .Some(d) { ad_cast_if(mut g, d, out_dt) } else { ad_fill(mut g, 0.0, out_dt, out_sh.clone()) }
+                let qf = ad_resolve_fwd(mut g, fwd, topo, q, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let kf = ad_resolve_fwd(mut g, fwd, topo, k, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let vf = ad_resolve_fwd(mut g, fwd, topo, v, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let betaf = ad_resolve_fwd(mut g, fwd, topo, beta, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                let st_sh = Shape.d4(b_cnt, hv, dk, dv)
+                let ins: Vec<NodeId> = [dy0, qf, kf, vf, betaf]
+                if alpha_opt is .Some(a) {
+                    ins.push(ad_resolve_fwd(mut g, fwd, topo, a, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                }
+                let bwd_has_st = st_opt.is_some() || dy1_opt.is_some()
+                if st_opt is .Some(st) {
+                    ins.push(ad_resolve_fwd(mut g, fwd, topo, st, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss))
+                } else if dy1_opt.is_some() {
+                    ins.push(ad_fill(mut g, 0.0, .F32, st_sh.clone()))
+                }
+                if dy1_opt is .Some(d1) {
+                    ins.push(ad_cast_if(mut g, d1, .F32))
+                }
+                let bwd_attr = RecurrenceAttr {
+                    kind: attr.kind
+                    num_k_heads: attr.num_k_heads
+                    num_v_heads: attr.num_v_heads
+                    head_dim_k: attr.head_dim_k
+                    head_dim_v: attr.head_dim_v
+                    chunk_size: attr.chunk_size
+                    l2_norm_qk: attr.l2_norm_qk
+                    is_decode: attr.is_decode
+                    is_verify: attr.is_verify
+                    has_alpha: alpha_opt.is_some()
+                    has_state: bwd_has_st
+                    layout_bht: attr.layout_bht
+                }
+                let aux_m: Vec<TensorMeta> = [
+                    ad_grad_meta(fwd.dtype_of(k), fwd.shape_of(k)),
+                    ad_grad_meta(fwd.dtype_of(v), sv),
+                    ad_grad_meta(.F32, st_sh),
+                    ad_grad_meta(fwd.dtype_of(beta), fwd.shape_of(beta)),
+                ]
+                if alpha_opt is .Some(a) {
+                    aux_m.push(ad_grad_meta(fwd.dtype_of(a), fwd.shape_of(a)))
+                }
+                let bwd = g.add_node_aux(.RecurrenceDeltaBackward(bwd_attr), move ins, ad_grad_meta(fwd.dtype_of(q), sq), move aux_m, "")
+                if needs_grad[q.to_u64()] { ad_accum(mut g, mut acc_grads, q, g.tuple_get(bwd, 0), cfg.grad_accum_f32) }
+                if needs_grad[k.to_u64()] { ad_accum(mut g, mut acc_grads, k, g.tuple_get(bwd, 1), cfg.grad_accum_f32) }
+                if needs_grad[v.to_u64()] { ad_accum(mut g, mut acc_grads, v, g.tuple_get(bwd, 2), cfg.grad_accum_f32) }
+                if st_opt is .Some(st) && needs_grad[st.to_u64()] { ad_accum(mut g, mut acc_grads, st, g.tuple_get(bwd, 3), cfg.grad_accum_f32) }
+                if needs_grad[beta.to_u64()] { ad_accum(mut g, mut acc_grads, beta, g.tuple_get(bwd, 4), cfg.grad_accum_f32) }
+                if alpha_opt is .Some(a) && needs_grad[a.to_u64()] { ad_accum(mut g, mut acc_grads, a, g.tuple_get(bwd, 5), cfg.grad_accum_f32) }
+            }
+            .MoEDispatch(attr) => {
+                if dy_opt is .Some(dy) {
+                    let x = nd.inputs[0]
+                    if needs_grad[x.to_u64()] {
+                        let sx = fwd.shape_of(x)
+                        let n_tok = sx.dims[0]
+                        let d = sx.dims[1]
+                        let k = attr.top_k.to_u64()
+                        let disp_f = ad_resolve_fwd(mut g, fwd, topo, id, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let gath = g.tuple_get(disp_f, 2)
+                        let gathered = g.gather(dy, gath, 0)
+                        let dx = g.reduce(.Sum, g.reshape(gathered, Shape.d3(n_tok, k, d)), 1, false)
+                        ad_accum(mut g, mut acc_grads, x, dx, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .MoECombine(attr) => {
+                if dy_opt is .Some(dy) {
+                    let eo = nd.inputs[0]
+                    let weights = nd.inputs[1]
+                    let gath = nd.inputs[2]
+                    let gathf = ad_resolve_fwd(mut g, fwd, topo, gath, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                    let n_tok = out_sh.dims[0]
+                    let d = out_sh.dims[1]
+                    let k = attr.top_k.to_u64()
+                    let nk = n_tok * k
+                    let dy_c = ad_cast_if(mut g, dy, out_dt)
+                    let dy3 = g.reshape(dy_c, Shape.d3(n_tok, 1, d))
+                    if needs_grad[eo.to_u64()] {
+                        let wf = ad_resolve_fwd(mut g, fwd, topo, weights, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let w3 = g.reshape(ad_cast_if(mut g, wf, out_dt), Shape.d3(n_tok, k, 1))
+                        let scaled = g.reshape(g.mul(dy3, w3), Shape.d2(nk, d))
+                        let zeros = ad_fill(mut g, 0.0, fwd.dtype_of(eo), fwd.shape_of(eo))
+                        let deo = g.scatter_add(zeros, gathf, ad_cast_if(mut g, scaled, fwd.dtype_of(eo)), 0)
+                        ad_accum(mut g, mut acc_grads, eo, deo, cfg.grad_accum_f32)
+                    }
+                    if needs_grad[weights.to_u64()] {
+                        let eof = ad_resolve_fwd(mut g, fwd, topo, eo, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let gathered = g.reshape(g.gather(eof, gathf, 0), Shape.d3(n_tok, k, d))
+                        let dw = g.reduce(.Sum, g.mul(dy3, gathered), 2, false)
+                        ad_accum(mut g, mut acc_grads, weights, g.reshape(dw, fwd.shape_of(weights)), cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .CrossEntropy(attr) => {
+                if dy_opt is .Some(dloss) {
+                    let logits = nd.inputs[0]
+                    let targets = nd.inputs[1]
+                    if needs_grad[logits.to_u64()] {
+                        let lf = ad_resolve_fwd(mut g, fwd, topo, logits, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let tf = ad_resolve_fwd(mut g, fwd, topo, targets, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                        let dl = ad_emit_ce_bwd(mut g, dloss, lf, tf, attr)
+                        ad_accum(mut g, mut acc_grads, logits, dl, cfg.grad_accum_f32)
+                    }
+                }
+            }
+            .ChunkedCrossEntropy(attr) => {
+                if dy_opt is .Some(dloss) {
+                    if nd.inputs.len() == 2 {
+                        let logits = nd.inputs[0]
+                        let targets = nd.inputs[1]
+                        if needs_grad[logits.to_u64()] {
+                            let lf = ad_resolve_fwd(mut g, fwd, topo, logits, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let tf = ad_resolve_fwd(mut g, fwd, topo, targets, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let dl = ad_emit_ce_bwd(mut g, dloss, lf, tf, attr)
+                            ad_accum(mut g, mut acc_grads, logits, dl, cfg.grad_accum_f32)
+                        }
+                    } else {
+                        let h = nd.inputs[0]
+                        let w = nd.inputs[1]
+                        let targets = nd.inputs[2]
+                        let nh = needs_grad[h.to_u64()]
+                        let nw = needs_grad[w.to_u64()]
+                        if nh || nw {
+                            let hf = ad_resolve_fwd(mut g, fwd, topo, h, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let wf = ad_resolve_fwd(mut g, fwd, topo, w, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let tf = ad_resolve_fwd(mut g, fwd, topo, targets, cfg.enable_remat, mut remat_cache, mut remat_done, mut remat_stats, remat_end_of, loss)
+                            let logits = g.linear(hf, wf, .None)
+                            let dlogits = ad_emit_ce_bwd(mut g, dloss, logits, tf, attr)
+                            let (dh_opt, dw_opt) = ad_matmul_vjp(mut g, dlogits, hf, wf, fwd.shape_of(h), fwd.shape_of(w), false, true, nh, nw)
+                            if dh_opt is .Some(dh) { ad_accum(mut g, mut acc_grads, h, dh, cfg.grad_accum_f32) }
+                            if dw_opt is .Some(dw) { ad_accum(mut g, mut acc_grads, w, dw, cfg.grad_accum_f32) }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let any_diff_in = false
+                for j in 0..nd.inputs.len() {
+                    if needs_grad[nd.inputs[j].to_u64()] {
+                        any_diff_in = true
+                        break
+                    }
+                }
+                if any_diff_in {
+                    fail graph_err("unsupported_grad", "no VJP rule for op ${op_name(nd.op)} (%${id.idx})")
+                }
+            }
+        }
+    }
+
+    let out_grads: Map<u32, NodeId> = Map.new()
+    let grad_names: Map<str, NodeId> = Map.new()
+    for i in 0..wrt.len() {
+        let w = wrt[i]
+        if ad_map_get_u32(acc_grads, w.idx) is .Some(gid) {
+            let final_g = if cfg.grad_accum_f32 { ad_cast_if(mut g, gid, fwd.dtype_of(w)) } else { gid }
+            g.nodes[final_g.to_u64()].meta.role = .Grad
+            out_grads.insert(w.idx, final_g)
+            let nm = fwd.nodes[w.to_u64()].name
+            if !nm.is_empty() {
+                grad_names.insert(nm.clone(), final_g)
+            }
+        } else if !cfg.allow_unused {
+            let nm = fwd.nodes[w.to_u64()].name
+            fail graph_err("unused_wrt", "no gradient produced for wrt node %${w.idx} ('$nm')")
+        }
+    }
+
+    DiffGraph {
+        graph: g
+        loss
+        grads: out_grads
+        grad_names
+        remat_recomputed: remat_stats[0]
+        remat_nodes_cloned: remat_stats[1]
+    }
+}
+
+// ============================================================================
+// Optimizers & Full Training Step Wiring
+// ============================================================================
+
+/// Optimizer hyperparameters for `build_train_step`.
+@derive(Copy, Show)
+pub enum OptimizerKind {
+    AdamW {
+        lr: f32
+        beta1: f32
+        beta2: f32
+        eps: f32
+        weight_decay: f32
+        decoupled: bool
+    }
+    SgdW {
+        lr: f32
+        momentum: f32
+        weight_decay: f32
+        nesterov: bool
+    }
+}
+
+/// Configuration for `build_train_step`.
+@derive(Copy, Show)
+pub struct TrainConfig {
+    pub optimizer: OptimizerKind
+    pub step: u32 = 1
+    pub grad_clip_norm: f32 = 0.0
+    pub grad_scale: f32 = 1.0
+    pub enable_remat: bool = true
+    pub write_back_outputs: bool = true
+    pub compute_grad_norm: bool = false
+}
+
+/// Compiled forward + backward + optimizer training step graph and handle tables.
+pub struct TrainPlan {
+    pub graph: Graph
+    pub loss: NodeId
+    pub param_nodes: Vec<NodeId>
+    pub grad_nodes: Vec<NodeId>
+    pub opt_m_nodes: Vec<NodeId>
+    pub opt_v_nodes: Vec<NodeId>
+    pub updated_param_nodes: Vec<NodeId>
+    pub updated_m_nodes: Vec<NodeId>
+    pub updated_v_nodes: Vec<NodeId>
+    pub grad_norm_node: NodeId
+    pub remat_recomputed: u32
+    pub aux_outputs: Vec<NodeId> = []
+}
+
+/// Wires a full training step (forward, reverse-mode AD, optional gradient scaling and
+/// global L2 norm clipping, and `AdamWStep`/`SgdWStep` updates) over all trainable `fwd.params`.
+pub fn build_train_step(fwd: Graph, loss: NodeId, cfg: TrainConfig) -> TrainPlan fails { GraphError } {
+    let empty_aux: Vec<NodeId> = []
+    let empty_ov: Map<str, (f32, f32)> = Map.new()
+    build_train_step_grouped(fwd, loss, empty_aux, cfg, empty_ov)?
+}
+
+priv fn ad_opt_base_taken(g: Graph, base: str, need_v: bool) -> bool {
+    g.param_index.contains(base)
+        || g.param_index.contains("$base.opt_m")
+        || (need_v && g.param_index.contains("$base.opt_v"))
+}
+
+priv fn ad_unique_opt_base(g: Graph, p: NodeId, raw_name: str, need_v: bool) -> str {
+    if !raw_name.is_empty() {
+        return raw_name.clone()
+    }
+    let cand = "param_${p.idx}"
+    if !ad_opt_base_taken(g, cand, need_v) {
+        return cand
+    }
+    let k: u64 = 0
+    let alt = "__unnamed_${p.idx}_0"
+    while ad_opt_base_taken(g, alt, need_v) {
+        k += 1
+        alt = "__unnamed_${p.idx}_$k"
+    }
+    alt
+}
+
+/// Wires a full training step with optional per-parameter `(lr, weight_decay)` overrides
+/// (keyed by parameter name) and optional trailing auxiliary outputs preserved after
+/// `loss`, `grad_norm_node`, `updated_param_nodes`, `updated_m_nodes`, and `updated_v_nodes`.
+pub fn build_train_step_grouped(
+    fwd: Graph,
+    loss: NodeId,
+    aux_outputs: [NodeId],
+    cfg: TrainConfig,
+    param_overrides: Map<str, (f32, f32)>,
+) -> TrainPlan fails { GraphError } {
+    let aux_vec: Vec<NodeId> = Vec.with_capacity(aux_outputs.len())
+    for i in 0..aux_outputs.len() {
+        let aid = aux_outputs[i]
+        if aid.is_none() || aid.to_u64() >= fwd.nodes.len() {
+            fail graph_err("invalid_output", "aux output node %${aid.idx} out of range")
+        }
+        aux_vec.push(aid)
+    }
+    let trainable: Vec<NodeId> = []
+    let seen_p: Set<u32> = Set.new()
+    for i in 0..fwd.params.len() {
+        let p = fwd.params[i]
+        if fwd.nodes[p.to_u64()].meta.requires_grad && seen_p.insert(p.idx) {
+            trainable.push(p)
+        }
+    }
+    let dcfg = DiffConfig { allow_unused: true, enable_remat: cfg.enable_remat, grad_accum_f32: false }
+    let dg = grad(fwd, loss, trainable, dcfg)?
+    let remat_recomputed = dg.remat_recomputed
+
+    let param_nodes: Vec<NodeId> = []
+    let raw_grads: Vec<NodeId> = []
+    for i in 0..trainable.len() {
+        let p = trainable[i]
+        if dg.grad_of(p) is .Some(gn) {
+            param_nodes.push(p)
+            raw_grads.push(gn)
+        }
+    }
+    let g = ad_clone_graph(dg.graph)
+    let grad_nodes: Vec<NodeId> = Vec.with_capacity(raw_grads.len())
+    for i in 0..raw_grads.len() {
+        let gn = raw_grads[i]
+        let scaled = if cfg.grad_scale != 1.0 {
+            g.scale_bias(gn, cfg.grad_scale, 0.0)
+        } else {
+            gn
+        }
+        grad_nodes.push(scaled)
+    }
+
+    let grad_norm_node = NO_NODE
+    if (cfg.grad_clip_norm > 0.0 || cfg.compute_grad_norm) && !grad_nodes.is_empty() {
+        let total_sq = g.const_f32(0.0)
+        for i in 0..grad_nodes.len() {
+            let gn = grad_nodes[i]
+            let gf = ad_cast_if(mut g, gn, .F32)
+            let flat = g.reshape(gf, Shape.d1(g.shape_of(gn).numel()))
+            let sq = g.reduce(.Sum, g.square(flat), 0, false)
+            total_sq = g.add(total_sq, sq)
+        }
+        grad_norm_node = g.sqrt(total_sq)
+        if cfg.grad_clip_norm > 0.0 {
+            let denom = g.add(grad_norm_node, g.const_f32(1.0e-6))
+            let ratio = g.div(g.const_f32(cfg.grad_clip_norm), denom)
+            let clip_coef = g.binary(.Min, g.const_f32(1.0), ratio)
+            for i in 0..grad_nodes.len() {
+                let gn = grad_nodes[i]
+                let cc = ad_cast_if(mut g, clip_coef, g.dtype_of(gn))
+                grad_nodes[i] = g.mul(gn, cc)
+            }
+        }
+    }
+
+    let opt_m_nodes: Vec<NodeId> = []
+    let opt_v_nodes: Vec<NodeId> = []
+    let updated_param_nodes: Vec<NodeId> = []
+    let updated_m_nodes: Vec<NodeId> = []
+    let updated_v_nodes: Vec<NodeId> = []
+
+    for i in 0..param_nodes.len() {
+        let p = param_nodes[i]
+        let gn = grad_nodes[i]
+        let p_dt = g.dtype_of(p)
+        let opt_dt: DType = if p_dt.is_float() { .F32 } else { p_dt }
+        let p_sh = g.shape_of(p)
+        let raw_name = g.nodes[p.to_u64()].name.clone()
+        let is_named = !raw_name.is_empty()
+        match cfg.optimizer {
+            .AdamW { lr, beta1, beta2, eps, weight_decay, decoupled } => {
+                let eff_lr: f32 = lr
+                let eff_wd: f32 = weight_decay
+                if is_named {
+                    if param_overrides.get_view(raw_name) is .Some(ov) {
+                        eff_lr = ov.0
+                        eff_wd = ov.1
+                    }
+                }
+                let opt_base = ad_unique_opt_base(g, p, raw_name, true)
+                let m = g.param("$opt_base.opt_m", opt_dt, p_sh, false)
+                let v = g.param("$opt_base.opt_v", opt_dt, p_sh, false)
+                g.nodes[m.to_u64()].meta.role = .OptState
+                g.nodes[v.to_u64()].meta.role = .OptState
+                let attr = AdamWAttr {
+                    lr_bits: f32_to_bits(eff_lr)
+                    beta1_bits: f32_to_bits(beta1)
+                    beta2_bits: f32_to_bits(beta2)
+                    eps_bits: f32_to_bits(eps)
+                    weight_decay_bits: f32_to_bits(eff_wd)
+                    step: if cfg.step > 0 { cfg.step } else { 1 }
+                    decoupled
+                    grad_scale_bits: f32_to_bits(1.0)
+                }
+                let st = g.adamw_step(p, gn, m, v, attr)
+                opt_m_nodes.push(m)
+                opt_v_nodes.push(v)
+                updated_param_nodes.push(g.tuple_get(st, 0))
+                updated_m_nodes.push(g.tuple_get(st, 1))
+                updated_v_nodes.push(g.tuple_get(st, 2))
+            }
+            .SgdW { lr, momentum, weight_decay, nesterov } => {
+                let eff_lr: f32 = lr
+                let eff_wd: f32 = weight_decay
+                if is_named {
+                    if param_overrides.get_view(raw_name) is .Some(ov) {
+                        eff_lr = ov.0
+                        eff_wd = ov.1
+                    }
+                }
+                let attr = SgdWAttr {
+                    lr_bits: f32_to_bits(eff_lr)
+                    momentum_bits: f32_to_bits(momentum)
+                    weight_decay_bits: f32_to_bits(eff_wd)
+                    nesterov
+                }
+                if momentum != 0.0 {
+                    let opt_base = ad_unique_opt_base(g, p, raw_name, false)
+                    let vel = g.param("$opt_base.opt_m", opt_dt, p_sh, false)
+                    g.nodes[vel.to_u64()].meta.role = .OptState
+                    let st = g.sgdw_step(p, gn, .Some(vel), attr)
+                    opt_m_nodes.push(vel)
+                    updated_param_nodes.push(g.tuple_get(st, 0))
+                    updated_m_nodes.push(g.tuple_get(st, 1))
+                } else {
+                    let st = g.sgdw_step(p, gn, .None, attr)
+                    updated_param_nodes.push(st)
+                }
+            }
+        }
+    }
+
+    if cfg.write_back_outputs {
+        g.outputs = []
+        g.mark_output(loss)
+        if grad_norm_node.is_some() { g.mark_output(grad_norm_node) }
+        g.mark_outputs(updated_param_nodes)
+        g.mark_outputs(updated_m_nodes)
+        g.mark_outputs(updated_v_nodes)
+        for i in 0..aux_vec.len() { g.outputs.push(aux_vec[i]) }
+    }
+
+    TrainPlan {
+        graph: g
+        loss
+        param_nodes
+        grad_nodes
+        opt_m_nodes
+        opt_v_nodes
+        updated_param_nodes
+        updated_m_nodes
+        updated_v_nodes
+        grad_norm_node
+        remat_recomputed
+        aux_outputs: aux_vec
+    }
+}
+
+// ============================================================================
+// LoRA Adapter Injection
+// ============================================================================
+
+/// Configuration for `inject_lora`.
+@derive(Show)
+pub struct LoraConfig {
+    pub rank: u32
+    pub alpha: f32
+    pub target_suffixes: Vec<str>
+    pub freeze_base: bool
+}
+
+priv fn ad_matches_suffix(name: str, suffixes: [str]) -> bool {
+    for i in 0..suffixes.len() {
+        if name.ends_with(suffixes[i]) { return true }
+    }
+    false
+}
+
+/// Injects low-rank adapters `base + (alpha / rank) * ((x @ A^T) @ B^T)` onto every
+/// `LinearQ(x, W, ...)` whose `W.name` ends with any entry in `cfg.target_suffixes`.
+///
+/// Original `NodeId`s for existing nodes are preserved; adapter nodes are appended and
+/// all prior consumers (and `outputs`) of each matched `LinearQ` are redirected to the
+/// summed node. Returns `(new_graph, adapters_added)`.
+pub fn inject_lora(fwd: Graph, cfg: LoraConfig) -> (Graph, u64) {
+    let out = ad_clone_graph(fwd)
+    if cfg.rank == 0 || cfg.target_suffixes.is_empty() {
+        return (out, 0)
+    }
+    let orig_n = fwd.nodes.len()
+    let rank = cfg.rank.to_u64()
+    let scale = cfg.alpha / cfg.rank.to_f32()
+    let added: u64 = 0
+    let replacements: Map<u32, NodeId> = Map.new()
+    let seen_w_trans: Map<u32, bool> = Map.new()
+    let saved_active = out.active_remat
+    let saved_stack = out.remat_stack.clone()
+
+    for i in 0..orig_n {
+        let lin_attr: Option<LinearQAttr> = match fwd.nodes[i].op {
+            .LinearQ(a) => .Some(a)
+            _ => .None
+        }
+        let .Some(attr) = lin_attr else { continue }
+        if fwd.nodes[i].inputs.len() < 2 { continue }
+        let x = fwd.nodes[i].inputs[0]
+        let w = fwd.nodes[i].inputs[1]
+        let w_name = fwd.nodes[w.to_u64()].name.clone()
+        if w_name.is_empty() || !ad_matches_suffix(w_name, cfg.target_suffixes) { continue }
+        let sw = fwd.shape_of(w)
+        if sw.rank() != 2 { continue }
+        let out_f = if attr.trans_b { sw.dims[0] } else { sw.dims[1] }
+        let in_f = if attr.trans_b { sw.dims[1] } else { sw.dims[0] }
+        let adapter_prefix = if seen_w_trans.lookup(w.idx) is .Some(prev_tb) {
+            if prev_tb != attr.trans_b { "${w_name}_t" } else { w_name.clone() }
+        } else {
+            seen_w_trans.insert(w.idx, attr.trans_b)
+            w_name.clone()
+        }
+        let x_dt = fwd.dtype_of(x)
+        let ad_dt: DType = if x_dt.is_float() && !x_dt.is_quant() { x_dt } else { .F32 }
+        out.active_remat = 0
+        out.remat_stack = []
+        let a_id = out.param_named("$adapter_prefix.lora_A", ad_dt, Shape.d2(rank, in_f), .None, true)
+        let b_id = out.param_named("$adapter_prefix.lora_B", ad_dt, Shape.d2(out_f, rank), .None, true)
+        out.active_remat = fwd.nodes[i].remat_region
+        let x_in = if attr.trans_a { out.transpose_2d(x) } else { x }
+        let x_cast = ad_cast_if(mut out, x_in, ad_dt)
+        let h_a = out.linear(x_cast, a_id, .None)
+        let h_b = out.linear(h_a, b_id, .None)
+        let scaled = out.scale_bias(h_b, scale, 0.0)
+        let base_id = fwd.nodes[i].id
+        let scaled_cast = ad_cast_if(mut out, scaled, out.dtype_of(base_id))
+        let combined = out.add(base_id, scaled_cast)
+        out.nodes[combined.to_u64()].meta.requires_grad = true
+        replacements.insert(base_id.idx, combined)
+        added += 1
+    }
+    out.active_remat = saved_active
+    out.remat_stack = saved_stack
+
+    if added > 0 {
+        if cfg.freeze_base {
+            for i in 0..orig_n {
+                if out.nodes[i].op is .Param {
+                    out.nodes[i].meta.requires_grad = false
+                }
+            }
+        }
+        // Redirect inputs of original nodes and newly added nodes (excluding the direct
+        // `base_id` operand of each replacement `combined = add(base_id, scaled)`).
+        for i in 0..out.nodes.len() {
+            let cur_id = out.nodes[i].id
+            for j in 0..out.nodes[i].inputs.len() {
+                let inp = out.nodes[i].inputs[j]
+                if ad_map_get_u32(replacements, inp.idx) is .Some(rep) {
+                    if cur_id != rep {
+                        out.nodes[i].inputs[j] = rep
+                    }
+                }
+            }
+        }
+        for i in 0..out.outputs.len() {
+            let oid = out.outputs[i]
+            if ad_map_get_u32(replacements, oid.idx) is .Some(rep) {
+                out.outputs[i] = rep
+            }
+        }
+        // Recompute `requires_grad` flags along topological order.
+        out.propagate_requires_grad()
+    }
+    (out, added)
+}
+
+// ============================================================================
+// Numerical Finite-Difference Gradient Checker
+// ============================================================================
+
+/// Computes the central finite-difference gradient `(f(x + eps) - f(x - eps)) / (2 * eps)`
+/// of scalar `loss` with respect to `wrt` using `eval_graph_cpu_f64`.
+pub fn numerical_grad_fd(g: Graph, loss: NodeId, wrt: NodeId, env: EvalEnv, eps: f64) -> Vec<f64> fails { GraphError } {
+    if eps <= 0.0 || !std.f64.is_finite(eps) {
+        fail graph_err("fd", "finite-difference eps must be finite and > 0")
+    }
+    if loss.is_none() || loss.to_u64() >= g.nodes.len() {
+        fail graph_err("invalid_loss", "loss node %${loss.idx} out of range")
+    }
+    if wrt.is_none() || wrt.to_u64() >= g.nodes.len() {
+        fail graph_err("invalid_wrt", "wrt node %${wrt.idx} out of range")
+    }
+    let loss_n = g.shape_of(loss).numel()
+    if loss_n != 1 {
+        fail graph_err("non_scalar_loss", "numerical_grad_fd requires a 1-element loss, got $loss_n")
+    }
+    let base: Vec<f64> = if env.tensors.get_view(wrt.idx) is .Some(v) {
+        let cp: Vec<f64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { cp.push(v[i]) }
+        cp
+    } else {
+        fail graph_err("missing_tensor", "wrt node %${wrt.idx} not bound in EvalEnv")
+    }
+    let work = ad_clone_env(env)
+    let cur = base.clone()
+    let fd: Vec<f64> = Vec.with_capacity(base.len())
+    let two_eps = 2.0 * eps
+    for i in 0..base.len() {
+        let orig = base[i]
+        cur[i] = orig + eps
+        work.set_tensor(wrt, cur)
+        let rp = eval_graph_cpu_f64(g, work)?
+        let fp = rp.get_cloned(loss)?[0]
+        cur[i] = orig - eps
+        work.set_tensor(wrt, cur)
+        let rm = eval_graph_cpu_f64(g, work)?
+        let fm = rm.get_cloned(loss)?[0]
+        cur[i] = orig
+        fd.push((fp - fm) / two_eps)
+    }
+    fd
+}
+
+/// Differentiates `fwd` via `grad`, evaluates the analytical gradient for `wrt` in FP64,
+/// and compares it against `numerical_grad_fd` under `GatePreset.F32`.
+pub fn check_grad_fd(fwd: Graph, loss: NodeId, wrt: NodeId, env: EvalEnv, eps: f64) -> (bool, DiffMetrics) fails { GraphError } {
+    let dg = grad(fwd, loss, [wrt], DiffConfig.default())?
+    let fd = numerical_grad_fd(fwd, loss, wrt, env, eps)?
+    let ana: Vec<f64> = if dg.grad_of(wrt) is .Some(gid) {
+        let res = eval_graph_cpu_f64(dg.graph, env)?
+        res.get_cloned(gid)?
+    } else {
+        let z: Vec<f64> = Vec.with_capacity(fd.len())
+        for _ in 0..fd.len() { z.push(0.0) }
+        z
+    }
+    compare_tensors(ana, fd, .F32)
+}

@@ -1,0 +1,68 @@
+namespace shaders.specialize_variadic_dowhile
+
+// Variadic macros (__VA_ARGS__, `, ## __VA_ARGS__`, `__VA_OPT__`, named `rest...`),
+// explicit and partial template specialization (MSL §1.5.2, C++17 §14.5.5 & §14.7.3),
+// and `do { ... } while` loops (C++17 §6.5.2).
+
+#define MAKE_V4(...) Vec4<i32>(__VA_ARGS__)
+#define CALL_SUM(a, ...) sum_variadic(a, ## __VA_ARGS__)
+#define CALL_OPT(a, rest...) sum_variadic(a __VA_OPT__(, rest))
+
+fn sum_variadic(a: i32) -> i32 { a }
+fn sum_variadic(a: i32, b: i32) -> i32 { a + b }
+fn sum_variadic(a: i32, b: i32, c: i32) -> i32 { a + b + c }
+
+// Primary + explicit struct template specialization
+struct TypeTag<T> {
+    pub const fn id() -> i32 { 1 }
+}
+
+specialize struct TypeTag<f32> {
+    pub const fn id() -> i32 { 10 }
+}
+
+// Primary + partial struct template specialization
+struct PairKind<A, B> {
+    pub const fn code() -> i32 { 2 }
+}
+
+specialize<T> struct PairKind<T, T> {
+    pub const fn code() -> i32 { 20 }
+}
+
+// Primary + explicit function template specialization
+fn bias_of<T>() -> i32 { 3 }
+
+specialize fn bias_of<u32>() -> i32 { 30 }
+
+@kernel
+pub fn spec_and_dowhile(
+    @buffer(0) mut out: Device<Vec4<i32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    if tid > 0u { return }
+
+    // 1 + 10 + 2 + 20 + 3 + 30 = 66
+    let spec_sum = TypeTag<i32>::id() + TypeTag<f32>::id()
+        + PairKind<i32, f32>::code() + PairKind<i32, i32>::code()
+        + bias_of<i32>() + bias_of<u32>()
+
+    // 5 + (1 + 2 + 3) + 7 + (4 + 8) = 30
+    let va_sum = CALL_SUM(5) + CALL_SUM(1, 2, 3) + CALL_OPT(7) + CALL_OPT(4, 8)
+
+    // `do ... while` executes at least once even when initial condition is false -> 100
+    let once: i32 = 100
+    do {
+        once += 1
+    } while false
+
+    // Count 1 + 2 + 3 + 4 = 10 via `do ... while`
+    let acc: i32 = 0
+    let i: i32 = 1
+    do {
+        acc += i
+        i += 1
+    } while i <= 4
+
+    out[0] = MAKE_V4(spec_sum, va_sum, once, acc)
+}

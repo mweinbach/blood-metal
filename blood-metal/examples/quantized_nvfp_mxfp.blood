@@ -1,0 +1,255 @@
+namespace shaders.quantized_nvfp_mxfp
+
+// Comprehensive Metal 4.1 quantized & microscaling GEMM showcase:
+// - Native BF16, INT8xINT8, and INT8xINT4 `matmul2d`
+// - First-class OCP MX tensor shorthands (`Mxfp4`, `Mxfp8E4m3`, `Mxfp8E5m2`, `Mxint8`, `Mxint4`)
+//   desugaring automatically to block-32 `Fp8Ue8m0` `tensor_blockwise<tensor_plane_scales, ...>`
+// - NVIDIA NVFP4 (block-16 `Fp8E4m3` scales + FP32 `global_scale`) unpacked on the fly into
+//   `Threadgroup<f16>` `TensorInline` tiles for `MatMul2d` `.MultiplyAccumulate`
+// - NVIDIA NVFP8 (`Fp8E4m3` and `Fp8E5m2`) via native `MatMul2d` + per-row/per-col/global
+//   cooperative-tensor epilogue scaling
+// - On-demand quant helper roundtrip (`ue8m0_*`, `mx_shared_exp_ue8m0`, `int2x4`, `uint2x4`,
+//   `fp8_e4m3_*`, `nvfp4_*`, `mxfp4_*`, `mxfp8_e4m3_*`).
+
+#if !defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__) || !defined(__HAVE_TENSOR_MULTIPLANE__)
+#error "quantized_nvfp_mxfp requires Metal 4.1 format and multiplane tensor headers"
+#endif
+
+#if __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ < 270300
+#error "quantized_nvfp_mxfp scaled integer matmul2d requires deployment target 27.3 or later"
+#endif
+
+/// 32x32x32 BF16 x BF16^T -> FP32 GEMM.
+@kernel
+pub fn gemm_bf16(
+    @buffer(0) a: Tensor<Device<bf16>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<bf16>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a, b, c)
+}
+
+/// 32x32x32 INT8 x INT8^T -> INT32 and INT8 x INT4^T -> INT32 GEMMs.
+@kernel
+pub fn gemm_int8_int4(
+    @buffer(0) a_i8: Tensor<Device<i8>, Dextents<i32, 2>>,
+    @buffer(1) b_i8: Tensor<Device<i8>, Dextents<i32, 2>>,
+    @buffer(2) mut c_i8: Tensor<Device<i32>, Dextents<i32, 2>>,
+    @buffer(3) b_i4: Tensor<Device<Int4b>, Dextents<i32, 2>>,
+    @buffer(4) mut c_i4: Tensor<Device<i32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a_i8, b_i8, c_i8)
+    op.run(a_i8, b_i4, c_i4)
+}
+
+/// 32x32x32 OCP MXFP4 (FP4 E2M1 + UE8M0 block-32 scales) GEMM -> FP32.
+@kernel
+pub fn gemm_mxfp4(
+    @buffer(0) a: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a, b, c)
+}
+
+/// 32x32x32 OCP MXFP8 E4M3 (FP8 E4M3 + UE8M0 block-32 scales) GEMM -> FP32.
+@kernel
+pub fn gemm_mxfp8_e4m3(
+    @buffer(0) a: Tensor<Device<Mxfp8E4m3>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<Mxfp8E4m3>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a, b, c)
+}
+
+/// 32x32x32 OCP MXFP8 E5M2 (FP8 E5M2 + UE8M0 block-32 scales) GEMM -> FP32.
+@kernel
+pub fn gemm_mxfp8_e5m2(
+    @buffer(0) a: Tensor<Device<Mxfp8E5m2>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<Mxfp8E5m2>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a, b, c)
+}
+
+/// 32x32x32 OCP MXINT8 x MXINT4^T (UE8M0 block-32 scales) GEMM -> FP32.
+@kernel
+pub fn gemm_mxint8_mxint4(
+    @buffer(0) a: Tensor<Device<Mxint8>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<Mxint4>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a, b, c)
+}
+
+/// 32x32x32 NVFP4 (block-16 FP8 E4M3 scales + FP32 global scale) via FP16 threadgroup tiles.
+@kernel
+pub fn gemm_nvfp4(
+    @buffer(0) a_q: Device<PackedVec<u8, 8>>,
+    @buffer(1) a_s: Device<u8>,
+    @buffer(2) b_q: Device<PackedVec<u8, 8>>,
+    @buffer(3) b_s: Device<u8>,
+    @buffer(4) global_scale: Constant<f32>,
+    @buffer(5) mut t_c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    @thread_index_in_simdgroup lane: u32,
+) {
+    @threadgroup let tg_a: [f16; 512]
+    @threadgroup let tg_b: [f16; 512]
+    let t_a = Tensor<Threadgroup<f16>, Extents<i32, 16, 32>, TensorInline>(tg_a, Extents<i32, 16, 32>())
+    let t_b = Tensor<Threadgroup<f16>, Extents<i32, 16, 32>, TensorInline>(tg_b, Extents<i32, 16, 32>())
+    const desc = matmul2d_descriptor(32, 32, 16, false, true, false, .MultiplyAccumulate)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    let acc = op.get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), f32>()
+    #pragma clang loop unroll(full)
+    for i in 0u16..acc.get_capacity() {
+        if acc.is_valid_element(i) {
+            acc[i] = 0.0
+        }
+    }
+    for k_blk in 0u32..2u32 {
+        let idx = lane * 2u32 + k_blk
+        let va = nvfp4_unpack16_f16(a_q[idx], a_s[idx])
+        let vb = nvfp4_unpack16_f16(b_q[idx], b_s[idx])
+        #pragma clang loop unroll(full)
+        for j in 0u32..16u32 {
+            tg_a[lane * 16u32 + j] = va[j]
+            tg_b[lane * 16u32 + j] = vb[j]
+        }
+        simdgroup_barrier(.Threadgroup)
+        op.run(t_a, t_b, acc)
+        simdgroup_barrier(.Threadgroup)
+    }
+    #pragma clang loop unroll(full)
+    for i in 0u16..acc.get_capacity() {
+        if acc.is_valid_element(i) {
+            acc[i] *= global_scale
+        }
+    }
+    acc.store(t_c)
+}
+
+/// 32x32x32 NVFP8 E4M3 GEMM with per-row, per-column, and global FP32 epilogue scaling.
+@kernel
+pub fn gemm_nvfp8_e4m3(
+    @buffer(0) a: Tensor<Device<Fp8E4m3>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<Fp8E4m3>, Dextents<i32, 2>>,
+    @buffer(2) scale_a: Device<f32>,
+    @buffer(3) scale_b: Device<f32>,
+    @buffer(4) global_scale: Constant<f32>,
+    @buffer(5) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    let part = op.get_destination_cooperative_tensor<decltype(a), decltype(b), f32>()
+    op.run(a, b, part)
+    #pragma clang loop unroll(full)
+    for i in 0u16..part.get_capacity() {
+        if part.is_valid_element(i) {
+            let coord = part.get_multidimensional_index(i)
+            part[i] = part[i] * scale_a[coord[1]] * scale_b[coord[0]] * global_scale
+        }
+    }
+    part.store(c)
+}
+
+/// 32x32x32 NVFP8 E5M2 GEMM with per-row, per-column, and global FP32 epilogue scaling.
+@kernel
+pub fn gemm_nvfp8_e5m2(
+    @buffer(0) a: Tensor<Device<Fp8E5m2>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<Fp8E5m2>, Dextents<i32, 2>>,
+    @buffer(2) scale_a: Device<f32>,
+    @buffer(3) scale_b: Device<f32>,
+    @buffer(4) global_scale: Constant<f32>,
+    @buffer(5) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 32, false, true)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    let part = op.get_destination_cooperative_tensor<decltype(a), decltype(b), f32>()
+    op.run(a, b, part)
+    #pragma clang loop unroll(full)
+    for i in 0u16..part.get_capacity() {
+        if part.is_valid_element(i) {
+            let coord = part.get_multidimensional_index(i)
+            part[i] = part[i] * scale_a[coord[1]] * scale_b[coord[0]] * global_scale
+        }
+    }
+    part.store(c)
+}
+
+/// Single-thread roundtrip exercising UE8M0, INT2/UINT2, FP8 E4M3, NVFP4, MXFP4, and MXFP8 helpers.
+@kernel
+pub fn quant_helpers_roundtrip(
+    @buffer(0) in_f16: Device<f16>,
+    @buffer(1) in_mx8: Device<PackedVec<u8, 8>>,
+    @buffer(2) mut out_f32: Device<f32>,
+    @buffer(3) mut out_u8: Device<u8>,
+    @buffer(4) mut out_i8: Device<Vec4<i8>>,
+    @buffer(5) mut out_packed: Device<PackedVec<u8, 8>>,
+    @thread_position_in_grid tid: u32,
+) {
+    if tid != 0u32 {
+        return
+    }
+    out_f32[0] = ue8m0_to_f32(0u8)
+    out_f32[1] = ue8m0_to_f32(127u8)
+    out_f32[2] = ue8m0_to_f32(129u8)
+    out_f32[3] = ue8m0_to_f32(255u8)
+    out_f32[4] = fp8_e4m3_to_f32(0x38u8)
+
+    out_u8[0] = f32_to_ue8m0(0.0)
+    out_u8[1] = f32_to_ue8m0(1.0)
+    out_u8[2] = f32_to_ue8m0(1.5)
+    out_u8[3] = f32_to_ue8m0(4.0)
+    out_u8[4] = mx_shared_exp_ue8m0(12.0, 2i32)
+
+    // 0x4E = 0b01_00_11_10 -> signed 2-bit lanes [-2, -1, 0, 1].
+    let i2 = unpack_int2x4(0x4Eu8)
+    out_i8[0] = i2
+    out_u8[5] = pack_int2x4(i2)
+
+    // 0xE4 = 0b11_10_01_00 -> unsigned 2-bit lanes [0, 1, 2, 3].
+    let u2 = unpack_uint2x4(0xE4u8)
+    out_u8[6] = u2.x
+    out_u8[7] = u2.y
+    out_u8[8] = u2.z
+    out_u8[9] = u2.w
+    out_u8[10] = pack_uint2x4(u2)
+
+    out_u8[11] = f32_to_fp8_e4m3(1.5)
+    out_u8[12] = nvfp4_compute_scale_e4m3(12.0, 1.0)
+
+    let nv_in = Vec<f16, 16>(0.0h)
+    for i in 0u32..16u32 {
+        nv_in[i] = in_f16[i]
+    }
+    let nv_p = nvfp4_pack16_f16(nv_in, 0x40u8)
+    let nv_out = nvfp4_unpack16_f16(nv_p, 0x40u8)
+    out_packed[0] = nv_p
+    for i in 0u32..16u32 {
+        out_f32[5u32 + i] = nv_out[i].to_f32()
+    }
+
+    let mx_p = mxfp4_pack16_f16(nv_in, 128u8)
+    let mx_out = mxfp4_unpack16_f16(mx_p, 128u8)
+    out_packed[1] = mx_p
+    for i in 0u32..16u32 {
+        out_f32[21u32 + i] = mx_out[i].to_f32()
+    }
+
+    let mx8_out = mxfp8_e4m3_unpack8_f16(in_mx8[0], 128u8)
+    for i in 0u32..8u32 {
+        out_f32[37u32 + i] = mx8_out[i].to_f32()
+    }
+}

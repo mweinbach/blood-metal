@@ -1,0 +1,29 @@
+namespace shaders.simd_quad_ops
+
+// SIMD-group and quad-group vote, ballot, prefix, permute, and helper queries (MSL §6.14–§6.15).
+
+@kernel
+pub fn simd_scan_and_shuffle(
+    @buffer(0) input: Device<f32>,
+    @buffer(1) mut out_scan: Device<f32>,
+    @buffer(2) mut out_mask: Device<u64>,
+    @thread_position_in_grid tid: u32,
+) {
+    let v = input[tid]
+    let vote = simd_ballot(v > 0.0)
+    let active = simd_active_threads_mask()
+    let inc = simd_prefix_inclusive_sum(v)
+    let shifted = simd_shuffle_and_fill_down(v, 0.0, 1)
+    let rotated = simd_shuffle_rotate_up(shifted, 1)
+    let qsum = quad_sum(v)
+    out_scan[tid] = inc + rotated + qsum
+    let _ = active
+    out_mask[tid] = static_cast<u64>(vote.all() ? 1 : 0)
+}
+
+@fragment
+pub fn helper_check() -> Vec4<f32> {
+    let is_h = quad_is_helper_thread()
+    let v = is_h ? 0.0 : 1.0
+    Vec4<f32>(v, v, v, 1.0)
+}

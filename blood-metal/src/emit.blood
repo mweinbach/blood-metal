@@ -1,0 +1,2662 @@
+namespace blood_metal
+
+priv struct EmitLoop {
+    result_var: Option<str>
+    binding_names: Vec<str>
+    binding_tys: Vec<str>
+}
+
+priv struct Emitter {
+    cm: CheckedModule
+    out: std.bytes.Bytes
+    indent: u64
+    next_tmp: u64
+    loops: Vec<EmitLoop>
+    source_map: SourceMap
+    src_line_starts: Vec<u64>
+    last_line_file: str
+    emitted_line: u64
+    last_out_len: u64
+    in_const_ctx: bool
+    skip_next_line_dir: bool
+}
+
+priv fn e_indent(mut e: Emitter) {
+    for _ in 0..e.indent {
+        e.out.push_str("    ")
+    }
+}
+
+priv fn e_line(mut e: Emitter, s: str) {
+    e_indent(mut e)
+    e.out.push_str(s)
+    e.out.push_byte('\n')
+}
+
+priv fn e_fresh(mut e: Emitter, prefix: str) -> str {
+    let id = e.next_tmp
+    e.next_tmp += 1
+    "_bm_${prefix}_$id"
+}
+
+priv fn e_escape_str_lit(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn e_offset_to_line(starts: [u64], offset: u64) -> u64 {
+    if starts.len() == 0 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1
+}
+
+priv fn e_scan_out_lines(b: std.bytes.Bytes, from: u64) -> (u64, bool, bool) {
+    let buf = b.view_of()
+    let n = buf.len()
+    let start = if from <= n { from } else { n }
+    let nls: u64 = 0
+    let saw_line = false
+    for i in start..n {
+        if buf[i] == '\n' {
+            nls += 1
+        } else if buf[i] == '#' && (i == 0 || buf[i - 1] == '\n') && i + 5 < n
+            && buf[i + 1] == 'l' && buf[i + 2] == 'i' && buf[i + 3] == 'n'
+            && buf[i + 4] == 'e' && buf[i + 5] == ' '
+        {
+            saw_line = true
+        }
+    }
+    let at_col_0 = n == 0 || buf[n - 1] == '\n'
+    (nls, at_col_0, saw_line)
+}
+
+priv fn e_emit_src_line(mut e: Emitter, span: Span) {
+    if e.skip_next_line_dir {
+        e.skip_next_line_dir = false
+        return
+    }
+    if !e.cm.options.emit_line_directives || e.src_line_starts.len() == 0 { return }
+    let cur_len = e.out.len()
+    let from = if e.emitted_line > 0 { e.last_out_len } else { cur_len }
+    let scan = e_scan_out_lines(e.out, from)
+    if scan.2 {
+        e.emitted_line = 0
+        e.last_line_file = ""
+    } else if e.emitted_line > 0 {
+        e.emitted_line += scan.0
+    }
+    e.last_out_len = cur_len
+    if !scan.1 { return }
+    let raw_line = e_offset_to_line(e.src_line_starts, span.start)
+    if raw_line == 0 { return }
+    let orig = SourceMap.resolve(e.source_map, raw_line, "<input>")
+    if orig.line == 0 { return }
+    if orig.line == e.emitted_line && orig.file == e.last_line_file { return }
+    e.out.push_str("#line ")
+    e.out.push_u64(orig.line)
+    e.out.push_str(" \"")
+    e.out.push_str(e_escape_str_lit(orig.file))
+    e.out.push_str("\"\n")
+    e.emitted_line = orig.line
+    e.last_line_file = orig.file.clone()
+    e.last_out_len = e.out.len()
+}
+
+priv fn e_strip_num_suffix_and_underscores(raw: str) -> str {
+    let suf = c_extract_literal_suffix(raw)
+    let end = raw.len() - suf.len()
+    let out = std.bytes.Bytes.new()
+    for i in 0..end {
+        let c = raw.byte(i)
+        if c != '_' {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn e_format_number(raw: str, is_float_tok: bool, sc_opt: Option<Scalar>) -> str {
+    let core = e_strip_num_suffix_and_underscores(raw)
+    if core.len() > 2 && core.byte(0) == '0' && (core.byte(1) == 'o' || core.byte(1) == 'O') {
+        let digits: view str = core[2..]
+        core = "0$digits"
+    }
+    let sc = sc_opt ?? (if is_float_tok { Scalar.F32 } else { Scalar.I32 })
+    match sc {
+        .F32 => {
+            if core.contains(".") || core.contains("e") || core.contains("E") {
+                "${core}f"
+            } else {
+                "${core}.0f"
+            }
+        }
+        .F16 => {
+            if core.contains(".") || core.contains("e") || core.contains("E") {
+                "${core}h"
+            } else {
+                "${core}.0h"
+            }
+        }
+        .Bf16 => {
+            if core.contains(".") || core.contains("e") || core.contains("E") {
+                "${core}bf"
+            } else {
+                "${core}.0bf"
+            }
+        }
+        .U8 | .U16 | .U32 => "${core}u"
+        .U64 => "${core}ul"
+        .I64 => "${core}l"
+        _ => core
+    }
+}
+
+priv fn e_raw_const_param_type(e: Emitter, tid: TypeExprId) -> str {
+    match e.cm.ast.types[tid.idx].kind {
+        .Named { name, .. } => {
+            if parse_scalar_name(name) is .Some(sc) {
+                scalar_msl(sc)
+            } else if name == "size_t" || name == "usize" {
+                "size_t"
+            } else {
+                escape_msl_ident(name)
+            }
+        }
+        _ => "uint"
+    }
+}
+
+priv fn e_emit_template_header(mut e: Emitter, tparams: [TypeParamDecl]) {
+    if tparams.len() == 0 { return }
+    let parts: Vec<str> = []
+    for tp in tparams {
+        if tp.is_const {
+            let ct = if tp.const_ty is .Some(tid) { e_raw_const_param_type(e, tid) } else { "uint" }
+            parts.push("$ct ${escape_msl_ident(tp.name)}")
+        } else {
+            parts.push("typename ${escape_msl_ident(tp.name)}")
+        }
+    }
+    e_line(mut e, "template <${std.text.join(parts, ", ")}>")
+}
+
+priv fn e_lookup_tparam(name: str, tparams: [TypeParamDecl], targs: [str]) -> Option<str> {
+    let n = if tparams.len() < targs.len() { tparams.len() } else { targs.len() }
+    for i in 0..n {
+        if tparams[i].name == name {
+            return .Some(targs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn e_format_type_subst(ts: TypeStore, id: TyId, tparams: [TypeParamDecl], targs: [str]) -> str {
+    if tparams.len() == 0 {
+        return format_msl_type(ts, id)
+    }
+    match ts.nodes[id.idx] {
+        .TypeParam(name) => e_lookup_tparam(name, tparams, targs) ?? name.clone()
+        .Ptr { space, kind, mutable, volatile_qual, coherent, elem } => {
+            let out = std.bytes.Bytes.new()
+            if coherent is .Device { out.push_str("coherent(device) ") }
+            if !mutable && !(space is .Constant) { out.push_str("const ") }
+            if volatile_qual { out.push_str("volatile ") }
+            out.push_str(address_space_msl(space))
+            out.push_byte(' ')
+            out.push_str(e_format_type_subst(ts, elem, tparams, targs))
+            match kind {
+                .Ptr => out.push_byte('*')
+                .Ref => out.push_byte('&')
+            }
+            bytes_into_text(move out)
+        }
+        .Array { elem, len } | .MetalArray { elem, len } => {
+            "array<${e_format_type_subst(ts, elem, tparams, targs)}, $len>"
+        }
+        .ArrayRef(elem) => "array_ref<${e_format_type_subst(ts, elem, tparams, targs)}>"
+        .Uniform(elem) => "uniform<${e_format_type_subst(ts, elem, tparams, targs)}>"
+        .Option(elem) => "_bm_Option<${e_format_type_subst(ts, elem, tparams, targs)}>"
+        .SparseColor(elem) => "sparse_color<${e_format_type_subst(ts, elem, tparams, targs)}>"
+        .PatchControlPoint(elem) => "patch_control_point<${e_format_type_subst(ts, elem, tparams, targs)}>"
+        .Interpolant { elem, perspective } => {
+            let mode = if perspective { "interpolation::perspective" } else { "interpolation::no_perspective" }
+            "interpolant<${e_format_type_subst(ts, elem, tparams, targs)}, $mode>"
+        }
+        .VertexValue(elem) => "vertex_value<${e_format_type_subst(ts, elem, tparams, targs)}>"
+        .Struct { name, type_args, .. } => {
+            if type_args.len() == 0 {
+                name.clone()
+            } else {
+                let mapped: Vec<str> = []
+                for ta in type_args {
+                    mapped.push(e_lookup_tparam(ta, tparams, targs) ?? ta.clone())
+                }
+                "$name<${std.text.join(mapped, ", ")}>"
+            }
+        }
+        .VisibleFnTable { params, ret } => {
+            let ps: Vec<str> = []
+            for p in params { ps.push(e_format_type_subst(ts, p, tparams, targs)) }
+            "visible_function_table<${e_format_type_subst(ts, ret, tparams, targs)}(${std.text.join(ps, ", ")})>"
+        }
+        .FnPtr { params, ret } => {
+            let ps: Vec<str> = []
+            for p in params { ps.push(e_format_type_subst(ts, p, tparams, targs)) }
+            "${e_format_type_subst(ts, ret, tparams, targs)}(*)(${std.text.join(ps, ", ")})"
+        }
+        _ => format_msl_type(ts, id)
+    }
+}
+
+priv fn e_field_attrs(attrs: [Attr]) -> str {
+    let parts: Vec<str> = []
+    for a in attrs {
+        if a.name == "align" || a.name == "bits" { continue }
+        if a.name == "attribute" || a.name == "color" || a.name == "index"
+            || a.name == "raster_order_group" || a.name == "id"
+            || a.name == "function_constant" || a.name == "user" || a.name == "depth"
+            || a.name == "imageblock_data" || a.name == "alias_implicit_imageblock_color"
+        {
+            if a.args.len() == 1 {
+                let av = match a.args[0] {
+                    .Int { raw, .. } => raw.clone()
+                    .Ident { name, .. } => name.clone()
+                    .Str { value, .. } => value.clone()
+                    .Named { value, .. } => value.clone()
+                }
+                parts.push("${a.name}($av)")
+            } else {
+                parts.push(a.name.clone())
+            }
+        } else if a.name == "position" || a.name == "point_size" || a.name == "clip_distance"
+            || a.name == "invariant" || a.name == "shared" || a.name == "render_target_array_index"
+            || a.name == "viewport_array_index" || a.name == "sample_mask" || a.name == "stencil"
+            || a.name == "front_facing" || a.name == "point_coord" || a.name == "primitive_id"
+            || a.name == "sample_id" || a.name == "barycentric_coord" || is_interp_attr(a.name)
+            || a.name == "alias_implicit_imageblock"
+            || a.name == "accept_intersection" || a.name == "continue_search"
+            || a.name == "distance" || a.name == "primitive_culled"
+        {
+            parts.push(a.name.clone())
+        }
+    }
+    if parts.len() == 0 {
+        ""
+    } else {
+        "[[${std.text.join(parts, ", ")}]]"
+    }
+}
+
+priv fn e_stmt_attrs(attrs: [Attr]) -> str {
+    let parts: Vec<str> = []
+    for a in attrs {
+        if a.name == "threadgroup" || a.name == "volatile" { continue }
+        if a.name == "function_groups" {
+            let gs: Vec<str> = []
+            for arg in a.args {
+                match arg {
+                    .Str { value, .. } => gs.push("\"${e_escape_str_lit(value)}\"")
+                    .Ident { name, .. } => gs.push("\"${e_escape_str_lit(name)}\"")
+                    _ => ()
+                }
+            }
+            if gs.len() > 0 {
+                parts.push("function_groups(${std.text.join(gs, ", ")})")
+            }
+        } else if a.args.len() == 0 {
+            parts.push(a.name.clone())
+        } else {
+            let avs: Vec<str> = []
+            for arg in a.args {
+                match arg {
+                    .Int { raw, .. } => avs.push(raw.clone())
+                    .Ident { name, .. } => avs.push(name.clone())
+                    .Str { value, .. } => avs.push("\"${e_escape_str_lit(value)}\"")
+                    .Named { key, value, .. } => avs.push("$key: $value")
+                }
+            }
+            parts.push("${a.name}(${std.text.join(avs, ", ")})")
+        }
+    }
+    if parts.len() == 0 {
+        ""
+    } else {
+        "[[${std.text.join(parts, ", ")}]] "
+    }
+}
+
+priv fn e_expr_const(mut e: Emitter, eid: ExprId) -> str {
+    let saved = e.in_const_ctx
+    e.in_const_ctx = true
+    let res = e_expr(mut e, eid)
+    e.in_const_ctx = saved
+    res
+}
+
+priv fn e_cond_expr(mut e: Emitter, eid: ExprId) -> str {
+    e_expr(mut e, eid)
+}
+
+priv fn e_member_fn_def(mut e: Emitter, idx: u64, owner_name: str) {
+    e.skip_next_line_dir = false
+    let fd = e.cm.ast.fns[idx].clone()
+    let fi = e.cm.fn_infos[idx].clone()
+    let .Some(body) = fd.body else { return }
+    e_emit_src_line(mut e, fd.span)
+    e_emit_template_header(mut e, fd.type_params)
+    let attr_str = if has_attr(fd.attrs, "noinline") { "[[noinline]] " } else { "" }
+    let static_kw = if !fi.has_self && !fi.is_constructor && !fi.is_destructor { "static " } else { "" }
+    let const_kw = if fi.is_const { "constexpr " } else { "" }
+    let inline_kw = if has_attr(fd.attrs, "inline") { "inline " } else { "" }
+    let pd_off: u64 = if fi.has_self { 1 } else { 0 }
+    let pstrs: Vec<str> = []
+    for pi in 0..fi.params.len() {
+        pstrs.push(e_param(mut e, fi.params[pi].clone(), fd.params[pi + pd_off].attrs, fd.params[pi + pd_off].default_val, true))
+    }
+    let joined = std.text.join(pstrs, ", ")
+    let header = if fi.is_constructor {
+        "$attr_str$const_kw$inline_kw$owner_name($joined)"
+    } else if fi.is_destructor {
+        "$attr_str$inline_kw~$owner_name()"
+    } else {
+        let ret = format_msl_type(e.cm.ts, fi.ret_ty)
+        let mname = if fi.operator_sym is .Some(op) {
+            "operator$op"
+        } else {
+            escape_msl_ident(fi.name)
+        }
+        let cqual = if fi.has_self && fi.self_const { " const" } else { "" }
+        let squal = if fi.has_self {
+            if fi.self_space is .Some(spc) { " ${address_space_msl(spc)}" } else { "" }
+        } else { "" }
+        "$attr_str$static_kw$const_kw$inline_kw$ret $mname($joined)$cqual$squal"
+    }
+    e_line(mut e, "$header {")
+    e.indent += 1
+    let is_void = fi.is_constructor || fi.is_destructor || fi.ret_ty == e.cm.ts.ty_void
+    e_block_body(mut e, body, if is_void { .None } else { .Some("__return__") })
+    e.indent -= 1
+    e_line(mut e, "}")
+    e.skip_next_line_dir = false
+}
+
+priv fn e_struct_decl(mut e: Emitter, si: u64) {
+    let sd = e.cm.ast.structs[si].clone()
+    e_emit_src_line(mut e, sd.span)
+    let sname = escape_msl_ident(sd.name)
+    let methods = e.cm.struct_methods[si].clone()
+    let explicit_align: u64 = 1
+    for a in sd.attrs {
+        if a.name == "align" && a.args.len() == 1 {
+            if a.args[0] is .Int { value, .. } {
+                explicit_align = value
+            }
+        }
+    }
+    let has_priv_member = for f in sd.fields {
+        if !f.is_pub { break true }
+    } else {
+        for mfi in methods {
+            if !e.cm.ast.fns[mfi].is_pub { break true }
+        } else { false }
+    }
+    let need_labels = sd.is_class || has_priv_member
+    let cur_pub = !sd.is_class
+    let kw = if sd.is_class { "class" } else { "struct" }
+    if sd.is_specialization && sd.type_params.len() == 0 {
+        e_line(mut e, "template <>")
+    } else {
+        e_emit_template_header(mut e, sd.type_params)
+    }
+    e_indent(mut e)
+    if explicit_align > 1 {
+        e.out.push_str("$kw alignas(")
+        e.out.push_u64(explicit_align)
+        e.out.push_str(") ")
+    } else {
+        e.out.push_str("$kw ")
+    }
+    e.out.push_str(sname)
+    if sd.is_specialization {
+        e.out.push_byte('<')
+        e.out.push_str(std.text.join(e.cm.struct_spec_args[si], ", "))
+        e.out.push_byte('>')
+    }
+    e.out.push_str(" {\n")
+    e.indent += 1
+    for fi in 0..sd.fields.len() {
+        let fd = sd.fields[fi].clone()
+        if need_labels && fd.is_pub != cur_pub {
+            e.indent -= 1
+            e_line(mut e, if fd.is_pub { "public:" } else { "private:" })
+            e.indent += 1
+            cur_pub = fd.is_pub
+        }
+        let fty = e.cm.struct_field_tys[si][fi]
+        let fa = e.cm.field_aligns[si][fi]
+        let fbits = e.cm.field_bits[si][fi]
+        let attrs = e_field_attrs(fd.attrs)
+        let decl = format_msl_decl(e.cm.ts, fty, escape_msl_ident(fd.name), attrs)
+        e_indent(mut e)
+        if fa > 1 {
+            e.out.push_str("alignas(")
+            e.out.push_u64(fa)
+            e.out.push_str(") ")
+        }
+        if fd.is_mut {
+            e.out.push_str("mutable ")
+        }
+        e.out.push_str(decl)
+        if fbits is .Some(bw) {
+            e.out.push_str(" : ")
+            e.out.push_u64(bw)
+        }
+        if fd.default_val is .Some(de) {
+            let dv = e_expr_const(mut e, de)
+            e.out.push_str(" = ")
+            e.out.push_str(dv)
+        }
+        e.out.push_str(";\n")
+    }
+    if methods.len() > 0 {
+        let has_ctor = false
+        let has_default_ctor = false
+        let has_dtor = false
+        for mfi in methods {
+            let m = e.cm.fn_infos[mfi].clone()
+            if m.is_constructor {
+                has_ctor = true
+                if m.params.len() == 0 { has_default_ctor = true }
+            }
+            if m.is_destructor { has_dtor = true }
+        }
+        if has_ctor && !has_default_ctor {
+            if need_labels && !cur_pub {
+                e.indent -= 1
+                e_line(mut e, "public:")
+                e.indent += 1
+                cur_pub = true
+            }
+            let ckw = if has_dtor { "" } else { "constexpr " }
+            e_line(mut e, "${ckw}$sname() = default;")
+        }
+        for mfi in methods {
+            let mpub = e.cm.ast.fns[mfi].is_pub
+            if need_labels && mpub != cur_pub {
+                e.indent -= 1
+                e_line(mut e, if mpub { "public:" } else { "private:" })
+                e.indent += 1
+                cur_pub = mpub
+            }
+            e_member_fn_def(mut e, mfi, sname)
+        }
+    }
+    e.indent -= 1
+    e_line(mut e, "};")
+    e.out.push_byte('\n')
+}
+
+priv fn e_union_decl(mut e: Emitter, ui: u64) {
+    let ud = e.cm.ast.unions[ui].clone()
+    e_emit_src_line(mut e, ud.span)
+    let uname = escape_msl_ident(ud.name)
+    let explicit_align: u64 = 1
+    for a in ud.attrs {
+        if a.name == "align" && a.args.len() == 1 {
+            if a.args[0] is .Int { value, .. } {
+                explicit_align = value
+            }
+        }
+    }
+    e_indent(mut e)
+    if explicit_align > 1 {
+        e.out.push_str("union alignas(")
+        e.out.push_u64(explicit_align)
+        e.out.push_str(") ")
+    } else {
+        e.out.push_str("union ")
+    }
+    e.out.push_str(uname)
+    e.out.push_str(" {\n")
+    e.indent += 1
+    for fi in 0..ud.fields.len() {
+        let fd = ud.fields[fi].clone()
+        let fty = e.cm.union_field_tys[ui][fi]
+        let attrs = e_field_attrs(fd.attrs)
+        let decl = format_msl_decl(e.cm.ts, fty, escape_msl_ident(fd.name), attrs)
+        let bits: Option<u64> = if find_attr(fd.attrs, "bits") is .Some(ai) {
+            if fd.attrs[ai].args.len() == 1 {
+                match fd.attrs[ai].args[0] { .Int { value, .. } => .Some(value), _ => .None }
+            } else { .None }
+        } else { .None }
+        e_indent(mut e)
+        e.out.push_str(decl)
+        if bits is .Some(bw) {
+            e.out.push_str(" : ")
+            e.out.push_u64(bw)
+        }
+        e.out.push_str(";\n")
+    }
+    e.indent -= 1
+    e_line(mut e, "};")
+    e.out.push_byte('\n')
+}
+
+priv fn e_find_tagged_enum(cm: CheckedModule, ename: str) -> Option<u64> {
+    for ei in 0..cm.enum_infos.len() {
+        if cm.enum_infos[ei].name == ename && cm.enum_infos[ei].is_tagged {
+            return .Some(ei)
+        }
+    }
+    .None
+}
+
+priv fn e_unwrap_ref_uniform(ts: TypeStore, ty: TyId) -> TyId {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 16 && cur.idx < ts.nodes.len() {
+        match ts.nodes[cur.idx] {
+            .Ptr { kind: .Ref, elem, .. } => { cur = elem; steps += 1 }
+            .Uniform(elem) => { cur = elem; steps += 1 }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn e_unwrap_ref(ts: TypeStore, ty: TyId) -> TyId {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 16 && cur.idx < ts.nodes.len() {
+        match ts.nodes[cur.idx] {
+            .Ptr { kind: .Ref, elem, .. } => { cur = elem; steps += 1 }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn e_unwrap_uniform_branch(ts: TypeStore, res_ty: TyId, branch_ty: TyId, branch_s: str) -> str {
+    if res_ty.idx < ts.nodes.len() && branch_ty.idx < ts.nodes.len() {
+        let r_cur = e_unwrap_ref(ts, res_ty)
+        let res_is_ok = !(ts.nodes[r_cur.idx] is .Uniform(_) | .Error | .Void | .Auto)
+        if res_is_ok {
+            let b_cur = e_unwrap_ref(ts, branch_ty)
+            if b_cur.idx < ts.nodes.len() && (ts.nodes[b_cur.idx] is .Uniform(_)) {
+                return "static_cast<${format_msl_type(ts, r_cur)}>($branch_s)"
+            }
+        }
+    }
+    branch_s.clone()
+}
+
+priv fn e_ty_agg_deps_ready(cm: CheckedModule, ty: TyId, emitted_structs: Set<u64>, emitted_unions: Set<u64>, emitted_enums: Set<u64>) -> bool {
+    if ty.idx >= cm.ts.nodes.len() { return true }
+    match cm.ts.nodes[ty.idx] {
+        .Struct { decl_idx, .. } => emitted_structs.contains(decl_idx)
+        .Union { decl_idx, .. } => emitted_unions.contains(decl_idx)
+        .Enum { name, .. } => {
+            if e_find_tagged_enum(cm, name) is .Some(ei) {
+                emitted_enums.contains(ei)
+            } else {
+                true
+            }
+        }
+        .Array { elem, .. } | .MetalArray { elem, .. } | .Uniform(elem) | .Option(elem) => {
+            e_ty_agg_deps_ready(cm, elem, emitted_structs, emitted_unions, emitted_enums)
+        }
+        _ => true
+    }
+}
+
+priv fn e_union_deps_ready(cm: CheckedModule, ui: u64, emitted_structs: Set<u64>, emitted_unions: Set<u64>, emitted_enums: Set<u64>) -> bool {
+    for fi in 0..cm.union_field_tys[ui].len() {
+        if !e_ty_agg_deps_ready(cm, cm.union_field_tys[ui][fi], emitted_structs, emitted_unions, emitted_enums) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn e_struct_deps_ready(cm: CheckedModule, si: u64, emitted_structs: Set<u64>, emitted_unions: Set<u64>, emitted_enums: Set<u64>) -> bool {
+    if si < cm.ast.structs.len() && cm.ast.structs[si].is_specialization {
+        let sname = cm.ast.structs[si].name.clone()
+        for pi in 0..cm.ast.structs.len() {
+            if !cm.ast.structs[pi].is_specialization && cm.ast.structs[pi].name == sname && !emitted_structs.contains(pi) {
+                return false
+            }
+        }
+    }
+    for fi in 0..cm.struct_field_tys[si].len() {
+        if !e_ty_agg_deps_ready(cm, cm.struct_field_tys[si][fi], emitted_structs, emitted_unions, emitted_enums) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn e_enum_deps_ready(cm: CheckedModule, ei: u64, emitted_structs: Set<u64>, emitted_unions: Set<u64>, emitted_enums: Set<u64>) -> bool {
+    for vi in 0..cm.enum_infos[ei].payload_tys.len() {
+        for pi in 0..cm.enum_infos[ei].payload_tys[vi].len() {
+            if !e_ty_agg_deps_ready(cm, cm.enum_infos[ei].payload_tys[vi][pi], emitted_structs, emitted_unions, emitted_enums) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn e_ty_has_nontrivial_ctor(cm: CheckedModule, ty: TyId, depth: u64) -> bool {
+    if depth > 64 || ty.idx >= cm.ts.nodes.len() { return false }
+    match cm.ts.nodes[ty.idx] {
+        .Struct { decl_idx, .. } => {
+            if decl_idx < cm.ast.structs.len() {
+                for fd in cm.ast.structs[decl_idx].fields {
+                    if fd.default_val.is_some() { return true }
+                }
+            }
+            if decl_idx < cm.struct_methods.len() {
+                for mfi in cm.struct_methods[decl_idx] {
+                    if mfi < cm.fn_infos.len() && (cm.fn_infos[mfi].is_constructor || cm.fn_infos[mfi].is_destructor) {
+                        return true
+                    }
+                }
+            }
+            if decl_idx < cm.struct_field_tys.len() {
+                for fty in cm.struct_field_tys[decl_idx] {
+                    if e_ty_has_nontrivial_ctor(cm, fty, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        .Union { decl_idx, .. } => {
+            if decl_idx < cm.union_field_tys.len() {
+                for fty in cm.union_field_tys[decl_idx] {
+                    if e_ty_has_nontrivial_ctor(cm, fty, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        .Enum { name, .. } => {
+            if e_find_tagged_enum(cm, name) is .Some(ei) {
+                e_enum_has_nontrivial_payload(cm, ei, depth + 1)
+            } else {
+                false
+            }
+        }
+        .Array { elem, .. } | .MetalArray { elem, .. } | .Option(elem) | .Uniform(elem) => {
+            e_ty_has_nontrivial_ctor(cm, elem, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn e_enum_has_nontrivial_payload(cm: CheckedModule, ei: u64, depth: u64) -> bool {
+    if depth > 64 || ei >= cm.enum_infos.len() { return false }
+    for vi in 0..cm.enum_infos[ei].payload_tys.len() {
+        for fty in cm.enum_infos[ei].payload_tys[vi] {
+            if e_ty_has_nontrivial_ctor(cm, fty, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn e_enum_decl(mut e: Emitter, ei: u64) {
+    let ed = e.cm.enum_infos[ei].clone()
+    if ei < e.cm.ast.enums.len() {
+        let sp = e.cm.ast.enums[ei].span
+        e_emit_src_line(mut e, sp)
+    }
+    let ename = escape_msl_ident(ed.name)
+    if ed.is_tagged {
+        let empty_field: str = "_bm_empty"
+        while true {
+            let collides = for vi in 0..ed.variants.len() {
+                if escape_msl_ident(ed.variants[vi].0) == empty_field { break true }
+            } else { false }
+            if !collides { break }
+            empty_field.push("_")
+        }
+        let nontrivial = e_enum_has_nontrivial_payload(e.cm, ei, 0)
+        e_line(mut e, "struct $ename {")
+        e.indent += 1
+        e_line(mut e, "uint _tag;")
+        e_line(mut e, "union {")
+        e.indent += 1
+        if nontrivial {
+            e_line(mut e, "char $empty_field = 0;")
+        } else {
+            e_line(mut e, "char $empty_field;")
+        }
+        for vi in 0..ed.variants.len() {
+            let vname = escape_msl_ident(ed.variants[vi].0)
+            let pcount = ed.payload_tys[vi].len()
+            if pcount == 0 { continue }
+            let fparts: Vec<str> = []
+            for pi in 0..pcount {
+                let fname = if pi < ed.payload_fields[vi].len() { escape_msl_ident(ed.payload_fields[vi][pi]) } else { "_$pi" }
+                fparts.push("${format_msl_type(e.cm.ts, ed.payload_tys[vi][pi])} $fname;")
+            }
+            e_line(mut e, "struct { ${std.text.join(fparts, " ")} } $vname;")
+        }
+        e.indent -= 1
+        e_line(mut e, "} _u;")
+        e.indent -= 1
+        e_line(mut e, "};")
+        for vi in 0..ed.variants.len() {
+            let vname = escape_msl_ident(ed.variants[vi].0)
+            let pcount = ed.payload_tys[vi].len()
+            let params: Vec<str> = []
+            let assigns: Vec<str> = []
+            for pi in 0..pcount {
+                let fname = if pi < ed.payload_fields[vi].len() { escape_msl_ident(ed.payload_fields[vi][pi]) } else { "_$pi" }
+                let pname = "_bm_p_$pi"
+                params.push("${format_msl_type(e.cm.ts, ed.payload_tys[vi][pi])} $pname")
+                assigns.push("_bm_r._u.$vname.$fname = $pname;")
+            }
+            let extra = if assigns.len() > 0 { " ${std.text.join(assigns, " ")}" } else { "" }
+            e_line(mut e, "inline $ename _bm_mk_${ename}_${vname}(${std.text.join(params, ", ")}) { $ename _bm_r{}; _bm_r._tag = ${vi}u;$extra return _bm_r; }")
+        }
+        e.out.push_byte('\n')
+        return
+    }
+    let under = scalar_msl(ed.underlying)
+    e_line(mut e, "enum class $ename : $under {")
+    e.indent += 1
+    for v in ed.variants {
+        let vname = escape_msl_ident(v.0)
+        e_line(mut e, "$vname = ${v.1},")
+    }
+    e.indent -= 1
+    e_line(mut e, "};")
+    e.out.push_byte('\n')
+}
+
+priv fn e_const_decl(mut e: Emitter, ci: u64) {
+    let cd = e.cm.ast.consts[ci].clone()
+    let info = e.cm.const_infos[ci].clone()
+    if !(info.kind is .Regular) || info.is_extern || cd.init.is_some() {
+        e_emit_src_line(mut e, cd.span)
+    }
+    let name = escape_msl_ident(cd.name)
+    let st_kw = if info.is_static { "static " } else { "" }
+    match info.kind {
+        .FnConst { index } => {
+            let decl = format_msl_decl(e.cm.ts, info.ty, name, "[[function_constant($index)]]")
+            e_line(mut e, "constant $decl;")
+        }
+        .GlobalBuiltin { attr } => {
+            let decl = format_msl_decl(e.cm.ts, info.ty, name, "[[$attr]]")
+            e_line(mut e, "$decl;")
+        }
+        .GlobalBinding { kind, index } => {
+            let battr = "[[${binding_kind_attr(kind)}($index)]]"
+            if e.cm.ts.nodes[info.ty.idx] is .Ptr { .. } {
+                let tstr = format_msl_type(e.cm.ts, info.ty)
+                e_line(mut e, "$tstr constant $name $battr;")
+            } else {
+                let decl = format_msl_decl(e.cm.ts, info.ty, name, battr)
+                e_line(mut e, "constant $decl;")
+            }
+        }
+        .SamplerConst { options } => {
+            let joined = std.text.join(options, ", ")
+            if joined.len() > 0 {
+                e_line(mut e, "${st_kw}constexpr sampler $name($joined);")
+            } else {
+                e_line(mut e, "${st_kw}constexpr sampler $name;")
+            }
+        }
+        .OsLogConst { subsystem, category } => {
+            let sub = e_escape_str_lit(subsystem)
+            let cat = e_escape_str_lit(category)
+            e_line(mut e, "${st_kw}constant metal::os_log $name(\"$sub\", \"$cat\");")
+        }
+        .Regular => {
+            let decl = if is_type_auto(info.ty) {
+                "auto $name"
+            } else {
+                format_msl_decl(e.cm.ts, info.ty, name, "")
+            }
+            if info.is_extern && cd.init.is_none() {
+                e_line(mut e, "extern constant $decl;")
+            } else if cd.init is .Some(ie) {
+                let qual = if info.depends_on_fn_const { "constant" } else { "constexpr constant" }
+                let val = if info.depends_on_fn_const { e_expr(mut e, ie) } else { e_expr_const(mut e, ie) }
+                e_line(mut e, "$st_kw$qual $decl = $val;")
+            }
+        }
+    }
+}
+
+priv fn e_stage_attr_str(stage: Stage, intersection_args: [str]) -> Option<str> {
+    match stage {
+        .Helper => .None
+        .Vertex => .Some("vertex")
+        .Fragment => .Some("fragment")
+        .Kernel => .Some("kernel")
+        .Visible => .Some("visible")
+        .Stitchable => .Some("stitchable")
+        .Object => .Some("object")
+        .Mesh => .Some("mesh")
+        .Intersection => .Some("intersection(${std.text.join(intersection_args.to_vec(), ", ")})")
+    }
+}
+
+priv fn e_fn_attrs(fi: FnInfo, decl_attrs: [Attr]) -> str {
+    let parts: Vec<str> = []
+    if e_stage_attr_str(fi.stage, fi.intersection_args) is .Some(sa) {
+        parts.push(sa)
+    }
+    if fi.early_fragment_tests {
+        parts.push("early_fragment_tests")
+    }
+    if fi.persistent {
+        parts.push("persistent")
+    }
+    if fi.forward_progress_usage is .Some(fp) {
+        parts.push("forward_progress_usage($fp)")
+    }
+    if fi.patch_kind is .Some(pk) {
+        if fi.patch_count is .Some(pc) {
+            parts.push("patch($pk, $pc)")
+        } else {
+            parts.push("patch($pk)")
+        }
+    }
+    if fi.max_threads_per_tg is .Some(mt) {
+        parts.push("max_total_threads_per_threadgroup($mt)")
+    }
+    if fi.req_threads_per_tg.len() == 1 {
+        parts.push("required_threads_per_threadgroup(${fi.req_threads_per_tg[0]})")
+    } else if fi.req_threads_per_tg.len() == 3 {
+        parts.push("required_threads_per_threadgroup(${fi.req_threads_per_tg[0]}, ${fi.req_threads_per_tg[1]}, ${fi.req_threads_per_tg[2]})")
+    }
+    if fi.max_tg_per_mesh is .Some(mg) {
+        parts.push("max_total_threadgroups_per_mesh_grid($mg)")
+    }
+    if find_attr(decl_attrs, "host_name") is .Some(ai) {
+        if decl_attrs[ai].args.len() == 1 {
+            if decl_attrs[ai].args[0] is .Str { value, .. } {
+                parts.push("host_name(\"${e_escape_str_lit(value)}\")")
+            }
+        }
+    }
+    if fi.user_annotation is .Some(ua) {
+        parts.push("user_annotation(\"${e_escape_str_lit(ua)}\")")
+    }
+    if has_attr(decl_attrs, "noinline") {
+        parts.push("noinline")
+    }
+    if has_attr(decl_attrs, "nodiscard") {
+        parts.push("nodiscard")
+    }
+    if has_attr(decl_attrs, "maybe_unused") {
+        parts.push("maybe_unused")
+    }
+    let out = std.bytes.Bytes.new()
+    if parts.len() > 0 {
+        out.push_str("[[")
+        out.push_str(std.text.join(parts, ", "))
+        out.push_str("]] ")
+    }
+    if fi.contention_relief is .Some(cr) {
+        out.push_str("__attribute__((contention_relief(")
+        out.push_str(cr)
+        out.push_str("))) ")
+    }
+    if has_attr(decl_attrs, "always_inline") {
+        out.push_str("__attribute__((always_inline)) ")
+    }
+    bytes_into_text(move out)
+}
+
+priv fn e_is_opaque_handle(ts: TypeStore, id: TyId) -> bool {
+    ts.nodes[id.idx] is .MeshGridProperties
+        | .Mesh { .. }
+        | .Imageblock { .. }
+        | .ImageblockSlice { .. }
+        | .Tensor { .. }
+        | .Texture { .. }
+        | .Sampler
+        | .VisibleFnTable { .. }
+        | .IntersectionFnTable(_)
+        | .AccelStruct { .. }
+        | .CommandBuffer
+        | .RenderCommand
+        | .ComputeCommand
+        | .RenderPipelineState
+        | .ComputePipelineState
+        | .DepthStencilState
+}
+
+priv fn e_param(mut e: Emitter, p: ParamInfo, raw_attrs: [Attr], def_val: Option<ExprId>, include_defaults: bool) -> str {
+    let pname = escape_msl_ident(p.name)
+    let is_ptr = e.cm.ts.nodes[p.ty.idx] is .Ptr { .. }
+    let tstr = if p.is_mut && !is_ptr && !e_is_opaque_handle(e.cm.ts, p.ty) {
+        "thread ${format_msl_type(e.cm.ts, p.ty)}&"
+    } else {
+        format_msl_type(e.cm.ts, p.ty)
+    }
+    let restrict_kw = if has_attr(raw_attrs, "restrict") { "__restrict " } else { "" }
+    let attrs: Vec<str> = []
+    match p.binding {
+        .None => ()
+        .Resource { kind, index, index_expr, .. } => {
+            let idx_s = index_expr ?? "$index"
+            attrs.push("${binding_kind_attr(kind)}($idx_s)")
+        }
+        .StageIn => attrs.push("stage_in")
+        .Builtin { name } => attrs.push(name.clone())
+        .Color { index, index_expr } => {
+            let idx_s = index_expr ?? "$index"
+            attrs.push("color($idx_s)")
+        }
+        .Payload => attrs.push("payload")
+        .ImageblockData { master } => {
+            if master is .Some(m) {
+                attrs.push("imageblock_data($m)")
+            } else {
+                attrs.push("imageblock_data")
+            }
+        }
+    }
+    if p.post_depth_coverage {
+        attrs.push("post_depth_coverage")
+    }
+    if p.raster_order_group is .Some(rg) {
+        attrs.push("raster_order_group($rg)")
+    }
+    if p.fn_const_guard is .Some(fc) {
+        attrs.push("function_constant($fc)")
+    }
+    for a in raw_attrs {
+        if is_interp_attr(a.name) || a.name == "maybe_unused" {
+            attrs.push(a.name.clone())
+        } else if a.name == "function_groups" {
+            let gs: Vec<str> = []
+            for arg in a.args {
+                if arg is .Str { value, .. } {
+                    gs.push("\"${e_escape_str_lit(value)}\"")
+                }
+            }
+            if gs.len() > 0 {
+                attrs.push("function_groups(${std.text.join(gs, ", ")})")
+            }
+        }
+    }
+    let base = if attrs.len() == 0 {
+        "$tstr $restrict_kw$pname"
+    } else {
+        "$tstr $restrict_kw$pname [[${std.text.join(attrs, ", ")}]]"
+    }
+    if include_defaults {
+        if def_val is .Some(de) {
+            let dv = e_expr(mut e, de)
+            return "$base = $dv"
+        }
+    }
+    base
+}
+
+priv fn e_fn_signature(mut e: Emitter, idx: u64, include_defaults: bool) -> str {
+    let fd = e.cm.ast.fns[idx].clone()
+    let fi = e.cm.fn_infos[idx].clone()
+    let attr_str = e_fn_attrs(fi, fd.attrs)
+    let static_kw = if fi.is_static { "static " } else { "" }
+    let const_kw = if fi.is_const { "constexpr " } else { "" }
+    let inline_kw = if has_attr(fd.attrs, "inline") { "inline " } else { "" }
+    let ret = format_msl_type(e.cm.ts, fi.ret_ty)
+    let fname = if fi.operator_sym is .Some(op) { "operator$op" } else { escape_msl_ident(fi.name) }
+    let spec_suffix = if fd.is_specialization { "<${std.text.join(e.cm.fn_spec_args[idx], ", ")}>" } else { "" }
+    let pstrs: Vec<str> = []
+    for pi in 0..fi.params.len() {
+        pstrs.push(e_param(mut e, fi.params[pi].clone(), fd.params[pi].attrs, fd.params[pi].default_val, include_defaults))
+    }
+    let joined = std.text.join(pstrs, ", ")
+    "$attr_str$static_kw$const_kw$inline_kw$ret $fname$spec_suffix($joined)"
+}
+
+priv fn e_fn_def(mut e: Emitter, idx: u64, include_defaults: bool) {
+    e.skip_next_line_dir = false
+    let .Some(body) = e.cm.ast.fns[idx].body else { return }
+    let sp = e.cm.ast.fns[idx].span
+    e_emit_src_line(mut e, sp)
+    let tparams = e.cm.ast.fns[idx].type_params.clone()
+    if e.cm.ast.fns[idx].is_specialization && tparams.len() == 0 {
+        e_line(mut e, "template <>")
+    } else {
+        e_emit_template_header(mut e, tparams)
+    }
+    let sig = e_fn_signature(mut e, idx, include_defaults)
+    let is_void = e.cm.fn_infos[idx].ret_ty == e.cm.ts.ty_void
+    e_line(mut e, "$sig {")
+    e.indent += 1
+    e_block_body(mut e, body, if is_void { .None } else { .Some("__return__") })
+    e.indent -= 1
+    e_line(mut e, "}")
+    e.out.push_byte('\n')
+}
+
+priv fn e_instantiation(mut e: Emitter, ii: u64) {
+    let inst = e.cm.inst_infos[ii].clone()
+    let fd = e.cm.ast.fns[inst.fn_idx].clone()
+    let fi = e.cm.fn_infos[inst.fn_idx].clone()
+    let parts: Vec<str> = []
+    if inst.host_name is .Some(hn) {
+        parts.push("host_name(\"${e_escape_str_lit(hn)}\")")
+    }
+    if inst.user_annotation is .Some(ua) {
+        parts.push("user_annotation(\"${e_escape_str_lit(ua)}\")")
+    }
+    let saw_stage = false
+    for a in inst.attrs {
+        if a.name == "kernel" || a.name == "vertex" || a.name == "fragment"
+            || a.name == "visible" || a.name == "stitchable" || a.name == "object" || a.name == "mesh"
+        {
+            parts.push(a.name.clone())
+            saw_stage = true
+        } else if a.name == "intersection" {
+            let avs: Vec<str> = []
+            for arg in a.args {
+                if arg is .Ident { name, .. } { avs.push(name.clone()) }
+            }
+            parts.push("intersection(${std.text.join(avs, ", ")})")
+            saw_stage = true
+        }
+    }
+    if !saw_stage {
+        if e_stage_attr_str(fi.stage, fi.intersection_args) is .Some(sa) {
+            parts.push(sa)
+        }
+    }
+    let attr_str = if parts.len() > 0 { "[[${std.text.join(parts, ", ")}]] " } else { "" }
+    let ret = e_format_type_subst(e.cm.ts, fi.ret_ty, fd.type_params, inst.type_arg_msl)
+    let pstrs: Vec<str> = []
+    for p in fi.params {
+        let is_ptr = e.cm.ts.nodes[p.ty.idx] is .Ptr { .. }
+        let pt = e_format_type_subst(e.cm.ts, p.ty, fd.type_params, inst.type_arg_msl)
+        if p.is_mut && !is_ptr && !e_is_opaque_handle(e.cm.ts, p.ty) {
+            pstrs.push("thread $pt&")
+        } else {
+            pstrs.push(pt)
+        }
+    }
+    let fname = escape_msl_ident(inst.fn_name)
+    let targs = std.text.join(inst.type_arg_msl, ", ")
+    let params = std.text.join(pstrs, ", ")
+    e_line(mut e, "template $attr_str$ret $fname<$targs>($params);")
+}
+
+priv fn e_block_body(mut e: Emitter, bid: BlockId, dest: Option<str>) {
+    let blk = e.cm.ast.blocks[bid.idx].clone()
+    for sid in blk.stmts {
+        e_stmt(mut e, sid)
+    }
+    if blk.tail is .Some(te) {
+        if dest.is_some() || !(e.cm.ast.exprs[te.idx].kind is .Unit | .Block(_)) {
+            let sp = e.cm.ast.exprs[te.idx].span
+            e_emit_src_line(mut e, sp)
+        }
+        if dest is .Some(target) {
+            if e.cm.expr_tys[te.idx] == e.cm.ts.ty_void || is_type_error(e.cm.expr_tys[te.idx]) {
+                e_expr_stmt(mut e, te, "")
+            } else if target == "__return__" {
+                let v = e_expr(mut e, te)
+                e_line(mut e, "return $v;")
+            } else {
+                let v = e_expr(mut e, te)
+                e_line(mut e, "$target = $v;")
+            }
+        } else {
+            e_expr_stmt(mut e, te, "")
+        }
+    }
+    e.skip_next_line_dir = false
+}
+
+priv fn e_expr_stmt(mut e: Emitter, eid: ExprId, attr_prefix: str) {
+    match e.cm.ast.exprs[eid.idx].kind.clone() {
+        .If { cond, then_block, else_expr } => {
+            let cs = e_cond_expr(mut e, cond)
+            e_line(mut e, "${attr_prefix}if ($cs) {")
+            e.indent += 1
+            e_block_body(mut e, then_block, .None)
+            e.indent -= 1
+            if else_expr is .Some(ee) {
+                e_line(mut e, "} else {")
+                e.indent += 1
+                e_expr_stmt(mut e, ee, "")
+                e.indent -= 1
+                e_line(mut e, "}")
+            } else {
+                e_line(mut e, "}")
+            }
+        }
+        .Block(bid) => {
+            e_block_body(mut e, bid, .None)
+        }
+        .Match { scrutinee, arms } => {
+            e_emit_match(mut e, scrutinee, arms, .None)
+        }
+        .Loop { bindings, body } => {
+            e_emit_loop(mut e, bindings, body, .None)
+        }
+        .Unit => ()
+        _ => {
+            let v = e_expr(mut e, eid)
+            e_line(mut e, "$attr_prefix$v;")
+        }
+    }
+}
+
+priv fn assign_op_str(op: AssignOp) -> str {
+    match op {
+        .Assign => "="
+        .Add => "+="
+        .Sub => "-="
+        .Mul => "*="
+        .Div => "/="
+        .Rem => "%="
+        .BitAnd => "&="
+        .BitOr => "|="
+        .BitXor => "^="
+        .Shl => "<<="
+        .Shr => ">>="
+    }
+}
+
+priv fn bin_op_str(op: BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Shl => "<<"
+        .Shr => ">>"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+    }
+}
+
+priv fn e_binop_prec(op: BinOp) -> u8 {
+    match op {
+        .Or => 1
+        .And => 2
+        .BitOr => 3
+        .BitXor => 4
+        .BitAnd => 5
+        .Eq | .Ne => 6
+        .Lt | .Le | .Gt | .Ge => 7
+        .Shl | .Shr => 8
+        .Add | .Sub => 9
+        .Mul | .Div | .Rem => 10
+    }
+}
+
+priv fn e_binop_is_bitwise(op: BinOp) -> bool {
+    op is .BitAnd | .BitOr | .BitXor
+}
+
+priv fn e_binop_is_shift(op: BinOp) -> bool {
+    op is .Shl | .Shr
+}
+
+priv fn e_binop_is_cmp(op: BinOp) -> bool {
+    op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+}
+
+priv fn e_binop_needs_hygiene_parens(parent: BinOp, child: BinOp) -> bool {
+    // -Wlogical-op-parentheses: mixed `&&` and `||`.
+    if ((parent is .Or) && (child is .And)) || ((parent is .And) && (child is .Or)) {
+        return true
+    }
+    // -Wbitwise-op-parentheses: bitwise mixed with a different bitwise op, shift, `+`/`-`, or comparison.
+    let p_bit = e_binop_is_bitwise(parent)
+    let c_bit = e_binop_is_bitwise(child)
+    if p_bit && c_bit && parent != child {
+        return true
+    }
+    if p_bit && (e_binop_is_shift(child) || (child is .Add | .Sub) || e_binop_is_cmp(child)) {
+        return true
+    }
+    if c_bit && (e_binop_is_shift(parent) || (parent is .Add | .Sub) || e_binop_is_cmp(parent)) {
+        return true
+    }
+    // -Wshift-op-parentheses: shift mixed with `+`/`-`, or mixed `<<`/`>>`.
+    let p_sh = e_binop_is_shift(parent)
+    let c_sh = e_binop_is_shift(child)
+    if (p_sh && (child is .Add | .Sub)) || ((parent is .Add | .Sub) && c_sh) {
+        return true
+    }
+    if p_sh && c_sh && parent != child {
+        return true
+    }
+    // -Wparentheses: chained or nested comparisons.
+    e_binop_is_cmp(parent) && e_binop_is_cmp(child)
+}
+
+priv fn e_unwrap_trivial_block(cm: CheckedModule, eid: ExprId) -> ExprId {
+    let cur = eid
+    while true {
+        match cm.ast.exprs[cur.idx].kind {
+            .Block(bid) => {
+                if cm.ast.blocks[bid.idx].stmts.len() == 0 {
+                    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+                        cur = te
+                        continue
+                    }
+                }
+                break
+            }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn e_binary_child(mut e: Emitter, parent_op: BinOp, child_id: ExprId, is_right: bool) -> str {
+    let inner = e_unwrap_trivial_block(e.cm, child_id)
+    let s = e_expr_prec(mut e, child_id, 0)
+    if e.cm.ast.exprs[inner.idx].kind is .Binary { op: child_op, .. } {
+        let p_prec = e_binop_prec(parent_op)
+        let c_prec = e_binop_prec(child_op)
+        let need = if is_right { c_prec <= p_prec } else { c_prec < p_prec }
+        if need || e_binop_needs_hygiene_parens(parent_op, child_op) {
+            return "($s)"
+        }
+    }
+    s
+}
+
+priv fn e_static_index_len(ts: TypeStore, ty: TyId) -> Option<u64> {
+    let cur = ty
+    while true {
+        match ts.nodes[cur.idx] {
+            .Ptr { kind: .Ref, elem, .. } => { cur = elem }
+            .Uniform(elem) => { cur = elem }
+            _ => break
+        }
+    }
+    match ts.nodes[cur.idx] {
+        .Array { len, .. } | .MetalArray { len, .. } => {
+            if len > 0 { .Some(len) } else { .None }
+        }
+        .Vec { len, .. } | .PackedVec { len, .. } => {
+            if len > 0 { .Some(len.to_u64()) } else { .None }
+        }
+        .Mat { cols, .. } => {
+            if cols > 0 { .Some(cols.to_u64()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn e_is_in_bounds_int_lit(cm: CheckedModule, idx_id: ExprId, len: u64) -> bool {
+    let inner = e_unwrap_trivial_block(cm, idx_id)
+    if cm.ast.exprs[inner.idx].kind is .IntLit(raw) {
+        let core = e_strip_num_suffix_and_underscores(raw)
+        let fits = if core.starts_with("0x") || core.starts_with("0X") {
+            core.len() <= 18
+        } else if core.starts_with("0b") || core.starts_with("0B") {
+            core.len() <= 66
+        } else if core.starts_with("0o") || core.starts_with("0O") {
+            core.len() <= 23
+        } else {
+            core.len() <= 19
+        }
+        if fits {
+            if parse_int_value(core) is .Some(v) {
+                return v < len
+            }
+        }
+    }
+    false
+}
+
+priv fn e_clamp_index(e: Emitter, idx_id: ExprId, idx_s: str, len: u64) -> str {
+    if e.in_const_ctx || len == 0 || e_is_in_bounds_int_lit(e.cm, idx_id, len) {
+        return idx_s.clone()
+    }
+    let max_idx = len - 1
+    let ity = e.cm.expr_tys[idx_id.idx]
+    while true {
+        match e.cm.ts.nodes[ity.idx] {
+            .Uniform(inner) => { ity = inner }
+            .Ptr { kind: .Ref, elem, .. } => { ity = elem }
+            _ => break
+        }
+    }
+    let signed_max: u64 = if max_idx > 9223372036854775807 { 9223372036854775807 } else { max_idx }
+    match e.cm.ts.nodes[ity.idx] {
+        .Scalar(sc) => {
+            if sc is .Bool {
+                let bool_max: u64 = if max_idx > 4294967295 { 4294967295 } else { max_idx }
+                "metal::min(static_cast<uint>($idx_s), ${bool_max}u)"
+            } else if scalar_is_signed_int(sc) {
+                if (sc is .I64) || max_idx > 2147483647 {
+                    "metal::clamp(static_cast<long>($idx_s), 0l, ${signed_max}l)"
+                } else {
+                    "metal::clamp(static_cast<int>($idx_s), 0, $max_idx)"
+                }
+            } else if scalar_is_unsigned_int(sc) {
+                if (sc is .U64) || max_idx > 4294967295 {
+                    "metal::min(static_cast<size_t>($idx_s), static_cast<size_t>(${max_idx}ul))"
+                } else {
+                    "metal::min(static_cast<uint>($idx_s), ${max_idx}u)"
+                }
+            } else {
+                idx_s.clone()
+            }
+        }
+        .PtrDiffT => "metal::clamp(static_cast<long>($idx_s), 0l, ${signed_max}l)"
+        .IntLiteral => {
+            let inner_idx = e_unwrap_trivial_block(e.cm, idx_id)
+            if e.cm.ast.exprs[inner_idx.idx].kind is .IntLit(raw) {
+                match cc_parse_u64_checked(raw) {
+                    .Some(v) => {
+                        if v > 4294967295 || max_idx > 4294967295 {
+                            "metal::min(static_cast<size_t>($idx_s), static_cast<size_t>(${max_idx}ul))"
+                        } else if v > 2147483647 {
+                            "metal::clamp(static_cast<long>($idx_s), 0l, ${signed_max}l)"
+                        } else {
+                            "metal::clamp(static_cast<int>($idx_s), 0, $max_idx)"
+                        }
+                    }
+                    .None => "metal::min(static_cast<size_t>($idx_s), static_cast<size_t>(${max_idx}ul))"
+                }
+            } else if max_idx > 2147483647 {
+                "metal::clamp(static_cast<long>($idx_s), 0l, ${signed_max}l)"
+            } else {
+                "metal::clamp(static_cast<int>($idx_s), 0, $max_idx)"
+            }
+        }
+        .SizeT => "metal::min(static_cast<size_t>($idx_s), static_cast<size_t>(${max_idx}ul))"
+        _ => idx_s.clone()
+    }
+}
+
+priv fn e_is_auto_decl(e: Emitter, vty: TyId, init: Option<ExprId>) -> bool {
+    if is_type_auto(vty) || (e.cm.ts.nodes[vty.idx] is .CooperativeTensor { .. }) {
+        return true
+    }
+    if e.cm.ts.nodes[vty.idx] is .Tensor { extents_msl, .. } {
+        if extents_msl == "auto" { return true }
+    }
+    if init is .Some(ie) {
+        if e.cm.ast.exprs[ie.idx].kind is .Lambda { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn e_stmt(mut e: Emitter, sid: StmtId) {
+    let st = e.cm.ast.stmts[sid.idx].clone()
+    if !(st.kind is .Pragma { .. }) || !e.skip_next_line_dir {
+        e_emit_src_line(mut e, st.span)
+    }
+    match st.kind {
+        .Let { attrs, is_const, name, init, .. } => {
+            let ap = e_stmt_attrs(attrs)
+            if name == "_" {
+                if init is .Some(ie) {
+                    let val = e_expr(mut e, ie)
+                    e_line(mut e, "$ap(void)($val);")
+                }
+                return
+            }
+            let vty = e.cm.stmt_tys[sid.idx]
+            if vty == e.cm.ts.ty_void {
+                if init is .Some(ie) {
+                    e_expr_stmt(mut e, ie, ap)
+                }
+                return
+            }
+            let vname = escape_msl_ident(name)
+            let is_auto = e_is_auto_decl(e, vty, init)
+            let decl = if is_auto { "auto $vname" } else { format_msl_decl(e.cm.ts, vty, vname, "") }
+            let prefix = if is_const {
+                "constexpr "
+            } else {
+                let tg = if has_attr(attrs, "threadgroup") { "threadgroup " } else { "" }
+                let vol = if has_attr(attrs, "volatile") && !(e.cm.ts.nodes[vty.idx] is .Ptr { volatile_qual: true, .. }) {
+                    "volatile "
+                } else { "" }
+                "$tg$vol"
+            }
+            if init is .Some(ie) {
+                let val = if is_const { e_expr_const(mut e, ie) } else { e_expr(mut e, ie) }
+                e_line(mut e, "$ap$prefix$decl = $val;")
+            } else {
+                e_line(mut e, "$ap$prefix$decl;")
+            }
+        }
+        .Assign { attrs, op, target, value } => {
+            let ap = e_stmt_attrs(attrs)
+            let ts = e_expr(mut e, target)
+            let vs = e_expr(mut e, value)
+            e_line(mut e, "$ap$ts ${assign_op_str(op)} $vs;")
+        }
+        .Expr { attrs, expr } => {
+            let ap = e_stmt_attrs(attrs)
+            e_expr_stmt(mut e, expr, ap)
+        }
+        .Return { value } => {
+            if value is .Some(ve) {
+                let vs = e_expr(mut e, ve)
+                e_line(mut e, "return $vs;")
+            } else {
+                e_line(mut e, "return;")
+            }
+        }
+        .Break { value } => {
+            if value is .Some(ve) {
+                let vs = e_expr(mut e, ve)
+                if e.loops.len() > 0 {
+                    if e.loops[e.loops.len() - 1].result_var is .Some(rv) {
+                        e_line(mut e, "$rv = $vs;")
+                    }
+                }
+            }
+            e_line(mut e, "break;")
+        }
+        .Continue { args } => {
+            if args.len() > 0 && e.loops.len() > 0 {
+                let lf = e.loops[e.loops.len() - 1].clone()
+                if args.len() == 1 && lf.binding_names.len() == 1 {
+                    let v0 = e_expr(mut e, args[0])
+                    e_line(mut e, "${lf.binding_names[0]} = $v0;")
+                } else {
+                    // Simultaneous update via temporaries so `continue(b, a + b)` is exact.
+                    let tmps: Vec<str> = []
+                    for i in 0..args.len() {
+                        let v = e_expr(mut e, args[i])
+                        let t = e_fresh(mut e, "c")
+                        let bty = if i < lf.binding_tys.len() { lf.binding_tys[i].clone() } else { "auto" }
+                        e_line(mut e, "$bty $t = $v;")
+                        tmps.push(t)
+                    }
+                    let n = if tmps.len() < lf.binding_names.len() { tmps.len() } else { lf.binding_names.len() }
+                    for i in 0..n {
+                        e_line(mut e, "${lf.binding_names[i]} = ${tmps[i]};")
+                    }
+                }
+            }
+            e_line(mut e, "continue;")
+        }
+        .While { cond, body } => {
+            let cs = e_cond_expr(mut e, cond)
+            e_line(mut e, "while ($cs) {")
+            e.indent += 1
+            e.loops.push(EmitLoop { result_var: .None, binding_names: [], binding_tys: [] })
+            e_block_body(mut e, body, .None)
+            e.loops.truncate(e.loops.len() - 1)
+            e.indent -= 1
+            e_line(mut e, "}")
+        }
+        .DoWhile { body, cond } => {
+            e_line(mut e, "do {")
+            e.indent += 1
+            e.loops.push(EmitLoop { result_var: .None, binding_names: [], binding_tys: [] })
+            e_block_body(mut e, body, .None)
+            e.loops.truncate(e.loops.len() - 1)
+            e.indent -= 1
+            let cs = e_cond_expr(mut e, cond)
+            e_line(mut e, "} while ($cs);")
+        }
+        .For { var, start, end, inclusive, body } => {
+            let ity = e.cm.stmt_tys[sid.idx]
+            let itstr = format_msl_type(e.cm.ts, ity)
+            let vname = escape_msl_ident(var)
+            let ss = e_expr(mut e, start)
+            let es = e_expr(mut e, end)
+            let cmp = if inclusive { "<=" } else { "<" }
+            e_line(mut e, "for ($itstr $vname = $ss; $vname $cmp $es; ++$vname) {")
+            e.indent += 1
+            e.loops.push(EmitLoop { result_var: .None, binding_names: [], binding_tys: [] })
+            e_block_body(mut e, body, .None)
+            e.loops.truncate(e.loops.len() - 1)
+            e.indent -= 1
+            e_line(mut e, "}")
+        }
+        .ForEach { var, iter, body } => {
+            let raw_ty = e.cm.expr_tys[iter.idx]
+            let unw = e_unwrap_ref_uniform(e.cm.ts, raw_ty)
+            let static_len: Option<u64> = match e.cm.ts.nodes[unw.idx] {
+                .Array { len, .. } | .MetalArray { len, .. } => .Some(len)
+                .Vec { len, .. } | .PackedVec { len, .. } => .Some(len.to_u64())
+                _ => .None
+            }
+            if static_len is .Some(len) {
+                if len == 0 { return }
+                let iter_s = e_expr(mut e, iter)
+                let ref_unw = e_unwrap_ref(e.cm.ts, raw_ty)
+                let is_uniform = ref_unw.idx < e.cm.ts.nodes.len() && (e.cm.ts.nodes[ref_unw.idx] is .Uniform(_))
+                let is_vec = e.cm.ts.nodes[unw.idx] is .Vec { .. } | .PackedVec { .. }
+                let is_trivial = !is_uniform && e_is_trivial_lvalue_path(e.cm, iter, 0)
+                let base = if is_trivial {
+                    iter_s
+                } else {
+                    let b = e_fresh(mut e, "arr")
+                    if e.cm.ast.exprs[iter.idx].kind is .ArrayLit { .. } | .ArrayRepeat { .. } {
+                        let decl = format_msl_decl(e.cm.ts, unw, b, "")
+                        e_line(mut e, "const $decl = $iter_s;")
+                    } else if is_uniform || is_vec {
+                        e_line(mut e, "const ${format_msl_type(e.cm.ts, unw)} $b = $iter_s;")
+                    } else if e_expr_addr_space(e.cm, iter, 0) is .Some(spc) && (spc is .Device | .Constant | .Threadgroup) {
+                        e_line(mut e, "const ${address_space_msl(spc)} auto& $b = $iter_s;")
+                    } else {
+                        e_line(mut e, "const auto& $b = $iter_s;")
+                    }
+                    b
+                }
+                let iv = e_fresh(mut e, "fi")
+                e_line(mut e, "for (uint $iv = 0u; $iv < ${len}u; ++$iv) {")
+                e.indent += 1
+                if var != "_" {
+                    e_line(mut e, "auto ${escape_msl_ident(var)} = ${base}[$iv];")
+                }
+                e.loops.push(EmitLoop { result_var: .None, binding_names: [], binding_tys: [] })
+                e_block_body(mut e, body, .None)
+                e.loops.truncate(e.loops.len() - 1)
+                e.indent -= 1
+                e_line(mut e, "}")
+            } else if e.cm.ts.nodes[unw.idx] is .PatchControlPoint { .. } | .ArrayRef { .. } {
+                let iter_s = e_expr(mut e, iter)
+                let base = if e_is_trivial_lvalue_path(e.cm, iter, 0) {
+                    iter_s
+                } else {
+                    let b = e_fresh(mut e, "arr")
+                    if e_expr_addr_space(e.cm, iter, 0) is .Some(spc) && (spc is .Device | .Constant | .Threadgroup) {
+                        e_line(mut e, "const ${address_space_msl(spc)} auto& $b = $iter_s;")
+                    } else {
+                        e_line(mut e, "const auto& $b = $iter_s;")
+                    }
+                    b
+                }
+                let iv = e_fresh(mut e, "fi")
+                e_line(mut e, "for (size_t $iv = 0; $iv < ${base}.size(); ++$iv) {")
+                e.indent += 1
+                if var != "_" {
+                    e_line(mut e, "auto ${escape_msl_ident(var)} = ${base}[$iv];")
+                }
+                e.loops.push(EmitLoop { result_var: .None, binding_names: [], binding_tys: [] })
+                e_block_body(mut e, body, .None)
+                e.loops.truncate(e.loops.len() - 1)
+                e.indent -= 1
+                e_line(mut e, "}")
+            } else {
+                let iter_s = e_expr(mut e, iter)
+                let vname = if var == "_" { e_fresh(mut e, "fv") } else { escape_msl_ident(var) }
+                e_line(mut e, "for (auto $vname : $iter_s) {")
+                e.indent += 1
+                if var == "_" {
+                    e_line(mut e, "(void)$vname;")
+                }
+                e.loops.push(EmitLoop { result_var: .None, binding_names: [], binding_tys: [] })
+                e_block_body(mut e, body, .None)
+                e.loops.truncate(e.loops.len() - 1)
+                e.indent -= 1
+                e_line(mut e, "}")
+            }
+        }
+        .LetElse { pattern, init, else_block } => {
+            let ity = e.cm.expr_tys[init.idx]
+            let iv = e_expr(mut e, init)
+            let tmp = e_fresh(mut e, "le")
+            e_line(mut e, "auto $tmp = $iv;")
+            let pcond = e_pattern_cond(e, tmp, ity, pattern)
+            e_line(mut e, "if (!($pcond)) {")
+            e.indent += 1
+            e_block_body(mut e, else_block, .None)
+            e.indent -= 1
+            e_line(mut e, "}")
+            e_emit_pattern_bindings(mut e, tmp, ity, pattern)
+        }
+        .StaticAssert { cond, message } => {
+            let cs = e_expr_const(mut e, cond)
+            e_line(mut e, "static_assert($cs, \"${e_escape_str_lit(message)}\");")
+        }
+        .Pragma { text } => {
+            e_line(mut e, text)
+            let pt = text.trim()
+            if pt.starts_with("#pragma") && pt.len() > 7 && (pt.byte(7) == ' ' || pt.byte(7) == '\t') {
+                let rest_v: view str = pt[7..]
+                let rest = rest_v.trim()
+                if rest.starts_with("clang loop") || rest.starts_with("unroll") || rest.starts_with("nounroll") {
+                    e.skip_next_line_dir = true
+                }
+            }
+        }
+    }
+}
+
+priv fn e_is_trivial_lvalue_path(cm: CheckedModule, eid: ExprId, depth: u64) -> bool {
+    if depth > 32 || eid.idx >= cm.ast.exprs.len() { return false }
+    match cm.ast.exprs[eid.idx].kind {
+        .Ident { .. } => true
+        .Field { receiver, .. } => {
+            if receiver.idx < cm.expr_tys.len() {
+                let rty = e_unwrap_ref_uniform(cm.ts, cm.expr_tys[receiver.idx])
+                if rty.idx < cm.ts.nodes.len() {
+                    if cm.ts.nodes[rty.idx] is .Vec { .. } | .PackedVec { .. } {
+                        return false
+                    }
+                }
+            }
+            e_is_trivial_lvalue_path(cm, receiver, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn e_expr_addr_space(cm: CheckedModule, eid: ExprId, depth: u64) -> Option<AddressSpace> {
+    if depth > 32 || eid.idx >= cm.ast.exprs.len() { return .None }
+    if eid.idx < cm.expr_tys.len() {
+        let ty = cm.expr_tys[eid.idx]
+        if ty.idx < cm.ts.nodes.len() {
+            if cm.ts.nodes[ty.idx] is .Ptr { space, .. } {
+                return .Some(space)
+            }
+        }
+    }
+    match cm.ast.exprs[eid.idx].kind {
+        .Index { receiver, .. } => e_expr_addr_space(cm, receiver, depth + 1)
+        .Field { receiver, .. } => e_expr_addr_space(cm, receiver, depth + 1)
+        .Unary { op: .Deref, expr: inner } => {
+            if inner.idx < cm.expr_tys.len() {
+                let ity = cm.expr_tys[inner.idx]
+                if ity.idx < cm.ts.nodes.len() {
+                    if cm.ts.nodes[ity.idx] is .Ptr { space, .. } {
+                        return .Some(space)
+                    }
+                }
+            }
+            e_expr_addr_space(cm, inner, depth + 1)
+        }
+        _ => .None
+    }
+}
+
+priv fn e_is_simple_pure(cm: CheckedModule, eid: ExprId) -> bool {
+    match cm.ast.exprs[eid.idx].kind {
+        .BoolLit { .. } | .IntLit(_) | .FloatLit(_) | .StringLit(_) | .Ident(_) | .DotVariant(_) | .Path(_) | .TypeMember { .. } | .VarTemplate { .. } => true
+        .Unary { expr, .. } => e_is_simple_pure(cm, expr)
+        .Binary { lhs, rhs, .. } => e_is_simple_pure(cm, lhs) && e_is_simple_pure(cm, rhs)
+        .Ternary { cond, then_expr, else_expr } => {
+            e_is_simple_pure(cm, cond) && e_is_simple_pure(cm, then_expr) && e_is_simple_pure(cm, else_expr)
+        }
+        .Field { receiver, .. } => e_is_simple_pure(cm, receiver)
+        .Index { receiver, indices } => {
+            if !e_is_simple_pure(cm, receiver) { return false }
+            for ix in indices {
+                if !e_is_simple_pure(cm, ix) { return false }
+            }
+            true
+        }
+        .Block(bid) => {
+            cm.ast.blocks[bid.idx].stmts.len() == 0 && match cm.ast.blocks[bid.idx].tail {
+                .Some(t) => e_is_simple_pure(cm, t)
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn e_pattern_cond(e: Emitter, scrut: str, sty: TyId, pat: Pattern) -> str {
+    match pat {
+        .Wildcard { .. } => "true"
+        .Bool { value, .. } => if value { "($scrut == true)" } else { "($scrut == false)" }
+        .Int { raw, neg, .. } => {
+            let sc_opt: Option<Scalar> = match e.cm.ts.nodes[sty.idx] { .Scalar(s) => .Some(s), _ => .None }
+            let num = e_format_number(raw, false, sc_opt)
+            if neg { "($scrut == -$num)" } else { "($scrut == $num)" }
+        }
+        .Variant { enum_name, variant, .. } => {
+            let eff = e_unwrap_ref_uniform(e.cm.ts, sty)
+            if eff.idx < e.cm.ts.nodes.len() && (e.cm.ts.nodes[eff.idx] is .Option(_)) {
+                if variant == "Some" { return "($scrut._tag == 1u)" }
+                if variant == "None" { return "($scrut._tag == 0u)" }
+            }
+            let tagged_ei: Option<u64> = if enum_name is .Some(en) {
+                e_find_tagged_enum(e.cm, en)
+            } else if eff.idx < e.cm.ts.nodes.len() {
+                match e.cm.ts.nodes[eff.idx] {
+                    .Enum { name: en, .. } => e_find_tagged_enum(e.cm, en)
+                    _ => .None
+                }
+            } else { .None }
+            if tagged_ei is .Some(ei) {
+                let vi = for k in 0..e.cm.enum_infos[ei].variants.len() {
+                    if e.cm.enum_infos[ei].variants[k].0 == variant { break k }
+                } else { 0u64 }
+                return "($scrut._tag == ${vi}u)"
+            }
+            let vesc = escape_msl_ident(variant)
+            if enum_name is .Some(en) {
+                if canonical_msl_enum(en) is .Some(canon) {
+                    let msl = resolve_msl_enum_variant(canon, variant) ?? "${canon}::$vesc"
+                    "($scrut == $msl)"
+                } else {
+                    "($scrut == ${escape_msl_ident(en)}::$vesc)"
+                }
+            } else {
+                match e.cm.ts.nodes[eff.idx] {
+                    .Enum { name, .. } => "($scrut == ${escape_msl_ident(name)}::$vesc)"
+                    .MslEnum(en) => {
+                        let msl = resolve_msl_enum_variant(en, variant) ?? "${en}::$vesc"
+                        "($scrut == $msl)"
+                    }
+                    _ => "($scrut == $vesc)"
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            let parts: Vec<str> = []
+            for a in alts {
+                parts.push(e_pattern_cond(e, scrut, sty, a))
+            }
+            "(${std.text.join(parts, " || ")})"
+        }
+    }
+}
+
+priv fn e_pat_has_bindings(pat: Pattern) -> bool {
+    let bnames: Vec<str> = []
+    pat_collect_bindings(pat, mut bnames)
+    bnames.len() > 0
+}
+
+priv fn e_emit_pattern_bindings(mut e: Emitter, scrut: str, sty: TyId, pat: Pattern) {
+    let eff = e_unwrap_ref_uniform(e.cm.ts, sty)
+    match pat {
+        .Variant { variant, bindings, field_bindings, .. } => {
+            if eff.idx >= e.cm.ts.nodes.len() { return }
+            if e.cm.ts.nodes[eff.idx] is .Option(_) {
+                if variant == "Some" && bindings.len() >= 1 && bindings[0] != "_" {
+                    e_line(mut e, "auto ${escape_msl_ident(bindings[0])} = $scrut._v;")
+                }
+                return
+            }
+            if e.cm.ts.nodes[eff.idx] is .Enum { name: ename_ref, .. } {
+                let ename = ename_ref.clone()
+                if e_find_tagged_enum(e.cm, ename) is .Some(_) {
+                    let vesc = escape_msl_ident(variant)
+                    for bi in 0..bindings.len() {
+                        let b = bindings[bi].clone()
+                        if b != "_" {
+                            e_line(mut e, "auto ${escape_msl_ident(b)} = $scrut._u.$vesc._$bi;")
+                        }
+                    }
+                    for fb in field_bindings {
+                        if fb.1 != "_" {
+                            e_line(mut e, "auto ${escape_msl_ident(fb.1)} = $scrut._u.$vesc.${escape_msl_ident(fb.0)};")
+                        }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn e_emit_match_body(mut e: Emitter, body: ExprId, dest: Option<str>) {
+    if dest is .Some(d) {
+        if e.cm.expr_tys[body.idx] == e.cm.ts.ty_void || is_type_error(e.cm.expr_tys[body.idx]) {
+            e_expr_stmt(mut e, body, "")
+        } else {
+            let bv = e_expr(mut e, body)
+            e_line(mut e, "$d = $bv;")
+        }
+    } else {
+        e_expr_stmt(mut e, body, "")
+    }
+}
+
+priv fn e_emit_match(mut e: Emitter, scrutinee: ExprId, arms: [MatchArm], dest: Option<str>) {
+    let sty = e.cm.expr_tys[scrutinee.idx]
+    let sval = e_expr(mut e, scrutinee)
+    let scrut = e_fresh(mut e, "m")
+    let ststr = if is_type_auto(sty) { "auto" } else { format_msl_type(e.cm.ts, sty) }
+    e_line(mut e, "$ststr $scrut = $sval;")
+    let needs_matched_flag = for arm in arms {
+        if arm.guard.is_some() && e_pat_has_bindings(arm.pattern) { break true }
+    } else { false }
+    if needs_matched_flag {
+        let mf = e_fresh(mut e, "matched")
+        e_line(mut e, "bool $mf = false;")
+        for arm in arms {
+            let is_wild = arm.pattern is .Wildcard { .. }
+            if dest.is_none() && is_wild && arm.guard.is_none() && (e.cm.ast.exprs[arm.body.idx].kind is .Unit) {
+                continue
+            }
+            if is_wild {
+                e_line(mut e, "if (!$mf) {")
+            } else {
+                let pcond = e_pattern_cond(e, scrut, sty, arm.pattern)
+                e_line(mut e, "if (!$mf && $pcond) {")
+            }
+            e.indent += 1
+            e_emit_pattern_bindings(mut e, scrut, sty, arm.pattern)
+            if arm.guard is .Some(ge) {
+                let gs = e_expr(mut e, ge)
+                e_line(mut e, "if ($gs) {")
+                e.indent += 1
+                e_line(mut e, "$mf = true;")
+                e_emit_match_body(mut e, arm.body, dest)
+                e.indent -= 1
+                e_line(mut e, "}")
+            } else {
+                e_line(mut e, "$mf = true;")
+                e_emit_match_body(mut e, arm.body, dest)
+            }
+            e.indent -= 1
+            e_line(mut e, "}")
+        }
+        return
+    }
+    let i: u64 = 0
+    for arm in arms {
+        let is_wild = (arm.pattern is .Wildcard { .. }) && arm.guard.is_none()
+        if dest.is_none() && is_wild && i > 0 && (e.cm.ast.exprs[arm.body.idx].kind is .Unit) {
+            i += 1
+            continue
+        }
+        let kw = if i == 0 {
+            "if"
+        } else if is_wild {
+            "else"
+        } else {
+            "else if"
+        }
+        if is_wild && i > 0 {
+            e_line(mut e, "else {")
+        } else if arm.guard is .Some(ge) {
+            let pcond = e_pattern_cond(e, scrut, sty, arm.pattern)
+            let gs = e_expr(mut e, ge)
+            e_line(mut e, "$kw ($pcond && ($gs)) {")
+        } else {
+            let has_outer = !(arm.pattern is .Wildcard { .. })
+            let pcond = e_pattern_cond(e, scrut, sty, arm.pattern)
+            if has_outer {
+                e_line(mut e, "$kw $pcond {")
+            } else {
+                e_line(mut e, "$kw ($pcond) {")
+            }
+        }
+        e.indent += 1
+        e_emit_pattern_bindings(mut e, scrut, sty, arm.pattern)
+        e_emit_match_body(mut e, arm.body, dest)
+        e.indent -= 1
+        e_line(mut e, "}")
+        i += 1
+    }
+}
+
+priv fn e_emit_loop(mut e: Emitter, bindings: [LoopBinding], body: BlockId, dest: Option<str>) {
+    let bnames: Vec<str> = []
+    let btys: Vec<str> = []
+    if bindings.len() > 0 {
+        e_line(mut e, "{")
+        e.indent += 1
+    }
+    for b in bindings {
+        let bty = e.cm.expr_tys[b.init.idx]
+        let tstr = if is_type_auto(bty) { "auto" } else { format_msl_type(e.cm.ts, bty) }
+        let bname = escape_msl_ident(b.name)
+        let iv = e_expr(mut e, b.init)
+        e_line(mut e, "$tstr $bname = $iv;")
+        bnames.push(bname)
+        btys.push(tstr)
+    }
+    e_line(mut e, "for (;;) {")
+    e.indent += 1
+    e.loops.push(EmitLoop { result_var: dest.clone(), binding_names: bnames, binding_tys: btys })
+    e_block_body(mut e, body, .None)
+    e.loops.truncate(e.loops.len() - 1)
+    e.indent -= 1
+    e_line(mut e, "}")
+    if bindings.len() > 0 {
+        e.indent -= 1
+        e_line(mut e, "}")
+    }
+}
+
+priv fn e_emit_lambda(mut e: Emitter, params: [LambdaParam], body: ExprId, note: ExprNote) -> str {
+    let p_tys: Vec<str> = match note {
+        .LambdaMeta { param_tys, .. } => param_tys
+        _ => []
+    }
+    let ret_str = match note {
+        .LambdaMeta { ret_ty: .Some(rt), .. } => " -> $rt"
+        _ => ""
+    }
+    let pstrs: Vec<str> = []
+    for i in 0..params.len() {
+        let lp = params[i].clone()
+        let pt = if i < p_tys.len() { p_tys[i].clone() } else { "auto" }
+        pstrs.push("$pt ${escape_msl_ident(lp.name)}")
+    }
+    // Render body into a dedicated buffer so hoisted temps stay inside the lambda scope.
+    let saved_out = std.mem.replace(mut e.out, std.bytes.Bytes.new())
+    let saved_indent = e.indent
+    let saved_emitted_line = e.emitted_line
+    let saved_last_out_len = e.last_out_len
+    let saved_line_file = e.last_line_file.clone()
+    let saved_skip_line = e.skip_next_line_dir
+    e.indent = saved_indent + 1
+    e.emitted_line = 0
+    e.last_out_len = 0
+    e.last_line_file = ""
+    e.skip_next_line_dir = false
+    let is_void = e.cm.expr_tys[body.idx] == e.cm.ts.ty_void
+    let dest: Option<str> = if is_void { .None } else { .Some("__return__") }
+    if e.cm.ast.exprs[body.idx].kind is .Block(bid) {
+        e_block_body(mut e, bid, dest)
+    } else if is_void {
+        e_expr_stmt(mut e, body, "")
+    } else {
+        let bv = e_expr(mut e, body)
+        e_line(mut e, "return $bv;")
+    }
+    let lambda_emitted_line = e.emitted_line
+    e.indent = saved_indent
+    let body_bytes = std.mem.replace(mut e.out, move saved_out)
+    e.last_out_len = saved_last_out_len
+    if lambda_emitted_line > 0 {
+        e.emitted_line = 0
+        e.last_line_file = ""
+    } else {
+        e.emitted_line = saved_emitted_line
+        e.last_line_file = saved_line_file
+    }
+    e.skip_next_line_dir = saved_skip_line
+    let body_text = bytes_into_text(move body_bytes)
+    let close_pad = std.bytes.Bytes.new()
+    for _ in 0..saved_indent { close_pad.push_str("    ") }
+    let pad = bytes_into_text(move close_pad)
+    "[&](${std.text.join(pstrs, ", ")})$ret_str {\n$body_text$pad}"
+}
+
+priv fn e_expr(mut e: Emitter, eid: ExprId) -> str {
+    e_expr_prec(mut e, eid, 0)
+}
+
+priv fn e_expr_prec(mut e: Emitter, eid: ExprId, min_prec: u8) -> str {
+    let note = e.cm.expr_notes[eid.idx].clone()
+    match note {
+        .ResolvedEnum(msl) => return msl.clone()
+        .SamplerCtor(opts) => return "sampler(${std.text.join(opts, ", ")})"
+        .VarTemplate { msl_expr } => return msl_expr.clone()
+        .OptionNone { elem_msl } => return "_bm_opt_none<$elem_msl>()"
+        _ => ()
+    }
+    let expr = e.cm.ast.exprs[eid.idx].clone()
+    match expr.kind {
+        .Error | .Unit => "0"
+        .BoolLit { value } => if value { "true" } else { "false" }
+        .IntLit(raw) => {
+            let sc: Option<Scalar> = match note { .LiteralScalar(s) => .Some(s), _ => .None }
+            e_format_number(raw, false, sc)
+        }
+        .FloatLit(raw) => {
+            let sc: Option<Scalar> = match note { .LiteralScalar(s) => .Some(s), _ => .None }
+            e_format_number(raw, true, sc)
+        }
+        .StringLit(value) => "\"${e_escape_str_lit(value)}\""
+        .Ident(name) => if name == "self" { "(*this)" } else if name == "nullptr" { "nullptr" } else { escape_msl_ident(name) }
+        .DotVariant(name) => {
+            if note is .TaggedCtor { msl_fn } { return "${msl_fn}()" }
+            escape_msl_ident(name)
+        }
+        .Path(parts) => {
+            if note is .TaggedCtor { msl_fn } { return "${msl_fn}()" }
+            std.text.join(parts, "::")
+        }
+        .TypeMember { member, .. } => escape_msl_ident(member)
+        .VarTemplate { name, .. } => escape_msl_ident(name)
+        .Tuple { elems } => {
+            let vals: Vec<str> = []
+            for el in elems { vals.push(e_expr(mut e, el)) }
+            "(${std.text.join(vals, ", ")})"
+        }
+        .Unary { op, expr: inner } => {
+            let iv = e_expr_prec(mut e, inner, 11)
+            match op {
+                .Neg => "(-$iv)"
+                .Not => "(!$iv)"
+                .BitNot => "(~$iv)"
+                .Deref => "(*$iv)"
+                .AddrOf => "(&$iv)"
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let my_prec = e_binop_prec(op)
+            let lv = e_binary_child(mut e, op, lhs, false)
+            let rv = e_binary_child(mut e, op, rhs, true)
+            let combined = "$lv ${bin_op_str(op)} $rv"
+            if min_prec > my_prec { "($combined)" } else { combined }
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let rty = e.cm.expr_tys[eid.idx]
+            let cs = e_expr(mut e, cond)
+            let ts = e_unwrap_uniform_branch(e.cm.ts, rty, e.cm.expr_tys[then_expr.idx], e_expr(mut e, then_expr))
+            let es = e_unwrap_uniform_branch(e.cm.ts, rty, e.cm.expr_tys[else_expr.idx], e_expr(mut e, else_expr))
+            "(($cs) ? ($ts) : ($es))"
+        }
+        .Field { receiver, name } => {
+            if note is .TaggedCtor { msl_fn } { return "${msl_fn}()" }
+            let fname = escape_msl_ident(name)
+            if e.cm.ast.exprs[receiver.idx].kind is .Ident("self") {
+                return "this->$fname"
+            }
+            let rv = e_expr_prec(mut e, receiver, 11)
+            let is_arrow = e.cm.ts.nodes[e.cm.expr_tys[receiver.idx].idx] is .Ptr { kind: .Ptr, .. }
+            if is_arrow { "$rv->$fname" } else { "$rv.$fname" }
+        }
+        .Index { receiver, indices } => {
+            let rv = e_expr_prec(mut e, receiver, 11)
+            if e.cm.options.bounds_check && indices.len() == 1 {
+                let ix0 = indices[0]
+                let ix_s = e_expr(mut e, ix0)
+                if e_static_index_len(e.cm.ts, e.cm.expr_tys[receiver.idx]) is .Some(bound) {
+                    let clamped = e_clamp_index(e, ix0, ix_s, bound)
+                    return "${rv}[$clamped]"
+                }
+                return "${rv}[$ix_s]"
+            }
+            let ivs: Vec<str> = []
+            for ix in indices { ivs.push(e_expr(mut e, ix)) }
+            "${rv}[${std.text.join(ivs, ", ")}]"
+        }
+        .Call { callee, args, .. } => {
+            let arg_strs: Vec<str> = []
+            for a in args {
+                arg_strs.push(e_expr(mut e, a.expr))
+            }
+            match note {
+                .CastTo(msl_ty) | .VecCtor { msl_type: msl_ty } | .MatCtor { msl_type: msl_ty } | .RawCtor { msl_type: msl_ty } => {
+                    "$msl_ty(${std.text.join(arg_strs, ", ")})"
+                }
+                .AsType { msl_type } => {
+                    "as_type<$msl_type>(${std.text.join(arg_strs, ", ")})"
+                }
+                .StaticCast { msl_type } => {
+                    "static_cast<$msl_type>(${std.text.join(arg_strs, ", ")})"
+                }
+                .SizeOf { msl_type } => {
+                    "sizeof($msl_type)"
+                }
+                .AlignOf { msl_type } => {
+                    "alignof($msl_type)"
+                }
+                .TaggedCtor { msl_fn } => {
+                    "$msl_fn(${std.text.join(arg_strs, ", ")})"
+                }
+                .OptionSome { elem_msl } => {
+                    "_bm_opt_some<$elem_msl>(${std.text.join(arg_strs, ", ")})"
+                }
+                .PlacementNew { space_msl, msl_type } => {
+                    let ptr_s = if arg_strs.len() > 0 { arg_strs[0].clone() } else { "nullptr" }
+                    let raw_new = "new ($ptr_s) $space_msl $msl_type"
+                    if min_prec > 10 { "($raw_new)" } else { raw_new }
+                }
+                .GenericCall { callee_msl, type_arg_msl } | .StaticCall { callee_msl, type_arg_msl } => {
+                    if type_arg_msl.len() > 0 {
+                        "$callee_msl<${std.text.join(type_arg_msl, ", ")}>(${std.text.join(arg_strs, ", ")})"
+                    } else {
+                        "$callee_msl(${std.text.join(arg_strs, ", ")})"
+                    }
+                }
+                .AtomicCall { msl_name, append_relaxed } => {
+                    let final_args: Vec<str> = []
+                    let is_cas = msl_name == "atomic_compare_exchange_weak_explicit"
+                    for i in 0..arg_strs.len() {
+                        let is_raw_ptr = e.cm.ts.nodes[e.cm.expr_tys[args[i].expr.idx].idx] is .Ptr { kind: .Ptr, .. }
+                        if (i == 0 || (is_cas && i == 1)) && !is_raw_ptr {
+                            final_args.push("&(${arg_strs[i]})")
+                        } else {
+                            final_args.push(arg_strs[i].clone())
+                        }
+                    }
+                    if append_relaxed {
+                        final_args.push("memory_order_relaxed")
+                    }
+                    "$msl_name(${std.text.join(final_args, ", ")})"
+                }
+                _ => {
+                    let cname = e_expr_prec(mut e, callee, 11)
+                    "$cname(${std.text.join(arg_strs, ", ")})"
+                }
+            }
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            if note is .StaticCall { callee_msl, type_arg_msl } {
+                let arg_strs: Vec<str> = []
+                for a in args { arg_strs.push(e_expr(mut e, a.expr)) }
+                if type_arg_msl.len() > 0 {
+                    return "$callee_msl<${std.text.join(type_arg_msl, ", ")}>(${std.text.join(arg_strs, ", ")})"
+                }
+                return "$callee_msl(${std.text.join(arg_strs, ", ")})"
+            }
+            if note is .TaggedCtor { msl_fn } {
+                let arg_strs: Vec<str> = []
+                for a in args { arg_strs.push(e_expr(mut e, a.expr)) }
+                return "$msl_fn(${std.text.join(arg_strs, ", ")})"
+            }
+            if note is .OptionSome { elem_msl } {
+                let arg_strs: Vec<str> = []
+                for a in args { arg_strs.push(e_expr(mut e, a.expr)) }
+                return "_bm_opt_some<$elem_msl>(${std.text.join(arg_strs, ", ")})"
+            }
+            let mname = escape_msl_ident(method)
+            let is_self = e.cm.ast.exprs[receiver.idx].kind is .Ident("self")
+            let rv_prec: u8 = if note is .CastTo(_) { 0 } else { 11 }
+            let rv = if is_self { "this" } else { e_expr_prec(mut e, receiver, rv_prec) }
+            let is_arrow = is_self || (e.cm.ts.nodes[e.cm.expr_tys[receiver.idx].idx] is .Ptr { kind: .Ptr, .. })
+            let op = if is_arrow { "->" } else { "." }
+            match note {
+                .CastTo(msl_ty) => "$msl_ty($rv)"
+                .MethodTypeArgs(targs) => {
+                    let arg_strs: Vec<str> = []
+                    for a in args { arg_strs.push(e_expr(mut e, a.expr)) }
+                    "$rv$op$mname<${std.text.join(targs, ", ")}>(${std.text.join(arg_strs, ", ")})"
+                }
+                _ => {
+                    let arg_strs: Vec<str> = []
+                    for a in args { arg_strs.push(e_expr(mut e, a.expr)) }
+                    "$rv$op$mname(${std.text.join(arg_strs, ", ")})"
+                }
+            }
+        }
+        .StructLit { name, fields, rest } => {
+            let sname = match note {
+                .StructResolved { name: rn, .. } => escape_msl_ident(rn)
+                _ => escape_msl_ident(name)
+            }
+            if rest is .Some(re) {
+                let rv = e_expr(mut e, re)
+                let tmp = e_fresh(mut e, "s")
+                e_line(mut e, "$sname $tmp = $rv;")
+                for f in fields {
+                    let fv = e_expr(mut e, f.expr)
+                    e_line(mut e, "$tmp.${escape_msl_ident(f.name)} = $fv;")
+                }
+                return tmp
+            }
+            // Emit C++17 positional aggregate initializer in declared field order.
+            if note is .StructResolved { decl_idx, .. } && decl_idx < e.cm.ast.structs.len() {
+                let ordered: Vec<str> = []
+                let decl_fields = e.cm.ast.structs[decl_idx].fields.clone()
+                for df in decl_fields {
+                    let val_str: Option<str> = .None
+                    for f in fields {
+                        if f.name == df.name {
+                            val_str = .Some(e_expr(mut e, f.expr))
+                            break
+                        }
+                    }
+                    if val_str is .Some(vs) {
+                        ordered.push(vs)
+                    } else if df.default_val is .Some(de) {
+                        ordered.push(e_expr(mut e, de))
+                    } else {
+                        ordered.push("{}")
+                    }
+                }
+                for f in fields {
+                    let known = for df in decl_fields {
+                        if df.name == f.name { break true }
+                    } else { false }
+                    if !known {
+                        ordered.push(e_expr(mut e, f.expr))
+                    }
+                }
+                return "$sname{${std.text.join(ordered, ", ")}}"
+            }
+            let vals: Vec<str> = []
+            for f in fields {
+                vals.push(e_expr(mut e, f.expr))
+            }
+            "$sname{${std.text.join(vals, ", ")}}"
+        }
+        .VariantStructLit { enum_name, variant, fields } => {
+            let msl_fn = match note {
+                .TaggedCtor { msl_fn: mf } => mf.clone()
+                _ => {
+                    let en = enum_name.clone() ?? ""
+                    "_bm_mk_${escape_msl_ident(en)}_${escape_msl_ident(variant)}"
+                }
+            }
+            let rty = e.cm.expr_tys[eid.idx]
+            let ei_opt: Option<u64> = if enum_name is .Some(en) {
+                e_find_tagged_enum(e.cm, en)
+            } else if rty.idx < e.cm.ts.nodes.len() {
+                match e.cm.ts.nodes[rty.idx] {
+                    .Enum { name: en, .. } => e_find_tagged_enum(e.cm, en)
+                    _ => .None
+                }
+            } else { .None }
+            if ei_opt is .Some(ei) {
+                let vi_opt: Option<u64> = for vi in 0..e.cm.enum_infos[ei].variants.len() {
+                    if e.cm.enum_infos[ei].variants[vi].0 == variant { break .Some(vi) }
+                } else { .None }
+                if vi_opt is .Some(vi) {
+                    let ordered: Vec<str> = []
+                    let pfields = e.cm.enum_infos[ei].payload_fields[vi].clone()
+                    for pf in pfields {
+                        let val_str: Option<str> = .None
+                        for f in fields {
+                            if f.name == pf {
+                                val_str = .Some(e_expr(mut e, f.expr))
+                                break
+                            }
+                        }
+                        if val_str is .Some(vs) {
+                            ordered.push(vs)
+                        } else {
+                            ordered.push("{}")
+                        }
+                    }
+                    return "$msl_fn(${std.text.join(ordered, ", ")})"
+                }
+            }
+            let vals: Vec<str> = []
+            for f in fields { vals.push(e_expr(mut e, f.expr)) }
+            "$msl_fn(${std.text.join(vals, ", ")})"
+        }
+        .ArrayLit { elems } => {
+            let vals: Vec<str> = []
+            for el in elems {
+                vals.push(e_expr(mut e, el))
+            }
+            "{${std.text.join(vals, ", ")}}"
+        }
+        .ArrayRepeat { value, count_val, .. } => {
+            let vv = e_expr(mut e, value)
+            let cnt = count_val ?? 1
+            let vals: Vec<str> = []
+            for _ in 0..cnt {
+                vals.push(vv.clone())
+            }
+            "{${std.text.join(vals, ", ")}}"
+        }
+        .Block(bid) => {
+            let blk = e.cm.ast.blocks[bid.idx].clone()
+            if blk.stmts.len() == 0 {
+                if blk.tail is .Some(te) {
+                    return e_expr_prec(mut e, te, min_prec)
+                }
+            }
+            let rty = e.cm.expr_tys[eid.idx]
+            let tmp = e_fresh(mut e, "b")
+            let tstr = format_msl_type(e.cm.ts, rty)
+            e_line(mut e, "$tstr $tmp{};")
+            e_line(mut e, "{")
+            e.indent += 1
+            e_block_body(mut e, bid, .Some(tmp.clone()))
+            e.indent -= 1
+            e_line(mut e, "}")
+            tmp
+        }
+        .If { cond, then_block, else_expr } => {
+            if else_expr is .Some(ee) {
+                let then_blk = e.cm.ast.blocks[then_block.idx].clone()
+                if then_blk.stmts.len() == 0 && then_blk.tail is .Some(tt) && e_is_simple_pure(e.cm, tt) && e_is_simple_pure(e.cm, ee) {
+                    let rty = e.cm.expr_tys[eid.idx]
+                    let cs = e_expr(mut e, cond)
+                    let ts = e_unwrap_uniform_branch(e.cm.ts, rty, e.cm.expr_tys[tt.idx], e_expr(mut e, tt))
+                    let es = e_unwrap_uniform_branch(e.cm.ts, rty, e.cm.expr_tys[ee.idx], e_expr(mut e, ee))
+                    return "(($cs) ? ($ts) : ($es))"
+                }
+                let rty = e.cm.expr_tys[eid.idx]
+                let tmp = e_fresh(mut e, "if")
+                let tstr = format_msl_type(e.cm.ts, rty)
+                e_line(mut e, "$tstr $tmp{};")
+                let cs = e_cond_expr(mut e, cond)
+                e_line(mut e, "if ($cs) {")
+                e.indent += 1
+                e_block_body(mut e, then_block, .Some(tmp.clone()))
+                e.indent -= 1
+                e_line(mut e, "} else {")
+                e.indent += 1
+                if e.cm.expr_tys[ee.idx] == e.cm.ts.ty_void || is_type_error(e.cm.expr_tys[ee.idx]) {
+                    e_expr_stmt(mut e, ee, "")
+                } else {
+                    let ev = e_expr(mut e, ee)
+                    e_line(mut e, "$tmp = $ev;")
+                }
+                e.indent -= 1
+                e_line(mut e, "}")
+                return tmp
+            }
+            e_expr_stmt(mut e, eid, "")
+            "0"
+        }
+        .Match { scrutinee, arms } => {
+            let rty = e.cm.expr_tys[eid.idx]
+            if rty == e.cm.ts.ty_void || is_type_error(rty) {
+                e_emit_match(mut e, scrutinee, arms, .None)
+                return ""
+            }
+            let tmp = e_fresh(mut e, "mv")
+            let tstr = format_msl_type(e.cm.ts, rty)
+            e_line(mut e, "$tstr $tmp{};")
+            e_emit_match(mut e, scrutinee, arms, .Some(tmp.clone()))
+            tmp
+        }
+        .Loop { bindings, body } => {
+            let rty = e.cm.expr_tys[eid.idx]
+            let tmp = e_fresh(mut e, "lp")
+            let tstr = format_msl_type(e.cm.ts, rty)
+            e_line(mut e, "$tstr $tmp{};")
+            e_emit_loop(mut e, bindings, body, .Some(tmp.clone()))
+            tmp
+        }
+        .Lambda { params, body, .. } => {
+            e_emit_lambda(mut e, params, body, note)
+        }
+    }
+}
+
+priv fn e_emit_includes(mut e: Emitter) {
+    let h = e.cm.headers
+    e.out.push_str("#include <metal_stdlib>\n")
+    if h.simdgroup_matrix { e.out.push_str("#include <metal_simdgroup_matrix>\n") }
+    if h.raytracing { e.out.push_str("#include <metal_raytracing>\n") }
+    if h.curves { e.out.push_str("#include <metal_curves>\n") }
+    if h.mesh { e.out.push_str("#include <metal_mesh>\n") }
+    if h.interpolate { e.out.push_str("#include <metal_interpolate>\n") }
+    if h.vertex_value { e.out.push_str("#include <metal_vertex_value>\n") }
+    if h.packed_numeric || h.quant_fp8_scale || h.quant_nvfp4 || h.quant_mxfp { e.out.push_str("#include <metal_packed_numeric>\n") }
+    if h.tensor || h.mpp { e.out.push_str("#include <metal_tensor>\n") }
+    if h.cooperative_tensor { e.out.push_str("#include <metal_cooperative_tensor>\n") }
+    if h.logging { e.out.push_str("#include <metal_logging>\n") }
+    if h.command_buffer { e.out.push_str("#include <metal_command_buffer>\n") }
+    if h.mpp { e.out.push_str("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") }
+    if h.tuple { e.out.push_str("#include <metal_tuple>\n") }
+    if h.assert_hdr { e.out.push_str("#include <metal_assert>\n") }
+    e.out.push_str("using namespace metal;\n")
+    if h.uses_option {
+        e.out.push_str("\ntemplate <typename T>\nstruct _bm_Option {\n    uint _tag;\n    T _v;\n};\ntemplate <typename T>\nconstexpr _bm_Option<T> _bm_opt_some(T v) { return _bm_Option<T>{ 1u, v }; }\ntemplate <typename T>\nconstexpr _bm_Option<T> _bm_opt_none() { return _bm_Option<T>{ 0u, T{} }; }\n")
+    }
+    if h.raytracing { e.out.push_str("using namespace metal::raytracing;\n") }
+    if h.mpp { e.out.push_str("using namespace mpp::tensor_ops;\n") }
+    let qh = e_emit_quant_helpers(h)
+    if !qh.is_empty() { e.out.push_str(qh) }
+    let rh = e_emit_render_helpers(h)
+    if !rh.is_empty() { e.out.push_str(rh) }
+    e.out.push_byte('\n')
+}
+
+/// Emits formatted Metal Shading Language (C++17) source from a checked module.
+pub fn emit_msl(move cm: CheckedModule) -> str {
+    emit_msl_mapped(move cm, "", SourceMap.empty())
+}
+
+/// Emits formatted Metal Shading Language (C++17) source, optionally emitting `#line` directives mapped via `sm`.
+pub fn emit_msl_mapped(move cm: CheckedModule, src: str, move sm: SourceMap) -> str {
+    let src_line_starts: Vec<u64> = []
+    if cm.options.emit_line_directives && src.len() > 0 {
+        src_line_starts.push(0)
+        for i in 0..src.len() {
+            if src.byte(i) == '\n' {
+                src_line_starts.push(i + 1)
+            }
+        }
+    }
+    let e = Emitter {
+        cm
+        out: std.bytes.Bytes.new()
+        indent: 0
+        next_tmp: 0
+        loops: []
+        source_map: sm
+        src_line_starts
+        last_line_file: ""
+        emitted_line: 0
+        last_out_len: 0
+        in_const_ctx: false
+        skip_next_line_dir: false
+    }
+
+    if e.cm.options.emit_header {
+        e.out.push_str("// Generated by blood-metal (MSL ")
+        e.out.push_str(e.cm.options.version.std_flag())
+        if !(e.cm.options.gpu_family is .Any) {
+            e.out.push_str(", gpu-family ")
+            e.out.push_str(e.cm.options.gpu_family.canonical_name())
+        }
+        e.out.push_str(")\n")
+        if e.cm.ast.namespace_parts.len() > 0 && !e.cm.options.keep_namespace {
+            e.out.push_str("// Source namespace: ")
+            e.out.push_str(std.text.join(e.cm.ast.namespace_parts, "."))
+            e.out.push_byte('\n')
+        }
+    }
+    e_emit_includes(mut e)
+
+    if e.cm.ast.pragmas.len() > 0 {
+        for pi in 0..e.cm.ast.pragmas.len() {
+            let ptxt = e.cm.ast.pragmas[pi].clone()
+            e.out.push_str(ptxt)
+            e.out.push_byte('\n')
+        }
+        e.out.push_byte('\n')
+    }
+
+    let wrap_ns = e.cm.options.keep_namespace && e.cm.ast.namespace_parts.len() > 0
+    if wrap_ns {
+        let joined = std.text.join(e.cm.ast.namespace_parts, "::")
+        e.out.push_str("namespace ")
+        e.out.push_str(joined)
+        e.out.push_str(" {\n\n")
+    }
+
+    let tagged_enums: Vec<u64> = []
+    for ei in 0..e.cm.enum_infos.len() {
+        if e.cm.enum_infos[ei].is_tagged {
+            tagged_enums.push(ei)
+        } else {
+            e_enum_decl(mut e, ei)
+        }
+    }
+
+    // Emit type aliases that do not reference user structs/unions/tagged enums before aggregates (e.g. `type Pair<T> = Array<T, 2>`).
+    let emitted_aliases: Set<u64> = Set.new()
+    for ai in 0..e.cm.ast.aliases.len() {
+        let target_msl = e.cm.alias_msl[ai].clone()
+        let refs_user = for s in e.cm.ast.structs {
+            if target_msl.contains(s.name) { break true }
+        } else {
+            for u in e.cm.ast.unions {
+                if target_msl.contains(u.name) { break true }
+            } else {
+                for ei in tagged_enums {
+                    if target_msl.contains(e.cm.enum_infos[ei].name) { break true }
+                } else { false }
+            }
+        }
+        if !refs_user && !target_msl.is_empty() {
+            let ad = e.cm.ast.aliases[ai].clone()
+            e_emit_src_line(mut e, ad.span)
+            e_emit_template_header(mut e, ad.type_params)
+            e_line(mut e, "using ${escape_msl_ident(ad.name)} = $target_msl;")
+            let _ = emitted_aliases.insert(ai)
+        }
+    }
+    if emitted_aliases.len() > 0 { e.out.push_byte('\n') }
+
+    // Interleave unions, topologically ordered structs, and tagged enums so any can contain another.
+    let nu = e.cm.ast.unions.len()
+    let sorder = e.cm.struct_order.clone()
+    let emitted_structs: Set<u64> = Set.new()
+    let emitted_unions: Set<u64> = Set.new()
+    let emitted_enums: Set<u64> = Set.new()
+    let progress = true
+    while progress {
+        progress = false
+        for ui in 0..nu {
+            if !emitted_unions.contains(ui) && e_union_deps_ready(e.cm, ui, emitted_structs, emitted_unions, emitted_enums) {
+                e_union_decl(mut e, ui)
+                let _ = emitted_unions.insert(ui)
+                progress = true
+            }
+        }
+        for si in sorder {
+            if !emitted_structs.contains(si) && e_struct_deps_ready(e.cm, si, emitted_structs, emitted_unions, emitted_enums) {
+                e_struct_decl(mut e, si)
+                let _ = emitted_structs.insert(si)
+                progress = true
+            }
+        }
+        for ei in tagged_enums {
+            if !emitted_enums.contains(ei) && e_enum_deps_ready(e.cm, ei, emitted_structs, emitted_unions, emitted_enums) {
+                e_enum_decl(mut e, ei)
+                let _ = emitted_enums.insert(ei)
+                progress = true
+            }
+        }
+    }
+    for ui in 0..nu {
+        if !emitted_unions.contains(ui) {
+            e_union_decl(mut e, ui)
+        }
+    }
+    for si in sorder {
+        if !emitted_structs.contains(si) {
+            e_struct_decl(mut e, si)
+        }
+    }
+    for ei in tagged_enums {
+        if !emitted_enums.contains(ei) {
+            e_enum_decl(mut e, ei)
+        }
+    }
+
+    // Emit remaining type aliases (those referencing structs/unions).
+    let late_alias = false
+    for ai in 0..e.cm.ast.aliases.len() {
+        if !emitted_aliases.contains(ai) && !e.cm.alias_msl[ai].is_empty() {
+            let ad = e.cm.ast.aliases[ai].clone()
+            let target_msl = e.cm.alias_msl[ai].clone()
+            e_emit_src_line(mut e, ad.span)
+            e_emit_template_header(mut e, ad.type_params)
+            e_line(mut e, "using ${escape_msl_ident(ad.name)} = $target_msl;")
+            late_alias = true
+        }
+    }
+    if late_alias { e.out.push_byte('\n') }
+
+    if e.cm.const_infos.len() > 0 {
+        for ci in 0..e.cm.const_infos.len() {
+            e_const_decl(mut e, ci)
+        }
+        e.out.push_byte('\n')
+    }
+
+    if e.cm.ast.static_asserts.len() > 0 {
+        for sai in 0..e.cm.ast.static_asserts.len() {
+            let sa = e.cm.ast.static_asserts[sai].clone()
+            e_emit_src_line(mut e, sa.span)
+            let cs = e_expr_const(mut e, sa.cond)
+            e_line(mut e, "static_assert($cs, \"${e_escape_str_lit(sa.message)}\");")
+        }
+        e.out.push_byte('\n')
+    }
+
+    // Forward-declare non-entry helper functions (primary templates before specializations).
+    let had_proto = false
+    let forwarded: Set<u64> = Set.new()
+    for pass in 0..2 {
+        for fi in 0..e.cm.fn_infos.len() {
+            if e.cm.fn_infos[fi].owner_struct.is_some() { continue }
+            let is_spec = e.cm.ast.fns[fi].is_specialization
+            if (pass == 0 && is_spec) || (pass == 1 && !is_spec) { continue }
+            let is_ext = e.cm.ast.fns[fi].body.is_none()
+            let is_entry = stage_is_entry(e.cm.fn_infos[fi].stage) || (e.cm.fn_infos[fi].stage is .Intersection)
+            if is_ext || !is_entry {
+                let sp = e.cm.ast.fns[fi].span
+                e_emit_src_line(mut e, sp)
+                let tparams = e.cm.ast.fns[fi].type_params.clone()
+                if is_spec && tparams.len() == 0 {
+                    e_line(mut e, "template <>")
+                } else {
+                    e_emit_template_header(mut e, tparams)
+                }
+                let sig = e_fn_signature(mut e, fi, true)
+                if is_ext {
+                    e_line(mut e, "extern $sig;")
+                } else {
+                    e_line(mut e, "$sig;")
+                }
+                let _ = forwarded.insert(fi)
+                had_proto = true
+            }
+        }
+    }
+    if had_proto {
+        e.out.push_byte('\n')
+    }
+
+    for pass in 0..2 {
+        for fi in 0..e.cm.fn_infos.len() {
+            if e.cm.fn_infos[fi].owner_struct.is_some() { continue }
+            let is_spec = e.cm.ast.fns[fi].is_specialization
+            if (pass == 0 && is_spec) || (pass == 1 && !is_spec) { continue }
+            if e.cm.ast.fns[fi].body.is_some() {
+                e_fn_def(mut e, fi, !forwarded.contains(fi))
+            }
+        }
+    }
+
+    for ii in 0..e.cm.inst_infos.len() {
+        e_instantiation(mut e, ii)
+    }
+    if e.cm.inst_infos.len() > 0 {
+        e.out.push_byte('\n')
+    }
+
+    if wrap_ns {
+        e.out.push_str("} // namespace\n")
+    }
+
+    e.out.to_str() ?? ""
+}

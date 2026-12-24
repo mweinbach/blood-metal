@@ -1,0 +1,1606 @@
+namespace blood_metal
+
+/// Per-function configuration for render-oriented AST rewrites.
+@derive(Copy, Eq, Show)
+priv struct OrCfg {
+    allow_fp_opt: bool
+    allow_fp32_approx: bool
+    allow_fma: bool
+    allow_pure: bool
+}
+
+/// Immutable per-function context threaded through render rewrite passes.
+priv struct OrCtx {
+    locals: Set<str>
+    volatile_vars: Set<str>
+    free_fns: Set<str>
+    extra_shadowed: Set<str>
+    cfg: OrCfg
+    fn_name: str
+}
+
+priv fn or_is_f16_or_f32_scalar_or_vec(ts: TypeStore, tid: TyId) -> bool {
+    o_is_fma_ty(ts, tid)
+}
+
+priv fn or_is_f16_or_f32_lit_ty(ts: TypeStore, tid: TyId) -> bool {
+    if tid.idx >= ts.nodes.len() { return false }
+    match ts.nodes[tid.idx] {
+        .Scalar(.F16) | .Scalar(.F32) | .FloatLiteral => true
+        .Vec { elem, len } => (elem is .F16 | .F32) && len >= 2 && len <= 4
+        _ => false
+    }
+}
+
+priv fn or_is_f32_elem(ts: TypeStore, tid: TyId) -> bool {
+    if tid.idx >= ts.nodes.len() { return false }
+    match ts.nodes[tid.idx] {
+        .Scalar(.F32) => true
+        .Vec { elem: .F32, .. } => true
+        _ => false
+    }
+}
+
+priv fn or_allow_approx_for(ts: TypeStore, tid: TyId, cfg: OrCfg) -> bool {
+    if or_is_f32_elem(ts, tid) { cfg.allow_fp32_approx } else { cfg.allow_fp_opt }
+}
+
+priv fn or_collect_global_consts(cm: CheckedModule) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for ci in cm.const_infos {
+        if ci.name != "_" {
+            let _ = out.insert(ci.name.clone())
+        }
+    }
+    out
+}
+
+priv fn or_collect_extra_shadowed(cm: CheckedModule, fi: u64, global_consts: Set<str>) -> Set<str> {
+    let out = global_consts.clone()
+    if fi < cm.fn_infos.len() {
+        if cm.fn_infos[fi].owner_struct is .Some(si) {
+            if si < cm.ast.structs.len() {
+                for fld in cm.ast.structs[si].fields {
+                    if fld.name != "_" {
+                        let _ = out.insert(fld.name.clone())
+                    }
+                }
+            }
+            if si < cm.struct_methods.len() {
+                for mfi in cm.struct_methods[si] {
+                    if mfi < cm.fn_infos.len() && cm.fn_infos[mfi].name != "_" {
+                        let _ = out.insert(cm.fn_infos[mfi].name.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn or_fp_splat_val_rec(cm: CheckedModule, eid: ExprId, depth: u64) -> Option<f64> {
+    if depth > 32 || !o_expr_ok(cm, eid) { return .None }
+    let ty = cm.expr_tys[eid.idx]
+    if !or_is_f16_or_f32_lit_ty(cm.ts, ty) { return .None }
+    if o_read_f64(cm, eid) is .Some(v) {
+        return .Some(v)
+    }
+    match cm.ast.exprs[eid.idx].kind.clone() {
+        .Unary { op: .Neg, expr } => {
+            if !(cm.expr_notes[eid.idx] is .None) { return .None }
+            let v = or_fp_splat_val_rec(cm, expr, depth + 1)?
+            .Some(-v)
+        }
+        .Call { args, .. } => {
+            if !(cm.expr_notes[eid.idx] is .VecCtor { .. } | .CastTo(_)) { return .None }
+            if !or_is_f16_or_f32_scalar_or_vec(cm.ts, ty) || args.len() == 0 { return .None }
+            let first = or_fp_splat_val_rec(cm, args[0].expr, depth + 1)?
+            for i in 1..args.len() {
+                let cur = or_fp_splat_val_rec(cm, args[i].expr, depth + 1)?
+                if cur != first { return .None }
+            }
+            .Some(first)
+        }
+        _ => .None
+    }
+}
+
+priv fn or_fp_splat_val(cm: CheckedModule, eid: ExprId) -> Option<f64> {
+    or_fp_splat_val_rec(cm, eid, 0)
+}
+
+priv fn or_ident_name(cm: CheckedModule, eid: ExprId) -> Option<str> {
+    if !o_expr_ok(cm, eid) || !(cm.expr_notes[eid.idx] is .None) { return .None }
+    match cm.ast.exprs[eid.idx].kind {
+        .Ident { name } => .Some(name.clone())
+        _ => .None
+    }
+}
+
+priv fn or_std_call_name(cm: CheckedModule, eid: ExprId, ctx: OrCtx) -> Option<str> {
+    if !o_expr_ok(cm, eid) { return .None }
+    let callee_opt: Option<ExprId> = match cm.ast.exprs[eid.idx].kind {
+        .Call { callee, type_args, .. } => {
+            if type_args.len() == 0 { .Some(callee) } else { .None }
+        }
+        _ => .None
+    }
+    let .Some(callee) = callee_opt else { return .None }
+    match cm.expr_notes[eid.idx] {
+        .None => {
+            if !o_expr_ok(cm, callee) { return .None }
+            match cm.ast.exprs[callee.idx].kind {
+                .Ident { name } => {
+                    if ctx.locals.contains(name)
+                        || ctx.free_fns.contains(name)
+                        || ctx.extra_shadowed.contains(name)
+                    {
+                        .None
+                    } else {
+                        .Some(name.clone())
+                    }
+                }
+                _ => .None
+            }
+        }
+        .StaticCall { callee_msl, type_arg_msl } => {
+            if type_arg_msl.len() == 0 && callee_msl == "::metal::sqrt" {
+                .Some("sqrt")
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn or_match_unary_std_call(cm: CheckedModule, eid: ExprId, target: str, ctx: OrCtx) -> Option<CallArg> {
+    let .Some(cname) = or_std_call_name(cm, eid, ctx) else { return .None }
+    if cname != target { return .None }
+    if cm.ast.exprs[eid.idx].kind is .Call { args, .. } {
+        if args.len() == 1 && !args[0].is_mut {
+            return .Some(args[0].clone())
+        }
+    }
+    .None
+}
+
+priv fn or_set_static_call_1(mut cm: CheckedModule, eid: ExprId, sp: Span, msl_name: str, arg_expr: ExprId, arg_span: Span) {
+    let bare = om_strip_metal_prefix(msl_name)
+    let callee = o_add_expr(mut cm, .Ident { name: bare }, sp, cm.ts.ty_auto, .None)
+    let args: Vec<CallArg> = [CallArg { label: .None, is_mut: false, expr: arg_expr, span: arg_span }]
+    cm.ast.exprs[eid.idx].kind = .Call { callee, type_args: [], args }
+    cm.expr_notes[eid.idx] = .StaticCall { callee_msl: msl_name.clone(), type_arg_msl: [] }
+}
+
+priv fn or_set_fma3(mut cm: CheckedModule, eid: ExprId, sp: Span, a: ExprId, b: ExprId, c: ExprId) {
+    let callee = o_add_expr(mut cm, .Ident { name: "fma" }, sp, cm.ts.ty_auto, .None)
+    let args: Vec<CallArg> = [
+        CallArg { label: .None, is_mut: false, expr: a, span: sp },
+        CallArg { label: .None, is_mut: false, expr: b, span: sp },
+        CallArg { label: .None, is_mut: false, expr: c, span: sp },
+    ]
+    cm.ast.exprs[eid.idx].kind = .Call { callee, type_args: [], args }
+    cm.expr_notes[eid.idx] = .StaticCall { callee_msl: "::metal::fma", type_arg_msl: [] }
+}
+
+priv fn or_try_rewrite_call(mut cm: CheckedModule, eid: ExprId, sp: Span, ctx: OrCtx, mut applied: Vec<str>) -> ExprId {
+    if !ctx.cfg.allow_fp_opt || !o_expr_ok(cm, eid) { return eid }
+    let ty = cm.expr_tys[eid.idx]
+    if !or_is_f16_or_f32_scalar_or_vec(cm.ts, ty) { return eid }
+    let .Some(cname) = or_std_call_name(cm, eid, ctx) else { return eid }
+    let args: Vec<CallArg> = match cm.ast.exprs[eid.idx].kind {
+        .Call { args: call_args, .. } => call_args.clone()
+        _ => return eid
+    }
+    for a in args {
+        if a.is_mut { return eid }
+    }
+
+    // R1: `clamp(x, 0.0, 1.0)` -> `::metal::saturate(x)`
+    if cname == "clamp" && args.len() == 3 {
+        let x = args[0].expr
+        let lo = args[1].expr
+        let hi = args[2].expr
+        if o_expr_ok(cm, x) && cm.expr_tys[x.idx] == ty {
+            if or_fp_splat_val(cm, lo) is .Some(lo_v) && or_fp_splat_val(cm, hi) is .Some(hi_v) {
+                if lo_v == 0.0 && hi_v == 1.0 {
+                    or_set_static_call_1(mut cm, eid, sp, "::metal::saturate", x, args[0].span)
+                    applied.push("fn `${ctx.fn_name}`: rewrote `clamp(x, 0, 1)` to `::metal::saturate(x)`")
+                    return eid
+                }
+            }
+        }
+        return eid
+    }
+
+    // R3: `pow(x, k)` / `powr(x, k)` algebraic reductions
+    if (cname == "pow" || cname == "powr") && args.len() == 2 {
+        let x = args[0].expr
+        let k = args[1].expr
+        if !o_expr_ok(cm, x) || !o_expr_ok(cm, k) { return eid }
+        if cm.expr_tys[x.idx] != ty || cm.expr_tys[k.idx] != ty { return eid }
+        let approx_ok = or_allow_approx_for(cm.ts, ty, ctx.cfg)
+        if or_fp_splat_val(cm, k) is .Some(kv) {
+            if kv == 0.5 && approx_ok {
+                or_set_static_call_1(mut cm, eid, sp, "::metal::sqrt", x, args[0].span)
+                applied.push("fn `${ctx.fn_name}`: simplified `$cname(x, 0.5)` to `::metal::sqrt(x)`")
+                return eid
+            }
+            if kv == -0.5 && approx_ok {
+                or_set_static_call_1(mut cm, eid, sp, "::metal::rsqrt", x, args[0].span)
+                applied.push("fn `${ctx.fn_name}`: simplified `$cname(x, -0.5)` to `::metal::rsqrt(x)`")
+                return eid
+            }
+            if kv == 1.0 {
+                applied.push("fn `${ctx.fn_name}`: simplified `$cname(x, 1.0)` to `x`")
+                return x
+            }
+            if kv == 2.0 {
+                if or_ident_name(cm, x) is .Some(xname) {
+                    if !ctx.volatile_vars.contains(xname) && !o_ty_is_volatile_ptr(cm.ts, cm.expr_tys[x.idx], true) {
+                        let x_span = cm.ast.exprs[x.idx].span
+                        let x2 = o_add_expr(mut cm, .Ident { name: xname.clone() }, x_span, cm.expr_tys[x.idx], .None)
+                        cm.ast.exprs[eid.idx].kind = .Binary { op: .Mul, lhs: x, rhs: x2 }
+                        cm.expr_notes[eid.idx] = .None
+                        applied.push("fn `${ctx.fn_name}`: simplified `$cname($xname, 2.0)` to `$xname * $xname`")
+                        return eid
+                    }
+                }
+            }
+        }
+        if approx_ok {
+            if or_fp_splat_val(cm, x) is .Some(xv) {
+                if xv == 2.0 {
+                    or_set_static_call_1(mut cm, eid, sp, "::metal::exp2", k, args[1].span)
+                    applied.push("fn `${ctx.fn_name}`: simplified `$cname(2.0, y)` to `::metal::exp2(y)`")
+                    return eid
+                }
+            }
+        }
+        return eid
+    }
+
+    // R4: `mix(a, b, 0.0)` -> `a` and `mix(a, b, 1.0)` -> `b` when discarded operand is pure
+    if cname == "mix" && args.len() == 3 {
+        let a = args[0].expr
+        let b = args[1].expr
+        let t = args[2].expr
+        if !o_expr_ok(cm, a) || !o_expr_ok(cm, b) || !o_expr_ok(cm, t) { return eid }
+        if cm.expr_tys[a.idx] != ty || cm.expr_tys[b.idx] != ty { return eid }
+        if or_fp_splat_val(cm, t) is .Some(tv) {
+            if tv == 0.0 && o_is_pure(cm, b, ctx.volatile_vars, ctx.cfg.allow_pure, 0) {
+                applied.push("fn `${ctx.fn_name}`: simplified `mix(a, b, 0.0)` to first operand")
+                return a
+            }
+            if tv == 1.0 && o_is_pure(cm, a, ctx.volatile_vars, ctx.cfg.allow_pure, 0) {
+                applied.push("fn `${ctx.fn_name}`: simplified `mix(a, b, 1.0)` to second operand")
+                return b
+            }
+        }
+    }
+
+    eid
+}
+
+priv fn or_try_rewrite_binary(mut cm: CheckedModule, eid: ExprId, sp: Span, ctx: OrCtx, mut applied: Vec<str>) -> ExprId {
+    if !o_expr_ok(cm, eid) || !(cm.expr_notes[eid.idx] is .None) { return eid }
+    let bin_opt: Option<(BinOp, ExprId, ExprId)> = match cm.ast.exprs[eid.idx].kind {
+        .Binary { op, lhs, rhs } => .Some((op, lhs, rhs))
+        _ => .None
+    }
+    let .Some(bin) = bin_opt else { return eid }
+    let op = bin.0
+    let lhs = bin.1
+    let rhs = bin.2
+    if !o_expr_ok(cm, lhs) || !o_expr_ok(cm, rhs) { return eid }
+    let ty = cm.expr_tys[eid.idx]
+
+    // R2: `1.0 / sqrt(x)` -> `::metal::rsqrt(x)`
+    if or_allow_approx_for(cm.ts, ty, ctx.cfg) && (op is .Div) && or_is_f16_or_f32_scalar_or_vec(cm.ts, ty) {
+        if or_fp_splat_val(cm, lhs) is .Some(lv) {
+            if lv == 1.0 {
+                if or_match_unary_std_call(cm, rhs, "sqrt", ctx) is .Some(x_arg) {
+                    if o_expr_ok(cm, x_arg.expr) && cm.expr_tys[x_arg.expr.idx] == ty {
+                        or_set_static_call_1(mut cm, eid, sp, "::metal::rsqrt", x_arg.expr, x_arg.span)
+                        applied.push("fn `${ctx.fn_name}`: rewrote `1.0 / sqrt(x)` to `::metal::rsqrt(x)`")
+                        return eid
+                    }
+                }
+            }
+        }
+    }
+
+    // R5: `length(v) * length(v)` -> `dot(v, v)` for identical non-volatile vector ident
+    if ctx.cfg.allow_fp_opt && (op is .Mul) {
+        if or_match_unary_std_call(cm, lhs, "length", ctx) is .Some(a1) && or_match_unary_std_call(cm, rhs, "length", ctx) is .Some(a2) {
+            if or_ident_name(cm, a1.expr) is .Some(n1) && or_ident_name(cm, a2.expr) is .Some(n2) {
+                if n1 == n2 && !ctx.volatile_vars.contains(n1) {
+                    let v1_ty = cm.expr_tys[a1.expr.idx]
+                    let v2_ty = cm.expr_tys[a2.expr.idx]
+                    if v1_ty == v2_ty
+                        && !o_ty_is_volatile_ptr(cm.ts, v1_ty, true)
+                        && !o_ty_is_volatile_ptr(cm.ts, v2_ty, true)
+                        && v1_ty.idx < cm.ts.nodes.len()
+                        && ty.idx < cm.ts.nodes.len()
+                        && cm.expr_tys[lhs.idx] == ty
+                        && cm.expr_tys[rhs.idx] == ty
+                    {
+                        let vec_elem: Option<Scalar> = match cm.ts.nodes[v1_ty.idx] {
+                            .Vec { elem, len } if (elem is .F16 | .F32) && len >= 2 && len <= 4 => .Some(elem)
+                            _ => .None
+                        }
+                        if vec_elem is .Some(ve) {
+                            if cm.ts.nodes[ty.idx] is .Scalar(re) {
+                                if re == ve {
+                                    let callee = o_add_expr(mut cm, .Ident { name: "dot" }, sp, cm.ts.ty_auto, .None)
+                                    let args: Vec<CallArg> = [
+                                        CallArg { label: .None, is_mut: false, expr: a1.expr, span: a1.span },
+                                        CallArg { label: .None, is_mut: false, expr: a2.expr, span: a2.span },
+                                    ]
+                                    cm.ast.exprs[eid.idx].kind = .Call { callee, type_args: [], args }
+                                    cm.expr_notes[eid.idx] = .StaticCall { callee_msl: "::metal::dot", type_arg_msl: [] }
+                                    applied.push("fn `${ctx.fn_name}`: rewrote `length($n1) * length($n1)` to `::metal::dot($n1, $n1)`")
+                                    return eid
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // R6: `a * b - c` -> `::metal::fma(a, b, -c)` and `c - a * b` -> `::metal::fma(-a, b, c)`
+    if ctx.cfg.allow_fma && (op is .Sub) && or_is_f16_or_f32_scalar_or_vec(cm.ts, ty) {
+        if cm.expr_tys[lhs.idx] == ty && cm.expr_tys[rhs.idx] == ty {
+            if cm.expr_notes[lhs.idx] is .None {
+                if cm.ast.exprs[lhs.idx].kind is .Binary { op: .Mul, lhs: a, rhs: b } {
+                    if o_expr_ok(cm, a) && o_expr_ok(cm, b) && cm.expr_tys[a.idx] == ty && cm.expr_tys[b.idx] == ty {
+                        let neg_c = o_add_expr(mut cm, .Unary { op: .Neg, expr: rhs }, cm.ast.exprs[rhs.idx].span, ty, .None)
+                        or_set_fma3(mut cm, eid, sp, a, b, neg_c)
+                        applied.push("fn `${ctx.fn_name}`: contracted `a * b - c` to `::metal::fma`")
+                        return eid
+                    }
+                }
+            }
+            if cm.expr_notes[rhs.idx] is .None {
+                if cm.ast.exprs[rhs.idx].kind is .Binary { op: .Mul, lhs: a, rhs: b } {
+                    if o_expr_ok(cm, a) && o_expr_ok(cm, b) && cm.expr_tys[a.idx] == ty && cm.expr_tys[b.idx] == ty {
+                        if o_is_pure(cm, lhs, ctx.volatile_vars, ctx.cfg.allow_pure, 0)
+                            || (o_is_pure(cm, a, ctx.volatile_vars, ctx.cfg.allow_pure, 0)
+                                && o_is_pure(cm, b, ctx.volatile_vars, ctx.cfg.allow_pure, 0))
+                        {
+                            let neg_a = o_add_expr(mut cm, .Unary { op: .Neg, expr: a }, cm.ast.exprs[a.idx].span, ty, .None)
+                            or_set_fma3(mut cm, eid, sp, neg_a, b, lhs)
+                            applied.push("fn `${ctx.fn_name}`: contracted `c - a * b` to `::metal::fma`")
+                            return eid
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    eid
+}
+
+priv fn or_opt_lvalue(mut cm: CheckedModule, eid: ExprId, ctx: OrCtx, mut applied: Vec<str>, depth: u64) -> ExprId {
+    if depth > 96 || !o_expr_ok(cm, eid) { return eid }
+    match cm.ast.exprs[eid.idx].kind.clone() {
+        .Index { receiver, indices } => {
+            let new_recv = or_opt_lvalue(mut cm, receiver, ctx, mut applied, depth + 1)
+            let new_idx: Vec<ExprId> = []
+            for ix in indices {
+                new_idx.push(or_opt_expr(mut cm, ix, ctx, mut applied, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .Index { receiver: new_recv, indices: new_idx }
+            eid
+        }
+        .Field { receiver, name } => {
+            let new_recv = or_opt_lvalue(mut cm, receiver, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Field { receiver: new_recv, name }
+            eid
+        }
+        .Unary { op: .Deref, expr } => {
+            let new_inner = or_opt_expr(mut cm, expr, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Unary { op: .Deref, expr: new_inner }
+            eid
+        }
+        .Unary { op: .AddrOf, expr } => {
+            let new_inner = or_opt_lvalue(mut cm, expr, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Unary { op: .AddrOf, expr: new_inner }
+            eid
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let new_cond = or_opt_expr(mut cm, cond, ctx, mut applied, depth + 1)
+            let new_then = or_opt_lvalue(mut cm, then_expr, ctx, mut applied, depth + 1)
+            let new_else = or_opt_lvalue(mut cm, else_expr, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Ternary { cond: new_cond, then_expr: new_then, else_expr: new_else }
+            eid
+        }
+        .If { cond, then_block, else_expr } => {
+            let new_cond = or_opt_expr(mut cm, cond, ctx, mut applied, depth + 1)
+            or_opt_block_lvalue_tail(mut cm, then_block, ctx, mut applied, depth + 1)
+            let new_else: Option<ExprId> = if else_expr is .Some(ee) {
+                .Some(or_opt_lvalue(mut cm, ee, ctx, mut applied, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.exprs[eid.idx].kind = .If { cond: new_cond, then_block, else_expr: new_else }
+            eid
+        }
+        .Block(bid) => {
+            or_opt_block_lvalue_tail(mut cm, bid, ctx, mut applied, depth + 1)
+            eid
+        }
+        _ => eid
+    }
+}
+
+priv fn or_opt_expr(mut cm: CheckedModule, eid: ExprId, ctx: OrCtx, mut applied: Vec<str>, depth: u64) -> ExprId {
+    if depth > 96 || !o_expr_ok(cm, eid) { return eid }
+    let expr = cm.ast.exprs[eid.idx].clone()
+    let sp = expr.span
+    match expr.kind {
+        .Unary { op, expr: inner } => {
+            let new_inner = if op is .AddrOf {
+                or_opt_lvalue(mut cm, inner, ctx, mut applied, depth + 1)
+            } else {
+                or_opt_expr(mut cm, inner, ctx, mut applied, depth + 1)
+            }
+            cm.ast.exprs[eid.idx].kind = .Unary { op, expr: new_inner }
+            eid
+        }
+        .Binary { op, lhs, rhs } => {
+            let new_lhs = or_opt_expr(mut cm, lhs, ctx, mut applied, depth + 1)
+            let new_rhs = or_opt_expr(mut cm, rhs, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Binary { op, lhs: new_lhs, rhs: new_rhs }
+            or_try_rewrite_binary(mut cm, eid, sp, ctx, mut applied)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let new_cond = or_opt_expr(mut cm, cond, ctx, mut applied, depth + 1)
+            let new_then = or_opt_expr(mut cm, then_expr, ctx, mut applied, depth + 1)
+            let new_else = or_opt_expr(mut cm, else_expr, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Ternary { cond: new_cond, then_expr: new_then, else_expr: new_else }
+            eid
+        }
+        .Call { callee, type_args, args } => {
+            let pol = o_classify_call(cm, eid, callee, ctx.free_fns, ctx.locals)
+            let new_callee = if callee.idx < cm.ast.exprs.len() && (cm.ast.exprs[callee.idx].kind is .Ident { .. }) {
+                callee
+            } else {
+                or_opt_expr(mut cm, callee, ctx, mut applied, depth + 1)
+            }
+            let new_args: Vec<CallArg> = []
+            for i in 0..args.len() {
+                let a = args[i].clone()
+                let ne = if a.is_mut || o_policy_is_lvalue(pol, i) {
+                    or_opt_lvalue(mut cm, a.expr, ctx, mut applied, depth + 1)
+                } else {
+                    or_opt_expr(mut cm, a.expr, ctx, mut applied, depth + 1)
+                }
+                new_args.push(CallArg { label: a.label, is_mut: a.is_mut, expr: ne, span: a.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .Call { callee: new_callee, type_args, args: new_args }
+            or_try_rewrite_call(mut cm, eid, sp, ctx, mut applied)
+        }
+        .MethodCall { receiver, method, type_args, args } => {
+            let unchecked_m = o_method_is_unchecked(cm, eid, receiver)
+            let new_recv = if cm.expr_notes[eid.idx] is .StaticCall { .. } {
+                receiver
+            } else {
+                or_opt_expr(mut cm, receiver, ctx, mut applied, depth + 1)
+            }
+            let new_args: Vec<CallArg> = []
+            for a in args {
+                let ne = if a.is_mut || unchecked_m {
+                    or_opt_lvalue(mut cm, a.expr, ctx, mut applied, depth + 1)
+                } else {
+                    or_opt_expr(mut cm, a.expr, ctx, mut applied, depth + 1)
+                }
+                new_args.push(CallArg { label: a.label.clone(), is_mut: a.is_mut, expr: ne, span: a.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .MethodCall { receiver: new_recv, method, type_args, args: new_args }
+            eid
+        }
+        .Field { receiver, name } => {
+            let new_recv = or_opt_expr(mut cm, receiver, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Field { receiver: new_recv, name }
+            eid
+        }
+        .Index { receiver, indices } => {
+            let new_recv = or_opt_expr(mut cm, receiver, ctx, mut applied, depth + 1)
+            let new_idx: Vec<ExprId> = []
+            for ix in indices {
+                new_idx.push(or_opt_expr(mut cm, ix, ctx, mut applied, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .Index { receiver: new_recv, indices: new_idx }
+            eid
+        }
+        .StructLit { name, fields, rest } => {
+            let new_fields: Vec<FieldInit> = []
+            for f in fields {
+                let nf = or_opt_expr(mut cm, f.expr, ctx, mut applied, depth + 1)
+                new_fields.push(FieldInit { name: f.name.clone(), expr: nf, span: f.span })
+            }
+            let new_rest: Option<ExprId> = if rest is .Some(re) {
+                .Some(or_opt_expr(mut cm, re, ctx, mut applied, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.exprs[eid.idx].kind = .StructLit { name, fields: new_fields, rest: new_rest }
+            eid
+        }
+        .VariantStructLit { enum_name, variant, fields } => {
+            let new_fields: Vec<FieldInit> = []
+            for f in fields {
+                let nf = or_opt_expr(mut cm, f.expr, ctx, mut applied, depth + 1)
+                new_fields.push(FieldInit { name: f.name.clone(), expr: nf, span: f.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .VariantStructLit { enum_name, variant, fields: new_fields }
+            eid
+        }
+        .ArrayLit { elems } => {
+            let new_elems: Vec<ExprId> = []
+            for el in elems {
+                new_elems.push(or_opt_expr(mut cm, el, ctx, mut applied, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .ArrayLit { elems: new_elems }
+            eid
+        }
+        .Tuple { elems } => {
+            let new_elems: Vec<ExprId> = []
+            for el in elems {
+                new_elems.push(or_opt_expr(mut cm, el, ctx, mut applied, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .Tuple { elems: new_elems }
+            eid
+        }
+        .ArrayRepeat { value, count_expr, count_val } => {
+            let nv = or_opt_expr(mut cm, value, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .ArrayRepeat { value: nv, count_expr, count_val }
+            eid
+        }
+        .Block(bid) => {
+            or_opt_block(mut cm, bid, ctx, mut applied, depth + 1)
+            eid
+        }
+        .If { cond, then_block, else_expr } => {
+            let new_cond = or_opt_expr(mut cm, cond, ctx, mut applied, depth + 1)
+            or_opt_block(mut cm, then_block, ctx, mut applied, depth + 1)
+            let new_else: Option<ExprId> = if else_expr is .Some(ee) {
+                .Some(or_opt_expr(mut cm, ee, ctx, mut applied, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.exprs[eid.idx].kind = .If { cond: new_cond, then_block, else_expr: new_else }
+            eid
+        }
+        .Match { scrutinee, arms } => {
+            let new_scrut = or_opt_expr(mut cm, scrutinee, ctx, mut applied, depth + 1)
+            let new_arms: Vec<MatchArm> = []
+            for arm in arms {
+                let ng: Option<ExprId> = if arm.guard is .Some(ge) {
+                    .Some(or_opt_expr(mut cm, ge, ctx, mut applied, depth + 1))
+                } else {
+                    .None
+                }
+                let nb = or_opt_expr(mut cm, arm.body, ctx, mut applied, depth + 1)
+                new_arms.push(MatchArm { pattern: arm.pattern.clone(), guard: ng, body: nb, span: arm.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .Match { scrutinee: new_scrut, arms: new_arms }
+            eid
+        }
+        .Loop { bindings, body } => {
+            let new_bindings: Vec<LoopBinding> = []
+            for b in bindings {
+                let ni = or_opt_expr(mut cm, b.init, ctx, mut applied, depth + 1)
+                new_bindings.push(LoopBinding { name: b.name.clone(), ty: b.ty, init: ni, span: b.span })
+            }
+            or_opt_block(mut cm, body, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Loop { bindings: new_bindings, body }
+            eid
+        }
+        .Lambda { params, ret_ty, body } => {
+            let nb = or_opt_expr(mut cm, body, ctx, mut applied, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Lambda { params, ret_ty, body: nb }
+            eid
+        }
+        _ => eid
+    }
+}
+
+priv fn or_opt_stmt(mut cm: CheckedModule, sid: StmtId, ctx: OrCtx, mut applied: Vec<str>, depth: u64) {
+    if depth > 96 || sid.idx >= cm.ast.stmts.len() { return }
+    match cm.ast.stmts[sid.idx].kind.clone() {
+        .Let { attrs, is_const, name, ty, init } => {
+            if is_const { return }
+            if init is .Some(ie) {
+                let new_ie = or_opt_expr(mut cm, ie, ctx, mut applied, depth + 1)
+                cm.ast.stmts[sid.idx].kind = .Let { attrs, is_const, name, ty, init: .Some(new_ie) }
+            }
+        }
+        .Assign { attrs, op, target, value } => {
+            let nt = or_opt_lvalue(mut cm, target, ctx, mut applied, depth + 1)
+            let nv = or_opt_expr(mut cm, value, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .Assign { attrs, op, target: nt, value: nv }
+        }
+        .Expr { attrs, expr } => {
+            let ne = or_opt_expr(mut cm, expr, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .Expr { attrs, expr: ne }
+        }
+        .Return { value: .Some(ve) } => {
+            let nv = or_opt_expr(mut cm, ve, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .Return { value: .Some(nv) }
+        }
+        .Break { value: .Some(ve) } => {
+            let nv = or_opt_expr(mut cm, ve, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .Break { value: .Some(nv) }
+        }
+        .Continue { args } => {
+            let new_args: Vec<ExprId> = []
+            for a in args {
+                new_args.push(or_opt_expr(mut cm, a, ctx, mut applied, depth + 1))
+            }
+            cm.ast.stmts[sid.idx].kind = .Continue { args: new_args }
+        }
+        .While { cond, body } => {
+            let nc = or_opt_expr(mut cm, cond, ctx, mut applied, depth + 1)
+            or_opt_block(mut cm, body, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .While { cond: nc, body }
+        }
+        .DoWhile { body, cond } => {
+            or_opt_block(mut cm, body, ctx, mut applied, depth + 1)
+            let nc = or_opt_expr(mut cm, cond, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .DoWhile { body, cond: nc }
+        }
+        .For { var, start, end, inclusive, body } => {
+            let ns = or_opt_expr(mut cm, start, ctx, mut applied, depth + 1)
+            let ne = or_opt_expr(mut cm, end, ctx, mut applied, depth + 1)
+            or_opt_block(mut cm, body, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .For { var, start: ns, end: ne, inclusive, body }
+        }
+        .ForEach { var, iter, body } => {
+            let ni = or_opt_expr(mut cm, iter, ctx, mut applied, depth + 1)
+            or_opt_block(mut cm, body, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .ForEach { var, iter: ni, body }
+        }
+        .LetElse { pattern, init, else_block } => {
+            let ni = or_opt_expr(mut cm, init, ctx, mut applied, depth + 1)
+            or_opt_block(mut cm, else_block, ctx, mut applied, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .LetElse { pattern, init: ni, else_block }
+        }
+        .Return { value: .None } | .Break { value: .None } | .StaticAssert { .. } | .Pragma { .. } => ()
+    }
+}
+
+priv fn or_opt_block_stmts(mut cm: CheckedModule, bid: BlockId, ctx: OrCtx, mut applied: Vec<str>, depth: u64) {
+    let stmts = cm.ast.blocks[bid.idx].stmts.clone()
+    for sid in stmts {
+        or_opt_stmt(mut cm, sid, ctx, mut applied, depth + 1)
+    }
+}
+
+priv fn or_opt_block(mut cm: CheckedModule, bid: BlockId, ctx: OrCtx, mut applied: Vec<str>, depth: u64) {
+    if depth > 96 || bid.idx >= cm.ast.blocks.len() { return }
+    or_opt_block_stmts(mut cm, bid, ctx, mut applied, depth)
+    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+        let nt = or_opt_expr(mut cm, te, ctx, mut applied, depth + 1)
+        cm.ast.blocks[bid.idx].tail = .Some(nt)
+    }
+}
+
+priv fn or_opt_block_lvalue_tail(mut cm: CheckedModule, bid: BlockId, ctx: OrCtx, mut applied: Vec<str>, depth: u64) {
+    if depth > 96 || bid.idx >= cm.ast.blocks.len() { return }
+    or_opt_block_stmts(mut cm, bid, ctx, mut applied, depth)
+    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+        let nt = or_opt_lvalue(mut cm, te, ctx, mut applied, depth + 1)
+        cm.ast.blocks[bid.idx].tail = .Some(nt)
+    }
+}
+
+/// Conservative side-effect summary used to justify `early_fragment_tests` inference (R7).
+@derive(Copy, Eq, Show)
+priv struct EarlyZEffects {
+    may_discard: bool
+    may_write: bool
+}
+
+priv struct EarlyZState {
+    free_fns: Set<str>
+    global_consts: Set<str>
+    visited: Set<u64>
+    cache: Map<u64, EarlyZEffects>
+}
+
+priv struct EarlyZFnCtx {
+    locals: Set<str>
+    extra_shadowed: Set<str>
+    fn_depth: u64
+}
+
+priv fn or_ez_clean() -> EarlyZEffects {
+    EarlyZEffects { may_discard: false, may_write: false }
+}
+
+priv fn or_ez_opaque() -> EarlyZEffects {
+    EarlyZEffects { may_discard: true, may_write: true }
+}
+
+priv fn or_ez_merge(a: EarlyZEffects, b: EarlyZEffects) -> EarlyZEffects {
+    EarlyZEffects {
+        may_discard: a.may_discard || b.may_discard
+        may_write: a.may_write || b.may_write
+    }
+}
+
+priv fn or_ty_has_ctor_or_dtor(cm: CheckedModule, ty: TyId, depth: u64) -> bool {
+    if depth > 16 || ty.idx >= cm.ts.nodes.len() { return true }
+    match cm.ts.nodes[ty.idx] {
+        .Uniform { elem } | .Array { elem, .. } | .MetalArray { elem, .. } | .Option { elem } => {
+            or_ty_has_ctor_or_dtor(cm, elem, depth + 1)
+        }
+        .Struct { decl_idx, .. } => {
+            if decl_idx >= cm.struct_methods.len() || decl_idx >= cm.struct_field_tys.len() {
+                return true
+            }
+            for mfi in cm.struct_methods[decl_idx] {
+                if mfi >= cm.fn_infos.len() || cm.fn_infos[mfi].is_constructor || cm.fn_infos[mfi].is_destructor {
+                    return true
+                }
+            }
+            for fty in cm.struct_field_tys[decl_idx] {
+                if or_ty_has_ctor_or_dtor(cm, fty, depth + 1) { return true }
+            }
+            false
+        }
+        .Union { decl_idx, .. } => {
+            if decl_idx >= cm.union_field_tys.len() { return true }
+            for fty in cm.union_field_tys[decl_idx] {
+                if or_ty_has_ctor_or_dtor(cm, fty, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn or_ty_has_op_overload(cm: CheckedModule, ty: TyId) -> bool {
+    let .Some(inner) = o_unwrap_ptr_uniform(cm.ts, ty) else { return true }
+    if cm.ts.nodes[inner.idx] is .Struct { decl_idx, .. } {
+        if decl_idx >= cm.struct_methods.len() { return true }
+        for mfi in cm.struct_methods[decl_idx] {
+            if mfi >= cm.fn_infos.len() || cm.fn_infos[mfi].operator_sym.is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn or_ez_ty_is_nonlocal_or_raw_ptr(ts: TypeStore, ty: TyId) -> bool {
+    let cur = om_unwrap_uniform(ts, ty)
+    if cur.idx >= ts.nodes.len() { return true }
+    match ts.nodes[cur.idx] {
+        .Ptr { space, kind, .. } => !(space is .Thread) || (kind is .Ptr)
+        .Imageblock { .. }
+        | .ImageblockSlice { .. }
+        | .Tensor { .. }
+        | .CooperativeTensor { .. }
+        | .ArrayRef { .. }
+        | .CommandBuffer
+        | .RenderCommand
+        | .ComputeCommand
+        | .Auto
+        | .TypeParam { .. }
+        | .RawMsl { .. } => true
+        _ => false
+    }
+}
+
+priv fn or_ez_lvalue_may_write_nonlocal(cm: CheckedModule, target: ExprId, depth: u64) -> bool {
+    if depth > 32 || !o_expr_ok(cm, target) { return true }
+    if or_ez_ty_is_nonlocal_or_raw_ptr(cm.ts, cm.expr_tys[target.idx]) {
+        return true
+    }
+    if om_effective_addr_space(cm, target, 0) is .Some(sp) {
+        if !(sp is .Thread) { return true }
+    }
+    match cm.ast.exprs[target.idx].kind {
+        .Ident { .. } => false
+        .Field { receiver, .. } | .Index { receiver, .. } => {
+            or_ez_lvalue_may_write_nonlocal(cm, receiver, depth + 1)
+        }
+        .Unary { op: .Deref, .. } => true
+        .Unary { op: .AddrOf, expr } => or_ez_lvalue_may_write_nonlocal(cm, expr, depth + 1)
+        .Ternary { then_expr, else_expr, .. } => {
+            or_ez_lvalue_may_write_nonlocal(cm, then_expr, depth + 1)
+                || or_ez_lvalue_may_write_nonlocal(cm, else_expr, depth + 1)
+        }
+        .Block(bid) => {
+            if bid.idx >= cm.ast.blocks.len() { return true }
+            match cm.ast.blocks[bid.idx].tail {
+                .Some(te) => or_ez_lvalue_may_write_nonlocal(cm, te, depth + 1)
+                .None => true
+            }
+        }
+        .If { then_block, else_expr, .. } => {
+            if then_block.idx >= cm.ast.blocks.len() { return true }
+            let then_bad = match cm.ast.blocks[then_block.idx].tail {
+                .Some(te) => or_ez_lvalue_may_write_nonlocal(cm, te, depth + 1)
+                .None => true
+            }
+            let else_bad = match else_expr {
+                .Some(ee) => or_ez_lvalue_may_write_nonlocal(cm, ee, depth + 1)
+                .None => true
+            }
+            then_bad || else_bad
+        }
+        _ => true
+    }
+}
+
+priv fn or_ez_std_kind_effect(cm: CheckedModule, sk: StdFnKind, args: [CallArg]) -> EarlyZEffects {
+    match sk {
+        .FragDiscard => EarlyZEffects { may_discard: true, may_write: false }
+        .PlacementNew | .CriticalSection => or_ez_opaque()
+        .FloatOutRef => {
+            if args.len() < 2 || or_ez_lvalue_may_write_nonlocal(cm, args[1].expr, 0) {
+                EarlyZEffects { may_discard: false, may_write: true }
+            } else {
+                or_ez_clean()
+            }
+        }
+        .FloatUnary
+        | .FloatBinary
+        | .FloatTernary
+        | .FloatOrIntUnary
+        | .FloatOrIntBinary
+        | .FloatOrIntTernary
+        | .IntUnary
+        | .IntBinary
+        | .IntTernary
+        | .IntQuaternary
+        | .AbsDiff
+        | .Deinterleave
+        | .Interleave
+        | .Ilogb
+        | .RelVecUnary
+        | .RelVecBinary
+        | .RelAnyAll
+        | .Select
+        | .Dot
+        | .Cross
+        | .Length
+        | .Distance
+        | .Normalize
+        | .Reflect
+        | .Refract
+        | .Faceforward
+        | .Determinant
+        | .Transpose
+        | .MakeFilledMatrix
+        | .SimdgroupMatFill
+        | .SimdReduce
+        | .SimdShuffle
+        | .SimdShuffleFill
+        | .SimdBoolPred
+        | .SimdIsFirst
+        | .SimdIsHelper
+        | .SimdVoteFn
+        | .QuadVoteFn
+        | .FragDeriv
+        | .FragNumSamples
+        | .FragSamplePos
+        | .PackToU32
+        | .PackToU32V4
+        | .PackToU16
+        | .UnpackToF32Vec4
+        | .UnpackToF32Vec4V4
+        | .UnpackToF32Vec2
+        | .UnpackToF16Vec4
+        | .UnpackToF16Vec4V4
+        | .UnpackToF16Vec2
+        | .UnpackToF32Vec3
+        | .UnpackToF16Vec3
+        | .MakeUniform
+        | .AsConst
+        | .TupleGet
+        | .IsFnConstDefined
+        | .AsType
+        | .StaticCast
+        | .SizeOf
+        | .AlignOf
+        | .SampleLod
+        | .NullCheck
+        | .CurveEval
+        | .PackedNumPack
+        | .PackedNumUnpack
+        | .QuantHelper
+        | .RenderHelper
+        | .MatMul2dDescCtor
+        | .Conv2dDescCtor
+        | .RayCtor
+        | .VrrDecoderCtor => or_ez_clean()
+        _ => EarlyZEffects { may_discard: false, may_write: true }
+    }
+}
+
+priv fn or_ez_is_safe_raw_ctor(msl_type: str) -> bool {
+    msl_type == "ray"
+        || msl_type == "rasterization_rate_map_decoder"
+        || msl_type == "matmul2d_descriptor"
+        || msl_type == "convolution2d_descriptor"
+}
+
+priv fn or_ez_is_write_raw_ctor(msl_type: str) -> bool {
+    msl_type == "render_command"
+        || msl_type == "compute_command"
+        || msl_type == "metal::os_log"
+}
+
+priv fn or_ez_is_safe_tex_method(method: str) -> bool {
+    method == "sample"
+        || method == "sample_compare"
+        || method == "gather"
+        || method == "gather_compare"
+        || method == "sparse_sample"
+        || method == "sparse_sample_compare"
+        || method == "sparse_gather"
+        || method == "sparse_gather_compare"
+        || method == "read"
+        || method == "block_read"
+        || method == "sparse_read"
+        || method == "sparse_block_read"
+        || method == "calculate_clamped_lod"
+        || method == "calculate_unclamped_lod"
+        || method.starts_with("get_")
+}
+
+priv fn or_ez_is_safe_ib_method(method: str) -> bool {
+    method == "read" || method == "slice" || method.starts_with("get_")
+}
+
+priv fn or_ez_is_safe_tensor_method(method: str) -> bool {
+    method == "slice" || method == "at" || method.starts_with("get_")
+}
+
+priv fn or_ez_is_safe_coop_method(method: str) -> bool {
+    method == "load"
+        || method == "begin"
+        || method == "end"
+        || method.starts_with("get_")
+        || method.starts_with("is_")
+}
+
+priv fn or_ez_find_unique_free_fn(cm: CheckedModule, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for cfi in 0..cm.ast.fns.len() {
+        let cfd = cm.ast.fns[cfi].clone()
+        if cfd.owner_struct_idx.is_none() && cfd.owner_type.is_none() && cfd.name == name {
+            if found.is_some() { return .None }
+            found = .Some(cfi)
+        }
+    }
+    found
+}
+
+priv fn or_ez_call_effect(
+    cm: CheckedModule,
+    eid: ExprId,
+    callee: ExprId,
+    type_args: [TypeArg],
+    args: [CallArg],
+    fctx: EarlyZFnCtx,
+    mut st: EarlyZState,
+) -> EarlyZEffects {
+    if !o_expr_ok(cm, eid) || callee.idx >= cm.ast.exprs.len() { return or_ez_opaque() }
+    match cm.expr_notes[eid.idx] {
+        .CastTo(_)
+        | .VecCtor { .. }
+        | .MatCtor { .. }
+        | .SamplerCtor(_)
+        | .AsType { .. }
+        | .StaticCast { .. }
+        | .SizeOf { .. }
+        | .AlignOf { .. }
+        | .TaggedCtor { .. }
+        | .OptionSome { .. }
+        | .OptionNone { .. } => return or_ez_clean()
+        .RawCtor { msl_type } => {
+            if or_ez_is_safe_raw_ctor(msl_type) { return or_ez_clean() }
+            if or_ez_is_write_raw_ctor(msl_type) {
+                return EarlyZEffects { may_discard: false, may_write: true }
+            }
+            return or_ez_opaque()
+        }
+        .StaticCall { callee_msl, .. } => {
+            if o_is_pure_math_static_msl(callee_msl)
+                || o_is_quant_helper_msl(callee_msl)
+                || o_is_render_helper_msl(callee_msl)
+            {
+                return or_ez_clean()
+            }
+            return or_ez_opaque()
+        }
+        .AtomicCall { .. } => return EarlyZEffects { may_discard: false, may_write: true }
+        .None | .GenericCall { .. } => ()
+        _ => return or_ez_opaque()
+    }
+
+    let is_plain_note = cm.expr_notes[eid.idx] is .None
+    match cm.ast.exprs[callee.idx].kind {
+        .Path { parts } => {
+            if parts.len() == 2 && parts[0] == "metal" {
+                if lookup_std_fn(parts[1]) is .Some(sk) {
+                    return or_ez_std_kind_effect(cm, sk, args)
+                }
+            }
+            or_ez_opaque()
+        }
+        .Ident { name } => {
+            if fctx.locals.contains(name) || fctx.extra_shadowed.contains(name) {
+                return or_ez_opaque()
+            }
+            if !st.free_fns.contains(name) {
+                if lookup_std_fn(name) is .Some(sk) {
+                    return or_ez_std_kind_effect(cm, sk, args)
+                }
+            }
+            if is_plain_note && type_args.len() == 0 {
+                if or_ez_find_unique_free_fn(cm, name) is .Some(target_fi) {
+                    if target_fi < cm.fn_infos.len() {
+                        let cfd = cm.ast.fns[target_fi].clone()
+                        let cinfo = cm.fn_infos[target_fi].clone()
+                        if cfd.body.is_some()
+                            && !cfd.is_extern
+                            && !cinfo.is_extern
+                            && cfd.type_params.len() == 0
+                            && cfd.owner_type_params.len() == 0
+                        {
+                            let sub = or_scan_early_z_fn(cm, target_fi, mut st, fctx.fn_depth + 1)
+                            for ai in 0..args.len() {
+                                let param_mut = ai < cinfo.params.len() && cinfo.params[ai].is_mut
+                                if (args[ai].is_mut || param_mut) && or_ez_lvalue_may_write_nonlocal(cm, args[ai].expr, 0) {
+                                    sub.may_write = true
+                                }
+                            }
+                            return sub
+                        }
+                    }
+                }
+            }
+            or_ez_opaque()
+        }
+        _ => or_ez_opaque()
+    }
+}
+
+priv fn or_ez_method_effect(
+    cm: CheckedModule,
+    eid: ExprId,
+    receiver: ExprId,
+    method: str,
+    type_args: [TypeArg],
+    args: [CallArg],
+    fctx: EarlyZFnCtx,
+    mut st: EarlyZState,
+) -> EarlyZEffects {
+    if !o_expr_ok(cm, eid) || !o_expr_ok(cm, receiver) { return or_ez_opaque() }
+    match cm.expr_notes[eid.idx] {
+        .CastTo(_) | .TaggedCtor { .. } | .OptionSome { .. } | .OptionNone { .. } => return or_ez_clean()
+        .StaticCall { callee_msl, .. } => {
+            if o_is_pure_math_static_msl(callee_msl)
+                || o_is_quant_helper_msl(callee_msl)
+                || o_is_render_helper_msl(callee_msl)
+            {
+                return or_ez_clean()
+            }
+            return or_ez_opaque()
+        }
+        _ => ()
+    }
+    let .Some(rty) = o_unwrap_ptr_uniform(cm.ts, cm.expr_tys[receiver.idx]) else { return or_ez_opaque() }
+    match cm.ts.nodes[rty.idx] {
+        .Texture { .. } => {
+            if or_ez_is_safe_tex_method(method) { or_ez_clean() } else { EarlyZEffects { may_discard: false, may_write: true } }
+        }
+        .Imageblock { .. } => {
+            if or_ez_is_safe_ib_method(method) { or_ez_clean() } else { EarlyZEffects { may_discard: false, may_write: true } }
+        }
+        .ImageblockSlice { .. } => {
+            if method == "read" { or_ez_clean() } else { EarlyZEffects { may_discard: false, may_write: true } }
+        }
+        .SparseColor { .. }
+        | .BlockColor { .. }
+        | .Interpolant { .. }
+        | .VertexValue { .. }
+        | .RasterRateMapDecoder
+        | .PackedNumeric { .. }
+        | .IntersectionResult { .. }
+        | .IntersectionResultRef { .. }
+        | .Option { .. }
+        | .SimdVote
+        | .QuadVote => or_ez_clean()
+        .Tensor { .. } => {
+            if or_ez_is_safe_tensor_method(method) { or_ez_clean() } else { EarlyZEffects { may_discard: false, may_write: true } }
+        }
+        .CooperativeTensor { .. } => {
+            if or_ez_is_safe_coop_method(method) { or_ez_clean() } else { EarlyZEffects { may_discard: false, may_write: true } }
+        }
+        .Array { .. } | .MetalArray { .. } | .ArrayRef { .. } => {
+            if method == "size" || method == "empty" { or_ez_clean() } else { EarlyZEffects { may_discard: false, may_write: true } }
+        }
+        .RenderCommand | .ComputeCommand | .CommandBuffer | .OsLog | .IntersectionQuery { .. } => {
+            EarlyZEffects { may_discard: false, may_write: true }
+        }
+        .Intersector { .. } => or_ez_opaque()
+        .Struct { decl_idx, type_args: s_targs, .. } => {
+            if s_targs.len() == 0 && type_args.len() == 0 && decl_idx < cm.struct_methods.len() {
+                let matched: Option<u64> = .None
+                for mfi in cm.struct_methods[decl_idx] {
+                    if mfi >= cm.fn_infos.len() { return or_ez_opaque() }
+                    let mi = cm.fn_infos[mfi].clone()
+                    if mi.name == method && mi.has_self && !mi.is_constructor && !mi.is_destructor {
+                        if matched.is_some() { return or_ez_opaque() }
+                        matched = .Some(mfi)
+                    }
+                }
+                if matched is .Some(mfi) {
+                    if mfi < cm.ast.fns.len() {
+                        let mfd = cm.ast.fns[mfi].clone()
+                        let minfo = cm.fn_infos[mfi].clone()
+                        if mfd.body.is_some()
+                            && !mfd.is_extern
+                            && !minfo.is_extern
+                            && mfd.type_params.len() == 0
+                            && mfd.owner_type_params.len() == 0
+                        {
+                            let sub = or_scan_early_z_fn(cm, mfi, mut st, fctx.fn_depth + 1)
+                            if !minfo.self_const && or_ez_lvalue_may_write_nonlocal(cm, receiver, 0) {
+                                sub.may_write = true
+                            }
+                            for ai in 0..args.len() {
+                                let param_mut = ai < minfo.params.len() && minfo.params[ai].is_mut
+                                if (args[ai].is_mut || param_mut) && or_ez_lvalue_may_write_nonlocal(cm, args[ai].expr, 0) {
+                                    sub.may_write = true
+                                }
+                            }
+                            return sub
+                        }
+                    }
+                }
+            }
+            or_ez_opaque()
+        }
+        _ => or_ez_opaque()
+    }
+}
+
+priv fn or_ez_scan_expr(
+    cm: CheckedModule,
+    eid: ExprId,
+    fctx: EarlyZFnCtx,
+    mut st: EarlyZState,
+    mut eff: EarlyZEffects,
+    depth: u64,
+) {
+    if eff.may_discard && eff.may_write { return }
+    if depth > 96 || !o_expr_ok(cm, eid) {
+        eff = or_ez_opaque()
+        return
+    }
+    match cm.ast.exprs[eid.idx].kind {
+        .Error => {
+            eff = or_ez_opaque()
+        }
+        .Unit
+        | .BoolLit { .. }
+        | .IntLit { .. }
+        | .FloatLit { .. }
+        | .StringLit { .. }
+        | .Ident { .. }
+        | .DotVariant { .. }
+        | .Path { .. }
+        | .TypeMember { .. }
+        | .VarTemplate { .. } => ()
+        .Unary { expr, .. } => {
+            if !o_expr_ok(cm, expr) || or_ty_has_op_overload(cm, cm.expr_tys[expr.idx]) {
+                eff = or_ez_opaque()
+            }
+            or_ez_scan_expr(cm, expr, fctx, mut st, mut eff, depth + 1)
+        }
+        .Binary { lhs, rhs, .. } => {
+            if !o_expr_ok(cm, lhs)
+                || !o_expr_ok(cm, rhs)
+                || or_ty_has_op_overload(cm, cm.expr_tys[lhs.idx])
+                || or_ty_has_op_overload(cm, cm.expr_tys[rhs.idx])
+            {
+                eff = or_ez_opaque()
+            }
+            or_ez_scan_expr(cm, lhs, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_expr(cm, rhs, fctx, mut st, mut eff, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            or_ez_scan_expr(cm, cond, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_expr(cm, then_expr, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_expr(cm, else_expr, fctx, mut st, mut eff, depth + 1)
+        }
+        .Call { callee, type_args, args } => {
+            if callee.idx >= cm.ast.exprs.len() {
+                eff = or_ez_opaque()
+                return
+            }
+            if !(cm.ast.exprs[callee.idx].kind is .Ident { .. } | .Path { .. } | .DotVariant { .. } | .TypeMember { .. }) {
+                or_ez_scan_expr(cm, callee, fctx, mut st, mut eff, depth + 1)
+            }
+            for a in args {
+                or_ez_scan_expr(cm, a.expr, fctx, mut st, mut eff, depth + 1)
+            }
+            eff = or_ez_merge(eff, or_ez_call_effect(cm, eid, callee, type_args, args, fctx, mut st))
+            if or_ty_has_ctor_or_dtor(cm, cm.expr_tys[eid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+        }
+        .MethodCall { receiver, method, type_args, args } => {
+            if !(cm.expr_notes[eid.idx] is .StaticCall { .. }) {
+                or_ez_scan_expr(cm, receiver, fctx, mut st, mut eff, depth + 1)
+            }
+            for a in args {
+                or_ez_scan_expr(cm, a.expr, fctx, mut st, mut eff, depth + 1)
+            }
+            eff = or_ez_merge(eff, or_ez_method_effect(cm, eid, receiver, method, type_args, args, fctx, mut st))
+            if or_ty_has_ctor_or_dtor(cm, cm.expr_tys[eid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+        }
+        .Field { receiver, .. } => {
+            or_ez_scan_expr(cm, receiver, fctx, mut st, mut eff, depth + 1)
+        }
+        .Index { receiver, indices } => {
+            if !o_expr_ok(cm, receiver) || or_ty_has_op_overload(cm, cm.expr_tys[receiver.idx]) {
+                eff = or_ez_opaque()
+            }
+            or_ez_scan_expr(cm, receiver, fctx, mut st, mut eff, depth + 1)
+            for ix in indices {
+                or_ez_scan_expr(cm, ix, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .StructLit { fields, rest, .. } => {
+            if or_ty_has_ctor_or_dtor(cm, cm.expr_tys[eid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+            for f in fields {
+                or_ez_scan_expr(cm, f.expr, fctx, mut st, mut eff, depth + 1)
+            }
+            if rest is .Some(re) {
+                or_ez_scan_expr(cm, re, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .VariantStructLit { fields, .. } => {
+            if or_ty_has_ctor_or_dtor(cm, cm.expr_tys[eid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+            for f in fields {
+                or_ez_scan_expr(cm, f.expr, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            if or_ty_has_ctor_or_dtor(cm, cm.expr_tys[eid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+            for el in elems {
+                or_ez_scan_expr(cm, el, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .ArrayRepeat { value, .. } => {
+            if or_ty_has_ctor_or_dtor(cm, cm.expr_tys[eid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+            or_ez_scan_expr(cm, value, fctx, mut st, mut eff, depth + 1)
+        }
+        .Block(bid) => {
+            or_ez_scan_block(cm, bid, fctx, mut st, mut eff, depth + 1)
+        }
+        .If { cond, then_block, else_expr } => {
+            or_ez_scan_expr(cm, cond, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_block(cm, then_block, fctx, mut st, mut eff, depth + 1)
+            if else_expr is .Some(ee) {
+                or_ez_scan_expr(cm, ee, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            or_ez_scan_expr(cm, scrutinee, fctx, mut st, mut eff, depth + 1)
+            for arm in arms {
+                if arm.guard is .Some(ge) {
+                    or_ez_scan_expr(cm, ge, fctx, mut st, mut eff, depth + 1)
+                }
+                or_ez_scan_expr(cm, arm.body, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                or_ez_scan_expr(cm, b.init, fctx, mut st, mut eff, depth + 1)
+            }
+            or_ez_scan_block(cm, body, fctx, mut st, mut eff, depth + 1)
+        }
+        .Lambda { body, .. } => {
+            or_ez_scan_expr(cm, body, fctx, mut st, mut eff, depth + 1)
+        }
+    }
+}
+
+priv fn or_ez_scan_stmt(
+    cm: CheckedModule,
+    sid: StmtId,
+    fctx: EarlyZFnCtx,
+    mut st: EarlyZState,
+    mut eff: EarlyZEffects,
+    depth: u64,
+) {
+    if eff.may_discard && eff.may_write { return }
+    if depth > 96 || sid.idx >= cm.ast.stmts.len() {
+        eff = or_ez_opaque()
+        return
+    }
+    match cm.ast.stmts[sid.idx].kind {
+        .Let { attrs, init, .. } => {
+            if sid.idx >= cm.stmt_tys.len() || or_ty_has_ctor_or_dtor(cm, cm.stmt_tys[sid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+            if has_attr(attrs, "threadgroup") {
+                eff.may_write = true
+            }
+            if init is .Some(ie) {
+                or_ez_scan_expr(cm, ie, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .Assign { target, value, .. } => {
+            if or_ez_lvalue_may_write_nonlocal(cm, target, 0) {
+                eff.may_write = true
+            }
+            if !o_expr_ok(cm, target)
+                || or_ty_has_ctor_or_dtor(cm, cm.expr_tys[target.idx], 0)
+                || or_ty_has_op_overload(cm, cm.expr_tys[target.idx])
+            {
+                eff = or_ez_opaque()
+            }
+            or_ez_scan_expr(cm, target, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_expr(cm, value, fctx, mut st, mut eff, depth + 1)
+        }
+        .Expr { expr, .. } => {
+            or_ez_scan_expr(cm, expr, fctx, mut st, mut eff, depth + 1)
+        }
+        .Return { value: .Some(ve) } | .Break { value: .Some(ve) } => {
+            or_ez_scan_expr(cm, ve, fctx, mut st, mut eff, depth + 1)
+        }
+        .Continue { args } => {
+            for a in args {
+                or_ez_scan_expr(cm, a, fctx, mut st, mut eff, depth + 1)
+            }
+        }
+        .While { cond, body } => {
+            or_ez_scan_expr(cm, cond, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_block(cm, body, fctx, mut st, mut eff, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            or_ez_scan_block(cm, body, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_expr(cm, cond, fctx, mut st, mut eff, depth + 1)
+        }
+        .For { start, end, body, .. } => {
+            or_ez_scan_expr(cm, start, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_expr(cm, end, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_block(cm, body, fctx, mut st, mut eff, depth + 1)
+        }
+        .ForEach { iter, body, .. } => {
+            if !o_expr_ok(cm, iter) {
+                eff = or_ez_opaque()
+            } else {
+                let ity = om_unwrap_uniform(cm.ts, cm.expr_tys[iter.idx])
+                let ok_iter = ity.idx < cm.ts.nodes.len()
+                    && (cm.ts.nodes[ity.idx] is .Array { .. } | .MetalArray { .. } | .Vec { .. } | .PackedVec { .. } | .ArrayRef { .. })
+                if !ok_iter || or_ty_has_ctor_or_dtor(cm, cm.expr_tys[iter.idx], 0) {
+                    eff = or_ez_opaque()
+                }
+            }
+            or_ez_scan_expr(cm, iter, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_block(cm, body, fctx, mut st, mut eff, depth + 1)
+        }
+        .LetElse { init, else_block, .. } => {
+            if sid.idx < cm.stmt_tys.len() && or_ty_has_ctor_or_dtor(cm, cm.stmt_tys[sid.idx], 0) {
+                eff = or_ez_opaque()
+            }
+            or_ez_scan_expr(cm, init, fctx, mut st, mut eff, depth + 1)
+            or_ez_scan_block(cm, else_block, fctx, mut st, mut eff, depth + 1)
+        }
+        .Return { value: .None } | .Break { value: .None } | .StaticAssert { .. } | .Pragma { .. } => ()
+    }
+}
+
+priv fn or_ez_scan_block(
+    cm: CheckedModule,
+    bid: BlockId,
+    fctx: EarlyZFnCtx,
+    mut st: EarlyZState,
+    mut eff: EarlyZEffects,
+    depth: u64,
+) {
+    if eff.may_discard && eff.may_write { return }
+    if depth > 96 || bid.idx >= cm.ast.blocks.len() {
+        eff = or_ez_opaque()
+        return
+    }
+    for sid in cm.ast.blocks[bid.idx].stmts {
+        or_ez_scan_stmt(cm, sid, fctx, mut st, mut eff, depth + 1)
+        if eff.may_discard && eff.may_write { return }
+    }
+    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+        or_ez_scan_expr(cm, te, fctx, mut st, mut eff, depth + 1)
+    }
+}
+
+priv fn or_scan_early_z_fn(cm: CheckedModule, fi: u64, mut st: EarlyZState, fn_depth: u64) -> EarlyZEffects {
+    if fn_depth >= 16 || fi >= cm.ast.fns.len() || fi >= cm.fn_infos.len() {
+        return or_ez_opaque()
+    }
+    if st.visited.contains(fi) {
+        return or_ez_opaque()
+    }
+    if st.cache.lookup(fi) is .Some(cached) {
+        return cached
+    }
+    if cm.ast.stmts.len() != cm.stmt_tys.len() {
+        return or_ez_opaque()
+    }
+    let finfo = cm.fn_infos[fi].clone()
+    let fd = cm.ast.fns[fi].clone()
+    if fd.is_extern || finfo.is_extern || fd.type_params.len() > 0 || fd.owner_type_params.len() > 0 {
+        return or_ez_opaque()
+    }
+    if finfo.owner_struct is .Some(osi) {
+        if osi < cm.ast.structs.len() && cm.ast.structs[osi].type_params.len() > 0 {
+            return or_ez_opaque()
+        }
+    }
+    let .Some(bid) = fd.body else { return or_ez_opaque() }
+    for p in finfo.params {
+        if or_ty_has_ctor_or_dtor(cm, p.ty, 0) {
+            return or_ez_opaque()
+        }
+    }
+    let scan = OptScan {
+        mutated: Set.new()
+        volatile_vars: Set.new()
+        locals: Set.new()
+        truncated: false
+    }
+    for p in fd.params {
+        if p.name != "_" {
+            let _ = scan.locals.insert(p.name.clone())
+        }
+    }
+    o_scan_block(cm, bid, st.free_fns, mut scan, 0)
+    if scan.truncated {
+        return or_ez_opaque()
+    }
+    let fctx = EarlyZFnCtx {
+        locals: scan.locals
+        extra_shadowed: or_collect_extra_shadowed(cm, fi, st.global_consts)
+        fn_depth
+    }
+    let eff = EarlyZEffects {
+        may_discard: finfo.uses_discard
+        may_write: finfo.writes_memory
+    }
+    if !(eff.may_discard && eff.may_write) {
+        let _ = st.visited.insert(fi)
+        or_ez_scan_block(cm, bid, fctx, mut st, mut eff, 0)
+        let _ = st.visited.remove(fi)
+    }
+    if fn_depth < 15 || !(eff.may_discard && eff.may_write) {
+        st.cache.insert(fi, eff)
+    }
+    eff
+}
+
+/// Runs fast-rendering AST optimizations (`saturate`, `rsqrt`, `pow`/`powr`, `mix`,
+/// `length*length`, FMA-subtract contraction, and `early_fragment_tests` inference)
+/// in place on `cm` and returns a log of applied rewrites.
+pub fn optimize_render_checked(mut cm: CheckedModule) -> Vec<str> {
+    let applied: Vec<str> = []
+    let opt_level = cm.options.opt_level
+    if opt_level == 0 { return applied }
+    if cm.ast.exprs.len() != cm.expr_tys.len() || cm.ast.exprs.len() != cm.expr_notes.len() {
+        return applied
+    }
+    let allow_fp_opt = (cm.options.math_mode is .Fast) && !cm.options.preserve_invariance
+    let allow_fp32_approx = allow_fp_opt && !(cm.options.fp32_functions is .Precise)
+    let free_fns = om_build_free_fns(cm)
+    let global_consts = or_collect_global_consts(cm)
+    let ez_state = EarlyZState {
+        free_fns: free_fns.clone()
+        global_consts: global_consts.clone()
+        visited: Set.new()
+        cache: Map.new()
+    }
+
+    for fi in 0..cm.ast.fns.len() {
+        let fd = cm.ast.fns[fi].clone()
+        if fd.type_params.len() > 0 || fd.owner_type_params.len() > 0 { continue }
+        if fi < cm.fn_infos.len() {
+            if cm.fn_infos[fi].owner_struct is .Some(si) {
+                if si < cm.ast.structs.len() && cm.ast.structs[si].type_params.len() > 0 {
+                    continue
+                }
+            }
+        }
+        let .Some(bid) = fd.body else { continue }
+
+        // R1-R6: expression rewrites inside non-const, non-generic function bodies
+        if !fd.is_const {
+            let allow_fma = opt_level >= 2
+                && !(cm.options.math_mode is .Safe)
+                && !cm.options.no_opt_fma
+                && !cm.options.preserve_invariance
+            if allow_fp_opt || allow_fma {
+                let scan = OptScan {
+                    mutated: Set.new()
+                    volatile_vars: Set.new()
+                    locals: Set.new()
+                    truncated: false
+                }
+                for p in fd.params {
+                    if p.name != "_" {
+                        let _ = scan.locals.insert(p.name.clone())
+                        if has_attr(p.attrs, "volatile") {
+                            let _ = scan.volatile_vars.insert(p.name.clone())
+                        }
+                    }
+                }
+                o_scan_block(cm, bid, free_fns, mut scan, 0)
+                if !scan.truncated {
+                    let ctx = OrCtx {
+                        locals: scan.locals
+                        volatile_vars: scan.volatile_vars
+                        free_fns: free_fns.clone()
+                        extra_shadowed: or_collect_extra_shadowed(cm, fi, global_consts)
+                        cfg: OrCfg {
+                            allow_fp_opt
+                            allow_fp32_approx
+                            allow_fma
+                            allow_pure: true
+                        }
+                        fn_name: fd.name.clone()
+                    }
+                    or_opt_block(mut cm, bid, ctx, mut applied, 0)
+                }
+            }
+        }
+
+        // R7: conservatively infer `early_fragment_tests` for eligible fragment entry points at `-O2+`
+        if opt_level >= 2 && fi < cm.fn_infos.len() {
+            let finfo = cm.fn_infos[fi].clone()
+            if (finfo.stage is .Fragment) && !finfo.early_fragment_tests && !finfo.uses_discard {
+                let fs = fn_frag_raster_summary(cm, finfo)
+                if fs.depth_output.is_none()
+                    && !fs.writes_stencil
+                    && !fs.writes_sample_mask
+                    && !fs.post_depth_coverage
+                {
+                    let eff = or_scan_early_z_fn(cm, fi, mut ez_state, 0)
+                    if !eff.may_discard && (!eff.may_write || cm.options.auto_early_z) {
+                        cm.fn_infos[fi].early_fragment_tests = true
+                        if eff.may_write {
+                            applied.push("fn `${fd.name}`: enabled `early_fragment_tests` via `--auto-early-z`")
+                        } else {
+                            applied.push("fn `${fd.name}`: enabled `early_fragment_tests`")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    applied
+}

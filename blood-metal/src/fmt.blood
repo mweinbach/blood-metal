@@ -1,0 +1,625 @@
+namespace blood_metal
+
+/// Per-line scanning result produced while formatting a code line.
+@derive(Copy)
+priv struct FmtLineInfo {
+    next_indent: u64
+    ended_with_open_brace: bool
+    in_triple_quote: bool
+}
+
+priv fn fmt_is_line_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+priv fn fmt_is_ident_cont(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn fmt_is_open_delim(c: u8) -> bool {
+    c == '{' || c == '(' || c == '['
+}
+
+priv fn fmt_is_close_delim(c: u8) -> bool {
+    c == '}' || c == ')' || c == ']'
+}
+
+priv fn fmt_space_before_lbrace(c: u8) -> bool {
+    c == ')' || c == '>' || fmt_is_ident_cont(c)
+}
+
+priv fn fmt_is_squote(c: u8) -> bool {
+    c == 39
+}
+
+priv fn fmt_is_triple_quote(src: str, pos: u64, end: u64) -> bool {
+    pos + 2 < end && src.byte(pos) == '"' && src.byte(pos + 1) == '"' && src.byte(pos + 2) == '"'
+}
+
+priv fn fmt_ends_odd_backslash(src: str, end: u64) -> bool {
+    let k = if end > src.len() { src.len() } else { end }
+    let count: u64 = 0
+    while k > 0 && src.byte(k - 1) == '\\' {
+        count += 1
+        k -= 1
+    }
+    (count % 2) == 1
+}
+
+priv fn fmt_char_lit_len(src: str, pos: u64, end: u64) -> u64 {
+    if pos + 2 >= end || !fmt_is_squote(src.byte(pos)) {
+        return 0
+    }
+    let next = src.byte(pos + 1)
+    if next == '\\' {
+        let max_q = if end - pos > 12 { pos + 12 } else { end }
+        let q = pos + 3
+        while q < max_q {
+            let ch = src.byte(q)
+            if ch == '\\' {
+                return 0
+            }
+            if fmt_is_squote(ch) {
+                return q + 1 - pos
+            }
+            q += 1
+        }
+        0
+    } else if fmt_is_squote(next) {
+        0
+    } else {
+        let step: u64 = if next < 128 { 1 } else { std.text.scalar_len(next) }
+        if step > 0 && step < end - pos - 1 && fmt_is_squote(src.byte(pos + 1 + step)) {
+            step + 2
+        } else {
+            0
+        }
+    }
+}
+
+priv fn fmt_push_indent(mut out: std.bytes.Bytes, level: u64) {
+    let spaces = level * 4
+    for _ in 0..spaces {
+        out.push_byte(' ')
+    }
+}
+
+priv fn fmt_push_slice(mut out: std.bytes.Bytes, src: str, start: u64, end: u64) {
+    if end > start {
+        out.push_str_range(src, start, end - start)
+    }
+}
+
+priv fn fmt_trim_out_ws(out: std.bytes.Bytes, floor: u64) -> u64 {
+    let pos = out.len()
+    while pos > floor && (out.byte(pos - 1) == ' ' || out.byte(pos - 1) == '\t') {
+        pos -= 1
+    }
+    pos
+}
+
+/// Scans a raw line starting inside a `"""` multiline string and emits it verbatim.
+priv fn fmt_emit_triple_quote_line(
+    mut out: std.bytes.Bytes,
+    src: str,
+    ls: u64,
+    le: u64,
+    cur_indent: u64
+) -> FmtLineInfo {
+    fmt_push_slice(mut out, src, ls, le)
+    let still_open = true
+    let running = cur_indent
+    let last_code_byte: u8 = 0
+    let p = ls
+    while p < le {
+        let c = src.byte(p)
+        if still_open {
+            if c == '\\' && p + 1 < le {
+                p += 2
+                continue
+            }
+            if fmt_is_triple_quote(src, p, le) {
+                still_open = false
+                last_code_byte = '"'
+                p += 3
+                continue
+            }
+            p += 1
+        } else {
+            if c == '/' && p + 1 < le && src.byte(p + 1) == '/' {
+                break
+            }
+            if fmt_is_triple_quote(src, p, le) {
+                still_open = true
+                last_code_byte = '"'
+                p += 3
+                continue
+            }
+            if fmt_is_squote(c) {
+                let clen = fmt_char_lit_len(src, p, le)
+                last_code_byte = c
+                if clen > 0 {
+                    p += clen
+                } else {
+                    p += 1
+                }
+                continue
+            }
+            if c == '"' {
+                p += 1
+                while p < le {
+                    let ch = src.byte(p)
+                    if ch == '\\' && p + 1 < le {
+                        p += 2
+                        continue
+                    }
+                    p += 1
+                    if ch == '"' {
+                        break
+                    }
+                }
+                last_code_byte = '"'
+                continue
+            }
+            if c != ' ' && c != '\t' {
+                last_code_byte = c
+            }
+            if fmt_is_open_delim(c) {
+                running += 1
+            } else if fmt_is_close_delim(c) && running > 0 {
+                running -= 1
+            }
+            p += 1
+        }
+    }
+    let clamped: u64 = if running > 64 { 64 } else { running }
+    FmtLineInfo {
+        next_indent: clamped
+        ended_with_open_brace: !still_open && last_code_byte == '{'
+        in_triple_quote: still_open
+    }
+}
+
+/// Emits a trimmed non-empty code line `[ts, te)` into `out` and computes next-line indentation.
+priv fn fmt_emit_code_line(
+    mut out: std.bytes.Bytes,
+    src: str,
+    ts: u64,
+    te: u64,
+    cur_indent: u64,
+    leading_close: u64
+) -> FmtLineInfo {
+    let line_start_out = out.len()
+    let after_leading = ts + leading_close
+    let running = cur_indent
+    let last_code_byte: u8 = 0
+    let in_triple = false
+    let p = ts
+
+    while p < te {
+        let c = src.byte(p)
+
+        // Line continuation inside an inline-opened `"""` string on the same line.
+        if in_triple {
+            if c == '\\' && p + 1 < te {
+                out.push_byte(c)
+                out.push_byte(src.byte(p + 1))
+                p += 2
+                continue
+            }
+            if fmt_is_triple_quote(src, p, te) {
+                out.push_byte('"')
+                out.push_byte('"')
+                out.push_byte('"')
+                in_triple = false
+                last_code_byte = '"'
+                p += 3
+                continue
+            }
+            out.push_byte(c)
+            p += 1
+            continue
+        }
+
+        // Trailing `//` line comment: preserve verbatim without touching delimiter balance.
+        if c == '/' && p + 1 < te && src.byte(p + 1) == '/' {
+            fmt_push_slice(mut out, src, p, te)
+            break
+        }
+
+        // Triple-quoted multiline string delimiter.
+        if fmt_is_triple_quote(src, p, te) {
+            out.push_byte('"')
+            out.push_byte('"')
+            out.push_byte('"')
+            in_triple = true
+            last_code_byte = '"'
+            p += 3
+            continue
+        }
+
+        // Double-quoted string literal with backslash escapes.
+        if c == '"' {
+            out.push_byte(c)
+            p += 1
+            while p < te {
+                let ch = src.byte(p)
+                out.push_byte(ch)
+                if ch == '\\' && p + 1 < te {
+                    out.push_byte(src.byte(p + 1))
+                    p += 2
+                    continue
+                }
+                p += 1
+                if ch == '"' {
+                    break
+                }
+            }
+            last_code_byte = '"'
+            continue
+        }
+
+        // Well-formed single-line char literal (`'x'` or `'\x'`); ignore stray unmatched quotes.
+        if fmt_is_squote(c) {
+            if p + 3 < te && src.byte(p + 1) == '\\' && fmt_is_squote(src.byte(p + 3)) {
+                fmt_push_slice(mut out, src, p, p + 4)
+                last_code_byte = c
+                p += 4
+                continue
+            }
+            if p + 2 < te && src.byte(p + 1) != '\\' && fmt_is_squote(src.byte(p + 2)) {
+                fmt_push_slice(mut out, src, p, p + 3)
+                last_code_byte = c
+                p += 3
+                continue
+            }
+            out.push_byte(c)
+            last_code_byte = c
+            p += 1
+            continue
+        }
+
+        // Normalize single space around `=>` outside strings and comments.
+        if c == '=' && p + 1 < te && src.byte(p + 1) == '>' {
+            let non_ws = fmt_trim_out_ws(out, line_start_out)
+            if non_ws > line_start_out {
+                out.truncate(non_ws)
+                out.push_byte(' ')
+            }
+            out.push_byte('=')
+            out.push_byte('>')
+            p += 2
+            while p < te && (src.byte(p) == ' ' || src.byte(p) == '\t') {
+                p += 1
+            }
+            if p < te {
+                out.push_byte(' ')
+            }
+            last_code_byte = '>'
+            continue
+        }
+
+        // Ensure a single space before `{` when preceded by `)`, `>`, or an identifier character.
+        if c == '{' {
+            let non_ws = fmt_trim_out_ws(out, line_start_out)
+            if non_ws > line_start_out && fmt_space_before_lbrace(out.byte(non_ws - 1)) {
+                out.truncate(non_ws)
+                out.push_byte(' ')
+            }
+        }
+
+        out.push_byte(c)
+        if c != ' ' && c != '\t' {
+            last_code_byte = c
+        }
+        if p >= after_leading {
+            if fmt_is_open_delim(c) {
+                running += 1
+            } else if fmt_is_close_delim(c) && running > 0 {
+                running -= 1
+            }
+        }
+        p += 1
+    }
+
+    let clamped = if running > 64 { 64u64 } else { running }
+    FmtLineInfo {
+        next_indent: clamped
+        ended_with_open_brace: !in_triple && last_code_byte == '{'
+        in_triple_quote: in_triple
+    }
+}
+
+/// Formats a Blood-to-Metal shader canonically while preserving comments, preprocessor
+/// directives, `import` lines, attributes, and string literals.
+///
+/// The formatter is idempotent, normalizes line endings to `\n`, uses 4-space indentation
+/// clamped to `0..=64`, and never traps on arbitrary UTF-8 or malformed input.
+pub fn format_blood_shader(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.new()
+    let indent: u64 = 0
+    let has_emitted = false
+    let pending_blank = false
+    let prev_open_brace = false
+    let in_triple = false
+    let in_pp_cont = false
+    let i: u64 = 0
+
+    while i < n {
+        let ls = i
+        let le = i
+        while le < n && src.byte(le) != '\n' && src.byte(le) != '\r' {
+            le += 1
+        }
+        if le < n && src.byte(le) == '\r' && le + 1 < n && src.byte(le + 1) == '\n' {
+            i = le + 2
+        } else if le < n {
+            i = le + 1
+        } else {
+            i = n
+        }
+
+        if in_triple {
+            let tinfo = fmt_emit_triple_quote_line(mut out, src, ls, le, indent)
+            out.push_byte('\n')
+            indent = tinfo.next_indent
+            prev_open_brace = tinfo.ended_with_open_brace
+            in_triple = tinfo.in_triple_quote
+            has_emitted = true
+            pending_blank = false
+            continue
+        }
+
+        if in_pp_cont {
+            let te = le
+            while te > ls && fmt_is_line_ws(src.byte(te - 1)) {
+                te -= 1
+            }
+            if te == ls {
+                out.push_byte('\n')
+                in_pp_cont = false
+            } else {
+                let odd_bs = fmt_ends_odd_backslash(src, te)
+                fmt_push_slice(mut out, src, ls, te)
+                if te < le && odd_bs {
+                    out.push_byte(' ')
+                }
+                out.push_byte('\n')
+                in_pp_cont = te == le && odd_bs
+            }
+            has_emitted = true
+            pending_blank = false
+            continue
+        }
+
+        let ts = ls
+        while ts < le && fmt_is_line_ws(src.byte(ts)) {
+            ts += 1
+        }
+        let te = le
+        while te > ts && fmt_is_line_ws(src.byte(te - 1)) {
+            te -= 1
+        }
+
+        if ts == te {
+            if has_emitted && !prev_open_brace {
+                pending_blank = true
+            }
+            continue
+        }
+
+        let odd_bs = fmt_ends_odd_backslash(src, te)
+        let keep_splice_space = te < le && odd_bs
+        let first = src.byte(ts)
+
+        // Preprocessor directives stay at column 0 verbatim (right-trimmed).
+        if first == '#' {
+            if pending_blank && has_emitted {
+                out.push_byte('\n')
+            }
+            pending_blank = false
+            fmt_push_slice(mut out, src, ts, te)
+            if keep_splice_space {
+                out.push_byte(' ')
+            }
+            out.push_byte('\n')
+            in_pp_cont = te == le && odd_bs
+            has_emitted = true
+            prev_open_brace = false
+            continue
+        }
+
+        // Full-line comments are indented to the current block level verbatim (right-trimmed).
+        if first == '/' && ts + 1 < te && src.byte(ts + 1) == '/' {
+            if pending_blank && has_emitted {
+                out.push_byte('\n')
+            }
+            pending_blank = false
+            fmt_push_indent(mut out, indent)
+            fmt_push_slice(mut out, src, ts, te)
+            if keep_splice_space {
+                out.push_byte(' ')
+            }
+            out.push_byte('\n')
+            has_emitted = true
+            prev_open_brace = false
+            continue
+        }
+
+        // Dedent before emitting leading closing delimiters.
+        let leading_close: u64 = 0
+        while ts + leading_close < te && fmt_is_close_delim(src.byte(ts + leading_close)) {
+            leading_close += 1
+        }
+        if leading_close >= indent {
+            indent = 0
+        } else {
+            indent -= leading_close
+        }
+
+        if pending_blank && has_emitted && first != '}' {
+            out.push_byte('\n')
+        }
+        pending_blank = false
+
+        fmt_push_indent(mut out, indent)
+        let info = fmt_emit_code_line(mut out, src, ts, te, indent, leading_close)
+        if keep_splice_space {
+            out.push_byte(' ')
+        }
+        out.push_byte('\n')
+        indent = info.next_indent
+        prev_open_brace = info.ended_with_open_brace
+        in_triple = info.in_triple_quote
+        has_emitted = true
+    }
+
+    if !has_emitted {
+        return ""
+    }
+    bytes_into_text(move out)
+}
+
+priv fn fmt_usage() -> str {
+    "usage: blood-metal fmt [--check | -w | --write] <file.blood|->...\n"
+}
+
+priv fn fmt_read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Malformed } {
+    if path == "-" {
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+        buf.to_str()?
+    } else {
+        std.sys.Fs.read_text(path)?
+    }
+}
+
+priv fn fmt_read_checked(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(fmt_read_input(path)?)
+    } catch {
+        std.sys.IoError { path: err_path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to read `$err_path`: $kind")
+            .None
+        }
+        Malformed { at } => {
+            std.sys.Stdio.eprintln("error: input `$path` is not valid UTF-8 (byte $at)")
+            .None
+        }
+    }
+}
+
+/// Runs the `blood-metal fmt` subcommand starting flag parsing at `args[1]`.
+pub fn run_fmt_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let check_mode = false
+    let write_mode = false
+    let after_dd = false
+    let files: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if !after_dd && (a == "-h" || a == "--help") {
+            return try {
+                std.sys.Stdio.write_out(fmt_usage())?
+                0
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write stdout: $kind")
+                    1
+                }
+            }
+        } else if !after_dd && a == "--" {
+            after_dd = true
+        } else if !after_dd && a == "--check" {
+            check_mode = true
+        } else if !after_dd && (a == "-w" || a == "--write") {
+            write_mode = true
+        } else if !after_dd && a.starts_with("-") && a != "-" {
+            std.sys.Stdio.eprintln("error: unknown flag `$a`")
+            return 2
+        } else {
+            files.push(move a)
+        }
+        i += 1
+    }
+
+    if check_mode && write_mode {
+        std.sys.Stdio.eprintln("error: cannot combine `--check` and `--write`")
+        return 2
+    }
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("error: missing input `.blood` file")
+        return 2
+    }
+
+    if check_mode {
+        let failed = false
+        for path in files {
+            let .Some(src) = fmt_read_checked(path) else {
+                failed = true
+                continue
+            }
+            let formatted = format_blood_shader(src)
+            if formatted != src {
+                std.sys.Stdio.eprintln(path)
+                failed = true
+            }
+        }
+        return if failed { 1 } else { 0 }
+    }
+
+    if write_mode {
+        let failed = false
+        for path in files {
+            if path == "-" {
+                std.sys.Stdio.eprintln("error: cannot use `--write` with stdin `-`")
+                failed = true
+                continue
+            }
+            let .Some(src) = fmt_read_checked(path) else {
+                failed = true
+                continue
+            }
+            let formatted = format_blood_shader(src)
+            if formatted != src {
+                let wrote = try {
+                    std.sys.Fs.write_atomic(path, formatted)?
+                    true
+                } catch {
+                    std.sys.IoError { path: err_path, kind } => {
+                        std.sys.Stdio.eprintln("error: failed to write `$err_path`: $kind")
+                        false
+                    }
+                }
+                if !wrote {
+                    failed = true
+                }
+            }
+        }
+        return if failed { 1 } else { 0 }
+    }
+
+    let failed = false
+    for path in files {
+        let .Some(src) = fmt_read_checked(path) else {
+            failed = true
+            continue
+        }
+        let formatted = format_blood_shader(src)
+        let wrote = try {
+            std.sys.Stdio.write_out(formatted)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: failed to write stdout: $kind")
+                false
+            }
+        }
+        if !wrote {
+            failed = true
+        }
+    }
+    if failed { 1 } else { 0 }
+}

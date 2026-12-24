@@ -1,0 +1,108 @@
+namespace shaders.metal4_tensors_mpp
+
+// Metal 4.0 / 4.1: tensors, multi-index, MPP matmul2d & convolution2d (Ch. 7),
+// vertex_value (§2.19), packed_numeric_type FP8 (§2.21), placement new (§6.2),
+// interleave/deinterleave (§6.4), 4-arg atomics, 64-bit atomics, and threadgroup atomic_float.
+
+pub struct V4VertOut {
+    @position pub clip_pos: Vec4<f32>
+    pub color: Vec4<f32>
+}
+
+pub struct V4FragIn {
+    @position pub clip_pos: Vec4<f32>
+    pub color: VertexValue<Vec4<f32>>
+}
+
+@vertex
+pub fn v4_vert(@vertex_id vid: u32) -> V4VertOut {
+    let x = (vid == 1u) ? 1.0 : -1.0
+    V4VertOut {
+        clip_pos: Vec4<f32>(x, 0.0, 0.0, 1.0)
+        color: Vec4<f32>(1.0, 0.5, 0.25, 1.0)
+    }
+}
+
+@fragment
+pub fn v4_frag(@stage_in input: V4FragIn) -> Vec4<f32> {
+    input.color.get(.First)
+}
+
+@kernel
+pub fn tensor_and_mpp(
+    @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(3) src: Tensor<Device<f16>, Dextents<i32, 4>>,
+    @buffer(4) wt: Tensor<Device<f16>, Dextents<i32, 4>>,
+    @buffer(5) mut dst: Tensor<Device<f16>, Dextents<i32, 4>>,
+    @buffer(6) mut sample_out: Device<f16>,
+) {
+    let v = a[0, 0]
+    let g = a.get(0, 1)
+    sample_out[0] = v + g
+    c.set(v, 0, 0)
+
+    const mm_desc: MatMul2dDesc = matmul2d_descriptor(16, 16, dynamic_length_v<i32>)
+    let mm: MatMul2d<mm_desc, ExecutionSimdgroup>
+    let s_a = a.slice<16, 16>(0, 0)
+    let _ = s_a
+    mm.run(a, b, c)
+
+    const conv_desc: Conv2dDesc = convolution2d_descriptor(Vec4<i32>(16, 16, 4, 1), Vec4<i32>(16, 16, 4, 1), Vec2<i32>(3, 3))
+    let conv: Conv2d<conv_desc, ExecutionSimdgroups<4>>
+    conv.run(src, wt, dst)
+}
+
+@kernel
+pub fn fp8_pack_unpack(
+    @buffer(0) in_bytes: Device<Vec4<u8>>,
+    @buffer(1) mut out_f32: Device<Vec4<f32>>,
+    @buffer(2) mut out_bytes: Device<Vec4<u8>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let p = PackedNumeric<Fp8E4m3, 4>(in_bytes[tid])
+    let unpacked = unpack<f32>(p)
+    out_f32[tid] = unpacked
+    let repacked = pack<Fp8E4m3>(unpacked)
+    out_bytes[tid] = repacked.as_storage_type()
+}
+
+@kernel
+pub fn interleave_bits_41(
+    @buffer(0) input: Device<Vec2<u16>>,
+    @buffer(1) mut out_u32: Device<u32>,
+    @thread_position_in_grid tid: u32,
+) {
+    let interleaved = interleave(input[tid])
+    let back = deinterleave(interleaved)
+    out_u32[tid * 3] = interleaved
+    out_u32[tid * 3 + 1] = static_cast<u32>(back.x)
+    out_u32[tid * 3 + 2] = static_cast<u32>(back.y)
+}
+
+@kernel
+pub fn atomics_and_placement_new(
+    @buffer(0) mut raw_i32: Device<i32>,
+    @buffer(1) mut flag: Device<Atomic<u32>>,
+    @buffer(2) mut max64: Device<Atomic<u64>>,
+    @buffer(3) mut out_sum: Device<f32>,
+    @thread_position_in_grid tid: u32,
+    @thread_index_in_threadgroup lid: u32,
+) {
+    @threadgroup let tg_sum: Atomic<f32>
+    if lid == 0 {
+        atomic_store_explicit(mut tg_sum, 0.0, .Relaxed)
+    }
+    threadgroup_barrier(.Threadgroup, .SeqCst, .Threadgroup)
+    let _ = atomic_fetch_add(mut tg_sum, 1.0)
+    threadgroup_barrier(.Threadgroup)
+
+    if tid == 0 {
+        let p = placement_new<i32>(raw_i32)
+        *p = 42
+        out_sum[0] = atomic_load_explicit(tg_sum, .Relaxed)
+        let _ = atomic_max_explicit(mut max64[0], 99u64, .Relaxed)
+        atomic_store_explicit(mut flag[0], 1u, .Release, .Device)
+    }
+}

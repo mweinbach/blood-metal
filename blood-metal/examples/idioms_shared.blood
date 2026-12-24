@@ -1,0 +1,8 @@
+namespace shared.idioms
+
+pub struct Pt {
+    pub x: f32
+    pub y: f32
+}
+
+pub const BIAS: f32 = 2.5

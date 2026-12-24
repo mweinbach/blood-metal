@@ -1,0 +1,71 @@
+namespace shaders.imageblock_tile
+
+// Table 2.6 pixel data types, implicit imageblock, and explicit @imageblock_data (MSL §2.7, §2.11, §5.6).
+
+pub struct GBufferPixel {
+    @color(0) pub albedo: Vec4<f16>
+    @color(1) pub hdr: Vec4<f32>
+    @color(2) pub rough_metal: Vec2<f16>
+    @color(3) pub ao: f16
+}
+
+pub struct ExplicitMaster {
+    @raster_order_group(0) pub albedo: Rgba8Unorm<Vec4<f16>>
+    @raster_order_group(0) pub hdr: Rgb9E5<Vec3<f32>>
+    @raster_order_group(0) pub rough_metal: Rg8Unorm<Vec2<f16>>
+    @raster_order_group(0) pub ao: R8Unorm<f16>
+    @raster_order_group(1) pub extra: Rgb10A2<Vec4<f16>>
+}
+
+pub struct ExplicitOut {
+    @imageblock_data pub pixel: ExplicitMaster
+}
+
+@fragment
+pub fn write_gbuffer() -> GBufferPixel {
+    GBufferPixel {
+        albedo: Vec4<f16>(0.8f16, 0.3f16, 0.2f16, 1.0f16)
+        hdr: Vec4<f32>(1.5, 0.9, 0.4, 1.0)
+        rough_metal: Vec2<f16>(0.4f16, 0.1f16)
+        ao: 1.0f16
+    }
+}
+
+@fragment
+pub fn write_explicit_gbuffer() -> ExplicitOut {
+    ExplicitOut {
+        pixel: ExplicitMaster {
+            albedo: Vec4<f16>(0.5f16, 0.5f16, 0.5f16, 1.0f16)
+            hdr: Vec3<f32>(1.0, 0.8, 0.6)
+            rough_metal: Vec2<f16>(0.3f16, 0.2f16)
+            ao: 1.0f16
+            extra: Vec4<f16>(1.0f16, 0.0f16, 0.0f16, 1.0f16)
+        }
+    }
+}
+
+@kernel
+pub fn resolve_tile(
+    mut img: Imageblock<GBufferPixel, Implicit>,
+    @thread_position_in_threadgroup tid: Vec2<u16>,
+    @buffer(0) mut out: Device<Vec4<f32>>,
+    @thread_index_in_threadgroup flat_id: u16,
+) {
+    let data = img.read(tid)
+    out[flat_id] = Vec4<f32>(data.hdr.xyz * Vec3<f32>(data.albedo.x.to_f32(), data.albedo.y.to_f32(), data.albedo.z.to_f32()), 1.0)
+}
+
+@kernel
+pub fn clear_explicit_tile(
+    mut img: Imageblock<ExplicitMaster, Explicit>,
+    @thread_position_in_threadgroup tid: Vec2<u16>,
+) {
+    let v = ExplicitMaster {
+        albedo: Vec4<f16>(0.0f16)
+        hdr: Vec3<f32>(0.0)
+        rough_metal: Vec2<f16>(0.0f16)
+        ao: 0.0f16
+        extra: Vec4<f16>(0.0f16)
+    }
+    img.write(v, tid, 0xFFFFu16)
+}

@@ -1,0 +1,113 @@
+namespace shaders.curves_and_metal41
+
+// `<metal_curves>` (§6.19.7), indirect instance descriptors & MTLResourceID (§6.19.6),
+// multiplane blockwise tensor (§2.22.2.4), texture `.fence()` (§6.13.17),
+// Metal 4.0 `render_command` raster/depth state setters (§6.17.1),
+// and Metal 4.0 sampler `reduction` + `bias` (§2.10).
+
+const SAMP_M4: Sampler = Sampler.new(
+    coord: .Normalized,
+    min_filter: .Linear,
+    mag_filter: .Nearest,
+    reduction: .Maximum,
+    bias: 0.5,
+)
+
+type QuantTensor = Tensor<
+    Device<Int4b>,
+    Dextents<i32, 2>,
+    TensorHandle,
+    TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>,
+>
+
+static_assert(QuantTensor::get_block_size<TensorPlaneScales>(0) == 32, "scale block size")
+
+pub struct IcbM4Args {
+    @id(0) pub cb: CommandBuffer
+    @id(1) pub cb_copy: CommandBuffer
+    @id(2) pub rpso: RenderPipelineState
+    @id(3) pub dss: DepthStencilState
+}
+
+@kernel
+pub fn eval_curves(
+    @buffer(0) ts: Device<f32>,
+    @buffer(1) mut out_pos: Device<Vec4<f32>>,
+    @buffer(2) mut out_tan: Device<Vec4<f32>>,
+    @buffer(3) mut out_all: Device<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let t = ts[tid]
+    let p0 = Vec4<f32>(0.0, 0.0, 0.0, 1.0)
+    let p1 = Vec4<f32>(1.0, 2.0, 0.0, 1.0)
+    let p2 = Vec4<f32>(2.0, 2.0, 0.0, 1.0)
+    let p3 = Vec4<f32>(3.0, 0.0, 0.0, 1.0)
+    out_pos[tid] = bezier(t, p0, p1, p2, p3)
+    out_tan[tid] = bezier_derivative(t, p0, p1, p2, p3)
+    // Exercise all 12 `<metal_curves>` functions (18 quadratic + cubic overloads).
+    let acc = bezier(t, p0, p1, p2) + bezier_derivative(t, p0, p1, p2) + bezier_second_derivative(t, p0, p1, p2)
+        + bezier_second_derivative(t, p0, p1, p2, p3)
+        + bspline(t, p0, p1, p2) + bspline_derivative(t, p0, p1, p2) + bspline_second_derivative(t, p0, p1, p2)
+        + bspline(t, p0, p1, p2, p3) + bspline_derivative(t, p0, p1, p2, p3) + bspline_second_derivative(t, p0, p1, p2, p3)
+        + hermite(t, p0, p1, p2, p3) + hermite_derivative(t, p0, p1, p2, p3) + hermite_second_derivative(t, p0, p1, p2, p3)
+        + catmull_rom(t, p0, p1, p2, p3) + catmull_rom_derivative(t, p0, p1, p2, p3) + catmull_rom_second_derivative(t, p0, p1, p2, p3)
+    out_all[tid] = acc
+}
+
+@kernel
+pub fn metal41_extras(
+    @buffer(0) accel: AccelerationStructure<>,
+    @buffer(1) ias: InstanceAccelerationStructure,
+    @buffer(2) pas: PrimitiveAccelerationStructure,
+    @buffer(3) mut desc: Device<MTLAccelerationStructureInstanceDescriptor>,
+    @buffer(4) mut uid_desc: Device<MTLAccelerationStructureUserIDInstanceDescriptor>,
+    @buffer(5) icb: Constant<IcbM4Args>,
+    @buffer(6) qt: QuantTensor,
+    @texture(0) rw: Texture2d<f32, ReadWrite>,
+    @texture(1) ro: Texture2d<f32, Sample>,
+    @buffer(7) mut out: Device<Vec4<f32>>,
+) {
+    let rid: MTLResourceID = accel
+    let _ = rid
+    desc[0].mask = 0xFFu
+    desc[0].options = MTLAccelerationStructureInstanceOptionOpaque
+    uid_desc[0].userID = 42u
+    uid_desc[0].accelerationStructureIndex = 0u
+
+    let any_null = is_null_tensor(qt)
+        || is_null_acceleration_structure(accel)
+        || is_null_instance_acceleration_structure(ias)
+        || is_null_primitive_acceleration_structure(pas)
+        || is_null_texture(ro)
+
+    let hit_dist: f32 = 0.0
+    let isect: Intersector<triangle_data, instancing>
+    let r = Ray(Vec3<f32>(0.0), Vec3<f32>(0.0, 0.0, 1.0), 0.0, 10.0)
+    let _ = isect.intersect(r, ias, { res: IntersectionResultRef<triangle_data, instancing> => {
+        if res.get_type() == .Triangle {
+            hit_dist = res.get_distance() + res.get_triangle_barycentric_coord().x
+        }
+    } })
+
+    let sampled = ro.sample(SAMP_M4, Vec2<f32>(0.5, 0.5), level(0.0))
+    rw.write(sampled, Vec2<u32>(0, 0))
+    rw.fence()
+    let readback = rw.read(Vec2<u32>(0, 0))
+
+    threadgroup_barrier(.Device | .Threadgroup)
+
+    let rc = RenderCommand(icb.cb, 0)
+    rc.set_render_pipeline_state(icb.rpso)
+    rc.set_cull_mode(.Back)
+    rc.set_triangle_fill_mode(.Fill)
+    rc.set_depth_clip_mode(.Clip)
+    rc.set_depth_stencil_state(icb.dss)
+    let rc2 = RenderCommand(icb.cb_copy, 0)
+    rc2.copy_command(rc)
+
+    let ext0 = qt.get_extent<TensorPlaneScales>(0)
+    let _ = ext0
+    let _ = qt.get<TensorPlaneData>(0, 0)
+    let _ = FLT_MIN + FLT_MAX + HALF_MAX.to_f32()
+    out[0] = any_null ? Vec4<f32>(0.0) : (readback + Vec4<f32>(M_PI_F, M_PI_BF.to_f32(), hit_dist, 0.0))
+}

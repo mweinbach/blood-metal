@@ -1,0 +1,383 @@
+namespace blood_model
+
+/// Sampling parameters controlling autoregressive token generation.
+@derive(Copy, Show)
+pub struct SampleConfig {
+    pub max_new_tokens: u32 = 32
+    pub temperature: f32 = 0.0
+    pub top_k: u32 = 0
+    pub top_p: f32 = 1.0
+    pub seed: u64 = 42
+    pub ignore_eos: bool = false
+    pub add_bos: bool = false
+}
+
+/// Output of `generate_text`, including token IDs, decoded string, timings, and weight stats.
+pub struct GenerateResult {
+    pub prompt_tokens: Vec<i32>
+    pub generated_tokens: Vec<i32>
+    pub text: str
+    pub prefill_ns: u64
+    pub decode_ns: u64
+    pub load_report: WeightLoadReport
+}
+
+priv fn gen_argmax(logits: [f32]) -> i32 {
+    let best_i: i32 = 0
+    let best_v: f64 = 0.0
+    let have = false
+    for i in 0..logits.len() {
+        let v = logits[i].to_f64()
+        if std.f64.is_nan(v) { continue }
+        if !have || v > best_v {
+            best_v = v
+            best_i = i.to_i32()
+            have = true
+        }
+    }
+    best_i
+}
+
+/// Samples the next token ID from `logits` using deterministic argmax when
+/// `temperature` is NaN or `<= 0.0` or `top_k == 1`, or temperature-scaled softmax + top-k + top-p sampling.
+pub fn sample_next_token(logits: [f32], cfg: SampleConfig, mut rng: blood_metal_graph.Rng) -> i32 {
+    if logits.is_empty() { return 0 }
+    if std.f32.is_nan(cfg.temperature) || cfg.temperature <= 0.0 || cfg.top_k == 1 {
+        return gen_argmax(logits)
+    }
+
+    let pos_inf: Vec<i32> = []
+    for i in 0..logits.len() {
+        let v = logits[i].to_f64()
+        if v > 0.0 && std.f64.is_infinite(v) {
+            pos_inf.push(i.to_i32())
+        }
+    }
+    if !pos_inf.is_empty() {
+        return pos_inf[rng.next_u64() % pos_inf.len()]
+    }
+
+    let inv_t: f64 = 1.0 / cfg.temperature.to_f64()
+    if !std.f64.is_finite(inv_t) {
+        return gen_argmax(logits)
+    }
+    let max_l: f64 = 0.0
+    let have_m = false
+    for i in 0..logits.len() {
+        let v = logits[i].to_f64()
+        if !std.f64.is_finite(v) { continue }
+        let s = v * inv_t
+        if !std.f64.is_finite(s) { continue }
+        if !have_m || s > max_l {
+            max_l = s
+            have_m = true
+        }
+    }
+    if !have_m { return gen_argmax(logits) }
+
+    let probs: Vec<(f64, i32)> = Vec.with_capacity(logits.len())
+    let sum: f64 = 0.0
+    for i in 0..logits.len() {
+        let v = logits[i].to_f64()
+        let p: f64 = if std.f64.is_finite(v) {
+            std.f64.exp(v * inv_t - max_l)
+        } else {
+            0.0
+        }
+        if std.f64.is_finite(p) && p > 0.0 {
+            sum += p
+            probs.push((p, i.to_i32()))
+        } else {
+            probs.push((0.0, i.to_i32()))
+        }
+    }
+    if !std.f64.is_finite(sum) || sum <= 0.0 { return gen_argmax(logits) }
+    for elem in mut probs {
+        elem = (elem.0 / sum, elem.1)
+    }
+
+    // Sort descending by probability, breaking ties by smaller token ID.
+    let n = probs.len()
+    if n >= 2 {
+        let start = n / 2
+        while start > 0 {
+            start -= 1
+            let root = start
+            while root * 2 + 1 < n {
+                let child = root * 2 + 1
+                let sw = root
+                if gen_prob_worse(probs[sw], probs[child]) { sw = child }
+                if child + 1 < n && gen_prob_worse(probs[sw], probs[child + 1]) { sw = child + 1 }
+                if sw == root { break }
+                let tmp = probs[root]
+                probs[root] = probs[sw]
+                probs[sw] = tmp
+                root = sw
+            }
+        }
+        let end = n - 1
+        while end > 0 {
+            let tmp = probs[end]
+            probs[end] = probs[0]
+            probs[0] = tmp
+            let root: u64 = 0
+            while root * 2 + 1 < end {
+                let child = root * 2 + 1
+                let sw = root
+                if gen_prob_worse(probs[sw], probs[child]) { sw = child }
+                if child + 1 < end && gen_prob_worse(probs[sw], probs[child + 1]) { sw = child + 1 }
+                if sw == root { break }
+                let t2 = probs[root]
+                probs[root] = probs[sw]
+                probs[sw] = t2
+                root = sw
+            }
+            end -= 1
+        }
+    }
+
+    let keep = probs.len()
+    if cfg.top_k > 0 && cfg.top_k.to_u64() < keep {
+        keep = cfg.top_k.to_u64()
+    }
+    if keep == 0 { keep = 1 }
+    if cfg.top_p < 1.0 {
+        let top_p = cfg.top_p.to_f64()
+        let cum: f64 = 0.0
+        let cut: u64 = 1
+        for i in 0..keep {
+            cum += probs[i].0
+            cut = i + 1
+            if cum >= top_p { break }
+        }
+        keep = cut
+    }
+
+    let renorm: f64 = 0.0
+    for i in 0..keep { renorm += probs[i].0 }
+    if !std.f64.is_finite(renorm) || renorm <= 0.0 { return gen_argmax(logits) }
+    let r = rng.next_f64() * renorm
+    let acc: f64 = 0.0
+    for i in 0..keep {
+        acc += probs[i].0
+        if r < acc { return probs[i].1 }
+    }
+    probs[keep - 1].1
+}
+
+// Returns true when `a` has strictly higher rank than `b` (min-heap on rank yields descending sort).
+priv fn gen_prob_worse(a: (f64, i32), b: (f64, i32)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+priv fn gen_write_scalar_token(
+    mut s: GpuSession,
+    in_idx: u64,
+    val: i32,
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let meta = s.input_meta(in_idx)?
+    let nid = s.plan.graph.inputs[in_idx]
+    match meta.dtype {
+        .I32 | .U32 => {
+            let b = std.bytes.Bytes.with_capacity(4)
+            let x: i64 = val.to_i64()
+            let bits: u32 = if x < 0 { (4294967296 + x).to_u32() } else { x.to_u32() }
+            b.push_u32_le(bits)
+            s.write_node_bytes(nid, std.bytes.Bytes.into_vec(move b))?
+        }
+        .I64 | .U64 => {
+            let b = std.bytes.Bytes.with_capacity(8)
+            let x: i64 = val.to_i64()
+            let bits: u64 = if x >= 0 {
+                x.to_u64()
+            } else {
+                (x + 0x4000_0000_0000_0000 + 0x4000_0000_0000_0000).to_u64() | 0x8000_0000_0000_0000
+            }
+            b.push_u64_le(bits)
+            s.write_node_bytes(nid, std.bytes.Bytes.into_vec(move b))?
+        }
+        other => fail model_err("unsupported integer input dtype ${other.short_name()} for token input $in_idx")
+    }
+}
+
+priv fn gen_read_logits_f32(
+    s: GpuSession,
+    out_idx: u64,
+) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let meta = s.output_meta(out_idx)?
+    let numel = meta.shape.numel()
+    let oid = s.plan.graph.outputs[out_idx]
+    let raw = s.read_node_bytes(oid)?
+    match meta.dtype {
+        .F32 | .F16 | .BF16 => {
+            try { blood_metal_graph.decode_tensor_to_f32(raw, meta.dtype, numel)? } catch {
+                e => fail wrap_graph_err("decode logits", e)
+            }
+        }
+        other => fail model_err("unsupported logits dtype ${other.short_name()}")
+    }
+}
+
+priv fn gen_step_token(
+    mut s: GpuSession,
+    input_ids_idx: u64,
+    positions_idx: Option<u64>,
+    logits_idx: u64,
+    tok_id: i32,
+    pos: u32,
+) -> (Vec<f32>, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let _ = s.set_sdpa_valid_kv_len(pos + 1)
+    gen_write_scalar_token(mut s, input_ids_idx, tok_id)?
+    if positions_idx is .Some(pidx) {
+        gen_write_scalar_token(mut s, pidx, pos.to_i32())?
+    }
+    let ns = s.run()?
+    let logits = gen_read_logits_f32(s, logits_idx)?
+    (logits, ns)
+}
+
+/// Runs autoregressive prefill + decode on an initialized single-token decode `GpuSession`.
+/// Returns `(generated_tokens, decoded_text, prefill_ns, decode_ns)`.
+pub fn generate_from_session(
+    mut s: GpuSession,
+    tok: blood_metal_graph.Tokenizer,
+    prompt_ids: [i32],
+    scfg: SampleConfig,
+    kv_cap: u64,
+) -> (Vec<i32>, str, u64, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.persistent_active {
+        fail model_err("generate_from_session does not support persistent megakernel sessions")
+    }
+    if prompt_ids.is_empty() {
+        fail model_err("generate_from_session requires at least 1 prompt token")
+    }
+    let max_new_u = scfg.max_new_tokens.to_u64()
+    let i32_max = std.i32.MAX.to_u64()
+    if prompt_ids.len() > i32_max || max_new_u > i32_max - prompt_ids.len() {
+        fail model_err("prompt (${prompt_ids.len()}) + max_new_tokens (${scfg.max_new_tokens}) exceeds i32::MAX")
+    }
+    let total_need = prompt_ids.len() + max_new_u
+    if total_need > kv_cap {
+        fail model_err("prompt (${prompt_ids.len()}) + max_new_tokens (${scfg.max_new_tokens}) = $total_need exceeds kv_cap ($kv_cap)")
+    }
+    if s.compiled_kv_cap() is .Some(ccap) && total_need > ccap {
+        fail model_err("prompt + max_new_tokens ($total_need) exceeds compiled KV cache capacity ($ccap)")
+    }
+    if s.input_count() == 0 {
+        fail model_err("compiled session has no inputs")
+    }
+    if s.output_count() == 0 {
+        fail model_err("compiled session has no outputs")
+    }
+    let input_ids_idx: u64 = 0
+    let positions_idx: Option<u64> = .None
+    for i in 0..s.input_count() {
+        let nm = s.input_name(i)?
+        if nm == "input_ids" {
+            input_ids_idx = i
+        } else if nm == "positions" {
+            positions_idx = .Some(i)
+        }
+    }
+    if s.input_meta(input_ids_idx)?.shape.numel() != 1 {
+        fail model_err("generate_from_session requires scalar (numel=1) input_ids input")
+    }
+    if positions_idx is .Some(pidx) {
+        if s.input_meta(pidx)?.shape.numel() != 1 {
+            fail model_err("generate_from_session requires scalar (numel=1) positions input")
+        }
+    }
+    let logits_idx: u64 = 0
+
+    s.reset_states()?
+
+    let prefill_ns: u64 = 0
+    let logits: Vec<f32> = []
+    for i in 0..prompt_ids.len() {
+        let (step_logits, ns) = gen_step_token(mut s, input_ids_idx, positions_idx, logits_idx, prompt_ids[i], i.to_u32())?
+        prefill_ns += ns
+        logits = move step_logits
+    }
+
+    let rng = blood_metal_graph.Rng.new(scfg.seed)
+    let generated: Vec<i32> = []
+    let pending: Vec<u8> = []
+    let out_text = std.text.Builder.new()
+    let decode_ns: u64 = 0
+    let prompt_len = prompt_ids.len()
+    let max_new = scfg.max_new_tokens.to_u64()
+
+    for step in 0..max_new {
+        let next_id = sample_next_token(logits, scfg, mut rng)
+        if !scfg.ignore_eos && tok.is_eos(next_id) {
+            break
+        }
+        generated.push(next_id)
+        let piece = tok.decode_stream(next_id, mut pending, true)
+        if !piece.is_empty() {
+            out_text.push_str(piece)
+        }
+        if step + 1 < max_new {
+            let pos = (prompt_len + step).to_u32()
+            let (step_logits, ns) = gen_step_token(mut s, input_ids_idx, positions_idx, logits_idx, next_id, pos)?
+            decode_ns += ns
+            logits = move step_logits
+        }
+    }
+
+    if !pending.is_empty() {
+        out_text.push_str(std.text.from_utf8_lossy(pending))
+    }
+    let text = std.text.Builder.finish(move out_text)
+    if tok.strip_leading_space && !text.is_empty() && text.byte(0) == ' ' {
+        let rest: view str = text[1..]
+        return (generated, rest.to_owned(), prefill_ns, decode_ns)
+    }
+    (generated, text, prefill_ns, decode_ns)
+}
+
+/// Loads `config.json`, tokenizer, and `.safetensors` weights from `model_dir`, compiles a
+/// single-token decode graph targeting `chip`, and generates text from `prompt`.
+pub fn generate_text(
+    model_dir: str,
+    prompt: str,
+    tok_path: Option<str>,
+    scfg: SampleConfig,
+    chip: blood_metal.ChipSpec,
+    kv_cap: u64,
+    max_layers_override: u64,
+    strict_weights: bool,
+) -> GenerateResult needs { blood_metal_rt.MetalSys, std.sys.Fs } fails { ModelError } {
+    let cfg = load_model_config(model_dir)?
+    let tp = match tok_path {
+        .Some(p) => p
+        .None => model_dir.clone()
+    }
+    let tok = load_tokenizer_from_path(tp)?
+    let prompt_ids = tok.encode(prompt, scfg.add_bos || tok.add_bos_token, false)
+    if prompt_ids.is_empty() {
+        fail model_err("prompt encoded to 0 tokens (pass --add-bos or non-empty text)")
+    }
+
+    let need = prompt_ids.len() + scfg.max_new_tokens.to_u64()
+    let eff_kv_cap = if kv_cap > need { kv_cap } else { need }
+    if eff_kv_cap == 0 { eff_kv_cap = 1 }
+
+    let g = blood_metal_graph.build_causal_lm_graph(cfg, 1, 1, eff_kv_cap - 1, .InferenceDecode, max_layers_override)
+    let plan = try { blood_metal_graph.compile_graph(g, chip, blood_metal_graph.CompileOptions.infer_decode())? } catch {
+        e => fail wrap_graph_err("compile decode graph", e)
+    }
+    let sess = GpuSession.new(plan, true)?
+    defer { GpuSession.release(move sess) }
+    let load_report = load_safetensors_weights_into_session(mut sess, model_dir, strict_weights)?
+    let (generated_tokens, text, prefill_ns, decode_ns) = generate_from_session(mut sess, tok, prompt_ids, scfg, eff_kv_cap)?
+
+    GenerateResult {
+        prompt_tokens: prompt_ids
+        generated_tokens
+        text
+        prefill_ns
+        decode_ns
+        load_report
+    }
+}

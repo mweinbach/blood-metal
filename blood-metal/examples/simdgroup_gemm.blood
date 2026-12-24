@@ -1,0 +1,18 @@
+namespace shaders.simdgroup_gemm
+
+// 8x8 FP32 matrix multiply-accumulate using simdgroup_matrix (MSL §2.6, §6.16).
+
+@kernel
+pub fn simdgroup_gemm_8x8(
+    @buffer(0) a: Device<f32>,
+    @buffer(1) b: Device<f32>,
+    @buffer(2) mut c: Device<f32>,
+) {
+    let ma: SimdgroupFloat8x8
+    let mb: SimdgroupFloat8x8
+    let mc = make_filled_simdgroup_matrix<f32, 8, 8>(0.0)
+    simdgroup_load(ma, a, 8)
+    simdgroup_load(mb, b, 8)
+    simdgroup_multiply_accumulate(mc, ma, mb, mc)
+    simdgroup_store(mc, c, 8)
+}

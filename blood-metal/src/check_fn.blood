@@ -1,0 +1,1102 @@
+namespace blood_metal
+
+priv fn c_check_fn_sig(mut c: Checker, fi: u64, mut seen_host_names: Set<str>) {
+    let fd = c.ast.fns[fi].clone()
+    if fd.name == "main" && fd.owner_type.is_none() {
+        c_err(mut c, "reserved_main", "§1.5.4", fd.span, "Metal functions cannot be named `main`")
+    }
+
+    let saved_tp = c.active_type_params.clone()
+    let saved_self = c.cur_self_ty
+    let owner_struct: Option<u64> = .None
+    if fd.owner_struct_idx is .Some(osi) {
+        owner_struct = .Some(osi)
+        let stps = c.ast.structs[osi].type_params.clone()
+        for tp in stps { c.active_type_params.push(tp.name.clone()) }
+        let ta_names: Vec<str> = if c.ast.structs[osi].is_specialization {
+            c.struct_spec_args[osi].clone()
+        } else {
+            let ns: Vec<str> = []
+            for tp in stps { ns.push(tp.name.clone()) }
+            ns
+        }
+        c.cur_self_ty = .Some(c.ts.intern(.Struct { name: c.ast.structs[osi].name.clone(), decl_idx: osi, type_args: ta_names }))
+    } else if fd.owner_type is .Some(oname) {
+        if c.struct_map.lookup(oname) is .Some(si) {
+            owner_struct = .Some(si)
+            let stps = if fd.owner_type_params.len() > 0 { fd.owner_type_params.clone() } else { c.ast.structs[si].type_params.clone() }
+            let ta_names: Vec<str> = []
+            for tp in stps {
+                c.active_type_params.push(tp.name.clone())
+                ta_names.push(tp.name.clone())
+            }
+            c.cur_self_ty = .Some(c.ts.intern(.Struct { name: c.ast.structs[si].name.clone(), decl_idx: si, type_args: ta_names }))
+        } else {
+            c_err(mut c, "unknown_type", "§1.5.2", fd.span, "cannot define method `${fd.name}` on unknown struct/class `$oname`")
+        }
+    }
+    let is_template = fd.type_params.len() > 0 || fd.is_specialization
+    for tp in fd.type_params {
+        c.active_type_params.push(tp.name.clone())
+    }
+    if fd.is_specialization {
+        if fd.type_params.len() > 0 {
+            c_err(mut c, "partial_fn_spec_forbidden", "§1.5.2", fd.span, "C++17 does not allow partial specialization of function templates; use function overloading instead")
+        }
+        let sargs: Vec<str> = []
+        for sa in fd.spec_args {
+            match sa {
+                .Int { value, .. } => sargs.push("$value")
+                .Type(tt) => sargs.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+            }
+        }
+        c.fn_spec_args[fi] = sargs
+        if c.fn_map.lookup(fd.name) is .Some(cands) {
+            let found_prim = for ci in cands {
+                if c.ast.fns[ci].type_params.len() == fd.spec_args.len() { break true }
+            } else { false }
+            let any_tpl = for ci in cands {
+                if c.ast.fns[ci].type_params.len() > 0 { break true }
+            } else { false }
+            if !any_tpl {
+                c_err(mut c, "not_a_template", "§1.5.2", fd.span, "cannot specialize non-template function `${fd.name}`")
+            } else if !found_prim {
+                c_err(mut c, "arity_mismatch", "§1.5.2", fd.span, "specialization of `${fd.name}` has ${fd.spec_args.len()} type argument(s), which does not match any primary template")
+            }
+        } else {
+            c_err(mut c, "not_a_template", "§1.5.2", fd.span, "cannot specialize unknown template function `${fd.name}`")
+        }
+    }
+
+    let stage = Stage.Helper
+    let stage_count: u64 = 0
+    let early_ft = false
+    let persistent = false
+    let fp_usage: Option<str> = .None
+    let cont_relief: Option<str> = .None
+    let is_constructor = false
+    let is_destructor = false
+    let operator_sym: Option<str> = .None
+    let patch_kind: Option<str> = .None
+    let patch_count: Option<u64> = .None
+    let max_threads: Option<u64> = .None
+    let req_threads: Vec<u64> = []
+    let max_tg_mesh: Option<u64> = .None
+    let host_name: Option<str> = .None
+    let user_ann: Option<str> = .None
+    let isect_args: Vec<str> = []
+
+    for a in fd.attrs {
+        if a.name == "vertex" {
+            stage = .Vertex; stage_count += 1
+        } else if a.name == "fragment" {
+            stage = .Fragment; stage_count += 1
+        } else if a.name == "kernel" {
+            stage = .Kernel; stage_count += 1
+        } else if a.name == "visible" {
+            c_require_version(mut c, .Metal2_3, "§5.1.4", a.span, "`@visible` function")
+            stage = .Visible; stage_count += 1
+        } else if a.name == "stitchable" {
+            c_require_version(mut c, .Metal2_4, "§5.1.5", a.span, "`@stitchable` function")
+            stage = .Stitchable; stage_count += 1
+        } else if a.name == "object" {
+            c_require_version(mut c, .Metal3_0, "§5.1.7", a.span, "`@object` function")
+            c_require_gpu_cap(mut c, .MeshShaders, "§5.1.7", a.span, "`@object` function")
+            stage = .Object; stage_count += 1
+        } else if a.name == "mesh" {
+            c_require_version(mut c, .Metal3_0, "§5.1.8", a.span, "`@mesh` function")
+            c_require_gpu_cap(mut c, .MeshShaders, "§5.1.8", a.span, "`@mesh` function")
+            stage = .Mesh; stage_count += 1
+        } else if a.name == "intersection" {
+            c_require_version(mut c, .Metal2_3, "§5.1.6", a.span, "`@intersection` function")
+            c_require_gpu_cap(mut c, .RayTracing, "§5.1.6", a.span, "`@intersection` function")
+            c.headers.raytracing = true
+            stage = .Intersection; stage_count += 1
+            for ia in a.args {
+                match ia {
+                    .Ident { name, .. } => isect_args.push(name.clone())
+                    _ => c_err(mut c, "invalid_attr", "§5.1.6", a.span, "`@intersection` arguments must be identifiers")
+                }
+            }
+            if isect_args.len() == 0 {
+                c_err(mut c, "invalid_attr", "§5.1.6", a.span, "`@intersection` requires a primitive type (`triangle`, `bounding_box`, or `curve`)")
+            } else if isect_args[0] == "curve" {
+                c_require_version(mut c, .Metal3_1, "§5.1.6", a.span, "`curve` intersection function")
+            } else if isect_args[0] != "triangle" && isect_args[0] != "bounding_box" {
+                c_err(mut c, "invalid_attr", "§5.1.6", a.span, "unknown intersection primitive type `${isect_args[0]}`")
+            }
+            for ti in 1..isect_args.len() {
+                if lookup_intersection_tag(isect_args[ti]) is .Some(mv) {
+                    c_require_version(mut c, mv, "§5.1.6", a.span, "intersection tag `${isect_args[ti]}`")
+                }
+            }
+        } else if a.name == "early_fragment_tests" {
+            early_ft = true
+        } else if a.name == "patch" {
+            c_require_gpu_cap(mut c, .Tessellation, "§5.1.1.2", a.span, "`@patch` tessellation")
+            if a.args.len() < 1 || a.args.len() > 2 {
+                c_err(mut c, "invalid_patch", "§5.1.1.2", a.span, "`@patch` expects `(quad|triangle)` or `(quad|triangle, N)`")
+            } else {
+                match a.args[0] {
+                    .Ident { name, .. } if name == "quad" || name == "triangle" => patch_kind = .Some(name.clone())
+                    _ => c_err(mut c, "invalid_patch", "§5.1.1.2", a.span, "`@patch` type must be `quad` or `triangle`")
+                }
+                if a.args.len() == 2 {
+                    match a.args[1] {
+                        .Int { value, .. } if value <= 32 => patch_count = .Some(value)
+                        _ => c_err(mut c, "invalid_patch", "§5.1.1.2", a.span, "`@patch` control point count must be in 0..=32")
+                    }
+                }
+            }
+        } else if a.name == "max_total_threads_per_threadgroup" {
+            if a.args.len() == 1 {
+                match a.args[0] {
+                    .Int { value, .. } => max_threads = .Some(value)
+                    _ => c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@max_total_threads_per_threadgroup` requires an integer")
+                }
+            } else {
+                c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@max_total_threads_per_threadgroup` requires 1 integer argument")
+            }
+        } else if a.name == "required_threads_per_threadgroup" {
+            c_require_version(mut c, .Metal4_0, "§5.1.3", a.span, "`@required_threads_per_threadgroup`")
+            if a.args.len() != 1 && a.args.len() != 3 {
+                c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@required_threads_per_threadgroup` takes 1 or 3 integer arguments")
+            }
+            for ra in a.args {
+                match ra {
+                    .Int { value, .. } => req_threads.push(value)
+                    _ => c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@required_threads_per_threadgroup` arguments must be integers")
+                }
+            }
+        } else if a.name == "max_total_threadgroups_per_mesh_grid" {
+            c_require_version(mut c, .Metal3_0, "§5.1.7", a.span, "`@max_total_threadgroups_per_mesh_grid`")
+            if a.args.len() == 1 {
+                match a.args[0] {
+                    .Int { value, .. } => max_tg_mesh = .Some(value)
+                    _ => c_err(mut c, "invalid_attr", "§5.1.7", a.span, "`@max_total_threadgroups_per_mesh_grid` requires an integer")
+                }
+            }
+        } else if a.name == "host_name" {
+            c_require_version(mut c, .Metal2_2, "§5.1.10", a.span, "`@host_name`")
+            if a.args.len() == 1 {
+                match a.args[0] {
+                    .Str { value, .. } => host_name = .Some(value.clone())
+                    _ => c_err(mut c, "invalid_attr", "§5.1.10", a.span, "`@host_name` requires a string literal")
+                }
+            } else {
+                c_err(mut c, "invalid_attr", "§5.1.10", a.span, "`@host_name` requires 1 string argument")
+            }
+        } else if a.name == "user_annotation" {
+            c_require_version(mut c, .Metal4_0, "§5.1.12", a.span, "`@user_annotation`")
+            if a.args.len() == 1 {
+                match a.args[0] {
+                    .Str { value, .. } => user_ann = .Some(value.clone())
+                    _ => c_err(mut c, "invalid_attr", "§5.1.12", a.span, "`@user_annotation` requires a string literal")
+                }
+            }
+        } else if a.name == "constructor" {
+            if owner_struct.is_none() {
+                c_err(mut c, "invalid_attr", "§1.5.2", a.span, "`@constructor` is only valid on member functions")
+            }
+            is_constructor = true
+        } else if a.name == "destructor" {
+            if owner_struct.is_none() {
+                c_err(mut c, "invalid_attr", "§1.5.2", a.span, "`@destructor` is only valid on member functions")
+            }
+            if fd.is_const {
+                c_err(mut c, "constexpr_destructor", "§1.5.4", a.span, "C++17 destructors cannot be `const fn` (`constexpr`)")
+            }
+            is_destructor = true
+        } else if a.name == "operator" {
+            if a.args.len() == 1 {
+                if a.args[0] is .Str { value, .. } {
+                    if c_is_valid_operator_sym(value) {
+                        operator_sym = .Some(value.clone())
+                    } else {
+                        c_err(mut c, "invalid_attr", "§1.5.1", a.span, "unsupported operator symbol `$value` in `@operator`")
+                    }
+                } else {
+                    c_err(mut c, "invalid_attr", "§1.5.1", a.span, "`@operator` requires a quoted operator symbol (e.g. `@operator(\"+\")`)")
+                }
+            } else {
+                c_err(mut c, "invalid_attr", "§1.5.1", a.span, "`@operator` requires 1 string argument")
+            }
+        } else if a.name == "inline" || a.name == "noinline" || a.name == "always_inline" || a.name == "nodiscard" || a.name == "maybe_unused" {
+            ()
+        } else if a.name == "persistent" {
+            c_require_version(mut c, .Metal4_1, "§5.1.3", a.span, "`@persistent`")
+            persistent = true
+        } else if a.name == "forward_progress_usage" {
+            c_require_version(mut c, .Metal4_1, "§5.1.3", a.span, "`@forward_progress_usage`")
+            if a.args.len() == 1 {
+                match a.args[0] {
+                    .Ident { name: fv, .. } if fv == "automatic" || fv == "weak" || fv == "simdgroup_parallel" => fp_usage = .Some(fv.clone())
+                    _ => c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@forward_progress_usage` must be `automatic`, `weak`, or `simdgroup_parallel`")
+                }
+            } else {
+                c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@forward_progress_usage` requires 1 argument (`automatic`, `weak`, or `simdgroup_parallel`)")
+            }
+        } else if a.name == "contention_relief" {
+            c_require_version(mut c, .Metal4_1, "§5.1.3", a.span, "`@contention_relief`")
+            if a.args.len() == 1 {
+                match a.args[0] {
+                    .Ident { name: cv, .. } if cv == "default" || cv == "automatic" || cv == "none" => cont_relief = .Some(cv.clone())
+                    _ => c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@contention_relief` must be `default`, `automatic`, or `none`")
+                }
+            } else {
+                c_err(mut c, "invalid_attr", "§5.1.3", a.span, "`@contention_relief` requires 1 argument (`default`, `automatic`, or `none`)")
+            }
+        } else {
+            c_err(mut c, "unknown_fn_attr", "§5.1", a.span, "unknown function attribute `@${a.name}`")
+        }
+    }
+
+    if stage_count > 1 {
+        c_err(mut c, "multiple_stages", "§5.1", fd.span, "function `${fd.name}` cannot have more than one Metal stage qualifier")
+    }
+    if early_ft && !(stage is .Fragment) {
+        c_err(mut c, "early_fragment_tests_stage", "§5.1.2", fd.span, "`@early_fragment_tests` is only valid on `@fragment` functions")
+    }
+    if persistent && !(stage is .Kernel) {
+        c_err(mut c, "persistent_stage", "§5.1.3", fd.span, "`@persistent` is only valid on `@kernel` functions")
+    }
+    if fp_usage.is_some() && !(stage is .Kernel) {
+        c_err(mut c, "forward_progress_stage", "§5.1.3", fd.span, "`@forward_progress_usage` is only valid on `@kernel` functions")
+    }
+    if persistent {
+        if fp_usage is .Some(fv) {
+            if fv == "weak" {
+                c_warn(mut c, "persistent_weak_progress", "MTL4ComputePipeline.h", fd.span, "`@persistent` with `@forward_progress_usage(weak)` is rejected when `optimizeForPersistentKernel` is enabled; prefer `automatic` or `simdgroup_parallel`")
+            }
+        }
+    }
+    if patch_kind.is_some() && !(stage is .Vertex) {
+        c_err(mut c, "patch_stage", "§5.1.1.2", fd.span, "`@patch` is only valid on `@vertex` functions")
+    }
+    if max_threads.is_some() && !(stage is .Kernel | .Object | .Mesh) {
+        c_err(mut c, "invalid_attr", "§5.1.3", fd.span, "`@max_total_threads_per_threadgroup` is only valid on `@kernel`, `@object`, or `@mesh` functions")
+    }
+    if req_threads.len() > 0 && !(stage is .Kernel | .Object | .Mesh) {
+        c_err(mut c, "invalid_attr", "§5.1.3", fd.span, "`@required_threads_per_threadgroup` is only valid on `@kernel`, `@object`, or `@mesh` functions")
+    }
+    if host_name.is_some() && !stage_is_qualified(stage) {
+        c_err(mut c, "invalid_attr", "§5.1.10", fd.span, "`@host_name` is only valid on qualified Metal functions")
+    }
+    if is_template && stage_is_qualified(stage) {
+        c_require_version(mut c, .Metal2_2, "§5.1.11", fd.span, "templated qualified function `${fd.name}`")
+    }
+
+    let api_name = if host_name is .Some(hn) {
+        hn
+    } else if c.options.keep_namespace && c.ast.namespace_parts.len() > 0 {
+        let joined = std.text.join(c.ast.namespace_parts, "::")
+        "$joined::${fd.name}"
+    } else {
+        fd.name.clone()
+    }
+    if stage_is_qualified(stage) && !is_template && !seen_host_names.insert(api_name.clone()) {
+        c_err(mut c, "duplicate_host_name", "§5.1.10", fd.span, "duplicate Metal API function name `$api_name`")
+    }
+
+    let ret_ty = if fd.ret_ty is .Some(rt) { c_resolve_type(mut c, rt, false) } else { c.ts.ty_void }
+    if c.ts.nodes[ret_ty.idx] is .IntersectionQuery(_) {
+        c_err(mut c, "non_copyable_return", "§2.17.8", fd.span, "`intersection_query` cannot be returned from a function")
+    }
+    if (stage is .Kernel | .Object | .Mesh) && !(ret_ty == c.ts.ty_void || is_type_error(ret_ty)) {
+        c_err(mut c, "stage_return_void", "§5.1.3", fd.span, "`@${stage_name(stage)}` function `${fd.name}` must return `()` (`void`)")
+    }
+
+    let used_buf: Set<u64> = Set.new()
+    let used_tex: Set<u64> = Set.new()
+    let used_smp: Set<u64> = Set.new()
+    let used_tg: Set<u64> = Set.new()
+    let params: Vec<ParamInfo> = []
+    let stage_in_count: u64 = 0
+    let sample_mask_count: u64 = 0
+    let payload_count: u64 = 0
+    let seen_params: Set<str> = Set.new()
+    let frag_color_in: Map<u64, TyId> = Map.new()
+    let bi_types: Map<str, TyId> = Map.new()
+    let is_patch = patch_kind.is_some()
+
+    let has_self = false
+    let self_space: Option<AddressSpace> = .None
+    let self_const = true
+
+    for pi in 0..fd.params.len() {
+        let pd = fd.params[pi].clone()
+        if pi == 0 && pd.name == "self" && owner_struct.is_some() {
+            has_self = true
+            self_const = !pd.is_mut
+            for a in pd.attrs {
+                if a.name == "thread" && a.args.len() == 0 {
+                    self_space = .Some(.Thread)
+                } else if a.name == "device" && a.args.len() == 0 {
+                    self_space = .Some(.Device)
+                } else if a.name == "constant" && a.args.len() == 0 {
+                    self_space = .Some(.Constant)
+                    self_const = true
+                } else if a.name == "threadgroup" && a.args.len() == 0 {
+                    self_space = .Some(.Threadgroup)
+                } else if a.name == "const" && a.args.len() == 0 {
+                    self_const = true
+                } else {
+                    c_err(mut c, "unknown_param_attr", "§4", a.span, "unknown receiver attribute `@${a.name}` on `self` (expected `@thread`, `@device`, `@constant`, or `@threadgroup`)")
+                }
+            }
+            if self_space.is_none() && !is_constructor && !is_destructor && c.options.warn_missing_addr_spaces {
+                c_warn(mut c, "missing_addr_space", "§1.6.11", pd.span, "member function `${fd.name}` omits an explicit address-space qualifier on `self` (defaults to `thread`)")
+            }
+            continue
+        }
+        if !seen_params.insert(pd.name.clone()) {
+            c_err(mut c, "duplicate_param", "§5.2", pd.span, "duplicate parameter `${pd.name}` in `${fd.name}`")
+        }
+        let pty = c_resolve_type(mut c, pd.ty, pd.is_mut)
+        let is_coherent = false
+        let is_volatile = false
+        let binding = ParamBinding.None
+        let fc_guard: Option<str> = .None
+        let rog: Option<str> = .None
+        let post_depth = false
+        let is_isect_array_ref_bi = false
+
+        for a in pd.attrs {
+            if a.name == "coherent" {
+                c_require_version(mut c, .Metal3_2, "§4.8", a.span, "`@coherent` qualifier")
+                is_coherent = true
+            } else if a.name == "restrict" {
+                let rty = pty
+                let steps: u64 = 0
+                while steps < 16 && rty.idx < c.ts.nodes.len() {
+                    match c.ts.nodes[rty.idx] {
+                        .Uniform(inner) => {
+                            rty = inner
+                            steps += 1
+                        }
+                        _ => break
+                    }
+                }
+                let ok_restrict = if rty.idx < c.ts.nodes.len() {
+                    match c.ts.nodes[rty.idx] {
+                        .Ptr { kind: .Ptr, .. } => true
+                        .Auto | .TypeParam { .. } | .Error | .RawMsl { .. } => true
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                if !ok_restrict {
+                    c_err(mut c, "invalid_restrict", "§4", a.span, "`@restrict` applies only to pointer parameters, found `${format_msl_type(c.ts, pty)}`")
+                }
+            } else if a.name == "volatile" || a.name == "maybe_unused" {
+                if a.name == "volatile" { is_volatile = true }
+            } else if a.name == "function_constant" {
+                if a.args.len() == 1 {
+                    match a.args[0] {
+                        .Ident { name, .. } => fc_guard = .Some(name.clone())
+                        _ => c_err(mut c, "invalid_attr", "§5.8.1.2", a.span, "`@function_constant` on a parameter expects a constant name")
+                    }
+                }
+            } else if a.name == "raster_order_group" {
+                if !(stage is .Fragment) {
+                    c_err(mut c, "rog_stage", "§5.2.1.2", a.span, "`@raster_order_group` parameter attribute is only valid on `@fragment` functions")
+                }
+                c_require_gpu_cap(mut c, .RasterOrderGroups, "§5.2.1.2", a.span, "`@raster_order_group`")
+                if a.args.len() == 1 {
+                    match a.args[0] {
+                        .Int { raw, .. } => rog = .Some(raw.clone())
+                        .Ident { name, .. } => rog = .Some(name.clone())
+                        _ => c_err(mut c, "invalid_attr", "§5.2.1.2", a.span, "`@raster_order_group` requires an integer or function constant")
+                    }
+                }
+            } else if a.name == "post_depth_coverage" {
+                post_depth = true
+                if !early_ft {
+                    c_err(mut c, "post_depth_requires_early", "§5.2.3.4", a.span, "`@post_depth_coverage` requires `@early_fragment_tests` on the `@fragment` function")
+                }
+            } else if a.name == "stage_in" {
+                stage_in_count += 1
+                binding = .StageIn
+            } else if a.name == "payload" {
+                payload_count += 1
+                binding = .Payload
+            } else if a.name == "imageblock_data" {
+                c_require_version(mut c, .Metal2_3, "§5.6", a.span, "`@imageblock_data`")
+                c_require_gpu_cap(mut c, .TileAndImageblock, "§5.6", a.span, "`@imageblock_data`")
+                if !(stage is .Fragment) {
+                    c_err(mut c, "imageblock_stage", "§5.6.3", a.span, "`@imageblock_data` is only valid on `@fragment` functions")
+                }
+                let master: Option<str> = if a.args.len() == 1 {
+                    match a.args[0] { .Ident { name, .. } => .Some(name.clone()), _ => .None }
+                } else {
+                    .None
+                }
+                binding = .ImageblockData { master }
+            } else if a.name == "color" {
+                if !(stage is .Fragment) {
+                    c_err(mut c, "invalid_attr", "§5.2.3.4", a.span, "`@color(m)` input is only valid on `@fragment` functions")
+                }
+                if a.args.len() == 1 {
+                    match a.args[0] {
+                        .Int { value, .. } => {
+                            binding = .Color { index: value, index_expr: .None }
+                            frag_color_in.insert(value, pty)
+                        }
+                        .Ident { name, .. } => binding = .Color { index: 0, index_expr: .Some(name.clone()) }
+                        _ => c_err(mut c, "invalid_attr", "§5.2.3.4", a.span, "`@color` requires an integer index or function constant")
+                    }
+                }
+                if !c_is_color_type(c.ts, pty) {
+                    c_err(mut c, "invalid_color_type", "§5.2.3.4", pd.span, "`@color` input requires scalar/vector `f32`, `f16`, `i32`, `u32`, `i16`, or `u16`")
+                }
+            } else if a.name == "buffer" || a.name == "texture" || a.name == "sampler" || a.name == "threadgroup" {
+                let bk = if a.name == "buffer" {
+                    BindingKind.Buffer
+                } else if a.name == "texture" {
+                    BindingKind.Texture
+                } else if a.name == "sampler" {
+                    BindingKind.Sampler
+                } else {
+                    BindingKind.Threadgroup
+                }
+                if a.args.len() == 1 {
+                    match a.args[0] {
+                        .Int { value, .. } => binding = .Resource { kind: bk, index: value, index_expr: .None, explicit: true }
+                        .Ident { name, .. } => binding = .Resource { kind: bk, index: 0, index_expr: .Some(name.clone()), explicit: true }
+                        _ => c_err(mut c, "invalid_binding", "§5.2.1", a.span, "`@${a.name}` requires an unsigned integer or function constant")
+                    }
+                } else {
+                    c_err(mut c, "invalid_binding", "§5.2.1", a.span, "`@${a.name}` requires 1 argument")
+                }
+            } else if lookup_builtin_input(a.name) is .Some(bs) {
+                c_require_version(mut c, bs.min_version, "§5.2.3", a.span, "`@${a.name}`")
+                if (a.name == "barycentric_coord" || a.name == "primitive_id") && !(stage is .Intersection) {
+                    c_require_gpu_cap(mut c, .BarycentricsAndPrimitiveId, "§5.2.3", a.span, "`@${a.name}`")
+                }
+                if a.name == "amplification_id" || a.name == "amplification_count" {
+                    c_require_gpu_cap(mut c, .VertexAmplification, "§5.2.3", a.span, "`@${a.name}`")
+                }
+                let stage_ok = match stage {
+                    .Vertex => if is_patch { bs.allow_patch_vertex } else { bs.allow_vertex }
+                    .Fragment => bs.allow_fragment
+                    .Kernel => bs.allow_kernel
+                    .Object => bs.allow_object
+                    .Mesh => bs.allow_mesh
+                    .Intersection => bs.allow_intersection
+                    _ => true
+                }
+                if !stage_ok {
+                    c_err(mut c, "builtin_wrong_stage", "§5.2.3", a.span, "`@${a.name}` is not valid on a `@${stage_name(stage)}` function")
+                }
+                if bs.deprecated_in_3 && c.options.version.at_least(.Metal3_0) {
+                    c_warn(mut c, "deprecated_builtin", "§5.2.3.6", a.span, "`@thread_execution_width` is deprecated in Metal 3; use `@threads_per_simdgroup`")
+                }
+                if stage is .Intersection {
+                    c_check_intersection_builtin(mut c, a.name, isect_args, a.span)
+                    if a.name == "instance_id" || a.name == "user_instance_id" {
+                        is_isect_array_ref_bi = true
+                    }
+                }
+                if !is_type_error(pty) && !builtin_shape_matches(c.ts, pty, bs.shape) {
+                    c_err(mut c, "builtin_type_mismatch", "§5.2.3", pd.span, "`@${a.name}` expects ${builtin_shape_desc(bs.shape)}, found `${format_msl_type(c.ts, pty)}`")
+                } else if a.name == "position_in_patch" && !is_type_error(pty) {
+                    if patch_kind is .Some(pk) {
+                        if pk == "quad" && !(c.ts.nodes[pty.idx] is .Vec { elem: .F32, len: 2 }) {
+                            c_err(mut c, "builtin_type_mismatch", "§5.2.3.2", pd.span, "`@position_in_patch` for a `quad` patch must be `Vec2<f32>`, found `${format_msl_type(c.ts, pty)}`")
+                        } else if pk == "triangle" && !(c.ts.nodes[pty.idx] is .Vec { elem: .F32, len: 3 }) {
+                            c_err(mut c, "builtin_type_mismatch", "§5.2.3.2", pd.span, "`@position_in_patch` for a `triangle` patch must be `Vec3<f32>`, found `${format_msl_type(c.ts, pty)}`")
+                        }
+                    }
+                }
+                if a.name == "sample_mask" { sample_mask_count += 1 }
+                bi_types.insert(a.name.clone(), pty)
+                binding = .Builtin { name: a.name.clone() }
+            } else if is_interp_attr(a.name) {
+                ()
+            } else {
+                c_err(mut c, "unknown_param_attr", "§5.2", a.span, "unknown parameter attribute `@${a.name}`")
+            }
+        }
+
+        if post_depth {
+            let is_sm = match binding {
+                .Builtin { name } => name == "sample_mask"
+                _ => false
+            }
+            if !is_sm {
+                c_err(mut c, "post_depth_requires_sample_mask", "§5.2.3.4", pd.span, "`@post_depth_coverage` can only be applied to a `@sample_mask` input parameter")
+            }
+        }
+
+        // Apply `@coherent` and `@volatile` qualifiers onto pointers.
+        if is_coherent || is_volatile {
+            match c.ts.get(pty) {
+                .Ptr { space, kind, mutable, elem, .. } => {
+                    if is_coherent && !(space is .Device) {
+                        c_err(mut c, "invalid_coherent", "§4.8", pd.span, "`@coherent` applies only to `Device` buffer parameters")
+                    }
+                    let coh = if is_coherent { Coherence.Device } else { Coherence.Default }
+                    pty = c.ts.intern(.Ptr { space, kind, mutable, volatile_qual: is_volatile, coherent: coh, elem })
+                }
+                _ => {
+                    if is_coherent {
+                        c_err(mut c, "invalid_coherent", "§4.8", pd.span, "`@coherent` applies only to `Device` buffer parameters")
+                    }
+                }
+            }
+        }
+
+        // Check §5.2 forbidden entry-point types (`size_t`, `ptrdiff_t`, `array_ref`).
+        if stage_is_entry(stage) || (stage is .Intersection) {
+            if c.ts.nodes[pty.idx] is .SizeT | .PtrDiffT {
+                c_err(mut c, "forbidden_entry_type", "§5.2", pd.span, "`size_t`/`ptrdiff_t` cannot be arguments to graphics or kernel functions")
+            }
+            if c.ts.nodes[pty.idx] is .IntersectionResultRef(_) {
+                c_err(mut c, "forbidden_entry_type", "§2.17.5", pd.span, "`intersection_result_ref` cannot be an entry-point parameter")
+            }
+            if (c.ts.nodes[pty.idx] is .ArrayRef(_)) && !is_isect_array_ref_bi {
+                c_err(mut c, "array_ref_entry", "§2.12.1", pd.span, "`array_ref<T>` cannot be passed directly to graphics or kernel functions; use `Array<T, N>`")
+            }
+        }
+
+        // Check `Imageblock` & `Mesh` parameter rules (§2.20.2, §5.6.4).
+        if c.ts.nodes[pty.idx] is .Imageblock { .. } {
+            if stage_is_entry(stage) && !(stage is .Kernel) {
+                c_err(mut c, "imageblock_stage", "§5.6.4", pd.span, "`Imageblock<T>` argument is only valid in `@kernel` functions")
+            }
+        }
+        if c.ts.nodes[pty.idx] is .Mesh { vertex_ty, prim_ty, .. } {
+            c_check_mesh_type_pair(mut c, vertex_ty, prim_ty, pd.span)
+        }
+        if binding is .ImageblockData { master } {
+            c_check_imageblock_struct(mut c, pty, master.is_none(), true, pd.span)
+        }
+        if binding is .Payload {
+            if stage is .Object {
+                if !(c.ts.nodes[pty.idx] is .Ptr { space: .ObjectData, .. }) {
+                    c_err(mut c, "payload_space", "§5.1.7", pd.span, "`@object` `@payload` must be in `ObjectData` address space")
+                }
+            } else if stage is .Mesh {
+                match c.ts.nodes[pty.idx] {
+                    .Ptr { space: .ObjectData, mutable, .. } => {
+                        if mutable {
+                            c_err(mut c, "mesh_payload_const", "§5.2.3.10", pd.span, "`@mesh` `@payload` is read-only; omit `mut`")
+                        }
+                    }
+                    _ => c_err(mut c, "payload_space", "§5.2.3.10", pd.span, "`@mesh` `@payload` must be read-only `ObjectData<T>`")
+                }
+            } else if stage is .Intersection {
+                if !(c.ts.nodes[pty.idx] is .Ptr { space: .RayData, .. }) {
+                    c_err(mut c, "payload_space", "§5.2.3.7", pd.span, "`@intersection` `@payload` must be in `RayData` address space")
+                }
+            }
+        }
+
+        // Check `@raster_order_group` (§5.2.1.2).
+        if rog.is_some() {
+            let ok = match c.ts.nodes[pty.idx] {
+                .Ptr { space, .. } => space is .Device
+                .Texture { .. } => true
+                _ => false
+            }
+            if !ok {
+                c_err(mut c, "invalid_rog", "§5.2.1.2", pd.span, "`@raster_order_group` can only be applied to a `Device` buffer or texture")
+            }
+        }
+
+        // Validate resource kind & address space against stage (§4, §5.1.6, §5.2.1).
+        match c.ts.nodes[pty.idx] {
+            .Ptr { space, .. } => {
+                if (space is .Threadgroup) && (stage is .Vertex | .Intersection | .Mesh) {
+                    c_err(mut c, "threadgroup_stage", "§4.4", pd.span, "`Threadgroup` buffer parameter is not allowed in `@${stage_name(stage)}` functions")
+                }
+                if (space is .Thread | .Generic) && stage_is_entry(stage) {
+                    c_err(mut c, "thread_param_entry", "§4", pd.span, "`Thread`/`Generic` address space cannot be used for `@${stage_name(stage)}` entry-point parameters")
+                }
+                if binding is .Resource { kind, .. } {
+                    let want = if space is .Threadgroup { BindingKind.Threadgroup } else { BindingKind.Buffer }
+                    if kind != want {
+                        c_err(mut c, "binding_mismatch", "§5.2.1", pd.span, "parameter `${pd.name}` expects `@${binding_kind_attr(want)}(n)`, not `@${binding_kind_attr(kind)}(n)`")
+                    }
+                }
+            }
+            .VisibleFnTable { .. } => {
+                if stage is .Vertex | .Fragment {
+                    c_require_version(mut c, .Metal2_4, "§2.15", pd.span, "`visible_function_table` in graphics functions")
+                }
+            }
+            _ => {
+                if is_texture_like(c.ts, pty) {
+                    if stage is .Intersection {
+                        c_err(mut c, "intersection_texture", "§5.1.6", pd.span, "intersection functions do not support texture arguments directly")
+                    }
+                    if binding is .Resource { kind, .. } {
+                        if !(kind is .Texture) {
+                            c_err(mut c, "binding_mismatch", "§5.2.1", pd.span, "texture parameter `${pd.name}` requires `@texture(n)`")
+                        }
+                    }
+                } else if is_sampler_like(c.ts, pty) {
+                    if binding is .Resource { kind, .. } {
+                        if !(kind is .Sampler) {
+                            c_err(mut c, "binding_mismatch", "§5.2.1", pd.span, "sampler parameter `${pd.name}` requires `@sampler(n)`")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record explicit resource indices and reject duplicates without `@function_constant`.
+        if binding is .Resource { kind, index, index_expr, explicit } {
+            if explicit && index_expr.is_none() && fc_guard.is_none() {
+                let inserted = match kind {
+                    .Buffer => used_buf.insert(index)
+                    .Texture => used_tex.insert(index)
+                    .Sampler => used_smp.insert(index)
+                    .Threadgroup => used_tg.insert(index)
+                }
+                if !inserted {
+                    c_err(mut c, "duplicate_binding", "§5.2.1", pd.span, "duplicate `@${binding_kind_attr(kind)}($index)` binding in `${fd.name}`")
+                }
+            }
+        }
+
+        if binding is .StageIn {
+            c_check_stage_in_type(mut c, stage, is_patch, pty, pd.span)
+        }
+
+        // Type-check parameter default value if present.
+        if pd.default_val is .Some(dv) {
+            let dt = c_check_expr(mut c, dv, .Some(pty))
+            c_check_assignable(mut c, pty, dt, dv, "default parameter `${pd.name}`")
+        }
+
+        params.push(ParamInfo {
+            name: pd.name
+            ty: pty
+            is_mut: pd.is_mut
+            is_read_only: !pd.is_mut
+            has_default: pd.default_val.is_some()
+            binding
+            fn_const_guard: fc_guard
+            raster_order_group: rog
+            post_depth_coverage: post_depth
+        })
+    }
+
+    if stage_in_count > 1 {
+        c_err(mut c, "multiple_stage_in", "§5.2.4", fd.span, "at most one parameter may be declared with `@stage_in`")
+    }
+    if sample_mask_count > 1 {
+        c_err(mut c, "duplicate_sample_mask", "§5.2.3.4", fd.span, "`@sample_mask` may only be declared once as a fragment input")
+    }
+    if payload_count > 1 {
+        c_err(mut c, "multiple_payload", "§5.1.7", fd.span, "at most one `@payload` parameter may be specified per function")
+    }
+
+    c_check_builtin_consistency(mut c, stage, bi_types, fd.span)
+
+    // Auto-assign omitted resource indices for entry points (MSL §5.2.1).
+    if stage_is_entry(stage) || (stage is .Intersection) {
+        for pi in 0..params.len() {
+            if params[pi].binding is .None {
+                let pt = params[pi].ty
+                let auto_kind: Option<BindingKind> = match c.ts.nodes[pt.idx] {
+                    .Ptr { space, .. } => match space {
+                        .Device | .Constant => .Some(.Buffer)
+                        .Threadgroup => .Some(.Threadgroup)
+                        _ => .None
+                    }
+                    .VisibleFnTable { .. } | .IntersectionFnTable(_) | .AccelStruct { .. } | .Tensor { .. } => .Some(.Buffer)
+                    _ => if is_texture_like(c.ts, pt) {
+                        .Some(.Texture)
+                    } else if is_sampler_like(c.ts, pt) {
+                        .Some(.Sampler)
+                    } else {
+                        .None
+                    }
+                }
+                if auto_kind is .Some(ak) {
+                    let slot: u64 = 0
+                    while match ak {
+                        .Buffer => used_buf.contains(slot)
+                        .Texture => used_tex.contains(slot)
+                        .Sampler => used_smp.contains(slot)
+                        .Threadgroup => used_tg.contains(slot)
+                    } {
+                        slot += 1
+                    }
+                    match ak {
+                        .Buffer => { let _ = used_buf.insert(slot) }
+                        .Texture => { let _ = used_tex.insert(slot) }
+                        .Sampler => { let _ = used_smp.insert(slot) }
+                        .Threadgroup => { let _ = used_tg.insert(slot) }
+                    }
+                    params[pi].binding = .Resource { kind: ak, index: slot, index_expr: .None, explicit: false }
+                }
+            }
+        }
+    }
+
+    if stage is .Vertex && !(ret_ty == c.ts.ty_void || is_type_error(ret_ty)) {
+        c_check_vertex_return(mut c, ret_ty, fd.span)
+    }
+    if stage is .Fragment && !(ret_ty == c.ts.ty_void || is_type_error(ret_ty)) {
+        c_check_fragment_return(mut c, ret_ty, early_ft, frag_color_in, fd.span)
+    }
+    if stage is .Intersection {
+        c_check_intersection_return(mut c, ret_ty, isect_args, fd.span)
+    }
+
+    c.active_type_params = saved_tp
+    c.cur_self_ty = saved_self
+    c.fn_infos[fi] = FnInfo {
+        name: fd.name
+        api_name
+        stage
+        is_static: fd.is_static
+        is_const: fd.is_const
+        is_extern: fd.is_extern
+        owner_struct
+        is_constructor
+        is_destructor
+        has_self
+        self_space
+        self_const
+        operator_sym
+        params
+        ret_ty
+        early_fragment_tests: early_ft
+        persistent
+        forward_progress_usage: fp_usage
+        contention_relief: cont_relief
+        patch_kind
+        patch_count
+        max_threads_per_tg: max_threads
+        req_threads_per_tg: req_threads
+        max_tg_per_mesh: max_tg_mesh
+        user_annotation: user_ann
+        intersection_args: isect_args
+        uses_frag_only: false
+        uses_discard: false
+        uses_barrier: false
+        writes_memory: false
+        calls: []
+        span: fd.span
+    }
+}
+
+priv fn c_check_stage_in_type(mut c: Checker, stage: Stage, is_patch: bool, ty: TyId, span: Span) {
+    match c.ts.get(ty) {
+        .Scalar(_) | .Vec { .. } | .Interpolant { .. } | .VertexValue(_) | .Error => ()
+        .Struct { decl_idx, name, .. } => {
+            let fcount = c.ast.structs[decl_idx].fields.len()
+            let used_attrs: Set<u64> = Set.new()
+            for fi in 0..fcount {
+                let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                let fty = c.struct_field_tys[decl_idx][fi]
+                if !c_is_stage_in_field_allowed(c.ts, fty, stage, is_patch) {
+                    c_err(mut c, "invalid_stage_in_field", "§5.2.4", fd.span, "`@stage_in` struct `$name` field `${fd.name}` cannot be a packed vector, matrix, pointer, or array")
+                }
+                if (stage is .Vertex && !is_patch) || (stage is .Kernel) {
+                    if find_attr(fd.attrs, "attribute") is .Some(ai) {
+                        let a = fd.attrs[ai].clone()
+                        if a.args.len() == 1 {
+                            match a.args[0] {
+                                .Int { value, .. } => {
+                                    if !used_attrs.insert(value) {
+                                        c_err(mut c, "duplicate_attribute", "§5.2.2", a.span, "duplicate `@attribute($value)` in `@stage_in` struct `$name`")
+                                    }
+                                }
+                                _ => c_err(mut c, "invalid_attribute", "§5.2.2", a.span, "`@attribute` requires an unsigned integer index")
+                            }
+                        }
+                    } else {
+                        c_err(mut c, "missing_attribute", "§5.2.2", fd.span, "`@stage_in` struct `$name` field `${fd.name}` must specify `@attribute(index)`")
+                    }
+                }
+                if stage is .Fragment {
+                    let is_pos = has_attr(fd.attrs, "position")
+                    if has_attr(fd.attrs, "barycentric_coord") {
+                        c_require_version(mut c, .Metal2_2, "§5.2.3.4", fd.span, "`@barycentric_coord`")
+                        c_require_gpu_cap(mut c, .BarycentricsAndPrimitiveId, "§5.2.3.4", fd.span, "`@barycentric_coord`")
+                    }
+                    if has_attr(fd.attrs, "primitive_id") {
+                        c_require_version(mut c, .Metal2_2, "§5.2.3.4", fd.span, "`@primitive_id`")
+                        c_require_gpu_cap(mut c, .BarycentricsAndPrimitiveId, "§5.2.3.4", fd.span, "`@primitive_id`")
+                    }
+                    let is_builtin = is_pos || has_attr(fd.attrs, "front_facing") || has_attr(fd.attrs, "point_coord")
+                        || has_attr(fd.attrs, "primitive_id") || has_attr(fd.attrs, "sample_id")
+                        || has_attr(fd.attrs, "barycentric_coord") || has_attr(fd.attrs, "color")
+                        || has_attr(fd.attrs, "render_target_array_index") || has_attr(fd.attrs, "viewport_array_index")
+                        || has_attr(fd.attrs, "point_size") || has_attr(fd.attrs, "clip_distance")
+                    let interp: Option<str> = .None
+                    for a in fd.attrs {
+                        if is_interp_attr(a.name) {
+                            interp = .Some(a.name.clone())
+                        }
+                    }
+                    if (c.ts.nodes[fty.idx] is .Interpolant { .. }) && interp.is_some() {
+                        c_err(mut c, "interpolant_with_qualifier", "§2.18", fd.span, "`interpolant<T, P>` field `${fd.name}` cannot carry a sampling/interpolation attribute")
+                    }
+                    if is_pos {
+                        if interp is .Some(iname) {
+                            if iname != "center_no_perspective" {
+                                c_err(mut c, "invalid_interp", "§5.4", fd.span, "`@position` fragment input only allows `@center_no_perspective` interpolation")
+                            }
+                        }
+                    } else if !is_builtin && c_vec_or_scalar_is_int(c.ts, fty) {
+                        let is_flat = match interp { .Some(n) => n == "flat", .None => false }
+                        if !is_flat {
+                            c_err(mut c, "int_varying_requires_flat", "§5.4", fd.span, "integer `@stage_in` field `${fd.name}` must be qualified with `@flat`")
+                        }
+                    }
+                }
+            }
+        }
+        _ => c_err(mut c, "invalid_stage_in", "§5.2.4", span, "`@stage_in` parameter must be a scalar, vector, or struct")
+    }
+}
+
+priv fn c_check_vertex_return(mut c: Checker, ty: TyId, span: Span) {
+    match c.ts.get(ty) {
+        .Vec { elem, len } if (elem is .F32) && len == 4 => ()
+        .Struct { decl_idx, name, .. } => {
+            let has_pos = false
+            let fcount = c.ast.structs[decl_idx].fields.len()
+            for fi in 0..fcount {
+                let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                let fty = c.struct_field_tys[decl_idx][fi]
+                if !c_is_gfx_return_field_allowed(c.ts, fty) {
+                    c_err(mut c, "invalid_vertex_out_field", "§5.11", fd.span, "vertex return struct `$name` field `${fd.name}` cannot be a packed vector, matrix, struct, pointer, or non-`clip_distance` array")
+                }
+                let is_pos = has_attr(fd.attrs, "position")
+                if is_pos {
+                    has_pos = true
+                    let ok = match c.ts.nodes[fty.idx] {
+                        .Vec { elem, len } => (elem is .F32) && len == 4
+                        _ => false
+                    }
+                    if !ok {
+                        c_err(mut c, "position_type", "§5.2.3.3", fd.span, "`@position` field `${fd.name}` must have type `Vec4<f32>` (`float4`)")
+                    }
+                }
+                if has_attr(fd.attrs, "invariant") {
+                    c_require_version(mut c, .Metal2_1, "§5.2.3.3", fd.span, "`@invariant`")
+                    if !is_pos {
+                        c_err(mut c, "invariant_requires_position", "§5.2.3.3", fd.span, "`@invariant` can only be applied to a `@position` field")
+                    }
+                }
+                if has_attr(fd.attrs, "point_size") && fty != c.ts.ty_f32 {
+                    c_err(mut c, "point_size_type", "§5.2.3.3", fd.span, "`@point_size` must have type `f32`")
+                }
+                if has_attr(fd.attrs, "clip_distance") {
+                    let clip_ok = if fty == c.ts.ty_f32 || is_type_error(fty) {
+                        true
+                    } else if c.ts.nodes[fty.idx] is .Array { elem, len } {
+                        (c.ts.nodes[elem.idx] is .Scalar(.F32)) && len >= 1 && len <= 8
+                    } else {
+                        false
+                    }
+                    if !clip_ok {
+                        c_err(mut c, "clip_distance_type", "§5.2.3.3", fd.span, "`@clip_distance` must have type `f32` or `[f32; N]` with `1 <= N <= 8`")
+                    }
+                }
+                if has_attr(fd.attrs, "render_target_array_index") || has_attr(fd.attrs, "viewport_array_index") {
+                    c_require_version(mut c, .Metal2_1, "§5.2.3.3", fd.span, "`@render_target_array_index`/`@viewport_array_index`")
+                    if !builtin_shape_matches(c.ts, fty, .U8OrU16OrU32) {
+                        c_err(mut c, "array_index_type", "§5.2.3.3", fd.span, "`render_target_array_index`/`viewport_array_index` must be `u8`, `u16`, or `u32`")
+                    }
+                }
+            }
+            if !has_pos {
+                c_err(mut c, "vertex_missing_position", "§5.2.3.3", span, "vertex return struct `$name` must contain a field annotated with `@position`")
+            }
+        }
+        _ => c_err(mut c, "invalid_vertex_return", "§5.2.3.3", span, "non-void `@vertex` function must return `Vec4<f32>` or a struct with a `@position` field")
+    }
+}
+
+priv fn c_check_fragment_return(mut c: Checker, ty: TyId, early_ft: bool, frag_color_in: Map<u64, TyId>, span: Span) {
+    if c_is_color_type(c.ts, ty) {
+        if frag_color_in.lookup(0) is .Some(in_ty) {
+            if in_ty != ty {
+                c_err(mut c, "color_io_mismatch", "§5.2.3.5", span, "fragment return type `${format_msl_type(c.ts, ty)}` does not match `@color(0)` input type `${format_msl_type(c.ts, in_ty)}`")
+            }
+        }
+        return
+    }
+    match c.ts.get(ty) {
+        .Struct { decl_idx, name, .. } => {
+            let used_colors: Set<u64> = Set.new()
+            let color_count: u64 = 0
+            let fcount = c.ast.structs[decl_idx].fields.len()
+            for fi in 0..fcount {
+                let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                let fty = c.struct_field_tys[decl_idx][fi]
+                let is_ib = has_attr(fd.attrs, "imageblock_data")
+                if is_ib {
+                    let is_master = c_attr_ident_arg(fd.attrs, "imageblock_data").is_none()
+                    c_check_imageblock_struct(mut c, fty, is_master, true, fd.span)
+                    continue
+                }
+                if !c_is_gfx_return_field_allowed(c.ts, fty) {
+                    c_err(mut c, "invalid_frag_out_field", "§5.11", fd.span, "fragment return struct `$name` field `${fd.name}` cannot be a packed vector, matrix, struct, or pointer")
+                }
+                if find_attr(fd.attrs, "depth") is .Some(ai) {
+                    let a = fd.attrs[ai].clone()
+                    if early_ft {
+                        c_err(mut c, "early_ft_depth", "§5.1.2", fd.span, "`@early_fragment_tests` cannot be used with a fragment function that outputs `@depth`")
+                    }
+                    if fty != c.ts.ty_f32 {
+                        c_err(mut c, "depth_type", "§5.2.3.5", fd.span, "`@depth` output must have type `f32`")
+                    }
+                    if a.args.len() != 1 {
+                        c_err(mut c, "invalid_depth", "§5.2.3.5", a.span, "`@depth` requires `any`, `greater`, or `less`")
+                    } else {
+                        match a.args[0] {
+                            .Ident { name: dn, .. } if dn == "any" || dn == "greater" || dn == "less" => ()
+                            _ => c_err(mut c, "invalid_depth", "§5.2.3.5", a.span, "`@depth` argument must be `any`, `greater`, or `less`")
+                        }
+                    }
+                } else if has_attr(fd.attrs, "stencil") {
+                    c_require_version(mut c, .Metal2_1, "§5.2.3.5", fd.span, "`@stencil` output")
+                    if early_ft {
+                        c_err(mut c, "early_ft_stencil", "§5.1.2", fd.span, "`@early_fragment_tests` cannot be used with a fragment function that outputs `@stencil`")
+                    }
+                    if fty != c.ts.ty_u32 {
+                        c_err(mut c, "stencil_type", "§5.2.3.5", fd.span, "`@stencil` output must have type `u32`")
+                    }
+                } else if has_attr(fd.attrs, "sample_mask") {
+                    if fty != c.ts.ty_u32 {
+                        c_err(mut c, "sample_mask_type", "§5.2.3.5", fd.span, "`@sample_mask` output must have type `u32`")
+                    }
+                } else if find_attr(fd.attrs, "color") is .Some(ai) {
+                    color_count += 1
+                    if !c_is_color_type(c.ts, fty) {
+                        c_err(mut c, "invalid_color_type", "§5.2.3.5", fd.span, "`@color` output requires scalar/vector `f32`, `f16`, `i32`, `u32`, `i16`, or `u16`")
+                    }
+                    let a = fd.attrs[ai].clone()
+                    let blend_idx: u64 = 0
+                    if find_attr(fd.attrs, "index") is .Some(ii) {
+                        if fd.attrs[ii].args.len() == 1 {
+                            match fd.attrs[ii].args[0] { .Int { value, .. } => blend_idx = value, _ => () }
+                        }
+                        if blend_idx > 1 {
+                            c_err(mut c, "invalid_blend_index", "§5.2.3.5", fd.attrs[ii].span, "dual-source blending `@index` must be `0` or `1` (got $blend_idx)")
+                        }
+                    }
+                    if a.args.len() == 1 {
+                        if a.args[0] is .Int { value, .. } {
+                            if blend_idx == 1 && value != 0 {
+                                c_err(mut c, "dual_source_color0", "§5.2.3.5", fd.span, "dual-source blending (`@index(1)`) is only valid on `@color(0)`")
+                            }
+                            let key = (value << 8) | blend_idx
+                            if !used_colors.insert(key) {
+                                c_err(mut c, "duplicate_color_out", "§5.2.3.5", fd.span, "duplicate fragment output `@color($value)` (index $blend_idx)")
+                            }
+                            if frag_color_in.lookup(value) is .Some(in_ty) {
+                                if in_ty != fty {
+                                    c_err(mut c, "color_io_mismatch", "§5.2.3.5", fd.span, "`@color($value)` output type `${format_msl_type(c.ts, fty)}` does not match input type `${format_msl_type(c.ts, in_ty)}`")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    color_count += 1
+                }
+            }
+            if color_count > 1 {
+                for fi in 0..fcount {
+                    let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                    let is_special = has_attr(fd.attrs, "depth") || has_attr(fd.attrs, "stencil") || has_attr(fd.attrs, "sample_mask") || has_attr(fd.attrs, "imageblock_data")
+                    if !is_special && !has_attr(fd.attrs, "color") {
+                        c_err(mut c, "missing_color_attr", "§5.2.3.5", fd.span, "when outputting multiple color attachments, `${fd.name}` must specify `@color(m)`")
+                    }
+                }
+            }
+        }
+        _ => c_err(mut c, "invalid_frag_return", "§5.2.3.5", span, "invalid `@fragment` return type `${format_msl_type(c.ts, ty)}`")
+    }
+}
+
+priv fn c_check_pair_same(mut c: Checker, bi: Map<str, TyId>, a: str, b: str, spec: str, span: Span) {
+    if bi.lookup(a) is .Some(ta) && bi.lookup(b) is .Some(tb) {
+        if ta != tb && !is_type_error(ta) && !is_type_error(tb) {
+            c_err(mut c, "builtin_pair_mismatch", spec, span, "`@$a` (`${format_msl_type(c.ts, ta)}`) and `@$b` (`${format_msl_type(c.ts, tb)}`) must have the same type")
+        }
+    }
+}
+
+priv fn c_check_builtin_consistency(mut c: Checker, stage: Stage, bi: Map<str, TyId>, span: Span) {
+    if stage is .Vertex {
+        if bi.lookup("vertex_id") is .Some(tv) && bi.lookup("base_vertex") is .Some(tb) {
+            if tv == c.ts.ty_u16 && tb == c.ts.ty_u32 {
+                c_err(mut c, "builtin_pair_mismatch", "§5.2.3.1", span, "when `@vertex_id` is `u16`, `@base_vertex` must also be `u16`")
+            }
+        }
+        if bi.lookup("instance_id") is .Some(ti) && bi.lookup("base_instance") is .Some(tb) {
+            if ti == c.ts.ty_u16 && tb == c.ts.ty_u32 {
+                c_err(mut c, "builtin_pair_mismatch", "§5.2.3.1", span, "when `@instance_id` is `u16`, `@base_instance` must also be `u16`")
+            }
+        }
+    }
+    if stage is .Fragment {
+        c_check_pair_same(mut c, bi, "pixel_position_in_tile", "pixels_per_tile", "§5.2.3.4", span)
+    }
+    if stage is .Kernel | .Object | .Mesh {
+        c_check_pair_same(mut c, bi, "thread_position_in_grid", "threads_per_grid", "§5.2.3.6", span)
+        c_check_pair_same(mut c, bi, "thread_position_in_threadgroup", "threads_per_threadgroup", "§5.2.3.6", span)
+        c_check_pair_same(mut c, bi, "thread_position_in_threadgroup", "dispatch_threads_per_threadgroup", "§5.2.3.6", span)
+        if bi.lookup("thread_position_in_threadgroup") is .Some(tp) && bi.lookup("thread_index_in_threadgroup") is .Some(ti) {
+            let is_u32 = match c.ts.nodes[tp.idx] {
+                .Scalar(.U32) => true
+                .Vec { elem: .U32, .. } => true
+                _ => false
+            }
+            if is_u32 && ti != c.ts.ty_u32 {
+                c_err(mut c, "builtin_pair_mismatch", "§5.2.3.6", span, "when `@thread_position_in_threadgroup` uses `u32`, `@thread_index_in_threadgroup` must be `u32`")
+            }
+        }
+        let simd_names: Vec<str> = [
+            "thread_index_in_simdgroup", "threads_per_simdgroup",
+            "simdgroup_index_in_threadgroup", "simdgroups_per_threadgroup",
+            "dispatch_simdgroups_per_threadgroup",
+            "quadgroup_index_in_threadgroup", "quadgroups_per_threadgroup",
+            "dispatch_quadgroups_per_threadgroup"
+        ]
+        let first_simd: Option<(str, TyId)> = .None
+        for sn in simd_names {
+            if bi.lookup(sn) is .Some(st) {
+                if first_simd is .Some(fs) {
+                    if fs.1 != st {
+                        c_err(mut c, "builtin_pair_mismatch", "§5.2.3.6", span, "`@${fs.0}` and `@$sn` must use the same integer type (`u16` or `u32`)")
+                    }
+                } else {
+                    first_simd = .Some((sn.clone(), st))
+                }
+            }
+        }
+        let vec_names: Vec<str> = [
+            "thread_position_in_grid", "threads_per_grid",
+            "thread_position_in_threadgroup", "threads_per_threadgroup",
+            "dispatch_threads_per_threadgroup",
+            "threadgroup_position_in_grid", "threadgroups_per_grid"
+        ]
+        let first_vec: Option<(str, u8)> = .None
+        for vn in vec_names {
+            if bi.lookup(vn) is .Some(vt) {
+                if c.ts.nodes[vt.idx] is .Vec { len, .. } {
+                    if first_vec is .Some(fv) {
+                        if fv.1 != len {
+                            c_err(mut c, "builtin_dim_mismatch", "§5.2.3.6", span, "`@${fv.0}` (${fv.1}D) and `@$vn` (${len}D) must have the same vector dimension")
+                        }
+                    } else {
+                        first_vec = .Some((vn.clone(), len))
+                    }
+                }
+            }
+        }
+    }
+}
+

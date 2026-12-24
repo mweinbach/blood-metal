@@ -1,0 +1,1081 @@
+namespace blood_metal_graph
+
+/// Error reported when constructing, validating, parsing, or transforming a graph.
+@derive(Eq, Show)
+pub struct GraphError {
+    pub kind: str
+    pub message: str
+}
+
+/// Constructs a `GraphError` from borrowed kind and message strings.
+pub fn graph_err(kind: str, message: str) -> GraphError {
+    GraphError { kind: kind.clone(), message: message.clone() }
+}
+
+/// Sentinel index for an absent `NodeId`.
+pub const NO_NODE_IDX: u32 = 0xFFFF_FFFF
+
+/// Dense zero-based identifier of a `Node` inside a `Graph.nodes` table.
+///
+/// Wrapped as a `Copy` struct because Blood v0.0.20 requires a `where` clause on `type`
+/// declarations; call `id.to_u64()` to index `g.nodes[id.to_u64()]`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub idx: u32
+}
+
+/// Sentinel `NodeId` representing the absence of a node reference.
+pub const NO_NODE: NodeId = NodeId { idx: NO_NODE_IDX }
+
+/// Creates a `NodeId` from a raw `u32` index.
+pub fn NodeId.new(idx: u32) -> NodeId {
+    NodeId { idx }
+}
+
+/// Converts a `NodeId` to `u64` for indexing into `Vec` and slices.
+pub fn NodeId.to_u64(id: NodeId) -> u64 {
+    id.idx.to_u64()
+}
+
+/// Returns `true` when `id` equals `NO_NODE`.
+pub fn NodeId.is_none(id: NodeId) -> bool {
+    id.idx == NO_NODE_IDX
+}
+
+/// Returns `true` when `id` is not `NO_NODE`.
+pub fn NodeId.is_some(id: NodeId) -> bool {
+    id.idx != NO_NODE_IDX
+}
+
+/// Scalar, sub-byte, floating-point, integer, and block-quantized element types.
+@derive(Copy, Eq, Hash, Show)
+pub enum DType {
+    F32
+    F16
+    BF16
+    F8E4M3
+    F8E5M2
+    F8UE8M0
+    F4E2M1
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    I64
+    U64
+    I4
+    U4
+    Bool
+    Q8_0
+    Q4_K
+    Q6_K
+    IQ4_XS
+    Mxfp4AoS
+}
+
+/// Bits per unblocked element, or `0` for block-quantized formats (`Q8_0`, `Q4_K`, `Q6_K`,
+/// `IQ4_XS`, `Mxfp4AoS`) where `block_elems` and `block_bytes` govern storage size.
+pub fn DType.bits_per_elem(dt: DType) -> u64 {
+    match dt {
+        .F32 | .I32 | .U32 => 32
+        .F16 | .BF16 | .I16 | .U16 => 16
+        .F8E4M3 | .F8E5M2 | .F8UE8M0 | .I8 | .U8 | .Bool => 8
+        .F4E2M1 | .I4 | .U4 => 4
+        .I64 | .U64 => 64
+        .Q8_0 | .Q4_K | .Q6_K | .IQ4_XS | .Mxfp4AoS => 0
+    }
+}
+
+/// Number of logical elements packed into one contiguous storage block.
+pub fn DType.block_elems(dt: DType) -> u64 {
+    match dt {
+        .F4E2M1 | .I4 | .U4 => 2
+        .Q8_0 | .Mxfp4AoS => 32
+        .Q4_K | .Q6_K | .IQ4_XS => 256
+        _ => 1
+    }
+}
+
+/// Byte size of one contiguous storage block for `dt`.
+pub fn DType.block_bytes(dt: DType) -> u64 {
+    match dt {
+        .F8E4M3 | .F8E5M2 | .F8UE8M0 | .I8 | .U8 | .Bool | .F4E2M1 | .I4 | .U4 => 1
+        .F16 | .BF16 | .I16 | .U16 => 2
+        .F32 | .I32 | .U32 => 4
+        .I64 | .U64 => 8
+        .Mxfp4AoS => 17
+        .Q8_0 => 34
+        .IQ4_XS => 136
+        .Q4_K => 144
+        .Q6_K => 210
+    }
+}
+
+/// Returns the exact storage byte count required for `num_elems` elements of `dt`.
+///
+/// Caller must ensure `num_elems` is bounded; use `storage_bytes_checked` on untrusted
+/// shapes to catch `u64` overflow.
+pub fn DType.storage_bytes(dt: DType, num_elems: u64) -> u64 {
+    if num_elems == 0 { return 0 }
+    let be = dt.block_elems()
+    let bb = dt.block_bytes()
+    let blocks = ((num_elems - 1) / be) + 1
+    blocks * bb
+}
+
+/// Checked variant of `storage_bytes` that fails on `u64` overflow.
+pub fn DType.storage_bytes_checked(dt: DType, num_elems: u64) -> u64 fails { GraphError } {
+    if num_elems == 0 { return 0 }
+    let be = dt.block_elems()
+    let bb = dt.block_bytes()
+    let blocks = ((num_elems - 1) / be) + 1
+    try { std.u64.checked_mul(blocks, bb)? } catch {
+        std.Overflow { .. } => fail graph_err("overflow", "tensor storage byte size overflow")
+    }
+}
+
+/// Returns `true` for unblocked floating-point types (including FP8 and FP4 data types).
+pub fn DType.is_float(dt: DType) -> bool {
+    dt is .F32 | .F16 | .BF16 | .F8E4M3 | .F8E5M2 | .F4E2M1
+}
+
+/// Returns `true` for unblocked signed and unsigned integer types (excluding `Bool`).
+pub fn DType.is_int(dt: DType) -> bool {
+    dt is .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .I4 | .U4
+}
+
+/// Returns `true` for signed integer element types.
+pub fn DType.is_signed_int(dt: DType) -> bool {
+    dt is .I8 | .I16 | .I32 | .I64 | .I4
+}
+
+/// Returns `true` for low-precision quantized, scale, or block-quantized formats.
+pub fn DType.is_quant(dt: DType) -> bool {
+    dt is .F8E4M3 | .F8E5M2 | .F8UE8M0 | .F4E2M1 | .I4 | .U4 | .Q8_0 | .Q4_K | .Q6_K | .IQ4_XS | .Mxfp4AoS
+}
+
+/// Returns `true` for multi-element block-quantized AoS formats.
+pub fn DType.is_block_quant(dt: DType) -> bool {
+    dt is .Q8_0 | .Q4_K | .Q6_K | .IQ4_XS | .Mxfp4AoS
+}
+
+/// Returns `true` for sub-byte packed formats (fewer than 8 bits per element).
+pub fn DType.is_subbyte(dt: DType) -> bool {
+    dt is .F4E2M1 | .I4 | .U4
+}
+
+/// Returns the corresponding Metal Shading Language (MSL) element type spelling.
+pub fn DType.msl_name(dt: DType) -> str {
+    match dt {
+        .F32 => "float"
+        .F16 => "half"
+        .BF16 => "bfloat"
+        .F8E4M3 => "metal_fp8_e4m3_format"
+        .F8E5M2 => "metal_fp8_e5m2_format"
+        .F8UE8M0 => "metal_fp8_ue8m0_format"
+        .F4E2M1 => "metal_fp4_e2m1_format"
+        .I8 => "int8_t"
+        .U8 => "uint8_t"
+        .I16 => "int16_t"
+        .U16 => "uint16_t"
+        .I32 => "int32_t"
+        .U32 => "uint32_t"
+        .I64 => "int64_t"
+        .U64 => "uint64_t"
+        .I4 => "int4b_format"
+        .U4 => "uint4b_format"
+        .Bool => "bool"
+        .Q8_0 | .Q4_K | .Q6_K | .IQ4_XS | .Mxfp4AoS => "uint8_t"
+    }
+}
+
+/// Returns the corresponding `blood-metal` shader language element type spelling.
+pub fn DType.blood_shader_name(dt: DType) -> str {
+    match dt {
+        .F32 => "f32"
+        .F16 => "f16"
+        .BF16 => "bf16"
+        .F8E4M3 => "Fp8E4m3"
+        .F8E5M2 => "Fp8E5m2"
+        .F8UE8M0 => "Fp8Ue8m0"
+        .F4E2M1 => "Fp4E2m1"
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .I64 => "i64"
+        .U64 => "u64"
+        .I4 => "i4"
+        .U4 => "u4"
+        .Bool => "bool"
+        .Q8_0 | .Q4_K | .Q6_K | .IQ4_XS | .Mxfp4AoS => "u8"
+    }
+}
+
+/// Returns the concise canonical lowercase identifier for IR dumps and diagnostics.
+pub fn DType.short_name(dt: DType) -> str {
+    match dt {
+        .F32 => "f32"
+        .F16 => "f16"
+        .BF16 => "bf16"
+        .F8E4M3 => "f8e4m3"
+        .F8E5M2 => "f8e5m2"
+        .F8UE8M0 => "f8ue8m0"
+        .F4E2M1 => "f4e2m1"
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .I64 => "i64"
+        .U64 => "u64"
+        .I4 => "i4"
+        .U4 => "u4"
+        .Bool => "bool"
+        .Q8_0 => "q8_0"
+        .Q4_K => "q4_k"
+        .Q6_K => "q6_k"
+        .IQ4_XS => "iq4_xs"
+        .Mxfp4AoS => "mxfp4_aos"
+    }
+}
+
+/// Returns the safetensors JSON `dtype` tag if representable in the safetensors format.
+pub fn DType.safetensors_name(dt: DType) -> Option<str> {
+    match dt {
+        .F32 => .Some("F32")
+        .F16 => .Some("F16")
+        .BF16 => .Some("BF16")
+        .F8E4M3 => .Some("F8_E4M3")
+        .F8E5M2 => .Some("F8_E5M2")
+        .F8UE8M0 => .Some("F8_E8M0")
+        .F4E2M1 => .Some("F4")
+        .I8 => .Some("I8")
+        .U8 => .Some("U8")
+        .I16 => .Some("I16")
+        .U16 => .Some("U16")
+        .I32 => .Some("I32")
+        .U32 => .Some("U32")
+        .I64 => .Some("I64")
+        .U64 => .Some("U64")
+        .Bool => .Some("BOOL")
+        _ => .None
+    }
+}
+
+/// Parses a safetensors header `dtype` string into a `DType`.
+pub fn DType.from_safetensors_str(s: str) -> Option<DType> {
+    if s == "F32" { return .Some(.F32) }
+    if s == "F16" { return .Some(.F16) }
+    if s == "BF16" { return .Some(.BF16) }
+    if s == "F8_E4M3" { return .Some(.F8E4M3) }
+    if s == "F8_E5M2" { return .Some(.F8E5M2) }
+    if s == "F8_E8M0" { return .Some(.F8UE8M0) }
+    if s == "F4" || s == "F4_E2M1" { return .Some(.F4E2M1) }
+    if s == "I8" { return .Some(.I8) }
+    if s == "U8" { return .Some(.U8) }
+    if s == "I16" { return .Some(.I16) }
+    if s == "U16" { return .Some(.U16) }
+    if s == "I32" { return .Some(.I32) }
+    if s == "U32" { return .Some(.U32) }
+    if s == "I64" { return .Some(.I64) }
+    if s == "U64" { return .Some(.U64) }
+    if s == "BOOL" { return .Some(.Bool) }
+    .None
+}
+
+/// Maps a GGUF/GGML numeric `ggml_type` tag to a `DType`.
+pub fn DType.from_ggml_type(id: u32) -> Option<DType> {
+    match id {
+        0 => .Some(.F32)
+        1 => .Some(.F16)
+        8 => .Some(.Q8_0)
+        12 => .Some(.Q4_K)
+        14 => .Some(.Q6_K)
+        23 => .Some(.IQ4_XS)
+        24 => .Some(.I8)
+        25 => .Some(.I16)
+        26 => .Some(.I32)
+        27 => .Some(.I64)
+        30 => .Some(.BF16)
+        39 => .Some(.Mxfp4AoS)
+        _ => .None
+    }
+}
+
+/// Quantization scheme attached to a weight tensor or `LinearQ` / `GroupedMatMulQ` op.
+///
+/// Floating-point parameters (such as `global_scale_bits`) are stored as IEEE-754 `u32`
+/// bit patterns so `QuantSpec` remains `Copy + Eq + Hash`.
+@derive(Copy, Eq, Hash, Show)
+pub enum QuantSpec {
+    None
+    Nvfp4 { block: u32, global_scale_bits: u32 }
+    Mxfp4 { block: u32 }
+    Mxfp8E4m3 { block: u32 }
+    Mxfp8E5m2 { block: u32 }
+    Fp8Block2D { block_r: u32, block_c: u32 }
+    MlxAffine { bits: u8, group_size: u32, has_bias: bool }
+    Gguf { fmt: DType }
+    Int4Sym { group_size: u32 }
+    Int8Sym { group_size: u32 }
+}
+
+/// Returns `true` when `q` is `QuantSpec.None`.
+pub fn QuantSpec.is_none(q: QuantSpec) -> bool {
+    q is .None
+}
+
+/// Returns the approximate bits per weight element (excluding scale overhead) for `q`.
+pub fn QuantSpec.weight_bits(q: QuantSpec, fallback: DType) -> u64 {
+    match q {
+        .None => {
+            let b = fallback.bits_per_elem()
+            if b > 0 { b } else { (fallback.block_bytes() * 8) / fallback.block_elems() }
+        }
+        .Nvfp4 { .. } | .Mxfp4 { .. } | .Int4Sym { .. } => 4
+        .Mxfp8E4m3 { .. } | .Mxfp8E5m2 { .. } | .Fp8Block2D { .. } | .Int8Sym { .. } => 8
+        .MlxAffine { bits, .. } => bits.to_u64()
+        .Gguf { fmt } => {
+            let b = fmt.bits_per_elem()
+            if b > 0 { b } else { (fmt.block_bytes() * 8) / fmt.block_elems() }
+        }
+    }
+}
+
+/// Either a compile-time constant dimension or a symbolic variable ID in a `SymEnv`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SymDim {
+    Const(u64)
+    Sym(u16)
+}
+
+/// Environment mapping symbolic dimension IDs to human-readable names and optional bounds.
+@derive(Eq, Show)
+pub struct SymEnv {
+    pub names: Vec<str>
+    pub values: Vec<Option<u64>>
+}
+
+/// Creates an empty symbolic dimension environment.
+pub fn SymEnv.new() -> SymEnv {
+    SymEnv { names: [], values: [] }
+}
+
+/// Registers a new symbolic dimension and returns its `SymDim.Sym` handle.
+/// Fails if `env` already holds `65535` symbols (the maximum representable `u16` range).
+pub fn SymEnv.define(mut env: SymEnv, name: str, value: Option<u64>) -> SymDim fails { GraphError } {
+    if env.names.len() >= 65535 {
+        fail graph_err("sym_overflow", "SymEnv cannot hold more than 65535 symbolic dimensions")
+    }
+    let id = env.names.len().to_u16()
+    env.names.push(name.clone())
+    env.values.push(value)
+    .Sym(id)
+}
+
+/// Resolves a `SymDim` to a concrete `u64` if constant or currently bound in `env`.
+pub fn SymEnv.resolve(env: SymEnv, d: SymDim) -> Option<u64> {
+    match d {
+        .Const(n) => .Some(n)
+        .Sym(id) => {
+            let idx = id.to_u64()
+            if idx < env.values.len() { env.values[idx] } else { .None }
+        }
+    }
+}
+
+/// Concrete resolved tensor shape (outermost-first).
+@derive(Eq, Hash, Show)
+pub struct Shape {
+    pub dims: Vec<u64>
+}
+
+/// Builds a `Shape` taking ownership of `dims`.
+pub fn Shape.new(move dims: Vec<u64>) -> Shape {
+    Shape { dims }
+}
+
+/// Builds a `Shape` by copying a borrowed `[u64]` slice.
+pub fn Shape.from(dims: [u64]) -> Shape {
+    let out: Vec<u64> = Vec.with_capacity(dims.len())
+    for i in 0..dims.len() {
+        out.push(dims[i])
+    }
+    Shape { dims: out }
+}
+
+/// Builds a rank-0 scalar `Shape`.
+pub fn Shape.scalar() -> Shape {
+    Shape { dims: [] }
+}
+
+/// Builds a rank-1 `Shape`.
+pub fn Shape.d1(a: u64) -> Shape {
+    Shape { dims: [a] }
+}
+
+/// Builds a rank-2 `Shape`.
+pub fn Shape.d2(a: u64, b: u64) -> Shape {
+    Shape { dims: [a, b] }
+}
+
+/// Builds a rank-3 `Shape`.
+pub fn Shape.d3(a: u64, b: u64, c: u64) -> Shape {
+    Shape { dims: [a, b, c] }
+}
+
+/// Builds a rank-4 `Shape`.
+pub fn Shape.d4(a: u64, b: u64, c: u64, d: u64) -> Shape {
+    Shape { dims: [a, b, c, d] }
+}
+
+/// Returns the number of axes (0 for a scalar).
+pub fn Shape.rank(s: Shape) -> u64 {
+    s.dims.len()
+}
+
+/// Returns the total element count (1 for a scalar).
+pub fn Shape.numel(s: Shape) -> u64 {
+    let n: u64 = 1
+    for i in 0..s.dims.len() {
+        n *= s.dims[i]
+    }
+    n
+}
+
+/// Checked variant of `numel` that fails on `u64` overflow.
+pub fn Shape.numel_checked(s: Shape) -> u64 fails { GraphError } {
+    let n: u64 = 1
+    for i in 0..s.dims.len() {
+        n = try { std.u64.checked_mul(n, s.dims[i])? } catch {
+            std.Overflow { .. } => fail graph_err("overflow", "shape element count overflow")
+        }
+    }
+    n
+}
+
+/// Returns the extent along axis `i` (traps if `i >= s.rank()`).
+pub fn Shape.dim(s: Shape, i: u64) -> u64 {
+    s.dims[i]
+}
+
+/// Returns the extent along the innermost axis, or `1` for a scalar.
+pub fn Shape.last(s: Shape) -> u64 {
+    let r = s.dims.len()
+    if r == 0 { 1 } else { s.dims[r - 1] }
+}
+
+/// Returns `true` when `s` is rank 0.
+pub fn Shape.is_scalar(s: Shape) -> bool {
+    s.dims.is_empty()
+}
+
+/// Computes row-major contiguous element strides for `s`.
+pub fn Shape.is_contiguous_strides(s: Shape) -> Vec<u64> {
+    let r = s.dims.len()
+    if r == 0 { return [] }
+    let out: Vec<u64> = Vec.with_capacity(r)
+    for _ in 0..r {
+        out.push(0)
+    }
+    let stride: u64 = 1
+    let i = r
+    while i > 0 {
+        i -= 1
+        out[i] = stride
+        stride *= s.dims[i]
+    }
+    out
+}
+
+/// Computes the NumPy/PyTorch bidirectional broadcast shape of `a` and `b`.
+pub fn Shape.broadcast_with(a: Shape, b: Shape) -> Shape fails { GraphError } {
+    let ra = a.dims.len()
+    let rb = b.dims.len()
+    let ro = if ra >= rb { ra } else { rb }
+    let out: Vec<u64> = Vec.with_capacity(ro)
+    for i in 0..ro {
+        let da: u64 = if i < ro - ra { 1 } else { a.dims[i - (ro - ra)] }
+        let db: u64 = if i < ro - rb { 1 } else { b.dims[i - (ro - rb)] }
+        if da == db {
+            out.push(da)
+        } else if da == 1 {
+            out.push(db)
+        } else if db == 1 {
+            out.push(da)
+        } else {
+            fail graph_err("broadcast", "cannot broadcast shapes ${a.format()} and ${b.format()}")
+        }
+    }
+    Shape { dims: out }
+}
+
+/// Formats `s` as `[d0, d1, ...]` (or `[]` for a scalar).
+pub fn Shape.format(s: Shape) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    for i in 0..s.dims.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_u64(s.dims[i])
+    }
+    b.push_str("]")
+    std.text.Builder.finish(move b)
+}
+
+/// Lifecycle/ownership role of a tensor within a compiled graph.
+@derive(Copy, Eq, Hash, Show)
+pub enum TensorRole {
+    Input
+    Param
+    Buffer
+    Intermediate
+    State
+    Output
+    Grad
+    OptState
+    Const
+}
+
+/// Semantic category for a persistent mutable graph state slot.
+@derive(Copy, Eq, Hash, Show)
+pub enum StateKind {
+    KVCache { window: u32, k_eq_v: bool, alias_layer: i32, is_mla_latent: bool, is_indexer_key: bool }
+    RecurrentState
+    ConvShiftState { kernel_size: u32 }
+    StreamTapBuffer { num_streams: u32 }
+}
+
+/// Speculative-decoding rollback policy attached to a stateful tensor.
+@derive(Copy, Eq, Hash, Show)
+pub enum RollbackPolicy {
+    None
+    SnapshotRing(u32)
+    CheckpointCommit
+    TreeWY
+}
+
+/// Physical memory layout of a tensor buffer.
+@derive(Copy, Eq, Hash, Show)
+pub enum Layout {
+    RowMajor
+    ColMajor
+    Strided
+    MxfpSoA
+    GgufAoS
+    PackedU32
+}
+
+/// Full static type, layout, quantization, gradient, and state metadata of a tensor node.
+@derive(Eq, Show)
+pub struct TensorMeta {
+    pub dtype: DType
+    pub shape: Shape
+    pub strides: Vec<u64>
+    pub layout: Layout
+    pub quant: QuantSpec
+    pub requires_grad: bool
+    pub role: TensorRole
+    pub state_kind: Option<StateKind>
+    pub rollback: RollbackPolicy
+    pub needs_zero_offset: bool
+    pub sym_dims: Vec<SymDim> = []
+}
+
+/// Creates contiguous row-major `TensorMeta` for the given `dtype`, `shape`, and `role`.
+pub fn TensorMeta.contiguous(dtype: DType, shape: Shape, role: TensorRole) -> TensorMeta {
+    let strides = shape.is_contiguous_strides()
+    TensorMeta {
+        dtype
+        shape: shape.clone()
+        strides
+        layout: .RowMajor
+        quant: .None
+        requires_grad: false
+        role
+        state_kind: .None
+        rollback: .None
+        needs_zero_offset: false
+        sym_dims: []
+    }
+}
+
+/// Returns a copy of `m` with `requires_grad` updated.
+pub fn TensorMeta.with_grad(m: TensorMeta, req: bool) -> TensorMeta {
+    TensorMeta {
+        dtype: m.dtype
+        shape: m.shape.clone()
+        strides: m.strides.clone()
+        layout: m.layout
+        quant: m.quant
+        requires_grad: req
+        role: m.role
+        state_kind: m.state_kind
+        rollback: m.rollback
+        needs_zero_offset: m.needs_zero_offset
+        sym_dims: m.sym_dims.clone()
+    }
+}
+
+/// Returns a copy of `m` with `quant`, derived `layout`, and `needs_zero_offset` updated.
+pub fn TensorMeta.with_quant(m: TensorMeta, quant: QuantSpec) -> TensorMeta {
+    let layout: Layout = match quant {
+        .Mxfp4 { .. } | .Mxfp8E4m3 { .. } | .Mxfp8E5m2 { .. } => .MxfpSoA
+        .Gguf { .. } => .GgufAoS
+        .Nvfp4 { .. } | .MlxAffine { .. } | .Int4Sym { .. } => .PackedU32
+        _ => m.layout
+    }
+    let zero_off = m.needs_zero_offset || !(quant is .None)
+    TensorMeta {
+        dtype: m.dtype
+        shape: m.shape.clone()
+        strides: m.strides.clone()
+        layout
+        quant
+        requires_grad: m.requires_grad
+        role: m.role
+        state_kind: m.state_kind
+        rollback: m.rollback
+        needs_zero_offset: zero_off
+        sym_dims: m.sym_dims.clone()
+    }
+}
+
+/// Returns the backing storage byte size of `m`.
+pub fn TensorMeta.byte_size(m: TensorMeta) -> u64 {
+    m.dtype.storage_bytes(m.shape.numel())
+}
+
+// Verification Layer 1 rewrite safety bitmask flags.
+
+/// Rewrite is bitwise-exact under IEEE-754.
+pub const RW_EXACT: u32 = 1
+
+/// Rewrite relies on floating-point associativity or reassociation.
+pub const RW_ASSOC_REASSOC: u32 = 2
+
+/// Rewrite relies on fast-math approximations (e.g. reciprocal, rsqrt, fused exp2).
+pub const RW_FAST_MATH: u32 = 4
+
+/// Rewrite is numerically safe when paired with online rescaling (e.g. FlashAttention/softmax).
+pub const RW_SAFE_WITH_RESCALING: u32 = 8
+
+/// Rewrite requires operands to be provably non-negative.
+pub const RW_REQ_NONNEG: u32 = 16
+
+/// Rewrite requires matching broadcast extents across operands.
+pub const RW_REQ_BROADCAST_MATCH: u32 = 32
+
+/// Rewrite requires matching quantization scale blocks.
+pub const RW_REQ_SAME_SCALE_BLOCK: u32 = 64
+
+/// Strict preset allowing only bitwise-exact rewrites.
+pub const RW_DEFAULT_STRICT: u32 = 1
+
+/// Training preset allowing exact, reassociation, and rescaling-safe rewrites.
+pub const RW_DEFAULT_TRAIN: u32 = 1 | 2 | 8
+
+/// Inference preset allowing exact, reassociation, fast-math, and rescaling-safe rewrites.
+pub const RW_DEFAULT_INFER: u32 = 1 | 2 | 4 | 8
+
+/// Returns `true` when every rewrite flag bit required by `needed` is permitted by `allowed`.
+pub fn rewrite_flags_allowed(needed: u32, allowed: u32) -> bool {
+    (needed & allowed) == needed
+}
+
+/// Formats a `RewriteFlags` bitmask as a `|`-separated label string (or `"NONE"`).
+pub fn rewrite_flags_str(flags: u32) -> str {
+    if flags == 0 { return "NONE" }
+    let parts: Vec<str> = []
+    if (flags & RW_EXACT) != 0 { parts.push("EXACT") }
+    if (flags & RW_ASSOC_REASSOC) != 0 { parts.push("ASSOC_REASSOC") }
+    if (flags & RW_FAST_MATH) != 0 { parts.push("FAST_MATH") }
+    if (flags & RW_SAFE_WITH_RESCALING) != 0 { parts.push("SAFE_WITH_RESCALING") }
+    if (flags & RW_REQ_NONNEG) != 0 { parts.push("REQ_NONNEG") }
+    if (flags & RW_REQ_BROADCAST_MATCH) != 0 { parts.push("REQ_BROADCAST_MATCH") }
+    if (flags & RW_REQ_SAME_SCALE_BLOCK) != 0 { parts.push("REQ_SAME_SCALE_BLOCK") }
+    std.text.join(parts, "|")
+}
+
+/// Execution regime targeted when lowering or validating a graph.
+@derive(Copy, Eq, Show)
+pub enum CompileMode {
+    InferencePrefill
+    InferenceDecode
+    InferenceVerify { k_spec: u32 }
+    TrainStep
+    Eval
+}
+
+/// Compiler optimization and pass configuration knobs.
+@derive(Eq, Show)
+pub struct OptConfig {
+    pub allowed_flags: u32
+    pub enable_egraph: bool
+    pub egraph_max_iters: u32
+    pub egraph_max_nodes: u32
+    pub enable_fusion: bool
+    pub max_fused_ops: u32
+    pub enable_persistent: bool
+    pub enable_mpp: bool
+    pub enable_delayed_norm: bool
+    pub enable_qkv_fusion: bool
+    pub enable_mla_absorb: bool
+    pub enable_remat: bool
+    pub opt_level: u8
+    pub bucket_seq_lens: Vec<u32>
+}
+
+/// Default inference optimization configuration (`-O2`, fast-math & fusion enabled).
+pub fn OptConfig.default_infer() -> OptConfig {
+    OptConfig {
+        allowed_flags: RW_DEFAULT_INFER
+        enable_egraph: true
+        egraph_max_iters: 16
+        egraph_max_nodes: 32768
+        enable_fusion: true
+        max_fused_ops: 32
+        enable_persistent: false
+        enable_mpp: true
+        enable_delayed_norm: true
+        enable_qkv_fusion: true
+        enable_mla_absorb: true
+        enable_remat: false
+        opt_level: 2
+        bucket_seq_lens: [1, 16, 64, 256, 1024, 4096]
+    }
+}
+
+/// Default training optimization configuration (no fast-math, remat & fusion enabled).
+pub fn OptConfig.default_train() -> OptConfig {
+    OptConfig {
+        allowed_flags: RW_DEFAULT_TRAIN
+        enable_egraph: true
+        egraph_max_iters: 12
+        egraph_max_nodes: 32768
+        enable_fusion: true
+        max_fused_ops: 24
+        enable_persistent: false
+        enable_mpp: true
+        enable_delayed_norm: true
+        enable_qkv_fusion: true
+        enable_mla_absorb: false
+        enable_remat: true
+        opt_level: 2
+        bucket_seq_lens: []
+    }
+}
+
+/// Unoptimized configuration (`-O0`) with all rewrite and fusion passes disabled.
+pub fn OptConfig.o0() -> OptConfig {
+    OptConfig {
+        allowed_flags: RW_DEFAULT_STRICT
+        enable_egraph: false
+        egraph_max_iters: 0
+        egraph_max_nodes: 0
+        enable_fusion: false
+        max_fused_ops: 1
+        enable_persistent: false
+        enable_mpp: false
+        enable_delayed_norm: false
+        enable_qkv_fusion: false
+        enable_mla_absorb: false
+        enable_remat: false
+        opt_level: 0
+        bucket_seq_lens: []
+    }
+}
+
+// IEEE-754 and OCP microscaling bit-conversion helpers.
+
+/// Reinterprets an `f32` as its IEEE-754 binary32 `u32` bit pattern.
+pub fn f32_to_bits(x: f32) -> u32 {
+    std.f32.to_bits(x)
+}
+
+/// Reinterprets an IEEE-754 binary32 `u32` bit pattern as an `f32`.
+pub fn f32_from_bits(b: u32) -> f32 {
+    std.f32.from_bits(b)
+}
+
+/// Reinterprets an `f64` as its IEEE-754 binary64 `u64` bit pattern.
+pub fn f64_to_bits(x: f64) -> u64 {
+    std.f64.to_bits(x)
+}
+
+/// Reinterprets an IEEE-754 binary64 `u64` bit pattern as an `f64`.
+pub fn f64_from_bits(b: u64) -> f64 {
+    std.f64.from_bits(b)
+}
+
+/// Converts an `f32` to IEEE-754 binary16 (`f16`) bits using round-to-nearest-even.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let sign = (bits >> 16) & 0x8000
+    let exp = (bits >> 23) & 0xFF
+    let mant = bits & 0x007F_FFFF
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return (sign | 0x7C00).to_u16()
+        }
+        let qnan = (mant >> 13) | 0x0200
+        return (sign | 0x7C00 | qnan).to_u16()
+    }
+
+    let unbiased: i32 = exp.to_i32() - 127
+    if unbiased > 15 {
+        return (sign | 0x7C00).to_u16()
+    }
+
+    if unbiased >= -14 {
+        let h_exp = (unbiased + 15).to_u32()
+        let h_mant = mant >> 13
+        let rem = mant & 0x1FFF
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) == 1)
+        let rounded_mant = h_mant + (if round_up { 1 } else { 0 })
+        if rounded_mant == 0x0400 {
+            let next_exp = h_exp + 1
+            if next_exp >= 31 {
+                return (sign | 0x7C00).to_u16()
+            }
+            return (sign | (next_exp << 10)).to_u16()
+        }
+        return (sign | (h_exp << 10) | rounded_mant).to_u16()
+    }
+
+    if unbiased < -25 {
+        return sign.to_u16()
+    }
+
+    // Subnormal binary16 path: shift in [14, 24] when unbiased in [-15, -25].
+    let sig: u32 = if exp == 0 { mant } else { mant | 0x0080_0000 }
+    let shift: u32 = (-14 - unbiased).to_u32() + 13
+    if shift >= 32 {
+        return sign.to_u16()
+    }
+    let h_mant = sig >> shift
+    let half_bit: u32 = 1u32 << (shift - 1)
+    let rem_mask: u32 = (1u32 << shift) - 1
+    let rem = sig & rem_mask
+    let round_up = rem > half_bit || (rem == half_bit && (h_mant & 1) == 1)
+    let rounded = h_mant + (if round_up { 1 } else { 0 })
+    (sign | rounded).to_u16()
+}
+
+/// Converts an IEEE-754 binary16 (`f16`) bit pattern to an exact `f32`.
+pub fn f16_bits_to_f32(b: u16) -> f32 {
+    let bits = b.to_u32()
+    let sign = (bits & 0x8000) << 16
+    let exp = (bits >> 10) & 0x1F
+    let mant = bits & 0x03FF
+
+    if exp == 0 {
+        if mant == 0 {
+            return std.f32.from_bits(sign)
+        }
+        let m = mant
+        let e: i32 = -14
+        while (m & 0x0400) == 0 {
+            m <<= 1
+            e -= 1
+        }
+        let f_exp = (e + 127).to_u32()
+        let f_mant = (m & 0x03FF) << 13
+        return std.f32.from_bits(sign | (f_exp << 23) | f_mant)
+    }
+
+    if exp == 0x1F {
+        if mant == 0 {
+            return std.f32.from_bits(sign | 0x7F80_0000)
+        }
+        return std.f32.from_bits(sign | 0x7FC0_0000 | (mant << 13))
+    }
+
+    let f_exp = exp + 112
+    std.f32.from_bits(sign | (f_exp << 23) | (mant << 13))
+}
+
+/// Converts an `f32` to `bfloat16` bits using round-to-nearest-even.
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let abs_bits = bits & 0x7FFF_FFFF
+    if abs_bits > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040).to_u16()
+    }
+    if abs_bits == 0x7F80_0000 {
+        return (bits >> 16).to_u16()
+    }
+    let lsb = (bits >> 16) & 1
+    let rounded = bits + 0x7FFF + lsb
+    (rounded >> 16).to_u16()
+}
+
+/// Converts a `bfloat16` bit pattern to an exact `f32`.
+pub fn bf16_bits_to_f32(b: u16) -> f32 {
+    std.f32.from_bits(b.to_u32() << 16)
+}
+
+/// Decodes an OCP MX FP4 E2M1 4-bit nibble (low 4 bits of `nibble`) to `f32`.
+pub fn fp4_e2m1_decode(nibble: u8) -> f32 {
+    let mag: f32 = match nibble & 0x07 {
+        0 => 0.0
+        1 => 0.5
+        2 => 1.0
+        3 => 1.5
+        4 => 2.0
+        5 => 3.0
+        6 => 4.0
+        _ => 6.0
+    }
+    if (nibble & 0x08) != 0 { -mag } else { mag }
+}
+
+/// Encodes an `f32` to an OCP MX FP4 E2M1 4-bit nibble using round-to-nearest-even
+/// with saturation to `±6.0` (NaN maps to `0`).
+pub fn fp4_e2m1_encode(x: f32) -> u8 {
+    if std.f32.is_nan(x) { return 0 }
+    let sign: u8 = if (std.f32.to_bits(x) & 0x8000_0000) != 0 { 0x08 } else { 0 }
+    let ax = std.f32.abs(x)
+    // Midpoints between {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0} with ties-to-even codes.
+    let code: u8 = if ax <= 0.25 {
+        0
+    } else if ax < 0.75 {
+        1
+    } else if ax <= 1.25 {
+        2
+    } else if ax < 1.75 {
+        3
+    } else if ax <= 2.5 {
+        4
+    } else if ax < 3.5 {
+        5
+    } else if ax <= 5.0 {
+        6
+    } else {
+        7
+    }
+    sign | code
+}
+
+/// Decodes an OCP FP8 E4M3FN byte (bias 7, no infinities, `0x7F`/`0xFF` are NaN) to `f32`.
+pub fn fp8_e4m3_decode(b: u8) -> f32 {
+    let bits = b.to_u32()
+    let sign = (bits & 0x80) << 24
+    let exp = (bits >> 3) & 0x0F
+    let mant = bits & 0x07
+
+    if exp == 0x0F && mant == 0x07 {
+        return std.f32.from_bits(sign | 0x7FC0_0000)
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return std.f32.from_bits(sign)
+        }
+        let m = mant
+        let e: i32 = -6
+        while (m & 0x08) == 0 {
+            m <<= 1
+            e -= 1
+        }
+        let f_exp = (e + 127).to_u32()
+        let f_mant = (m & 0x07) << 20
+        return std.f32.from_bits(sign | (f_exp << 23) | f_mant)
+    }
+    let f_exp = exp + 120
+    std.f32.from_bits(sign | (f_exp << 23) | (mant << 20))
+}
+
+/// Encodes an `f32` to OCP FP8 E4M3FN using round-to-nearest-even, clamping out-of-range
+/// finite values and infinities to `±448.0` (`0x7E`/`0xFE`) and NaN to `0x7F`/`0xFF`.
+pub fn fp8_e4m3_encode(x: f32) -> u8 {
+    let bits = std.f32.to_bits(x)
+    let sign: u8 = if (bits & 0x8000_0000) != 0 { 0x80 } else { 0 }
+    let exp = (bits >> 23) & 0xFF
+    let mant = bits & 0x007F_FFFF
+
+    if exp == 0xFF {
+        if mant != 0 { return sign | 0x7F }
+        return sign | 0x7E
+    }
+
+    let ax = std.f32.abs(x)
+    if ax >= 448.0 {
+        return sign | 0x7E
+    }
+    if exp == 0 {
+        return sign
+    }
+
+    let unbiased: i32 = exp.to_i32() - 127
+    if unbiased >= -6 {
+        let e8 = (unbiased + 7).to_u32()
+        let m8 = mant >> 20
+        let rem = mant & 0x000F_FFFF
+        let round_up = rem > 0x0008_0000 || (rem == 0x0008_0000 && (m8 & 1) == 1)
+        let rm = m8 + (if round_up { 1 } else { 0 })
+        if rm == 8 {
+            let ne = e8 + 1
+            if ne >= 16 { return sign | 0x7E }
+            return sign | (ne << 3).to_u8()
+        }
+        if e8 == 15 && rm >= 7 {
+            return sign | 0x7E
+        }
+        return sign | ((e8 << 3) | rm).to_u8()
+    }
+
+    if unbiased < -10 {
+        return sign
+    }
+
+    let sig: u32 = mant | 0x0080_0000
+    let shift: u32 = (-6 - unbiased).to_u32() + 20
+    if shift >= 32 {
+        return sign
+    }
+    let m8 = sig >> shift
+    let half_bit: u32 = 1u32 << (shift - 1)
+    let rem_mask: u32 = (1u32 << shift) - 1
+    let rem = sig & rem_mask
+    let round_up = rem > half_bit || (rem == half_bit && (m8 & 1) == 1)
+    let rm = m8 + (if round_up { 1 } else { 0 })
+    sign | rm.to_u8()
+}
+
+/// Decodes an OCP FP8 E5M2 byte (bias 15, IEEE-754 compatible with `f16` high byte) to `f32`.
+pub fn fp8_e5m2_decode(b: u8) -> f32 {
+    f16_bits_to_f32(b.to_u16() << 8)
+}
+
+/// Decodes an OCP MX UE8M0 unsigned exponent-only scale byte (`2^(b - 127)`, `0xFF` = NaN).
+pub fn fp8_ue8m0_decode(b: u8) -> f32 {
+    if b == 0xFF { return std.f32.NAN }
+    if b == 0 { return std.f32.from_bits(0x0040_0000) }
+    std.f32.from_bits(b.to_u32() << 23)
+}
+
+/// Encodes a positive `f32` scale into OCP MX UE8M0, rounding up to the next power of two
+/// so `scale <= fp8_ue8m0_decode(fp8_ue8m0_encode(scale))` holds for finite positive values.
+///
+/// NaN encodes to `0xFF`, non-positive values to `0x00`, and `+Inf` / overflow to `0xFE`.
+pub fn fp8_ue8m0_encode(scale: f32) -> u8 {
+    if std.f32.is_nan(scale) { return 0xFF }
+    if scale <= 0.0 { return 0x00 }
+    if std.f32.is_infinite(scale) { return 0xFE }
+    let bits = std.f32.to_bits(scale)
+    let exp = (bits >> 23) & 0xFF
+    let mant = bits & 0x007F_FFFF
+    if exp == 0 {
+        // Subnormal f32 is strictly < 2^-126; smallest UE8M0 is 2^-127 (0x00).
+        if mant <= 0x0040_0000 { return 0x00 }
+        return 0x01
+    }
+    let out = if mant == 0 { exp } else { exp + 1 }
+    if out >= 0xFE { 0xFE } else { out.to_u8() }
+}

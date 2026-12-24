@@ -1,0 +1,1040 @@
+namespace blood_metal
+
+/// Metal scalar data types (MSL §2.1, Table 2.1).
+@derive(Copy, Eq, Show)
+pub enum Scalar {
+    Bool
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    I64
+    U64
+    F16
+    Bf16
+    F32
+}
+
+/// Metal address spaces (MSL §4).
+@derive(Copy, Eq, Show)
+pub enum AddressSpace {
+    Device
+    Constant
+    Thread
+    Threadgroup
+    ThreadgroupImageblock
+    RayData
+    ObjectData
+    Generic
+}
+
+/// Texture access qualifier (MSL §2.9).
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Sample
+    Read
+    Write
+    ReadWrite
+}
+
+/// Memory coherence qualifier (MSL §2.9, §4.8, Metal 3.2+).
+@derive(Copy, Eq, Show)
+pub enum Coherence {
+    Default
+    Threadgroup
+    Device
+}
+
+/// Metal texture object kind (MSL §2.9, §2.9.1, §6.13).
+@derive(Copy, Eq, Show)
+pub enum TextureKind {
+    Tex1d
+    Tex1dArray
+    Tex2d
+    Tex2dArray
+    Tex3d
+    TexCube
+    TexCubeArray
+    Tex2dMs
+    Tex2dMsArray
+    Depth2d
+    Depth2dArray
+    Depth2dMs
+    Depth2dMsArray
+    DepthCube
+    DepthCubeArray
+    TexBuffer
+}
+
+/// Pointer vs reference lowering for MSL address-space bindings.
+@derive(Copy, Eq, Show)
+pub enum RefKind {
+    Ptr
+    Ref
+}
+
+/// Tracks optional MSL headers and namespaces required by the emitted module.
+@derive(Copy, Eq, Show)
+pub struct RequiredHeaders {
+    pub simdgroup_matrix: bool = false
+    pub raytracing: bool = false
+    pub curves: bool = false
+    pub mesh: bool = false
+    pub interpolate: bool = false
+    pub vertex_value: bool = false
+    pub packed_numeric: bool = false
+    pub tensor: bool = false
+    pub cooperative_tensor: bool = false
+    pub logging: bool = false
+    pub command_buffer: bool = false
+    pub mpp: bool = false
+    pub tuple: bool = false
+    pub assert_hdr: bool = false
+    pub uses_option: bool = false
+    pub quant_ue8m0: bool = false
+    pub quant_int2: bool = false
+    pub quant_fp8_scale: bool = false
+    pub quant_nvfp4: bool = false
+    pub quant_mxfp: bool = false
+    pub render_oct: bool = false
+    pub render_hdr_pack: bool = false
+    pub render_visbuf: bool = false
+    pub render_cull: bool = false
+    pub render_locality: bool = false
+    pub render_simd_compact: bool = false
+}
+
+pub fn RequiredHeaders.none() -> RequiredHeaders {
+    RequiredHeaders {
+        simdgroup_matrix: false
+        raytracing: false
+        curves: false
+        mesh: false
+        interpolate: false
+        vertex_value: false
+        packed_numeric: false
+        tensor: false
+        cooperative_tensor: false
+        logging: false
+        command_buffer: false
+        mpp: false
+        tuple: false
+        assert_hdr: false
+        uses_option: false
+        quant_ue8m0: false
+        quant_int2: false
+        quant_fp8_scale: false
+        quant_nvfp4: false
+        quant_mxfp: false
+        render_oct: false
+        render_hdr_pack: false
+        render_visbuf: false
+        render_cull: false
+        render_locality: false
+        render_simd_compact: false
+    }
+}
+
+/// Index into `TypeStore.nodes`.
+@derive(Copy, Eq, Show)
+pub struct TyId {
+    pub idx: u64
+}
+
+/// Canonical resolved type covering MSL 4.1 Chapters 2, 6, and 7.
+@derive(Eq, Show)
+pub enum TyKind {
+    Error
+    Void
+    Auto
+    StrLit
+    IntLiteral
+    FloatLiteral
+    Scalar { scalar: Scalar }
+    SizeT
+    PtrDiffT
+    Vec { elem: Scalar, len: u8 }
+    PackedVec { elem: Scalar, len: u8 }
+    Mat { elem: Scalar, cols: u8, rows: u8 }
+    SimdgroupMatrix { elem: Scalar, cols: u8, rows: u8 }
+    SimdVote
+    QuadVote
+    Pixel { name: str, alu: TyId, bytes: u64, align: u64 }
+    Array { elem: TyId, len: u64 }
+    MetalArray { elem: TyId, len: u64 }
+    ArrayRef { elem: TyId }
+    Ptr { space: AddressSpace, kind: RefKind, mutable: bool, volatile_qual: bool, coherent: Coherence, elem: TyId }
+    Atomic { elem: Scalar }
+    Uniform { elem: TyId }
+    Option { elem: TyId }
+    Texture { kind: TextureKind, elem: Scalar, access: Access, coherent: Coherence }
+    SparseColor { elem: TyId }
+    BlockColor { elem: TyId, w: u64, h: u64 }
+    Sampler
+    Imageblock { struct_ty: TyId, explicit_layout: bool }
+    ImageblockSlice { elem: TyId, explicit_layout: bool }
+    PatchControlPoint { elem: TyId }
+    Interpolant { elem: TyId, perspective: bool }
+    VertexValue { elem: TyId }
+    MeshGridProperties
+    Mesh { vertex_ty: TyId, prim_ty: TyId, max_verts: u64, max_prims: u64, topology: str }
+    VisibleFnTable { params: Vec<TyId>, ret: TyId }
+    FunctionHandle
+    IntersectionFnHandle { tags: Vec<str> }
+    FnPtr { params: Vec<TyId>, ret: TyId }
+    Ray
+    AccelStruct { tags: Vec<str>, legacy_name: Option<str> }
+    IntersectionFnTable { tags: Vec<str> }
+    IntersectionFnBuffer
+    Intersector { tags: Vec<str> }
+    IntersectionResult { tags: Vec<str> }
+    IntersectionResultRef { tags: Vec<str> }
+    IntersectionQuery { tags: Vec<str> }
+    PackedNumeric { format: str, count: u64, bytes: u64 }
+    Extents { index_ty: Scalar, dims_msl: str, rank: u64, is_dynamic: bool, static_dims: Vec<i64> = [] }
+    Tensor {
+        elem_msl: str
+        elem_ty: TyId
+        space: AddressSpace
+        extents_msl: str
+        descriptor: str
+        tags: Vec<str>
+        rank: u64
+        index_ty: Scalar = .I32
+        has_scales: bool = false
+        static_dims: Vec<i64> = []
+        scale_block_factors: Vec<u64> = []
+    }
+    CooperativeTensor {
+        elem_ty: TyId
+        msl_spelling: str
+        is_linear: bool = false
+        desc_name: str = ""
+        scope_msl: str = ""
+        role: str = ""
+        rank: u64 = 2
+    }
+    CommandBuffer
+    RenderCommand
+    ComputeCommand
+    RenderPipelineState
+    ComputePipelineState
+    DepthStencilState
+    RasterRateMapData
+    RasterRateMapDecoder
+    OsLog
+    MatMul2dDesc
+    MatMul2d { desc_expr: str, scope_msl: str }
+    Conv2dDesc
+    Conv2d { desc_expr: str, scope_msl: str }
+    Struct { name: str, decl_idx: u64, type_args: Vec<str> }
+    Union { name: str, decl_idx: u64 }
+    Enum { name: str, underlying: Scalar }
+    TypeParam { name: str }
+    DeclType { expr_msl: str, inner: TyId }
+    MslEnum { name: str }
+    MemFlags
+    MemoryOrder
+    ThreadScope
+    RawMsl { spelling: str }
+}
+
+/// Byte size and alignment per MSL Tables 2.2–2.6 and §2.5.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    pub size: u64
+    pub align: u64
+}
+
+/// Computed layout for a single struct or union field.
+@derive(Eq, Show)
+pub struct FieldLayout {
+    pub name: str
+    pub msl_type: str
+    pub offset: u64
+    pub size: u64
+    pub align: u64
+    pub arg_id: Option<u64> = .None
+}
+
+/// Computed layout for a struct declaration (also carries resolved `@id` slots if an argument buffer).
+@derive(Eq, Show)
+pub struct StructLayout {
+    pub name: str
+    pub size: u64
+    pub align: u64
+    pub is_arg_buffer: bool = false
+    pub fields: Vec<FieldLayout>
+}
+
+/// Arena of deduplicated resolved types.
+pub struct TypeStore {
+    pub nodes: Vec<TyKind>
+    pub structs: Vec<StructLayout>
+    pub unions: Vec<StructLayout>
+    pub ty_error: TyId
+    pub ty_void: TyId
+    pub ty_auto: TyId
+    pub ty_str_lit: TyId
+    pub ty_int_lit: TyId
+    pub ty_float_lit: TyId
+    pub ty_bool: TyId
+    pub ty_i32: TyId
+    pub ty_u32: TyId
+    pub ty_u16: TyId
+    pub ty_u8: TyId
+    pub ty_i16: TyId
+    pub ty_i8: TyId
+    pub ty_i64: TyId
+    pub ty_u64: TyId
+    pub ty_f16: TyId
+    pub ty_bf16: TyId
+    pub ty_f32: TyId
+    pub ty_size_t: TyId
+    pub ty_ptrdiff_t: TyId
+    pub ty_sampler: TyId
+    pub ty_mem_flags: TyId
+    pub ty_mem_order: TyId
+    pub ty_thread_scope: TyId
+    pub ty_simd_vote: TyId
+    pub ty_quad_vote: TyId
+    pub ty_ray: TyId
+    pub ty_mgp: TyId
+    pub ty_os_log: TyId
+}
+
+pub fn TypeStore.new() -> TypeStore {
+    let nodes: Vec<TyKind> = [
+        .Error,
+        .Void,
+        .Auto,
+        .StrLit,
+        .IntLiteral,
+        .FloatLiteral,
+        .Scalar(.Bool),
+        .Scalar(.I32),
+        .Scalar(.U32),
+        .Scalar(.U16),
+        .Scalar(.U8),
+        .Scalar(.I16),
+        .Scalar(.I8),
+        .Scalar(.I64),
+        .Scalar(.U64),
+        .Scalar(.F16),
+        .Scalar(.Bf16),
+        .Scalar(.F32),
+        .SizeT,
+        .PtrDiffT,
+        .Sampler,
+        .MemFlags,
+        .MemoryOrder,
+        .ThreadScope,
+        .SimdVote,
+        .QuadVote,
+        .Ray,
+        .MeshGridProperties,
+        .OsLog,
+    ]
+    TypeStore {
+        nodes
+        structs: []
+        unions: []
+        ty_error: TyId { idx: 0 }
+        ty_void: TyId { idx: 1 }
+        ty_auto: TyId { idx: 2 }
+        ty_str_lit: TyId { idx: 3 }
+        ty_int_lit: TyId { idx: 4 }
+        ty_float_lit: TyId { idx: 5 }
+        ty_bool: TyId { idx: 6 }
+        ty_i32: TyId { idx: 7 }
+        ty_u32: TyId { idx: 8 }
+        ty_u16: TyId { idx: 9 }
+        ty_u8: TyId { idx: 10 }
+        ty_i16: TyId { idx: 11 }
+        ty_i8: TyId { idx: 12 }
+        ty_i64: TyId { idx: 13 }
+        ty_u64: TyId { idx: 14 }
+        ty_f16: TyId { idx: 15 }
+        ty_bf16: TyId { idx: 16 }
+        ty_f32: TyId { idx: 17 }
+        ty_size_t: TyId { idx: 18 }
+        ty_ptrdiff_t: TyId { idx: 19 }
+        ty_sampler: TyId { idx: 20 }
+        ty_mem_flags: TyId { idx: 21 }
+        ty_mem_order: TyId { idx: 22 }
+        ty_thread_scope: TyId { idx: 23 }
+        ty_simd_vote: TyId { idx: 24 }
+        ty_quad_vote: TyId { idx: 25 }
+        ty_ray: TyId { idx: 26 }
+        ty_mgp: TyId { idx: 27 }
+        ty_os_log: TyId { idx: 28 }
+    }
+}
+
+pub fn TypeStore.scalar(ts: TypeStore, s: Scalar) -> TyId {
+    match s {
+        .Bool => ts.ty_bool
+        .I8 => ts.ty_i8
+        .U8 => ts.ty_u8
+        .I16 => ts.ty_i16
+        .U16 => ts.ty_u16
+        .I32 => ts.ty_i32
+        .U32 => ts.ty_u32
+        .I64 => ts.ty_i64
+        .U64 => ts.ty_u64
+        .F16 => ts.ty_f16
+        .Bf16 => ts.ty_bf16
+        .F32 => ts.ty_f32
+    }
+}
+
+pub fn TypeStore.intern(mut ts: TypeStore, move kind: TyKind) -> TyId {
+    for i in 0..ts.nodes.len() {
+        if ts.nodes[i] == kind {
+            return TyId { idx: i }
+        }
+    }
+    let idx = ts.nodes.len()
+    ts.nodes.push(move kind)
+    TyId { idx }
+}
+
+pub fn TypeStore.get(ts: TypeStore, id: TyId) -> TyKind {
+    ts.nodes[id.idx].clone()
+}
+
+pub fn scalar_is_int(s: Scalar) -> bool {
+    s is .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64
+}
+
+pub fn scalar_is_signed_int(s: Scalar) -> bool {
+    s is .I8 | .I16 | .I32 | .I64
+}
+
+pub fn scalar_is_unsigned_int(s: Scalar) -> bool {
+    s is .U8 | .U16 | .U32 | .U64
+}
+
+pub fn scalar_is_float(s: Scalar) -> bool {
+    s is .F16 | .Bf16 | .F32
+}
+
+pub fn scalar_is_numeric(s: Scalar) -> bool {
+    scalar_is_int(s) || scalar_is_float(s)
+}
+
+/// Scalar size/alignment from MSL Table 2.2.
+pub fn scalar_size(s: Scalar) -> u64 {
+    match s {
+        .Bool | .I8 | .U8 => 1
+        .I16 | .U16 | .F16 | .Bf16 => 2
+        .I32 | .U32 | .F32 => 4
+        .I64 | .U64 => 8
+    }
+}
+
+pub fn scalar_msl(s: Scalar) -> str {
+    match s {
+        .Bool => "bool"
+        .I8 => "char"
+        .U8 => "uchar"
+        .I16 => "short"
+        .U16 => "ushort"
+        .I32 => "int"
+        .U32 => "uint"
+        .I64 => "long"
+        .U64 => "ulong"
+        .F16 => "half"
+        .Bf16 => "bfloat"
+        .F32 => "float"
+    }
+}
+
+pub fn scalar_blood(s: Scalar) -> str {
+    match s {
+        .Bool => "bool"
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .I64 => "i64"
+        .U64 => "u64"
+        .F16 => "f16"
+        .Bf16 => "bf16"
+        .F32 => "f32"
+    }
+}
+
+pub fn parse_scalar_name(name: str) -> Option<Scalar> {
+    if name == "bool" { return .Some(.Bool) }
+    if name == "i8" || name == "char" || name == "int8_t" { return .Some(.I8) }
+    if name == "u8" || name == "uchar" || name == "uint8_t" { return .Some(.U8) }
+    if name == "i16" || name == "short" || name == "int16_t" { return .Some(.I16) }
+    if name == "u16" || name == "ushort" || name == "uint16_t" { return .Some(.U16) }
+    if name == "i32" || name == "int" || name == "int32_t" { return .Some(.I32) }
+    if name == "u32" || name == "uint" || name == "uint32_t" { return .Some(.U32) }
+    if name == "i64" || name == "long" || name == "int64_t" { return .Some(.I64) }
+    if name == "u64" || name == "ulong" || name == "uint64_t" { return .Some(.U64) }
+    if name == "f16" || name == "half" { return .Some(.F16) }
+    if name == "bf16" || name == "bfloat" { return .Some(.Bf16) }
+    if name == "f32" || name == "float" { return .Some(.F32) }
+    .None
+}
+
+pub fn address_space_msl(space: AddressSpace) -> str {
+    match space {
+        .Device => "device"
+        .Constant => "constant"
+        .Thread => "thread"
+        .Threadgroup => "threadgroup"
+        .ThreadgroupImageblock => "threadgroup_imageblock"
+        .RayData => "ray_data"
+        .ObjectData => "object_data"
+        .Generic => ""
+    }
+}
+
+pub fn access_msl(a: Access) -> str {
+    match a {
+        .Sample => "access::sample"
+        .Read => "access::read"
+        .Write => "access::write"
+        .ReadWrite => "access::read_write"
+    }
+}
+
+pub fn texture_kind_msl(k: TextureKind) -> str {
+    match k {
+        .Tex1d => "texture1d"
+        .Tex1dArray => "texture1d_array"
+        .Tex2d => "texture2d"
+        .Tex2dArray => "texture2d_array"
+        .Tex3d => "texture3d"
+        .TexCube => "texturecube"
+        .TexCubeArray => "texturecube_array"
+        .Tex2dMs => "texture2d_ms"
+        .Tex2dMsArray => "texture2d_ms_array"
+        .Depth2d => "depth2d"
+        .Depth2dArray => "depth2d_array"
+        .Depth2dMs => "depth2d_ms"
+        .Depth2dMsArray => "depth2d_ms_array"
+        .DepthCube => "depthcube"
+        .DepthCubeArray => "depthcube_array"
+        .TexBuffer => "texture_buffer"
+    }
+}
+
+pub fn texture_is_depth(k: TextureKind) -> bool {
+    k is .Depth2d | .Depth2dArray | .Depth2dMs | .Depth2dMsArray | .DepthCube | .DepthCubeArray
+}
+
+pub fn texture_is_ms(k: TextureKind) -> bool {
+    k is .Tex2dMs | .Tex2dMsArray | .Depth2dMs | .Depth2dMsArray
+}
+
+pub fn texture_is_cube(k: TextureKind) -> bool {
+    k is .TexCube | .TexCubeArray | .DepthCube | .DepthCubeArray
+}
+
+pub fn texture_default_access(k: TextureKind) -> Access {
+    if texture_is_ms(k) || k is .TexBuffer {
+        .Read
+    } else {
+        .Sample
+    }
+}
+
+pub fn align_up(offset: u64, align: u64) -> u64 {
+    if align <= 1 { return offset }
+    let rem = offset % align
+    if rem == 0 { offset } else { offset + (align - rem) }
+}
+
+pub fn is_power_of_two(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+/// Vector size/alignment from MSL Table 2.3 (3-component vectors match 4-component size/align).
+pub fn vec_layout(elem: Scalar, len: u8) -> Layout {
+    let es = scalar_size(elem)
+    let slots: u64 = if len == 2 { 2 } else if len <= 4 { 4 } else { len.to_u64() }
+    let bytes = es * slots
+    Layout { size: bytes, align: bytes }
+}
+
+/// Packed vector size/alignment from MSL Table 2.4.
+pub fn packed_vec_layout(elem: Scalar, len: u8) -> Layout {
+    let es = scalar_size(elem)
+    Layout { size: es * len.to_u64(), align: es }
+}
+
+/// Matrix size/alignment from MSL Table 2.5 (`cols` vectors of `rows` elements).
+pub fn mat_layout(elem: Scalar, cols: u8, rows: u8) -> Layout {
+    let col = vec_layout(elem, rows)
+    Layout { size: col.size * cols.to_u64(), align: col.align }
+}
+
+priv fn t_align_up_checked(offset: u64, align: u64) -> Option<u64> {
+    if align <= 1 { return .Some(offset) }
+    let rem = offset % align
+    if rem == 0 { return .Some(offset) }
+    let pad = align - rem
+    if offset > std.u64.MAX - pad { return .None }
+    .Some(offset + pad)
+}
+
+priv fn type_layout_rec(ts: TypeStore, id: TyId, depth: u64) -> Option<Layout> {
+    if depth > 64 || id.idx >= ts.nodes.len() { return .None }
+    match ts.nodes[id.idx] {
+        .Scalar(s) => {
+            let sz = scalar_size(s)
+            .Some(Layout { size: sz, align: sz })
+        }
+        .SizeT | .PtrDiffT => .Some(Layout { size: 8, align: 8 })
+        .Vec { elem, len } => .Some(vec_layout(elem, len))
+        .PackedVec { elem, len } => .Some(packed_vec_layout(elem, len))
+        .Mat { elem, cols, rows } => .Some(mat_layout(elem, cols, rows))
+        .Pixel { bytes, align, .. } => .Some(Layout { size: bytes, align })
+        .PackedNumeric { bytes, .. } => .Some(Layout { size: bytes, align: 1 })
+        .Uniform(elem) => type_layout_rec(ts, elem, depth + 1)
+        .Option(elem) => {
+            let el = type_layout_rec(ts, elem, depth + 1)?
+            let al = if el.align > 4 { el.align } else { 4 }
+            let off = t_align_up_checked(4, el.align)?
+            if off > std.u64.MAX - el.size { return .None }
+            let size = t_align_up_checked(off + el.size, al)?
+            .Some(Layout { size, align: al })
+        }
+        .Array { elem, len } | .MetalArray { elem, len } => {
+            let el = type_layout_rec(ts, elem, depth + 1)?
+            let stride = t_align_up_checked(el.size, el.align)?
+            if stride > 0 && len > std.u64.MAX / stride { return .None }
+            .Some(Layout { size: stride * len, align: el.align })
+        }
+        .Atomic(elem) => {
+            let sz = scalar_size(elem)
+            .Some(Layout { size: sz, align: sz })
+        }
+        .Enum { underlying, .. } => {
+            let sz = scalar_size(underlying)
+            .Some(Layout { size: sz, align: sz })
+        }
+        .Struct { decl_idx, .. } => {
+            if ts.structs.get_view(decl_idx) is .Some(sl) {
+                if sl.align > 0 && !sl.is_arg_buffer {
+                    .Some(Layout { size: sl.size, align: sl.align })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        .Union { decl_idx, .. } => {
+            if ts.unions.get_view(decl_idx) is .Some(ul) {
+                if ul.align > 0 { .Some(Layout { size: ul.size, align: ul.align }) } else { .None }
+            } else {
+                .None
+            }
+        }
+        .Ptr { .. } | .FnPtr { .. } | .FunctionHandle | .IntersectionFnHandle { .. } => .Some(Layout { size: 8, align: 8 })
+        .Ray => .Some(Layout { size: 48, align: 16 })
+        .RawMsl(sp) => {
+            if sp == "MTLDrawPrimitivesIndirectArguments" || sp == "MTLDrawPatchIndirectArguments" {
+                .Some(Layout { size: 16, align: 4 })
+            } else if sp == "MTLDrawIndexedPrimitivesIndirectArguments" {
+                .Some(Layout { size: 20, align: 4 })
+            } else if sp == "MTLQuadTessellationFactorsHalf" {
+                .Some(Layout { size: 12, align: 2 })
+            } else if sp == "MTLTriangleTessellationFactorsHalf" {
+                .Some(Layout { size: 8, align: 2 })
+            } else if sp == "MTLDispatchThreadgroupsIndirectArguments" {
+                .Some(Layout { size: 12, align: 4 })
+            } else if sp == "MTLDispatchThreadsIndirectArguments" {
+                .Some(Layout { size: 24, align: 4 })
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Computes the byte size and alignment of a resolved type, or `None` for opaque/unsized types.
+pub fn type_layout(ts: TypeStore, id: TyId) -> Option<Layout> {
+    type_layout_rec(ts, id, 0)
+}
+
+/// Returns true if a type carries an argument-buffer resource (MSL §2.13).
+pub fn is_resource_type(ts: TypeStore, id: TyId) -> bool {
+    match ts.nodes[id.idx] {
+        .Texture { .. }
+        | .Sampler
+        | .Ptr { .. }
+        | .VisibleFnTable { .. }
+        | .IntersectionFnTable { .. }
+        | .IntersectionFnBuffer
+        | .AccelStruct { .. }
+        | .Tensor { .. }
+        | .CommandBuffer
+        | .RenderPipelineState
+        | .ComputePipelineState
+        | .DepthStencilState => true
+        .MetalArray { elem, .. } | .Array { elem, .. } | .Option(elem) => is_resource_type(ts, elem)
+        .Struct { decl_idx, .. } => decl_idx < ts.structs.len() && ts.structs[decl_idx].is_arg_buffer
+        _ => false
+    }
+}
+
+/// Returns true if a type represents a texture or array of textures.
+pub fn is_texture_like(ts: TypeStore, id: TyId) -> bool {
+    match ts.nodes[id.idx] {
+        .Texture { .. } => true
+        .MetalArray { elem, .. } | .Array { elem, .. } => ts.nodes[elem.idx] is .Texture { .. }
+        _ => false
+    }
+}
+
+/// Returns true if a type represents a sampler or array of samplers.
+pub fn is_sampler_like(ts: TypeStore, id: TyId) -> bool {
+    match ts.nodes[id.idx] {
+        .Sampler => true
+        .MetalArray { elem, .. } | .Array { elem, .. } => ts.nodes[elem.idx] is .Sampler
+        _ => false
+    }
+}
+
+/// Formats a standalone MSL type spelling (for C-style arrays, use `format_msl_decl`).
+pub fn format_msl_type(ts: TypeStore, id: TyId) -> str {
+    match ts.nodes[id.idx] {
+        .Error | .Void => "void"
+        .Auto => "auto"
+        .StrLit => "constant char*"
+        .IntLiteral => "int"
+        .FloatLiteral => "float"
+        .Scalar(s) => scalar_msl(s)
+        .SizeT => "size_t"
+        .PtrDiffT => "ptrdiff_t"
+        .Vec { elem, len } => {
+            if len <= 4 { "${scalar_msl(elem)}$len" } else { "vec<${scalar_msl(elem)}, $len>" }
+        }
+        .PackedVec { elem, len } => {
+            if len >= 2 && len <= 4 { "packed_${scalar_msl(elem)}$len" } else { "packed_vec<${scalar_msl(elem)}, $len>" }
+        }
+        .Mat { elem, cols, rows } => "${scalar_msl(elem)}${cols}x${rows}"
+        .SimdgroupMatrix { elem, cols, rows } => "simdgroup_matrix<${scalar_msl(elem)}, $cols, $rows>"
+        .SimdVote => "simd_vote"
+        .QuadVote => "quad_vote"
+        .Pixel { name, alu, .. } => "$name<${format_msl_type(ts, alu)}>"
+        .Array { elem, len } | .MetalArray { elem, len } => "array<${format_msl_type(ts, elem)}, $len>"
+        .ArrayRef(elem) => "array_ref<${format_msl_type(ts, elem)}>"
+        .Atomic(s) => "atomic_${scalar_msl(s)}"
+        .Uniform(elem) => "uniform<${format_msl_type(ts, elem)}>"
+        .Option(elem) => "_bm_Option<${format_msl_type(ts, elem)}>"
+        .SparseColor(elem) => "sparse_color<${format_msl_type(ts, elem)}>"
+        .BlockColor { elem, w, h } => "block_color<${format_msl_type(ts, elem)}, $w, $h>"
+        .FunctionHandle => "function_handle"
+        .IntersectionFnHandle { tags } => "intersection_function_handle<${std.text.join(tags, ", ")}>"
+        .Sampler => "sampler"
+        .Imageblock { struct_ty, explicit_layout } => {
+            let lay = if explicit_layout { "imageblock_layout_explicit" } else { "imageblock_layout_implicit" }
+            "imageblock<${format_msl_type(ts, struct_ty)}, $lay>"
+        }
+        .ImageblockSlice { elem, explicit_layout } => {
+            let lay = if explicit_layout { "imageblock_layout_explicit" } else { "imageblock_layout_implicit" }
+            "imageblock_slice<${format_msl_type(ts, elem)}, $lay>"
+        }
+        .PatchControlPoint(elem) => "patch_control_point<${format_msl_type(ts, elem)}>"
+        .Interpolant { elem, perspective } => {
+            let mode = if perspective { "interpolation::perspective" } else { "interpolation::no_perspective" }
+            "interpolant<${format_msl_type(ts, elem)}, $mode>"
+        }
+        .VertexValue(elem) => "vertex_value<${format_msl_type(ts, elem)}>"
+        .MeshGridProperties => "mesh_grid_properties"
+        .Mesh { vertex_ty, prim_ty, max_verts, max_prims, topology } => {
+            "metal::mesh<${format_msl_type(ts, vertex_ty)}, ${format_msl_type(ts, prim_ty)}, $max_verts, $max_prims, metal::topology::$topology>"
+        }
+        .VisibleFnTable { params, ret } => {
+            let ps: Vec<str> = []
+            for p in params { ps.push(format_msl_type(ts, p)) }
+            "visible_function_table<${format_msl_type(ts, ret)}(${std.text.join(ps, ", ")})>"
+        }
+        .FnPtr { params, ret } => {
+            let ps: Vec<str> = []
+            for p in params { ps.push(format_msl_type(ts, p)) }
+            "${format_msl_type(ts, ret)}(*)(${std.text.join(ps, ", ")})"
+        }
+        .Ray => "ray"
+        .AccelStruct { tags, legacy_name } => {
+            if legacy_name is .Some(ln) {
+                ln.clone()
+            } else {
+                "acceleration_structure<${std.text.join(tags, ", ")}>"
+            }
+        }
+        .IntersectionFnTable(tags) => "intersection_function_table<${std.text.join(tags, ", ")}>"
+        .IntersectionFnBuffer => "intersection_function_buffer_arguments"
+        .Intersector(tags) => "intersector<${std.text.join(tags, ", ")}>"
+        .IntersectionResult(tags) => "intersection_result<${std.text.join(tags, ", ")}>"
+        .IntersectionResultRef(tags) => "intersection_result_ref<${std.text.join(tags, ", ")}>"
+        .IntersectionQuery(tags) => "intersection_query<${std.text.join(tags, ", ")}>"
+        .PackedNumeric { format, count, .. } => "packed_numeric_type<$format, $count>"
+        .Extents { index_ty, dims_msl, is_dynamic, rank, .. } => {
+            if is_dynamic {
+                "dextents<${scalar_msl(index_ty)}, $rank>"
+            } else if dims_msl.is_empty() {
+                "extents<${scalar_msl(index_ty)}>"
+            } else {
+                "extents<${scalar_msl(index_ty)}, $dims_msl>"
+            }
+        }
+        .Tensor { elem_msl, extents_msl, descriptor, tags, .. } => {
+            let parts: Vec<str> = [elem_msl.clone(), extents_msl.clone()]
+            if descriptor != "tensor_handle" || tags.len() > 0 {
+                parts.push(descriptor.clone())
+            }
+            for t in tags { parts.push(t.clone()) }
+            "tensor<${std.text.join(parts, ", ")}>"
+        }
+        .CooperativeTensor { msl_spelling, .. } => msl_spelling.clone()
+        .CommandBuffer => "command_buffer"
+        .RenderCommand => "render_command"
+        .ComputeCommand => "compute_command"
+        .RenderPipelineState => "render_pipeline_state"
+        .ComputePipelineState => "compute_pipeline_state"
+        .DepthStencilState => "depth_stencil_state"
+        .RasterRateMapData => "rasterization_rate_map_data"
+        .RasterRateMapDecoder => "rasterization_rate_map_decoder"
+        .OsLog => "metal::os_log"
+        .MatMul2dDesc => "matmul2d_descriptor"
+        .MatMul2d { desc_expr, scope_msl } => "matmul2d<$desc_expr, $scope_msl>"
+        .Conv2dDesc => "convolution2d_descriptor"
+        .Conv2d { desc_expr, scope_msl } => "convolution2d<$desc_expr, $scope_msl>"
+        .MemFlags => "mem_flags"
+        .MemoryOrder => "memory_order"
+        .ThreadScope => "thread_scope"
+        .MslEnum(name) => name.clone()
+        .TypeParam(name) => name.clone()
+        .DeclType { expr_msl, .. } => "decltype($expr_msl)"
+        .RawMsl(spelling) => spelling.clone()
+        .Struct { name, type_args, .. } => {
+            if type_args.len() == 0 {
+                name.clone()
+            } else {
+                "$name<${std.text.join(type_args, ", ")}>"
+            }
+        }
+        .Union { name, .. } => name.clone()
+        .Enum { name, .. } => name.clone()
+        .Ptr { space, kind, mutable, volatile_qual, coherent, elem } => {
+            let out = std.bytes.Bytes.new()
+            if coherent is .Device {
+                out.push_str("coherent(device) ")
+            }
+            if !mutable && !(space is .Constant) {
+                out.push_str("const ")
+            }
+            if volatile_qual {
+                out.push_str("volatile ")
+            }
+            let sp_s = address_space_msl(space)
+            if sp_s.len() > 0 {
+                out.push_str(sp_s)
+                out.push_byte(' ')
+            }
+            out.push_str(format_msl_type(ts, elem))
+            match kind {
+                .Ptr => out.push_byte('*')
+                .Ref => out.push_byte('&')
+            }
+            bytes_into_text(move out)
+        }
+        .Texture { kind, elem, access, coherent } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(texture_kind_msl(kind))
+            out.push_byte('<')
+            out.push_str(scalar_msl(elem))
+            let def_access = texture_default_access(kind)
+            if access != def_access || !(coherent is .Default) {
+                out.push_str(", ")
+                out.push_str(access_msl(access))
+            }
+            if coherent is .Device {
+                out.push_str(", memory_coherence_device")
+            } else if coherent is .Threadgroup {
+                out.push_str(", memory_coherence_threadgroup")
+            }
+            out.push_byte('>')
+            bytes_into_text(move out)
+        }
+    }
+}
+
+/// Formats a variable or field declaration `prefix name attrs` placing C array extents `[N]` after `name`.
+pub fn format_msl_decl(ts: TypeStore, id: TyId, name: str, attrs: str) -> str {
+    // Function pointer needs declarator `ret (*name)(params...)`.
+    if ts.nodes[id.idx] is .FnPtr { params, ret } {
+        let ps: Vec<str> = []
+        for p in params { ps.push(format_msl_type(ts, p)) }
+        let suffix = if attrs.len() > 0 { " $attrs" } else { "" }
+        return "${format_msl_type(ts, ret)} (*$name)(${std.text.join(ps, ", ")})$suffix"
+    }
+    let dims: Vec<u64> = []
+    let cur = id
+    while true {
+        match ts.nodes[cur.idx] {
+            .Array { elem, len } => {
+                dims.push(len)
+                cur = elem
+            }
+            _ => break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(format_msl_type(ts, cur))
+    out.push_byte(' ')
+    out.push_str(name)
+    if attrs.len() > 0 {
+        out.push_byte(' ')
+        out.push_str(attrs)
+    }
+    for d in dims {
+        out.push_byte('[')
+        out.push_u64(d)
+        out.push_byte(']')
+    }
+    bytes_into_text(move out)
+}
+
+/// Validation result for a vector swizzle (MSL §2.2.1).
+@derive(Copy, Eq, Show)
+pub enum SwizzleResult {
+    Valid { len: u8, has_dup: bool }
+    NotSwizzle
+    TooLong
+    MixedSets
+    OutOfRange { bad_index: u8 }
+}
+
+/// Validates a swizzle suffix like `xyz`, `rgba`, `xxyy` against vector length `vec_len` (2..=4).
+pub fn check_swizzle(field: str, vec_len: u8) -> SwizzleResult {
+    let n = field.len()
+    if n == 0 { return .NotSwizzle }
+    let saw_xyzw = false
+    let saw_rgba = false
+    let mask: u8 = 0
+    let has_dup = false
+    for i in 0..n {
+        let c = field.byte(i)
+        let idx: u8 = match c {
+            'x' => { saw_xyzw = true; 0 }
+            'y' => { saw_xyzw = true; 1 }
+            'z' => { saw_xyzw = true; 2 }
+            'w' => { saw_xyzw = true; 3 }
+            'r' => { saw_rgba = true; 0 }
+            'g' => { saw_rgba = true; 1 }
+            'b' => { saw_rgba = true; 2 }
+            'a' => { saw_rgba = true; 3 }
+            _ => return .NotSwizzle
+        }
+        if idx >= vec_len {
+            return .OutOfRange(idx)
+        }
+        let bit: u8 = 1u8 << idx
+        if (mask & bit) != 0 {
+            has_dup = true
+        }
+        mask |= bit
+    }
+    if n > 4 {
+        return .TooLong
+    }
+    if saw_xyzw && saw_rgba {
+        return .MixedSets
+    }
+    .Valid { len: n.to_u8(), has_dup }
+}
+
+/// Parses shorthand vector names such as `float4`, `f32x4`, `uint2`, `bfloat3`, `bool2`.
+pub fn parse_vec_shorthand(name: str) -> Option<(Scalar, u8, bool)> {
+    let packed = name.starts_with("packed_")
+    let body: view str = if packed { name[7..] } else { name[..] }
+    if body.len() < 4 { return .None }
+    let last = body.byte(body.len() - 1)
+    let len: u8 = match last {
+        '2' => 2
+        '3' => 3
+        '4' => 4
+        _ => return .None
+    }
+    let stem: view str = body[0..(body.len() - 1)]
+    if stem.len() >= 2 && stem.byte(stem.len() - 1) == 'x' {
+        let base: view str = stem[0..(stem.len() - 1)]
+        if parse_scalar_name(base) is .Some(sc) {
+            return .Some((sc, len, packed))
+        }
+        return .None
+    }
+    if parse_scalar_name(stem) is .Some(sc) {
+        return .Some((sc, len, packed))
+    }
+    .None
+}
+
+/// Parses shorthand matrix names such as `float4x4`, `half3x2`.
+pub fn parse_mat_shorthand(name: str) -> Option<(Scalar, u8, u8)> {
+    if name.len() < 7 { return .None }
+    let n = name.len()
+    let rows_c = name.byte(n - 1)
+    let x_c = name.byte(n - 2)
+    let cols_c = name.byte(n - 3)
+    if x_c != 'x' { return .None }
+    let cols: u8 = match cols_c {
+        '2' => 2
+        '3' => 3
+        '4' => 4
+        _ => return .None
+    }
+    let rows: u8 = match rows_c {
+        '2' => 2
+        '3' => 3
+        '4' => 4
+        _ => return .None
+    }
+    let base: view str = name[0..(n - 3)]
+    if base == "float" || base == "f32" { return .Some((.F32, cols, rows)) }
+    if base == "half" || base == "f16" { return .Some((.F16, cols, rows)) }
+    .None
+}
+
+pub fn parse_texture_kind(name: str) -> Option<TextureKind> {
+    if name == "Texture1d" || name == "texture1d" { return .Some(.Tex1d) }
+    if name == "Texture1dArray" || name == "texture1d_array" { return .Some(.Tex1dArray) }
+    if name == "Texture2d" || name == "texture2d" { return .Some(.Tex2d) }
+    if name == "Texture2dArray" || name == "texture2d_array" { return .Some(.Tex2dArray) }
+    if name == "Texture3d" || name == "texture3d" { return .Some(.Tex3d) }
+    if name == "TextureCube" || name == "texturecube" { return .Some(.TexCube) }
+    if name == "TextureCubeArray" || name == "texturecube_array" { return .Some(.TexCubeArray) }
+    if name == "Texture2dMs" || name == "texture2d_ms" { return .Some(.Tex2dMs) }
+    if name == "Texture2dMsArray" || name == "texture2d_ms_array" { return .Some(.Tex2dMsArray) }
+    if name == "Depth2d" || name == "depth2d" { return .Some(.Depth2d) }
+    if name == "Depth2dArray" || name == "depth2d_array" { return .Some(.Depth2dArray) }
+    if name == "Depth2dMs" || name == "depth2d_ms" { return .Some(.Depth2dMs) }
+    if name == "Depth2dMsArray" || name == "depth2d_ms_array" { return .Some(.Depth2dMsArray) }
+    if name == "DepthCube" || name == "depthcube" { return .Some(.DepthCube) }
+    if name == "DepthCubeArray" || name == "depthcube_array" { return .Some(.DepthCubeArray) }
+    if name == "TextureBuffer" || name == "texture_buffer" { return .Some(.TexBuffer) }
+    .None
+}
+
+pub fn is_type_error(id: TyId) -> bool {
+    id.idx == 0
+}
+
+pub fn is_type_auto(id: TyId) -> bool {
+    id.idx == 2
+}

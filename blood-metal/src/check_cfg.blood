@@ -1,0 +1,2205 @@
+namespace blood_metal
+
+// ============================================================================
+// Pass A: Hardware & Metal feature-set limit checks
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct CfgTgAcc {
+    total: u64
+    overflowed: bool
+}
+
+priv fn cfg_add_tg_layout(acc: CfgTgAcc, lay: CcSafeLayout) -> CfgTgAcc {
+    if acc.overflowed { return acc }
+    match lay {
+        .Known(l) => {
+            if l.size == 0 { return acc }
+            let .Some(aligned) = cc_align_up_checked(acc.total, l.align) else {
+                return CfgTgAcc { total: std.u64.MAX, overflowed: true }
+            }
+            let .Some(next) = cc_u64_add_checked(aligned, l.size) else {
+                return CfgTgAcc { total: std.u64.MAX, overflowed: true }
+            }
+            CfgTgAcc { total: next, overflowed: false }
+        }
+        .Overflow => CfgTgAcc { total: std.u64.MAX, overflowed: true }
+        .Unknown => acc
+    }
+}
+
+priv fn cfg_read_align_attr(attrs: [Attr]) -> u64 {
+    let align: u64 = 1
+    for a in attrs {
+        if a.name == "align" && a.args.len() == 1 {
+            if a.args[0] is .Int { value, .. } {
+                if is_power_of_two(value) && value > align {
+                    align = value
+                }
+            }
+        }
+    }
+    align
+}
+
+priv fn cfg_sum_tg_expr(c: Checker, eid: ExprId, acc: CfgTgAcc, mut memo: CcMemo, depth: u64) -> CfgTgAcc {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return acc }
+    let cur = acc
+    match c.ast.exprs[eid.idx].kind {
+        .Block(bid) => cfg_sum_tg_block(c, bid, cur, mut memo, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            cur = cfg_sum_tg_expr(c, cond, cur, mut memo, depth + 1)
+            cur = cfg_sum_tg_block(c, then_block, cur, mut memo, depth + 1)
+            if else_expr is .Some(ee) {
+                cur = cfg_sum_tg_expr(c, ee, cur, mut memo, depth + 1)
+            }
+            cur
+        }
+        .Match { scrutinee, arms } => {
+            cur = cfg_sum_tg_expr(c, scrutinee, cur, mut memo, depth + 1)
+            for arm in arms {
+                if arm.guard is .Some(ge) {
+                    cur = cfg_sum_tg_expr(c, ge, cur, mut memo, depth + 1)
+                }
+                cur = cfg_sum_tg_expr(c, arm.body, cur, mut memo, depth + 1)
+            }
+            cur
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                cur = cfg_sum_tg_expr(c, b.init, cur, mut memo, depth + 1)
+            }
+            cfg_sum_tg_block(c, body, cur, mut memo, depth + 1)
+        }
+        .Lambda { body, .. } => cfg_sum_tg_expr(c, body, cur, mut memo, depth + 1)
+        .Unary { expr, .. } => cfg_sum_tg_expr(c, expr, cur, mut memo, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            cur = cfg_sum_tg_expr(c, lhs, cur, mut memo, depth + 1)
+            cfg_sum_tg_expr(c, rhs, cur, mut memo, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            cur = cfg_sum_tg_expr(c, cond, cur, mut memo, depth + 1)
+            cur = cfg_sum_tg_expr(c, then_expr, cur, mut memo, depth + 1)
+            cfg_sum_tg_expr(c, else_expr, cur, mut memo, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            cur = cfg_sum_tg_expr(c, callee, cur, mut memo, depth + 1)
+            for a in args { cur = cfg_sum_tg_expr(c, a.expr, cur, mut memo, depth + 1) }
+            cur
+        }
+        .MethodCall { receiver, args, .. } => {
+            cur = cfg_sum_tg_expr(c, receiver, cur, mut memo, depth + 1)
+            for a in args { cur = cfg_sum_tg_expr(c, a.expr, cur, mut memo, depth + 1) }
+            cur
+        }
+        .Field { receiver, .. } => cfg_sum_tg_expr(c, receiver, cur, mut memo, depth + 1)
+        .Index { receiver, indices } => {
+            cur = cfg_sum_tg_expr(c, receiver, cur, mut memo, depth + 1)
+            for ix in indices { cur = cfg_sum_tg_expr(c, ix, cur, mut memo, depth + 1) }
+            cur
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields { cur = cfg_sum_tg_expr(c, f.expr, cur, mut memo, depth + 1) }
+            if rest is .Some(re) { cur = cfg_sum_tg_expr(c, re, cur, mut memo, depth + 1) }
+            cur
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields { cur = cfg_sum_tg_expr(c, f.expr, cur, mut memo, depth + 1) }
+            cur
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems { cur = cfg_sum_tg_expr(c, el, cur, mut memo, depth + 1) }
+            cur
+        }
+        .ArrayRepeat { value, .. } => cfg_sum_tg_expr(c, value, cur, mut memo, depth + 1)
+        _ => cur
+    }
+}
+
+priv fn cfg_sum_tg_stmt(c: Checker, sid: StmtId, acc: CfgTgAcc, mut memo: CcMemo, depth: u64) -> CfgTgAcc {
+    if depth > 64 || sid.idx >= c.ast.stmts.len() { return acc }
+    let cur = acc
+    match c.ast.stmts[sid.idx].kind {
+        .Let { attrs, init, .. } => {
+            if has_attr(attrs, "threadgroup") && sid.idx < c.stmt_tys.len() {
+                let lay = cc_safe_ty_layout(c, c.stmt_tys[sid.idx], mut memo, 0)
+                let attr_align = cfg_read_align_attr(attrs)
+                let adj = match lay {
+                    .Known(l) if attr_align > l.align => CcSafeLayout.Known(Layout { size: l.size, align: attr_align })
+                    _ => lay
+                }
+                cur = cfg_add_tg_layout(cur, adj)
+            }
+            if init is .Some(ie) {
+                cur = cfg_sum_tg_expr(c, ie, cur, mut memo, depth + 1)
+            }
+            cur
+        }
+        .Assign { target, value, .. } => {
+            cur = cfg_sum_tg_expr(c, target, cur, mut memo, depth + 1)
+            cfg_sum_tg_expr(c, value, cur, mut memo, depth + 1)
+        }
+        .Expr { expr, .. } => cfg_sum_tg_expr(c, expr, cur, mut memo, depth + 1)
+        .Return { value } | .Break { value } => {
+            if value is .Some(ve) { cfg_sum_tg_expr(c, ve, cur, mut memo, depth + 1) } else { cur }
+        }
+        .Continue { args } => {
+            for a in args { cur = cfg_sum_tg_expr(c, a, cur, mut memo, depth + 1) }
+            cur
+        }
+        .While { cond, body } => {
+            cur = cfg_sum_tg_expr(c, cond, cur, mut memo, depth + 1)
+            cfg_sum_tg_block(c, body, cur, mut memo, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            cur = cfg_sum_tg_block(c, body, cur, mut memo, depth + 1)
+            cfg_sum_tg_expr(c, cond, cur, mut memo, depth + 1)
+        }
+        .For { start, end, body, .. } => {
+            cur = cfg_sum_tg_expr(c, start, cur, mut memo, depth + 1)
+            cur = cfg_sum_tg_expr(c, end, cur, mut memo, depth + 1)
+            cfg_sum_tg_block(c, body, cur, mut memo, depth + 1)
+        }
+        .ForEach { iter, body, .. } => {
+            cur = cfg_sum_tg_expr(c, iter, cur, mut memo, depth + 1)
+            cfg_sum_tg_block(c, body, cur, mut memo, depth + 1)
+        }
+        .LetElse { init, else_block, .. } => {
+            cur = cfg_sum_tg_expr(c, init, cur, mut memo, depth + 1)
+            cfg_sum_tg_block(c, else_block, cur, mut memo, depth + 1)
+        }
+        .StaticAssert { .. } | .Pragma { .. } => cur
+    }
+}
+
+priv fn cfg_sum_tg_block(c: Checker, bid: BlockId, acc: CfgTgAcc, mut memo: CcMemo, depth: u64) -> CfgTgAcc {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return acc }
+    let cur = acc
+    for sid in c.ast.blocks[bid.idx].stmts {
+        cur = cfg_sum_tg_stmt(c, sid, cur, mut memo, depth + 1)
+    }
+    if c.ast.blocks[bid.idx].tail is .Some(te) {
+        cur = cfg_sum_tg_expr(c, te, cur, mut memo, depth + 1)
+    }
+    cur
+}
+
+priv fn cfg_unwrap_payload_ty(ts: TypeStore, ty: TyId) -> TyId {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 16 && cur.idx < ts.nodes.len() {
+        if ts.nodes[cur.idx] is .Uniform(elem) {
+            cur = elem
+            steps += 1
+        } else {
+            break
+        }
+    }
+    if cur.idx < ts.nodes.len() {
+        if ts.nodes[cur.idx] is .Ptr { space: .ObjectData, elem, .. } {
+            cur = elem
+            steps = 0
+            while steps < 16 && cur.idx < ts.nodes.len() {
+                if ts.nodes[cur.idx] is .Uniform(ue) {
+                    cur = ue
+                    steps += 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// Checks static threadgroup memory, payload size, binding slot indices, and threadgroup thread limits.
+/// Returns total static `@threadgroup` local memory bytes per function in `c.fn_infos`.
+priv fn c_check_hardware_limits(mut c: Checker) -> Vec<u64> {
+    let tg_sizes: Vec<u64> = []
+    let tg_limit = c.options.gpu_family.max_threadgroup_memory_bytes()
+    let max_threads = c.options.gpu_family.max_threads_per_threadgroup()
+    let fam_name = c.options.gpu_family.mtl_enum_name()
+    let memo = cc_memo_new(c)
+    for fi in 0..c.fn_infos.len() {
+        let finfo = c.fn_infos[fi].clone()
+        let is_generic = if fi < c.ast.fns.len() {
+            c.ast.fns[fi].type_params.len() > 0 || c.ast.fns[fi].owner_type_params.len() > 0 || match finfo.owner_struct {
+                .Some(si) => si < c.ast.structs.len() && c.ast.structs[si].type_params.len() > 0
+                .None => false
+            }
+        } else {
+            false
+        }
+        let acc = CfgTgAcc { total: 0, overflowed: false }
+        if !finfo.is_extern && !is_generic && fi < c.ast.fns.len() {
+            if c.ast.fns[fi].body is .Some(bid) {
+                acc = cfg_sum_tg_block(c, bid, acc, mut memo, 0)
+            }
+        }
+        if acc.overflowed {
+            c_err(
+                mut c,
+                "threadgroup_memory_exceeded",
+                "§5.2.1",
+                finfo.span,
+                "function `${finfo.name}` static threadgroup memory exceeds 64-bit size limit (limit is $tg_limit bytes for $fam_name)"
+            )
+        } else if acc.total > tg_limit {
+            c_err(
+                mut c,
+                "threadgroup_memory_exceeded",
+                "§5.2.1",
+                finfo.span,
+                "function `${finfo.name}` uses ${acc.total} bytes of static threadgroup memory, exceeding limit of $tg_limit bytes for $fam_name"
+            )
+        }
+        tg_sizes.push(acc.total)
+
+        if finfo.stage is .Helper { continue }
+
+        for p in finfo.params {
+            match p.binding {
+                .Payload => {
+                    if finfo.stage is .Object | .Mesh {
+                        let elem = cfg_unwrap_payload_ty(c.ts, p.ty)
+                        match cc_safe_ty_layout(c, elem, mut memo, 0) {
+                            .Known(l) if l.size > 16384 => {
+                                c_err(
+                                    mut c,
+                                    "payload_too_large",
+                                    "§5.2.3.5",
+                                    finfo.span,
+                                    "object/mesh `@payload` parameter `${p.name}` is ${l.size} bytes, exceeding the 16384-byte limit"
+                                )
+                            }
+                            .Overflow => {
+                                c_err(
+                                    mut c,
+                                    "payload_too_large",
+                                    "§5.2.3.5",
+                                    finfo.span,
+                                    "object/mesh `@payload` parameter `${p.name}` exceeds 64-bit size limit"
+                                )
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                .Resource { kind, index, index_expr: .None, .. } => {
+                    match kind {
+                        .Buffer => if index >= 31 {
+                            c_err(mut c, "binding_index_exceeded", "Table 5.1", finfo.span, "`@buffer($index)` on parameter `${p.name}` of `${finfo.name}` exceeds the maximum buffer index (30)")
+                        }
+                        .Threadgroup => if index >= 31 {
+                            c_err(mut c, "binding_index_exceeded", "Table 5.1", finfo.span, "`@threadgroup($index)` on parameter `${p.name}` of `${finfo.name}` exceeds the maximum threadgroup index (30)")
+                        }
+                        .Sampler => if index >= 16 {
+                            c_err(mut c, "binding_index_exceeded", "Table 5.1", finfo.span, "`@sampler($index)` on parameter `${p.name}` of `${finfo.name}` exceeds the maximum sampler index (15)")
+                        }
+                        .Texture => if index >= 128 {
+                            c_err(mut c, "binding_index_exceeded", "Table 5.1", finfo.span, "`@texture($index)` on parameter `${p.name}` of `${finfo.name}` exceeds the maximum texture index (127)")
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        if finfo.max_threads_per_tg is .Some(mt) {
+            if mt == 0 {
+                c_err(
+                    mut c,
+                    "max_threads_exceeded",
+                    "§5.1.3",
+                    finfo.span,
+                    "`@max_total_threads_per_threadgroup(0)` on `${finfo.name}` must be at least 1 thread per threadgroup"
+                )
+            } else if mt > max_threads {
+                c_err(
+                    mut c,
+                    "max_threads_exceeded",
+                    "§5.1.3",
+                    finfo.span,
+                    "`@max_total_threads_per_threadgroup($mt)` on `${finfo.name}` exceeds the maximum of $max_threads threads per threadgroup for $fam_name"
+                )
+            }
+        }
+        if finfo.req_threads_per_tg.len() > 0 {
+            let prod: u64 = 1
+            let prod_overflow = false
+            let has_zero = false
+            for dim in finfo.req_threads_per_tg {
+                if dim == 0 {
+                    has_zero = true
+                } else if !prod_overflow {
+                    if cc_u64_mul_checked(prod, dim) is .Some(next) {
+                        prod = next
+                    } else {
+                        prod_overflow = true
+                    }
+                }
+            }
+            if has_zero {
+                c_err(
+                    mut c,
+                    "threads_per_tg_exceeded",
+                    "§5.1.3",
+                    finfo.span,
+                    "`@required_threads_per_threadgroup` on `${finfo.name}` dimensions must all be at least 1"
+                )
+            } else {
+                let fn_cap: Option<u64> = match finfo.max_threads_per_tg {
+                    .Some(v) if v == 0 => .None
+                    other => other
+                }
+                let cap: u64 = fn_cap ?? (c.options.max_threads_per_tg ?? max_threads)
+                if cap > max_threads { cap = max_threads }
+                if prod_overflow {
+                    c_err(
+                        mut c,
+                        "threads_per_tg_exceeded",
+                        "§5.1.3",
+                        finfo.span,
+                        "`@required_threads_per_threadgroup` total on `${finfo.name}` exceeds 64-bit size limit (limit is $cap threads per threadgroup)"
+                    )
+                } else if prod > cap {
+                    c_err(
+                        mut c,
+                        "threads_per_tg_exceeded",
+                        "§5.1.3",
+                        finfo.span,
+                        "`@required_threads_per_threadgroup` total of $prod on `${finfo.name}` exceeds limit of $cap threads per threadgroup"
+                    )
+                }
+            }
+        }
+    }
+    tg_sizes
+}
+
+// ============================================================================
+// Pass B: Control-flow analysis (missing return, unreachable, match, unused)
+// ============================================================================
+
+priv fn cfg_pat_has_wildcard(pat: Pattern, depth: u64) -> bool {
+    if depth > 64 { return false }
+    match pat {
+        .Wildcard { .. } => true
+        .Or { alts, .. } => {
+            for a in alts {
+                if cfg_pat_has_wildcard(a, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn cfg_collect_pat_variants(pat: Pattern, expected_enum: str, mut covered: Set<str>, depth: u64) {
+    if depth > 64 { return }
+    match pat {
+        .Variant { enum_name, variant, .. } => {
+            if enum_name is .Some(en) && en != expected_enum {
+                return
+            }
+            let _ = covered.insert(variant.clone())
+        }
+        .Or { alts, .. } => {
+            for a in alts {
+                cfg_collect_pat_variants(a, expected_enum, mut covered, depth + 1)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cfg_collect_pat_bools(pat: Pattern, flags: (bool, bool), depth: u64) -> (bool, bool) {
+    if depth > 64 { return flags }
+    match pat {
+        .Bool { value, .. } => if value { (true, flags.1) } else { (flags.0, true) }
+        .Or { alts, .. } => {
+            let cur = flags
+            for a in alts {
+                cur = cfg_collect_pat_bools(a, cur, depth + 1)
+            }
+            cur
+        }
+        _ => flags
+    }
+}
+
+priv fn cfg_missing_match_cases(c: Checker, scrutinee: ExprId, arms: [MatchArm]) -> Vec<str> {
+    let missing: Vec<str> = []
+    for arm in arms {
+        if arm.guard.is_none() && cfg_pat_has_wildcard(arm.pattern, 0) {
+            return missing
+        }
+    }
+    if scrutinee.idx >= c.expr_tys.len() { return missing }
+    let raw_sty = c.expr_tys[scrutinee.idx]
+    if raw_sty.idx >= c.ts.nodes.len() { return missing }
+    let sty = c_unwrap_uniform(c.ts, raw_sty)
+    if sty.idx >= c.ts.nodes.len() { return missing }
+    match c.ts.nodes[sty.idx] {
+        .Enum { name, .. } => {
+            let .Some(ei) = c.enum_map.lookup(name) else { return missing }
+            if ei >= c.enum_infos.len() { return missing }
+            let covered: Set<str> = Set.new()
+            for arm in arms {
+                if arm.guard.is_none() {
+                    cfg_collect_pat_variants(arm.pattern, name, mut covered, 0)
+                }
+            }
+            for v in c.enum_infos[ei].variants {
+                if !covered.contains(v.0) {
+                    missing.push(v.0.clone())
+                }
+            }
+        }
+        .Option(_) => {
+            let covered: Set<str> = Set.new()
+            for arm in arms {
+                if arm.guard.is_none() {
+                    cfg_collect_pat_variants(arm.pattern, "Option", mut covered, 0)
+                }
+            }
+            if !covered.contains("Some") { missing.push("Some") }
+            if !covered.contains("None") { missing.push("None") }
+        }
+        .Scalar(.Bool) => {
+            let flags = (false, false)
+            for arm in arms {
+                if arm.guard.is_none() {
+                    flags = cfg_collect_pat_bools(arm.pattern, flags, 0)
+                }
+            }
+            if !flags.0 { missing.push("true") }
+            if !flags.1 { missing.push("false") }
+        }
+        _ => ()
+    }
+    missing
+}
+
+priv fn cfg_match_is_exhaustive(c: Checker, scrutinee: ExprId, arms: [MatchArm]) -> bool {
+    if arms.len() == 0 { return false }
+    for arm in arms {
+        if arm.guard.is_none() && cfg_pat_has_wildcard(arm.pattern, 0) {
+            return true
+        }
+    }
+    if scrutinee.idx >= c.expr_tys.len() { return false }
+    let raw_sty = c.expr_tys[scrutinee.idx]
+    if raw_sty.idx >= c.ts.nodes.len() { return false }
+    let sty = c_unwrap_uniform(c.ts, raw_sty)
+    if sty.idx >= c.ts.nodes.len() { return false }
+    match c.ts.nodes[sty.idx] {
+        .Enum { name, .. } => c.enum_map.contains(name) && cfg_missing_match_cases(c, scrutinee, arms).len() == 0
+        .Option(_) => cfg_missing_match_cases(c, scrutinee, arms).len() == 0
+        .Scalar(.Bool) => cfg_missing_match_cases(c, scrutinee, arms).len() == 0
+        .Error | .Auto | .TypeParam { .. } => true
+        _ => false
+    }
+}
+
+priv fn cfg_is_diverging_call(c: Checker, callee: ExprId) -> bool {
+    if callee.idx >= c.ast.exprs.len() { return false }
+    match c.ast.exprs[callee.idx].kind {
+        .Ident { name } => name == "discard_fragment" && !c.fn_map.contains(name)
+        .Path { parts } => parts.len() == 2 && parts[0] == "metal" && parts[1] == "discard_fragment"
+        _ => false
+    }
+}
+
+priv fn cfg_ast_expr_has_jump(ast: Ast, eid: ExprId, include_continue: bool, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= ast.exprs.len() { return true }
+    match ast.exprs[eid.idx].kind {
+        .Block(bid) => cfg_ast_block_has_jump(ast, bid, include_continue, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            if cfg_ast_expr_has_jump(ast, cond, include_continue, depth + 1) { return true }
+            if cfg_ast_block_has_jump(ast, then_block, include_continue, depth + 1) { return true }
+            if else_expr is .Some(ee) { cfg_ast_expr_has_jump(ast, ee, include_continue, depth + 1) } else { false }
+        }
+        .Match { scrutinee, arms } => {
+            if cfg_ast_expr_has_jump(ast, scrutinee, include_continue, depth + 1) { return true }
+            for arm in arms {
+                if arm.guard is .Some(ge) {
+                    if cfg_ast_expr_has_jump(ast, ge, include_continue, depth + 1) { return true }
+                }
+                if cfg_ast_expr_has_jump(ast, arm.body, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .Loop { bindings, .. } => {
+            for b in bindings {
+                if cfg_ast_expr_has_jump(ast, b.init, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .Lambda { .. } => false
+        .Unary { expr, .. } => cfg_ast_expr_has_jump(ast, expr, include_continue, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            cfg_ast_expr_has_jump(ast, lhs, include_continue, depth + 1)
+                || cfg_ast_expr_has_jump(ast, rhs, include_continue, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            cfg_ast_expr_has_jump(ast, cond, include_continue, depth + 1)
+                || cfg_ast_expr_has_jump(ast, then_expr, include_continue, depth + 1)
+                || cfg_ast_expr_has_jump(ast, else_expr, include_continue, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            if cfg_ast_expr_has_jump(ast, callee, include_continue, depth + 1) { return true }
+            for a in args {
+                if cfg_ast_expr_has_jump(ast, a.expr, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .MethodCall { receiver, args, .. } => {
+            if cfg_ast_expr_has_jump(ast, receiver, include_continue, depth + 1) { return true }
+            for a in args {
+                if cfg_ast_expr_has_jump(ast, a.expr, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .Field { receiver, .. } => cfg_ast_expr_has_jump(ast, receiver, include_continue, depth + 1)
+        .Index { receiver, indices } => {
+            if cfg_ast_expr_has_jump(ast, receiver, include_continue, depth + 1) { return true }
+            for ix in indices {
+                if cfg_ast_expr_has_jump(ast, ix, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                if cfg_ast_expr_has_jump(ast, f.expr, include_continue, depth + 1) { return true }
+            }
+            if rest is .Some(re) { cfg_ast_expr_has_jump(ast, re, include_continue, depth + 1) } else { false }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                if cfg_ast_expr_has_jump(ast, f.expr, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems {
+                if cfg_ast_expr_has_jump(ast, el, include_continue, depth + 1) { return true }
+            }
+            false
+        }
+        .ArrayRepeat { value, .. } => cfg_ast_expr_has_jump(ast, value, include_continue, depth + 1)
+        _ => false
+    }
+}
+
+/// Returns true if `bid` contains a `break` (or `continue` when `include_continue` is true)
+/// targeting the immediately enclosing loop (does not descend into nested loops or lambdas).
+priv fn cfg_ast_block_has_jump(ast: Ast, bid: BlockId, include_continue: bool, depth: u64) -> bool {
+    if depth > 64 || bid.idx >= ast.blocks.len() { return true }
+    for sid in ast.blocks[bid.idx].stmts {
+        if sid.idx >= ast.stmts.len() { return true }
+        match ast.stmts[sid.idx].kind {
+            .Break { .. } => return true
+            .Continue { .. } => if include_continue { return true }
+            .While { cond, .. } => if cfg_ast_expr_has_jump(ast, cond, include_continue, depth + 1) { return true }
+            .DoWhile { cond, .. } => if cfg_ast_expr_has_jump(ast, cond, include_continue, depth + 1) { return true }
+            .For { start, end, .. } => {
+                if cfg_ast_expr_has_jump(ast, start, include_continue, depth + 1)
+                    || cfg_ast_expr_has_jump(ast, end, include_continue, depth + 1)
+                {
+                    return true
+                }
+            }
+            .ForEach { iter, .. } => {
+                if cfg_ast_expr_has_jump(ast, iter, include_continue, depth + 1) { return true }
+            }
+            .LetElse { init, else_block, .. } => {
+                if cfg_ast_expr_has_jump(ast, init, include_continue, depth + 1)
+                    || cfg_ast_block_has_jump(ast, else_block, include_continue, depth + 1)
+                {
+                    return true
+                }
+            }
+            .Expr { expr, .. } => if cfg_ast_expr_has_jump(ast, expr, include_continue, depth + 1) { return true }
+            .Let { init: .Some(ie), .. } => if cfg_ast_expr_has_jump(ast, ie, include_continue, depth + 1) { return true }
+            .Assign { target, value, .. } => {
+                if cfg_ast_expr_has_jump(ast, target, include_continue, depth + 1)
+                    || cfg_ast_expr_has_jump(ast, value, include_continue, depth + 1)
+                {
+                    return true
+                }
+            }
+            .Return { value: .Some(ve) } => if cfg_ast_expr_has_jump(ast, ve, include_continue, depth + 1) { return true }
+            _ => ()
+        }
+    }
+    if ast.blocks[bid.idx].tail is .Some(te) {
+        cfg_ast_expr_has_jump(ast, te, include_continue, depth + 1)
+    } else {
+        false
+    }
+}
+
+priv fn cfg_expr_returns(c: Checker, eid: ExprId, allow_tail_val: bool, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return true }
+    match c.ast.exprs[eid.idx].kind {
+        .Block(bid) => cfg_block_returns(c, bid, allow_tail_val, depth + 1)
+        .If { then_block, else_expr, .. } => {
+            if else_expr is .Some(ee) {
+                cfg_block_returns(c, then_block, allow_tail_val, depth + 1)
+                    && cfg_expr_returns(c, ee, allow_tail_val, depth + 1)
+            } else {
+                false
+            }
+        }
+        .Match { scrutinee, arms } => {
+            if !cfg_match_is_exhaustive(c, scrutinee, arms) { return false }
+            for arm in arms {
+                if !cfg_expr_returns(c, arm.body, allow_tail_val, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .Loop { body, .. } => {
+            if !cfg_ast_block_has_jump(c.ast, body, false, 0) {
+                true
+            } else if allow_tail_val && eid.idx < c.expr_tys.len() {
+                c.expr_tys[eid.idx] != c.ts.ty_void
+            } else {
+                false
+            }
+        }
+        .Call { callee, .. } => {
+            if cfg_is_diverging_call(c, callee) { true } else { allow_tail_val }
+        }
+        .Error => true
+        .Unit => false
+        _ => allow_tail_val
+    }
+}
+
+priv fn cfg_stmt_returns(c: Checker, sid: StmtId, depth: u64) -> bool {
+    if depth > 64 || sid.idx >= c.ast.stmts.len() { return false }
+    match c.ast.stmts[sid.idx].kind {
+        .Return { .. } => true
+        .Expr { expr, .. } => cfg_expr_returns(c, expr, false, depth + 1)
+        .While { cond, body } => {
+            cond.idx < c.ast.exprs.len()
+                && (c.ast.exprs[cond.idx].kind is .BoolLit { value: true })
+                && !cfg_ast_block_has_jump(c.ast, body, false, 0)
+        }
+        .DoWhile { body, cond } => {
+            if cfg_ast_block_has_jump(c.ast, body, false, 0) {
+                false
+            } else if cfg_block_returns(c, body, false, depth + 1) {
+                true
+            } else {
+                cond.idx < c.ast.exprs.len() && (c.ast.exprs[cond.idx].kind is .BoolLit { value: true })
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn cfg_block_returns(c: Checker, bid: BlockId, allow_tail_val: bool, depth: u64) -> bool {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return true }
+    for sid in c.ast.blocks[bid.idx].stmts {
+        if cfg_stmt_returns(c, sid, depth + 1) { return true }
+    }
+    if c.ast.blocks[bid.idx].tail is .Some(te) {
+        cfg_expr_returns(c, te, allow_tail_val, depth + 1)
+    } else {
+        false
+    }
+}
+
+priv fn cfg_expr_terminates(c: Checker, eid: ExprId, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return false }
+    match c.ast.exprs[eid.idx].kind {
+        .Block(bid) => cfg_block_terminates(c, bid, depth + 1)
+        .If { then_block, else_expr, .. } => {
+            if else_expr is .Some(ee) {
+                cfg_block_terminates(c, then_block, depth + 1) && cfg_expr_terminates(c, ee, depth + 1)
+            } else {
+                false
+            }
+        }
+        .Match { scrutinee, arms } => {
+            if !cfg_match_is_exhaustive(c, scrutinee, arms) { return false }
+            for arm in arms {
+                if !cfg_expr_terminates(c, arm.body, depth + 1) { return false }
+            }
+            true
+        }
+        .Loop { body, .. } => !cfg_ast_block_has_jump(c.ast, body, false, 0)
+        .Call { callee, .. } => cfg_is_diverging_call(c, callee)
+        _ => false
+    }
+}
+
+priv fn cfg_stmt_terminates(c: Checker, sid: StmtId, depth: u64) -> bool {
+    if depth > 64 || sid.idx >= c.ast.stmts.len() { return false }
+    match c.ast.stmts[sid.idx].kind {
+        .Return { .. } | .Break { .. } | .Continue { .. } => true
+        .Expr { expr, .. } => cfg_expr_terminates(c, expr, depth + 1)
+        .While { cond, body } => {
+            cond.idx < c.ast.exprs.len()
+                && (c.ast.exprs[cond.idx].kind is .BoolLit { value: true })
+                && !cfg_ast_block_has_jump(c.ast, body, false, 0)
+        }
+        .DoWhile { body, cond } => {
+            if cfg_ast_block_has_jump(c.ast, body, false, 0) {
+                false
+            } else if cfg_block_returns(c, body, false, depth + 1) {
+                true
+            } else {
+                cond.idx < c.ast.exprs.len() && (c.ast.exprs[cond.idx].kind is .BoolLit { value: true })
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn cfg_block_terminates(c: Checker, bid: BlockId, depth: u64) -> bool {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return false }
+    for sid in c.ast.blocks[bid.idx].stmts {
+        if cfg_stmt_terminates(c, sid, depth + 1) { return true }
+    }
+    if c.ast.blocks[bid.idx].tail is .Some(te) {
+        cfg_expr_terminates(c, te, depth + 1)
+    } else {
+        false
+    }
+}
+
+priv fn cfg_is_ptr_or_indexable_handle(ts: TypeStore, ty: TyId) -> bool {
+    if ty.idx >= ts.nodes.len() { return false }
+    ts.nodes[ty.idx] is .Ptr { .. } | .Tensor { .. } | .CooperativeTensor { .. } | .ArrayRef { .. } | .Struct { .. } | .Auto | .TypeParam(_) | .RawMsl(_)
+}
+
+priv fn cfg_collect_reads_type(c: Checker, tid: TypeExprId, mut used: Set<str>, depth: u64) {
+    if depth > 64 || tid.idx >= c.ast.types.len() { return }
+    match c.ast.types[tid.idx].kind {
+        .DeclType(eid) => cfg_collect_reads_expr(c, eid, mut used, depth + 1)
+        .Named { args, .. } => {
+            for ta in args {
+                if ta is .Type(inner) {
+                    cfg_collect_reads_type(c, inner, mut used, depth + 1)
+                }
+            }
+        }
+        .Array { elem, .. } => cfg_collect_reads_type(c, elem, mut used, depth + 1)
+        .FnType { params, ret } => {
+            for pt in params {
+                cfg_collect_reads_type(c, pt, mut used, depth + 1)
+            }
+            if ret is .Some(rt) {
+                cfg_collect_reads_type(c, rt, mut used, depth + 1)
+            }
+        }
+        .Unit => ()
+    }
+}
+
+priv fn cfg_collect_reads_lhs(c: Checker, eid: ExprId, mut used: Set<str>, depth: u64) {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return }
+    match c.ast.exprs[eid.idx].kind {
+        .Ident { name } => {
+            if eid.idx < c.expr_tys.len() {
+                let et = c.expr_tys[eid.idx]
+                if et.idx < c.ts.nodes.len() && (c.ts.nodes[et.idx] is .Ptr { kind: .Ref, .. } | .Auto) {
+                    let _ = used.insert(name.clone())
+                }
+            }
+        }
+        .Field { receiver, .. } => {
+            let is_ptr_like = if receiver.idx < c.expr_tys.len() {
+                let rt = c.expr_tys[receiver.idx]
+                rt.idx < c.ts.nodes.len() && (c.ts.nodes[rt.idx] is .Ptr { .. } | .Auto | .TypeParam(_) | .RawMsl(_))
+            } else {
+                false
+            }
+            if is_ptr_like {
+                cfg_collect_reads_expr(c, receiver, mut used, depth + 1)
+            } else {
+                cfg_collect_reads_lhs(c, receiver, mut used, depth + 1)
+            }
+        }
+        .Index { receiver, indices } => {
+            if receiver.idx < c.expr_tys.len() && cfg_is_ptr_or_indexable_handle(c.ts, c.expr_tys[receiver.idx]) {
+                cfg_collect_reads_expr(c, receiver, mut used, depth + 1)
+            } else {
+                cfg_collect_reads_lhs(c, receiver, mut used, depth + 1)
+            }
+            for ix in indices {
+                cfg_collect_reads_expr(c, ix, mut used, depth + 1)
+            }
+        }
+        .Unary { op: .Deref, expr } => cfg_collect_reads_expr(c, expr, mut used, depth + 1)
+        _ => cfg_collect_reads_expr(c, eid, mut used, depth + 1)
+    }
+}
+
+priv fn cfg_collect_reads_expr(c: Checker, eid: ExprId, mut used: Set<str>, depth: u64) {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return }
+    match c.ast.exprs[eid.idx].kind {
+        .Ident { name } => {
+            let _ = used.insert(name.clone())
+        }
+        .TypeMember { base, .. } => cfg_collect_reads_type(c, base, mut used, depth + 1)
+        .VarTemplate { type_args, .. } => {
+            for ta in type_args {
+                if ta is .Type(tt) { cfg_collect_reads_type(c, tt, mut used, depth + 1) }
+            }
+        }
+        .Block(bid) => cfg_collect_reads_block(c, bid, mut used, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            cfg_collect_reads_expr(c, cond, mut used, depth + 1)
+            cfg_collect_reads_block(c, then_block, mut used, depth + 1)
+            if else_expr is .Some(ee) {
+                cfg_collect_reads_expr(c, ee, mut used, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            cfg_collect_reads_expr(c, scrutinee, mut used, depth + 1)
+            for arm in arms {
+                if arm.guard is .Some(ge) { cfg_collect_reads_expr(c, ge, mut used, depth + 1) }
+                cfg_collect_reads_expr(c, arm.body, mut used, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                if b.ty is .Some(bt) { cfg_collect_reads_type(c, bt, mut used, depth + 1) }
+                cfg_collect_reads_expr(c, b.init, mut used, depth + 1)
+            }
+            cfg_collect_reads_block(c, body, mut used, depth + 1)
+        }
+        .Lambda { params, ret_ty, body } => {
+            for lp in params {
+                if lp.ty is .Some(lt) { cfg_collect_reads_type(c, lt, mut used, depth + 1) }
+            }
+            if ret_ty is .Some(rt) { cfg_collect_reads_type(c, rt, mut used, depth + 1) }
+            cfg_collect_reads_expr(c, body, mut used, depth + 1)
+        }
+        .Unary { expr, .. } => cfg_collect_reads_expr(c, expr, mut used, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            cfg_collect_reads_expr(c, lhs, mut used, depth + 1)
+            cfg_collect_reads_expr(c, rhs, mut used, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            cfg_collect_reads_expr(c, cond, mut used, depth + 1)
+            cfg_collect_reads_expr(c, then_expr, mut used, depth + 1)
+            cfg_collect_reads_expr(c, else_expr, mut used, depth + 1)
+        }
+        .Call { callee, type_args, args } => {
+            cfg_collect_reads_expr(c, callee, mut used, depth + 1)
+            for ta in type_args {
+                if ta is .Type(tt) { cfg_collect_reads_type(c, tt, mut used, depth + 1) }
+            }
+            for a in args { cfg_collect_reads_expr(c, a.expr, mut used, depth + 1) }
+        }
+        .MethodCall { receiver, type_args, args, .. } => {
+            cfg_collect_reads_expr(c, receiver, mut used, depth + 1)
+            for ta in type_args {
+                if ta is .Type(tt) { cfg_collect_reads_type(c, tt, mut used, depth + 1) }
+            }
+            for a in args { cfg_collect_reads_expr(c, a.expr, mut used, depth + 1) }
+        }
+        .Field { receiver, .. } => cfg_collect_reads_expr(c, receiver, mut used, depth + 1)
+        .Index { receiver, indices } => {
+            cfg_collect_reads_expr(c, receiver, mut used, depth + 1)
+            for ix in indices { cfg_collect_reads_expr(c, ix, mut used, depth + 1) }
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields { cfg_collect_reads_expr(c, f.expr, mut used, depth + 1) }
+            if rest is .Some(re) { cfg_collect_reads_expr(c, re, mut used, depth + 1) }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields { cfg_collect_reads_expr(c, f.expr, mut used, depth + 1) }
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems { cfg_collect_reads_expr(c, el, mut used, depth + 1) }
+        }
+        .ArrayRepeat { value, .. } => cfg_collect_reads_expr(c, value, mut used, depth + 1)
+        _ => ()
+    }
+}
+
+priv fn cfg_collect_reads_block(c: Checker, bid: BlockId, mut used: Set<str>, depth: u64) {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return }
+    for sid in c.ast.blocks[bid.idx].stmts {
+        if sid.idx >= c.ast.stmts.len() { continue }
+        match c.ast.stmts[sid.idx].kind {
+            .Let { ty, init, .. } => {
+                if ty is .Some(tid) { cfg_collect_reads_type(c, tid, mut used, depth + 1) }
+                if init is .Some(ie) { cfg_collect_reads_expr(c, ie, mut used, depth + 1) }
+            }
+            .Assign { op, target, value, .. } => {
+                if op is .Assign {
+                    cfg_collect_reads_lhs(c, target, mut used, depth + 1)
+                } else {
+                    cfg_collect_reads_expr(c, target, mut used, depth + 1)
+                }
+                cfg_collect_reads_expr(c, value, mut used, depth + 1)
+            }
+            .Expr { expr, .. } => cfg_collect_reads_expr(c, expr, mut used, depth + 1)
+            .Return { value: .Some(ve) } | .Break { value: .Some(ve) } => {
+                cfg_collect_reads_expr(c, ve, mut used, depth + 1)
+            }
+            .Continue { args } => {
+                for a in args { cfg_collect_reads_expr(c, a, mut used, depth + 1) }
+            }
+            .While { cond, body } => {
+                cfg_collect_reads_expr(c, cond, mut used, depth + 1)
+                cfg_collect_reads_block(c, body, mut used, depth + 1)
+            }
+            .DoWhile { body, cond } => {
+                cfg_collect_reads_block(c, body, mut used, depth + 1)
+                cfg_collect_reads_expr(c, cond, mut used, depth + 1)
+            }
+            .For { start, end, body, .. } => {
+                cfg_collect_reads_expr(c, start, mut used, depth + 1)
+                cfg_collect_reads_expr(c, end, mut used, depth + 1)
+                cfg_collect_reads_block(c, body, mut used, depth + 1)
+            }
+            .ForEach { iter, body, .. } => {
+                cfg_collect_reads_expr(c, iter, mut used, depth + 1)
+                cfg_collect_reads_block(c, body, mut used, depth + 1)
+            }
+            .LetElse { init, else_block, .. } => {
+                cfg_collect_reads_expr(c, init, mut used, depth + 1)
+                cfg_collect_reads_block(c, else_block, mut used, depth + 1)
+            }
+            .StaticAssert { cond, .. } => cfg_collect_reads_expr(c, cond, mut used, depth + 1)
+            _ => ()
+        }
+    }
+    if c.ast.blocks[bid.idx].tail is .Some(te) {
+        cfg_collect_reads_expr(c, te, mut used, depth + 1)
+    }
+}
+
+priv fn cfg_skip_unused_ty(c: Checker, ty: TyId) -> bool {
+    if ty.idx >= c.ts.nodes.len() || is_type_error(ty) { return true }
+    match c.ts.nodes[ty.idx] {
+        .Imageblock { .. } | .ImageblockSlice { .. } | .Mesh { .. } | .RawMsl { .. } => true
+        .Struct { decl_idx, .. } => {
+            if decl_idx < c.struct_methods.len() {
+                for mfi in c.struct_methods[decl_idx] {
+                    if mfi < c.fn_infos.len() && c.fn_infos[mfi].is_destructor {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn cfg_check_expr_cf(mut c: Checker, eid: ExprId, used: Set<str>, depth: u64) {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return }
+    let expr = c.ast.exprs[eid.idx].clone()
+    match expr.kind {
+        .Block(bid) => cfg_check_block_cf(mut c, bid, used, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            cfg_check_expr_cf(mut c, cond, used, depth + 1)
+            cfg_check_block_cf(mut c, then_block, used, depth + 1)
+            if else_expr is .Some(ee) {
+                cfg_check_expr_cf(mut c, ee, used, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            let missing = cfg_missing_match_cases(c, scrutinee, arms)
+            if missing.len() > 0 && scrutinee.idx < c.expr_tys.len() && c.expr_tys[scrutinee.idx].idx < c.ts.nodes.len() {
+                let sty = c_unwrap_uniform(c.ts, c.expr_tys[scrutinee.idx])
+                let enum_name_opt: Option<str> = if sty.idx < c.ts.nodes.len() {
+                    match c.ts.nodes[sty.idx] {
+                        .Enum { name, .. } => .Some(name.clone())
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+                let is_opt = sty.idx < c.ts.nodes.len() && (c.ts.nodes[sty.idx] is .Option(_))
+                let joined = std.text.join(missing, ", ")
+                if enum_name_opt is .Some(ename) {
+                    c_warn(mut c, "non_exhaustive_match", "", expr.span, "non-exhaustive `match` on enum `$ename`: missing variant $joined")
+                } else if is_opt {
+                    c_warn(mut c, "non_exhaustive_match", "", expr.span, "non-exhaustive `match` on `Option`: missing variant $joined")
+                } else {
+                    c_warn(mut c, "non_exhaustive_match", "", expr.span, "non-exhaustive `match` on `bool`: missing $joined")
+                }
+            }
+            cfg_check_expr_cf(mut c, scrutinee, used, depth + 1)
+            for arm in arms {
+                if arm.guard is .Some(ge) { cfg_check_expr_cf(mut c, ge, used, depth + 1) }
+                cfg_check_expr_cf(mut c, arm.body, used, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            for b in bindings { cfg_check_expr_cf(mut c, b.init, used, depth + 1) }
+            cfg_check_block_cf(mut c, body, used, depth + 1)
+        }
+        .Lambda { body, .. } => cfg_check_expr_cf(mut c, body, used, depth + 1)
+        .Unary { expr: inner, .. } => cfg_check_expr_cf(mut c, inner, used, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            cfg_check_expr_cf(mut c, lhs, used, depth + 1)
+            cfg_check_expr_cf(mut c, rhs, used, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            cfg_check_expr_cf(mut c, cond, used, depth + 1)
+            cfg_check_expr_cf(mut c, then_expr, used, depth + 1)
+            cfg_check_expr_cf(mut c, else_expr, used, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            cfg_check_expr_cf(mut c, callee, used, depth + 1)
+            for a in args { cfg_check_expr_cf(mut c, a.expr, used, depth + 1) }
+        }
+        .MethodCall { receiver, args, .. } => {
+            cfg_check_expr_cf(mut c, receiver, used, depth + 1)
+            for a in args { cfg_check_expr_cf(mut c, a.expr, used, depth + 1) }
+        }
+        .Field { receiver, .. } => cfg_check_expr_cf(mut c, receiver, used, depth + 1)
+        .Index { receiver, indices } => {
+            cfg_check_expr_cf(mut c, receiver, used, depth + 1)
+            for ix in indices { cfg_check_expr_cf(mut c, ix, used, depth + 1) }
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields { cfg_check_expr_cf(mut c, f.expr, used, depth + 1) }
+            if rest is .Some(re) { cfg_check_expr_cf(mut c, re, used, depth + 1) }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields { cfg_check_expr_cf(mut c, f.expr, used, depth + 1) }
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems { cfg_check_expr_cf(mut c, el, used, depth + 1) }
+        }
+        .ArrayRepeat { value, .. } => cfg_check_expr_cf(mut c, value, used, depth + 1)
+        _ => ()
+    }
+}
+
+priv fn cfg_check_block_cf(mut c: Checker, bid: BlockId, used: Set<str>, depth: u64) {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return }
+    let blk = c.ast.blocks[bid.idx].clone()
+    let terminated = false
+    let warned_unreach = false
+    for sid in blk.stmts {
+        if sid.idx >= c.ast.stmts.len() { continue }
+        let st = c.ast.stmts[sid.idx].clone()
+        let is_meta = st.kind is .Pragma { .. } | .StaticAssert { .. }
+        if terminated && !warned_unreach && !is_meta {
+            c_warn(mut c, "unreachable_code", "", st.span, "unreachable statement")
+            warned_unreach = true
+        }
+        match st.kind {
+            .Let { attrs, is_const, name, init, .. } => {
+                if init is .Some(ie) {
+                    cfg_check_expr_cf(mut c, ie, used, depth + 1)
+                }
+                if !is_const && !name.starts_with("_") && !has_attr(attrs, "maybe_unused") && !has_attr(attrs, "threadgroup") {
+                    let vty = if sid.idx < c.stmt_tys.len() { c.stmt_tys[sid.idx] } else { c.ts.ty_error }
+                    if !cfg_skip_unused_ty(c, vty) && !used.contains(name) {
+                        c_warn(mut c, "unused_var", "", st.span, "unused local variable `$name`")
+                    }
+                }
+            }
+            .Assign { target, value, .. } => {
+                cfg_check_expr_cf(mut c, target, used, depth + 1)
+                cfg_check_expr_cf(mut c, value, used, depth + 1)
+            }
+            .Expr { expr, .. } => cfg_check_expr_cf(mut c, expr, used, depth + 1)
+            .Return { value } | .Break { value } => {
+                if value is .Some(ve) { cfg_check_expr_cf(mut c, ve, used, depth + 1) }
+            }
+            .Continue { args } => {
+                for a in args { cfg_check_expr_cf(mut c, a, used, depth + 1) }
+            }
+            .While { cond, body } => {
+                cfg_check_expr_cf(mut c, cond, used, depth + 1)
+                cfg_check_block_cf(mut c, body, used, depth + 1)
+            }
+            .DoWhile { body, cond } => {
+                cfg_check_block_cf(mut c, body, used, depth + 1)
+                cfg_check_expr_cf(mut c, cond, used, depth + 1)
+            }
+            .For { start, end, body, .. } => {
+                cfg_check_expr_cf(mut c, start, used, depth + 1)
+                cfg_check_expr_cf(mut c, end, used, depth + 1)
+                cfg_check_block_cf(mut c, body, used, depth + 1)
+            }
+            .ForEach { iter, body, .. } => {
+                cfg_check_expr_cf(mut c, iter, used, depth + 1)
+                cfg_check_block_cf(mut c, body, used, depth + 1)
+            }
+            .LetElse { init, else_block, .. } => {
+                cfg_check_expr_cf(mut c, init, used, depth + 1)
+                cfg_check_block_cf(mut c, else_block, used, depth + 1)
+                if !cfg_block_terminates(c, else_block, 0) {
+                    c_err(mut c, "let_else_must_diverge", "", st.span, "`else` branch of `let ... else` must diverge (`return`, `break`, `continue`, or `discard_fragment`)")
+                }
+            }
+            .StaticAssert { .. } | .Pragma { .. } => ()
+        }
+        if !terminated && cfg_stmt_terminates(c, sid, 0) {
+            terminated = true
+        }
+    }
+    if blk.tail is .Some(te) {
+        cfg_check_expr_cf(mut c, te, used, depth + 1)
+    }
+}
+
+/// Checks all function bodies for missing returns, unreachable statements, non-exhaustive matches,
+/// and unused local variables.
+priv fn c_check_control_flow(mut c: Checker) {
+    for fi in 0..c.fn_infos.len() {
+        let finfo = c.fn_infos[fi].clone()
+        if finfo.is_extern || fi >= c.ast.fns.len() { continue }
+        let .Some(bid) = c.ast.fns[fi].body else { continue }
+        if !finfo.is_constructor && !finfo.is_destructor {
+            let rty = finfo.ret_ty
+            let rsteps: u64 = 0
+            while rsteps < 16 && rty.idx < c.ts.nodes.len() {
+                if c.ts.nodes[rty.idx] is .DeclType { inner, .. } {
+                    rty = inner
+                    rsteps += 1
+                } else {
+                    break
+                }
+            }
+            let skip_ret = rty == c.ts.ty_void || is_type_error(rty) || is_type_auto(rty)
+                || rty.idx >= c.ts.nodes.len()
+                || (c.ts.nodes[rty.idx] is .Void | .Error | .Auto | .TypeParam { .. } | .RawMsl { .. })
+            if !skip_ret && !cfg_block_returns(c, bid, true, 0) {
+                c_err(mut c, "missing_return", "§5.1", finfo.span, "function `${finfo.name}` does not return a value on all control-flow paths")
+            }
+        }
+        let used: Set<str> = Set.new()
+        cfg_collect_reads_block(c, bid, mut used, 0)
+        cfg_check_block_cf(mut c, bid, used, 0)
+    }
+}
+
+// ============================================================================
+// Pass C: Conservative uniformity / barrier-divergence warning analysis
+// ============================================================================
+
+priv fn unif_is_uniform_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && (ts.nodes[ty.idx] is .Uniform { .. })
+}
+
+priv fn unif_builtin_varying(name: str) -> (bool, bool) {
+    if name == "simdgroup_index_in_threadgroup" {
+        return (true, false)
+    }
+    if name == "thread_position_in_grid"
+        || name == "thread_position_in_threadgroup"
+        || name == "thread_index_in_threadgroup"
+        || name == "thread_index_in_simdgroup"
+        || name == "thread_index_in_quadgroup"
+        || name == "thread_position_in_simdgroup"
+        || name == "quadgroup_index_in_threadgroup"
+        || name == "pixel_position_in_tile"
+        || name == "vertex_id"
+        || name == "instance_id"
+        || name == "base_vertex"
+        || name == "base_instance"
+        || name == "position"
+        || name == "sample_id"
+        || name == "sample_mask"
+        || name == "barycentric_coord"
+        || name == "primitive_id"
+        || name == "front_facing"
+        || name == "point_coord"
+        || name == "position_in_patch"
+        || name == "patch_id"
+        || name == "amplification_id"
+    {
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct UnifExit {
+    ret_tg: bool
+    ret_simd: bool
+    brk_tg: bool
+    brk_simd: bool
+    cont_tg: bool
+    cont_simd: bool
+}
+
+priv struct UnifCtx {
+    emit: bool
+    is_fragment: bool
+    loop_binds: Vec<Vec<str>>
+}
+
+priv fn unif_exit_none() -> UnifExit {
+    UnifExit { ret_tg: false, ret_simd: false, brk_tg: false, brk_simd: false, cont_tg: false, cont_simd: false }
+}
+
+priv fn unif_exit_or(a: UnifExit, b: UnifExit) -> UnifExit {
+    UnifExit {
+        ret_tg: a.ret_tg || b.ret_tg
+        ret_simd: a.ret_simd || b.ret_simd
+        brk_tg: a.brk_tg || b.brk_tg
+        brk_simd: a.brk_simd || b.brk_simd
+        cont_tg: a.cont_tg || b.cont_tg
+        cont_simd: a.cont_simd || b.cont_simd
+    }
+}
+
+priv fn unif_exit_clear_loop(e: UnifExit) -> UnifExit {
+    UnifExit { ret_tg: e.ret_tg, ret_simd: e.ret_simd, brk_tg: false, brk_simd: false, cont_tg: false, cont_simd: false }
+}
+
+priv fn unif_exit_any_tg(e: UnifExit) -> bool {
+    e.ret_tg || e.brk_tg || e.cont_tg
+}
+
+priv fn unif_exit_any_simd(e: UnifExit) -> bool {
+    e.ret_simd || e.brk_simd || e.cont_simd
+}
+
+priv fn unif_warn(mut c: Checker, emit: bool, code: str, spec: str, span: Span, msg: str) {
+    if emit {
+        c_warn(mut c, code, spec, span, msg)
+    }
+}
+
+priv fn unif_clone_set(s: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for k in s.items_view() {
+        let _ = out.insert(k.clone())
+    }
+    out
+}
+
+priv fn unif_union_into(mut dst: Set<str>, src: Set<str>) {
+    for k in src.items_view() {
+        let _ = dst.insert(k.clone())
+    }
+}
+
+priv fn unif_callee_name(c: Checker, callee: ExprId) -> Option<(str, bool)> {
+    if callee.idx >= c.ast.exprs.len() { return .None }
+    match c.ast.exprs[callee.idx].kind {
+        .Ident { name } => .Some((name.clone(), false))
+        .Path { parts } if parts.len() == 2 && parts[0] == "metal" => .Some((parts[1].clone(), true))
+        _ => .None
+    }
+}
+
+priv fn unif_lhs_root_ident(ast: Ast, eid: ExprId, depth: u64) -> Option<str> {
+    if depth > 64 || eid.idx >= ast.exprs.len() { return .None }
+    match ast.exprs[eid.idx].kind {
+        .Ident { name } => .Some(name.clone())
+        .Field { receiver, .. } => unif_lhs_root_ident(ast, receiver, depth + 1)
+        .Index { receiver, .. } => unif_lhs_root_ident(ast, receiver, depth + 1)
+        _ => .None
+    }
+}
+
+priv fn unif_apply_assign(
+    c: Checker,
+    op: AssignOp,
+    target: ExprId,
+    vv: (bool, bool),
+    tg_div: bool,
+    simd_div: bool,
+    mut tg_var: Set<str>,
+    mut simd_var: Set<str>,
+) {
+    if target.idx >= c.ast.exprs.len() { return }
+    match c.ast.exprs[target.idx].kind {
+        .Ident { name } => {
+            let is_u = target.idx < c.expr_tys.len() && unif_is_uniform_ty(c.ts, c.expr_tys[target.idx])
+            if is_u {
+                unif_set_var(mut tg_var, name, false)
+                unif_set_var(mut simd_var, name, false)
+            } else if (op is .Assign) && !tg_div && !simd_div {
+                unif_set_var(mut tg_var, name, vv.0)
+                unif_set_var(mut simd_var, name, vv.1)
+            } else {
+                if tg_div || vv.0 { let _ = tg_var.insert(name.clone()) }
+                if simd_div || vv.1 { let _ = simd_var.insert(name.clone()) }
+            }
+        }
+        .Field { .. } | .Index { .. } => {
+            if unif_lhs_root_ident(c.ast, target, 0) is .Some(root) {
+                if tg_div || vv.0 { let _ = tg_var.insert(root.clone()) }
+                if simd_div || vv.1 { let _ = simd_var.insert(root.clone()) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn unif_is_uniformizing_call(name: str, lane_simd_uniform: bool) -> Option<(bool, bool)> {
+    if name == "make_uniform" {
+        return .Some((false, false))
+    }
+    if name == "simd_broadcast" {
+        return if lane_simd_uniform { .Some((true, false)) } else { .None }
+    }
+    if name == "simd_broadcast_first"
+        || name == "simd_all"
+        || name == "simd_any"
+        || name == "simd_sum"
+        || name == "simd_product"
+        || name == "simd_min"
+        || name == "simd_max"
+        || name == "simd_and"
+        || name == "simd_or"
+        || name == "simd_xor"
+    {
+        .Some((true, false))
+    } else {
+        .None
+    }
+}
+
+priv fn unif_is_derivative_call(name: str) -> bool {
+    name == "dfdx"
+        || name == "dfdy"
+        || name == "fwidth"
+        || name == "dfdx_fine"
+        || name == "dfdy_fine"
+        || name == "fwidth_fine"
+        || name == "dfdx_coarse"
+        || name == "dfdy_coarse"
+        || name == "fwidth_coarse"
+}
+
+priv fn unif_is_implicit_lod_method(method: str) -> bool {
+    method == "sample"
+        || method == "sample_compare"
+        || method == "sparse_sample"
+        || method == "sparse_sample_compare"
+        || method == "calculate_clamped_lod"
+        || method == "calculate_unclamped_lod"
+}
+
+priv fn unif_is_explicit_lod_name(name: str) -> bool {
+    name == "level"
+        || name == "gradient2d"
+        || name == "gradient3d"
+        || name == "gradientcube"
+}
+
+priv fn unif_tex_has_implicit_lod(kind: TextureKind) -> bool {
+    !(kind is .Tex1d | .Tex1dArray | .Tex2dMs | .Tex2dMsArray | .Depth2dMs | .Depth2dMsArray | .TexBuffer)
+}
+
+priv fn unif_unwrap_ty(ts: TypeStore, ty: TyId) -> TyId {
+    let cur = ty
+    let steps: u8 = 0
+    while steps < 8 {
+        if cur.idx >= ts.nodes.len() { return cur }
+        match ts.nodes[cur.idx] {
+            .Ptr { elem, .. } => cur = elem
+            .Uniform { elem } => cur = elem
+            .DeclType { inner, .. } => cur = inner
+            _ => return cur
+        }
+        steps += 1
+    }
+    cur
+}
+
+priv fn unif_unwrap_tex_kind(ts: TypeStore, ty: TyId) -> Option<TextureKind> {
+    let cur = unif_unwrap_ty(ts, ty)
+    if cur.idx >= ts.nodes.len() { return .None }
+    match ts.nodes[cur.idx] {
+        .Texture { kind, .. } => .Some(kind)
+        _ => .None
+    }
+}
+
+priv fn unif_arg_is_explicit_lod(c: Checker, arg_eid: ExprId) -> bool {
+    if arg_eid.idx < c.ast.exprs.len() {
+        match c.ast.exprs[arg_eid.idx].kind {
+            .Call { callee, .. } => {
+                if unif_callee_name(c, callee) is .Some(cn) {
+                    if unif_is_explicit_lod_name(cn.0) {
+                        return true
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if arg_eid.idx < c.expr_tys.len() {
+        let cur = unif_unwrap_ty(c.ts, c.expr_tys[arg_eid.idx])
+        if cur.idx < c.ts.nodes.len() {
+            match c.ts.nodes[cur.idx] {
+                .RawMsl { spelling } => return unif_is_explicit_lod_name(spelling)
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn unif_or(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
+    (a.0 || b.0, a.1 || b.1)
+}
+
+priv fn unif_set_var(mut s: Set<str>, name: str, present: bool) {
+    if present {
+        let _ = s.insert(name.clone())
+    } else {
+        let _ = s.remove(name)
+    }
+}
+
+priv fn unif_block_varying(c: Checker, bid: BlockId, tg_var: Set<str>, simd_var: Set<str>, depth: u64) -> (bool, bool) {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return (false, false) }
+    if c.ast.blocks[bid.idx].stmts.len() == 0 {
+        if c.ast.blocks[bid.idx].tail is .Some(te) {
+            return unif_expr_varying(c, te, tg_var, simd_var, depth + 1)
+        }
+        return (false, false)
+    }
+    let ltg = unif_clone_set(tg_var)
+    let lsimd = unif_clone_set(simd_var)
+    for sid in c.ast.blocks[bid.idx].stmts {
+        if sid.idx >= c.ast.stmts.len() { continue }
+        match c.ast.stmts[sid.idx].kind {
+            .Let { name, init, .. } => {
+                if name != "_" {
+                    let is_u = sid.idx < c.stmt_tys.len() && unif_is_uniform_ty(c.ts, c.stmt_tys[sid.idx])
+                    if is_u || init.is_none() {
+                        unif_set_var(mut ltg, name, false)
+                        unif_set_var(mut lsimd, name, false)
+                    } else if init is .Some(ie) {
+                        let iv = unif_expr_varying(c, ie, ltg, lsimd, depth + 1)
+                        unif_set_var(mut ltg, name, iv.0)
+                        unif_set_var(mut lsimd, name, iv.1)
+                    }
+                }
+            }
+            .Assign { op, target, value, .. } => {
+                let vv = unif_expr_varying(c, value, ltg, lsimd, depth + 1)
+                unif_apply_assign(c, op, target, vv, false, false, mut ltg, mut lsimd)
+            }
+            .LetElse { pattern, init, .. } => {
+                let iv = unif_expr_varying(c, init, ltg, lsimd, depth + 1)
+                let bnames: Vec<str> = []
+                pat_collect_bindings(pattern, mut bnames)
+                for bn in bnames {
+                    unif_set_var(mut ltg, bn, iv.0)
+                    unif_set_var(mut lsimd, bn, iv.1)
+                }
+            }
+            _ => ()
+        }
+    }
+    if c.ast.blocks[bid.idx].tail is .Some(te) {
+        unif_expr_varying(c, te, ltg, lsimd, depth + 1)
+    } else {
+        (false, false)
+    }
+}
+
+priv fn unif_expr_varying(c: Checker, eid: ExprId, tg_var: Set<str>, simd_var: Set<str>, depth: u64) -> (bool, bool) {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return (false, false) }
+    if eid.idx < c.expr_tys.len() && unif_is_uniform_ty(c.ts, c.expr_tys[eid.idx]) {
+        return (false, false)
+    }
+    match c.ast.exprs[eid.idx].kind {
+        .Ident { name } => {
+            if tg_var.contains(name) || simd_var.contains(name) {
+                return (tg_var.contains(name), simd_var.contains(name))
+            }
+            if c.const_map.lookup(name) is .Some(ci) {
+                if ci < c.const_infos.len() {
+                    if c.const_infos[ci].kind is .GlobalBuiltin { attr } {
+                        return unif_builtin_varying(attr)
+                    }
+                }
+            }
+            (false, false)
+        }
+        .Call { callee, args, .. } => {
+            if unif_callee_name(c, callee) is .Some(cn) {
+                let cname = cn.0.clone()
+                let is_metal_qual = cn.1
+                let is_builtin = is_metal_qual || !c.fn_map.contains(cname)
+                if is_builtin {
+                    if cname == "simd_is_first" || cname == "simd_is_helper_thread"
+                        || cname == "quad_is_first" || cname == "quad_is_helper_thread"
+                    {
+                        return (true, true)
+                    }
+                    let lane_simd_unif = if cname == "simd_broadcast" && args.len() >= 2 {
+                        !unif_expr_varying(c, args[1].expr, tg_var, simd_var, depth + 1).1
+                    } else {
+                        false
+                    }
+                    if unif_is_uniformizing_call(cname, lane_simd_unif) is .Some(uv) {
+                        return uv
+                    }
+                }
+            }
+            let acc = (false, false)
+            for a in args {
+                acc = unif_or(acc, unif_expr_varying(c, a.expr, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .Unary { expr, .. } => unif_expr_varying(c, expr, tg_var, simd_var, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            unif_or(
+                unif_expr_varying(c, lhs, tg_var, simd_var, depth + 1),
+                unif_expr_varying(c, rhs, tg_var, simd_var, depth + 1)
+            )
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let r = unif_expr_varying(c, cond, tg_var, simd_var, depth + 1)
+            let r2 = unif_or(r, unif_expr_varying(c, then_expr, tg_var, simd_var, depth + 1))
+            unif_or(r2, unif_expr_varying(c, else_expr, tg_var, simd_var, depth + 1))
+        }
+        .Field { receiver, .. } => unif_expr_varying(c, receiver, tg_var, simd_var, depth + 1)
+        .Index { receiver, indices } => {
+            let acc = unif_expr_varying(c, receiver, tg_var, simd_var, depth + 1)
+            for ix in indices {
+                acc = unif_or(acc, unif_expr_varying(c, ix, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .MethodCall { receiver, args, .. } => {
+            let acc = unif_expr_varying(c, receiver, tg_var, simd_var, depth + 1)
+            for a in args {
+                acc = unif_or(acc, unif_expr_varying(c, a.expr, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .StructLit { fields, rest, .. } => {
+            let acc = (false, false)
+            for f in fields {
+                acc = unif_or(acc, unif_expr_varying(c, f.expr, tg_var, simd_var, depth + 1))
+            }
+            if rest is .Some(re) {
+                acc = unif_or(acc, unif_expr_varying(c, re, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .VariantStructLit { fields, .. } => {
+            let acc = (false, false)
+            for f in fields {
+                acc = unif_or(acc, unif_expr_varying(c, f.expr, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            let acc = (false, false)
+            for el in elems {
+                acc = unif_or(acc, unif_expr_varying(c, el, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .ArrayRepeat { value, .. } => unif_expr_varying(c, value, tg_var, simd_var, depth + 1)
+        .Block(bid) => unif_block_varying(c, bid, tg_var, simd_var, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            let acc = unif_expr_varying(c, cond, tg_var, simd_var, depth + 1)
+            acc = unif_or(acc, unif_block_varying(c, then_block, tg_var, simd_var, depth + 1))
+            if else_expr is .Some(ee) {
+                acc = unif_or(acc, unif_expr_varying(c, ee, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .Match { scrutinee, arms } => {
+            let acc = unif_expr_varying(c, scrutinee, tg_var, simd_var, depth + 1)
+            for arm in arms {
+                acc = unif_or(acc, unif_expr_varying(c, arm.body, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        .Loop { bindings, .. } => {
+            let acc = (false, false)
+            for b in bindings {
+                acc = unif_or(acc, unif_expr_varying(c, b.init, tg_var, simd_var, depth + 1))
+            }
+            acc
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn unif_walk_expr(
+    mut c: Checker,
+    eid: ExprId,
+    mut tg_var: Set<str>,
+    mut simd_var: Set<str>,
+    mut ctx: UnifCtx,
+    tg_div: bool,
+    simd_div: bool,
+    depth: u64,
+) -> UnifExit {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return unif_exit_none() }
+    let expr = c.ast.exprs[eid.idx].clone()
+    match expr.kind {
+        .Block(bid) => unif_walk_block(mut c, bid, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            let ce = unif_walk_expr(mut c, cond, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let cv = unif_expr_varying(c, cond, tg_var, simd_var, 0)
+            let b_tg = tg_div || unif_exit_any_tg(ce) || cv.0
+            let b_simd = simd_div || unif_exit_any_simd(ce) || cv.1
+            let te = unif_walk_block(mut c, then_block, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+            let mut_exit = unif_exit_or(ce, te)
+            if else_expr is .Some(ee) {
+                let exe = unif_walk_expr(mut c, ee, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+                mut_exit = unif_exit_or(mut_exit, exe)
+            }
+            mut_exit
+        }
+        .Match { scrutinee, arms } => {
+            let se = unif_walk_expr(mut c, scrutinee, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let sv = unif_expr_varying(c, scrutinee, tg_var, simd_var, 0)
+            let a_tg = tg_div || unif_exit_any_tg(se) || sv.0
+            let a_simd = simd_div || unif_exit_any_simd(se) || sv.1
+            let exit = se
+            for arm in arms {
+                let bnames: Vec<str> = []
+                pat_collect_bindings(arm.pattern, mut bnames)
+                let psaved: Vec<(str, bool, bool)> = []
+                for bn in bnames {
+                    psaved.push((bn.clone(), tg_var.contains(bn), simd_var.contains(bn)))
+                    unif_set_var(mut tg_var, bn, a_tg)
+                    unif_set_var(mut simd_var, bn, a_simd)
+                }
+                let g_tg = a_tg
+                let g_simd = a_simd
+                if arm.guard is .Some(ge) {
+                    let gex = unif_walk_expr(mut c, ge, mut tg_var, mut simd_var, mut ctx, a_tg, a_simd, depth + 1)
+                    exit = unif_exit_or(exit, gex)
+                    let gv = unif_expr_varying(c, ge, tg_var, simd_var, 0)
+                    g_tg = g_tg || unif_exit_any_tg(gex) || gv.0
+                    g_simd = g_simd || unif_exit_any_simd(gex) || gv.1
+                }
+                let be = unif_walk_expr(mut c, arm.body, mut tg_var, mut simd_var, mut ctx, g_tg, g_simd, depth + 1)
+                let pi = psaved.len()
+                while pi > 0 {
+                    pi -= 1
+                    unif_set_var(mut tg_var, psaved[pi].0, psaved[pi].1)
+                    unif_set_var(mut simd_var, psaved[pi].0, psaved[pi].2)
+                }
+                exit = unif_exit_or(exit, be)
+            }
+            exit
+        }
+        .Loop { bindings, body } => {
+            let saved: Vec<(str, bool, bool)> = []
+            let bnames: Vec<str> = []
+            let init_exit = unif_exit_none()
+            let cur_tg = tg_div
+            let cur_simd = simd_div
+            for b in bindings {
+                let ie = unif_walk_expr(mut c, b.init, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                init_exit = unif_exit_or(init_exit, ie)
+                cur_tg = cur_tg || unif_exit_any_tg(ie)
+                cur_simd = cur_simd || unif_exit_any_simd(ie)
+                let iv = unif_expr_varying(c, b.init, tg_var, simd_var, 0)
+                saved.push((b.name.clone(), tg_var.contains(b.name), simd_var.contains(b.name)))
+                bnames.push(b.name.clone())
+                let is_u = b.init.idx < c.expr_tys.len() && unif_is_uniform_ty(c.ts, c.expr_tys[b.init.idx])
+                unif_set_var(mut tg_var, b.name, !is_u && (cur_tg || iv.0))
+                unif_set_var(mut simd_var, b.name, !is_u && (cur_simd || iv.1))
+            }
+            let lb_depth = ctx.loop_binds.len()
+            ctx.loop_binds.push(bnames)
+            let pre_exit = unif_exit_none()
+            if ctx.emit {
+                let snap_tg = unif_clone_set(tg_var)
+                let snap_simd = unif_clone_set(simd_var)
+                ctx.emit = false
+                pre_exit = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                ctx.emit = true
+                unif_union_into(mut tg_var, snap_tg)
+                unif_union_into(mut simd_var, snap_simd)
+            }
+            let b_tg = cur_tg || pre_exit.ret_tg || pre_exit.brk_tg
+            let b_simd = cur_simd || pre_exit.ret_simd || pre_exit.brk_simd
+            let be = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+            ctx.loop_binds.truncate(lb_depth)
+            let i = saved.len()
+            while i > 0 {
+                i -= 1
+                unif_set_var(mut tg_var, saved[i].0, saved[i].1)
+                unif_set_var(mut simd_var, saved[i].0, saved[i].2)
+            }
+            unif_exit_or(init_exit, unif_exit_clear_loop(unif_exit_or(pre_exit, be)))
+        }
+        .Lambda { params, body, .. } => {
+            let saved: Vec<(str, bool, bool)> = []
+            for lp in params {
+                saved.push((lp.name.clone(), tg_var.contains(lp.name), simd_var.contains(lp.name)))
+                unif_set_var(mut tg_var, lp.name, false)
+                unif_set_var(mut simd_var, lp.name, false)
+            }
+            let lb_depth = ctx.loop_binds.len()
+            ctx.loop_binds.push([])
+            let _ = unif_walk_expr(mut c, body, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            ctx.loop_binds.truncate(lb_depth)
+            let i = saved.len()
+            while i > 0 {
+                i -= 1
+                unif_set_var(mut tg_var, saved[i].0, saved[i].1)
+                unif_set_var(mut simd_var, saved[i].0, saved[i].2)
+            }
+            unif_exit_none()
+        }
+        .Call { callee, args, .. } => {
+            let exit = unif_walk_expr(mut c, callee, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let cur_tg = tg_div || unif_exit_any_tg(exit)
+            let cur_simd = simd_div || unif_exit_any_simd(exit)
+            for a in args {
+                let ae = unif_walk_expr(mut c, a.expr, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                exit = unif_exit_or(exit, ae)
+                cur_tg = cur_tg || unif_exit_any_tg(ae)
+                cur_simd = cur_simd || unif_exit_any_simd(ae)
+            }
+            let skip_note = eid.idx < c.expr_notes.len() && (c.expr_notes[eid.idx] is .SizeOf { .. } | .AlignOf { .. })
+            if !skip_note {
+                if unif_callee_name(c, callee) is .Some(cn) {
+                    let name = cn.0.clone()
+                    let is_metal_qual = cn.1
+                    if cur_tg && (name == "threadgroup_barrier" || name == "sub_group_barrier") {
+                        unif_warn(mut c, ctx.emit, "divergent_barrier", "§6.9", expr.span, "`$name` called inside divergent control flow may deadlock")
+                    } else if cur_simd && name == "simdgroup_barrier" {
+                        unif_warn(mut c, ctx.emit, "divergent_barrier", "§6.9", expr.span, "`$name` called inside simdgroup-divergent control flow may deadlock")
+                    } else if cur_simd && (
+                        (name.starts_with("simd_") && name != "simd_is_first" && name != "simd_is_helper_thread" && name != "simd_active_threads_mask")
+                        || (name.starts_with("quad_") && name != "quad_is_first" && name != "quad_is_helper_thread" && name != "quad_active_threads_mask")
+                    ) {
+                        unif_warn(mut c, ctx.emit, "divergent_collective", "§6.10", expr.span, "collective operation `$name` called inside divergent control flow may observe inactive lanes")
+                    } else if cur_simd && unif_is_derivative_call(name) {
+                        unif_warn(mut c, ctx.emit, "divergent_derivative", "§6.13.4", expr.span, "screen-space derivative `$name` called inside divergent control flow has undefined behavior")
+                    } else if !is_metal_qual && cur_tg {
+                        let calls_barrier = if c.fn_map.lookup(name) is .Some(cands) {
+                            for cfi in cands {
+                                if cfi < c.fn_infos.len() && c.fn_infos[cfi].uses_barrier {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        if calls_barrier {
+                            unif_warn(mut c, ctx.emit, "divergent_barrier", "§6.9", expr.span, "call to `$name` (which executes a barrier) inside divergent control flow may deadlock")
+                        }
+                    }
+                }
+                if cfg_is_diverging_call(c, callee) {
+                    exit = UnifExit {
+                        ret_tg: exit.ret_tg || cur_tg
+                        ret_simd: exit.ret_simd || cur_simd
+                        brk_tg: exit.brk_tg
+                        brk_simd: exit.brk_simd
+                        cont_tg: exit.cont_tg
+                        cont_simd: exit.cont_simd
+                    }
+                }
+            }
+            exit
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            let exit = unif_walk_expr(mut c, receiver, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let cur_tg = tg_div || unif_exit_any_tg(exit)
+            let cur_simd = simd_div || unif_exit_any_simd(exit)
+            for a in args {
+                let ae = unif_walk_expr(mut c, a.expr, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                exit = unif_exit_or(exit, ae)
+                cur_tg = cur_tg || unif_exit_any_tg(ae)
+                cur_simd = cur_simd || unif_exit_any_simd(ae)
+            }
+            if ctx.is_fragment && cur_simd && unif_is_implicit_lod_method(method) && receiver.idx < c.expr_tys.len() {
+                let skip_note = eid.idx < c.expr_notes.len() && (c.expr_notes[eid.idx] is .StaticCall { .. } | .SizeOf { .. } | .AlignOf { .. })
+                if !skip_note {
+                    if unif_unwrap_tex_kind(c.ts, c.expr_tys[receiver.idx]) is .Some(tk) {
+                        if unif_tex_has_implicit_lod(tk) {
+                            let has_explicit = for a in args {
+                                if unif_arg_is_explicit_lod(c, a.expr) {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !has_explicit {
+                                unif_warn(mut c, ctx.emit, "divergent_implicit_lod", "§6.13", expr.span, "`$method()` uses implicit 2x2 quad-group derivatives inside non-uniform control flow, which can produce corrupted LOD or break fast texture fetches; pass explicit `level(...)` or `gradient2d(...)`")
+                            }
+                        }
+                    }
+                }
+            }
+            exit
+        }
+        .Unary { expr: inner, .. } => unif_walk_expr(mut c, inner, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            let le = unif_walk_expr(mut c, lhs, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let re = unif_walk_expr(mut c, rhs, mut tg_var, mut simd_var, mut ctx, tg_div || unif_exit_any_tg(le), simd_div || unif_exit_any_simd(le), depth + 1)
+            unif_exit_or(le, re)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let ce = unif_walk_expr(mut c, cond, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let cv = unif_expr_varying(c, cond, tg_var, simd_var, 0)
+            let b_tg = tg_div || unif_exit_any_tg(ce) || cv.0
+            let b_simd = simd_div || unif_exit_any_simd(ce) || cv.1
+            let te = unif_walk_expr(mut c, then_expr, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+            let ee = unif_walk_expr(mut c, else_expr, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+            unif_exit_or(ce, unif_exit_or(te, ee))
+        }
+        .Field { receiver, .. } => unif_walk_expr(mut c, receiver, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+        .Index { receiver, indices } => {
+            let exit = unif_walk_expr(mut c, receiver, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+            let cur_tg = tg_div || unif_exit_any_tg(exit)
+            let cur_simd = simd_div || unif_exit_any_simd(exit)
+            for ix in indices {
+                let ie = unif_walk_expr(mut c, ix, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                exit = unif_exit_or(exit, ie)
+                cur_tg = cur_tg || unif_exit_any_tg(ie)
+                cur_simd = cur_simd || unif_exit_any_simd(ie)
+            }
+            exit
+        }
+        .StructLit { fields, rest, .. } => {
+            let exit = unif_exit_none()
+            let cur_tg = tg_div
+            let cur_simd = simd_div
+            for f in fields {
+                let fe = unif_walk_expr(mut c, f.expr, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                exit = unif_exit_or(exit, fe)
+                cur_tg = cur_tg || unif_exit_any_tg(fe)
+                cur_simd = cur_simd || unif_exit_any_simd(fe)
+            }
+            if rest is .Some(re) {
+                exit = unif_exit_or(exit, unif_walk_expr(mut c, re, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1))
+            }
+            exit
+        }
+        .VariantStructLit { fields, .. } => {
+            let exit = unif_exit_none()
+            let cur_tg = tg_div
+            let cur_simd = simd_div
+            for f in fields {
+                let fe = unif_walk_expr(mut c, f.expr, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                exit = unif_exit_or(exit, fe)
+                cur_tg = cur_tg || unif_exit_any_tg(fe)
+                cur_simd = cur_simd || unif_exit_any_simd(fe)
+            }
+            exit
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            let exit = unif_exit_none()
+            let cur_tg = tg_div
+            let cur_simd = simd_div
+            for el in elems {
+                let ee = unif_walk_expr(mut c, el, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                exit = unif_exit_or(exit, ee)
+                cur_tg = cur_tg || unif_exit_any_tg(ee)
+                cur_simd = cur_simd || unif_exit_any_simd(ee)
+            }
+            exit
+        }
+        .ArrayRepeat { value, .. } => unif_walk_expr(mut c, value, mut tg_var, mut simd_var, mut ctx, tg_div, simd_div, depth + 1)
+        _ => unif_exit_none()
+    }
+}
+
+priv fn unif_walk_block(
+    mut c: Checker,
+    bid: BlockId,
+    mut tg_var: Set<str>,
+    mut simd_var: Set<str>,
+    mut ctx: UnifCtx,
+    tg_div: bool,
+    simd_div: bool,
+    depth: u64,
+) -> UnifExit {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return unif_exit_none() }
+    let blk = c.ast.blocks[bid.idx].clone()
+    let saved: Vec<(str, bool, bool)> = []
+    let exit = unif_exit_none()
+    let cur_tg = tg_div
+    let cur_simd = simd_div
+    for sid in blk.stmts {
+        if sid.idx >= c.ast.stmts.len() { continue }
+        let st = c.ast.stmts[sid.idx].clone()
+        let se = match st.kind {
+            .Let { name, init, .. } => {
+                let iv = (false, false)
+                let ie_exit = unif_exit_none()
+                if init is .Some(ie) {
+                    ie_exit = unif_walk_expr(mut c, ie, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                    iv = unif_expr_varying(c, ie, tg_var, simd_var, 0)
+                }
+                if name != "_" {
+                    saved.push((name.clone(), tg_var.contains(name), simd_var.contains(name)))
+                    let is_u = sid.idx < c.stmt_tys.len() && unif_is_uniform_ty(c.ts, c.stmt_tys[sid.idx])
+                    if is_u || init.is_none() {
+                        unif_set_var(mut tg_var, name, false)
+                        unif_set_var(mut simd_var, name, false)
+                    } else {
+                        unif_set_var(mut tg_var, name, cur_tg || iv.0)
+                        unif_set_var(mut simd_var, name, cur_simd || iv.1)
+                    }
+                }
+                ie_exit
+            }
+            .Assign { op, target, value, .. } => {
+                let te = unif_walk_expr(mut c, target, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                let ve = unif_walk_expr(mut c, value, mut tg_var, mut simd_var, mut ctx, cur_tg || unif_exit_any_tg(te), cur_simd || unif_exit_any_simd(te), depth + 1)
+                let vv = unif_expr_varying(c, value, tg_var, simd_var, 0)
+                unif_apply_assign(c, op, target, vv, cur_tg, cur_simd, mut tg_var, mut simd_var)
+                unif_exit_or(te, ve)
+            }
+            .Expr { expr, .. } => unif_walk_expr(mut c, expr, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+            .Return { value } => {
+                let ve = if value is .Some(v) {
+                    unif_walk_expr(mut c, v, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                } else {
+                    unif_exit_none()
+                }
+                UnifExit {
+                    ret_tg: ve.ret_tg || cur_tg
+                    ret_simd: ve.ret_simd || cur_simd
+                    brk_tg: ve.brk_tg
+                    brk_simd: ve.brk_simd
+                    cont_tg: ve.cont_tg
+                    cont_simd: ve.cont_simd
+                }
+            }
+            .Break { value } => {
+                let ve = if value is .Some(v) {
+                    unif_walk_expr(mut c, v, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                } else {
+                    unif_exit_none()
+                }
+                UnifExit {
+                    ret_tg: ve.ret_tg
+                    ret_simd: ve.ret_simd
+                    brk_tg: ve.brk_tg || cur_tg
+                    brk_simd: ve.brk_simd || cur_simd
+                    cont_tg: ve.cont_tg
+                    cont_simd: ve.cont_simd
+                }
+            }
+            .Continue { args } => {
+                let ce = unif_exit_none()
+                let c_tg = cur_tg
+                let c_simd = cur_simd
+                for ai in 0..args.len() {
+                    let ae = unif_walk_expr(mut c, args[ai], mut tg_var, mut simd_var, mut ctx, c_tg, c_simd, depth + 1)
+                    ce = unif_exit_or(ce, ae)
+                    c_tg = c_tg || unif_exit_any_tg(ae)
+                    c_simd = c_simd || unif_exit_any_simd(ae)
+                    if ctx.loop_binds.len() > 0 {
+                        let top = ctx.loop_binds.len() - 1
+                        if ai < ctx.loop_binds[top].len() {
+                            let bname = ctx.loop_binds[top][ai].clone()
+                            let av = unif_expr_varying(c, args[ai], tg_var, simd_var, 0)
+                            if c_tg || av.0 { let _ = tg_var.insert(bname.clone()) }
+                            if c_simd || av.1 { let _ = simd_var.insert(bname) }
+                        }
+                    }
+                }
+                UnifExit {
+                    ret_tg: ce.ret_tg
+                    ret_simd: ce.ret_simd
+                    brk_tg: ce.brk_tg
+                    brk_simd: ce.brk_simd
+                    cont_tg: ce.cont_tg || c_tg
+                    cont_simd: ce.cont_simd || c_simd
+                }
+            }
+            .While { cond, body } => {
+                let cv0 = unif_expr_varying(c, cond, tg_var, simd_var, 0)
+                let pre_exit = unif_exit_none()
+                let lb_depth = ctx.loop_binds.len()
+                if ctx.emit {
+                    let snap_tg = unif_clone_set(tg_var)
+                    let snap_simd = unif_clone_set(simd_var)
+                    ctx.emit = false
+                    ctx.loop_binds.push([])
+                    let pce = unif_walk_expr(mut c, cond, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                    let pbe = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, cur_tg || cv0.0 || unif_exit_any_tg(pce), cur_simd || cv0.1 || unif_exit_any_simd(pce), depth + 1)
+                    ctx.loop_binds.truncate(lb_depth)
+                    ctx.emit = true
+                    unif_union_into(mut tg_var, snap_tg)
+                    unif_union_into(mut simd_var, snap_simd)
+                    pre_exit = unif_exit_or(pce, pbe)
+                }
+                let hdr_tg = cur_tg || pre_exit.ret_tg || pre_exit.brk_tg
+                let hdr_simd = cur_simd || pre_exit.ret_simd || pre_exit.brk_simd
+                let ce = unif_walk_expr(mut c, cond, mut tg_var, mut simd_var, mut ctx, hdr_tg, hdr_simd, depth + 1)
+                let cv1 = unif_expr_varying(c, cond, tg_var, simd_var, 0)
+                ctx.loop_binds.push([])
+                let be = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, hdr_tg || cv0.0 || cv1.0 || unif_exit_any_tg(ce), hdr_simd || cv0.1 || cv1.1 || unif_exit_any_simd(ce), depth + 1)
+                ctx.loop_binds.truncate(lb_depth)
+                unif_exit_clear_loop(unif_exit_or(unif_exit_or(pre_exit, ce), be))
+            }
+            .DoWhile { body, cond } => {
+                let pre_exit = unif_exit_none()
+                let cv0 = (false, false)
+                let lb_depth = ctx.loop_binds.len()
+                if ctx.emit {
+                    let snap_tg = unif_clone_set(tg_var)
+                    let snap_simd = unif_clone_set(simd_var)
+                    ctx.emit = false
+                    ctx.loop_binds.push([])
+                    let pbe = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                    ctx.loop_binds.truncate(lb_depth)
+                    let pce = unif_walk_expr(mut c, cond, mut tg_var, mut simd_var, mut ctx, cur_tg || pbe.ret_tg || pbe.brk_tg, cur_simd || pbe.ret_simd || pbe.brk_simd, depth + 1)
+                    cv0 = unif_expr_varying(c, cond, tg_var, simd_var, 0)
+                    ctx.emit = true
+                    unif_union_into(mut tg_var, snap_tg)
+                    unif_union_into(mut simd_var, snap_simd)
+                    pre_exit = unif_exit_or(pbe, pce)
+                }
+                let b_tg = cur_tg || cv0.0 || pre_exit.ret_tg || pre_exit.brk_tg
+                let b_simd = cur_simd || cv0.1 || pre_exit.ret_simd || pre_exit.brk_simd
+                ctx.loop_binds.push([])
+                let be = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+                ctx.loop_binds.truncate(lb_depth)
+                let ce = unif_walk_expr(mut c, cond, mut tg_var, mut simd_var, mut ctx, b_tg || be.ret_tg || be.brk_tg, b_simd || be.ret_simd || be.brk_simd, depth + 1)
+                unif_exit_clear_loop(unif_exit_or(unif_exit_or(pre_exit, be), ce))
+            }
+            .For { var, start, end, body, .. } => {
+                let s_ex = unif_walk_expr(mut c, start, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                let e_ex = unif_walk_expr(mut c, end, mut tg_var, mut simd_var, mut ctx, cur_tg || unif_exit_any_tg(s_ex), cur_simd || unif_exit_any_simd(s_ex), depth + 1)
+                let hdr_ex = unif_exit_or(s_ex, e_ex)
+                let rv = unif_or(
+                    unif_expr_varying(c, start, tg_var, simd_var, 0),
+                    unif_expr_varying(c, end, tg_var, simd_var, 0)
+                )
+                let l_tg = cur_tg || unif_exit_any_tg(hdr_ex) || rv.0
+                let l_simd = cur_simd || unif_exit_any_simd(hdr_ex) || rv.1
+                let prev_tg = tg_var.contains(var)
+                let prev_simd = simd_var.contains(var)
+                unif_set_var(mut tg_var, var, l_tg)
+                unif_set_var(mut simd_var, var, l_simd)
+                let lb_depth = ctx.loop_binds.len()
+                let pre_exit = unif_exit_none()
+                if ctx.emit {
+                    let snap_tg = unif_clone_set(tg_var)
+                    let snap_simd = unif_clone_set(simd_var)
+                    ctx.emit = false
+                    ctx.loop_binds.push([])
+                    pre_exit = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, l_tg, l_simd, depth + 1)
+                    ctx.loop_binds.truncate(lb_depth)
+                    ctx.emit = true
+                    unif_union_into(mut tg_var, snap_tg)
+                    unif_union_into(mut simd_var, snap_simd)
+                }
+                ctx.loop_binds.push([])
+                let be = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, l_tg || pre_exit.ret_tg || pre_exit.brk_tg, l_simd || pre_exit.ret_simd || pre_exit.brk_simd, depth + 1)
+                ctx.loop_binds.truncate(lb_depth)
+                unif_set_var(mut tg_var, var, prev_tg)
+                unif_set_var(mut simd_var, var, prev_simd)
+                unif_exit_or(hdr_ex, unif_exit_clear_loop(unif_exit_or(pre_exit, be)))
+            }
+            .ForEach { var, iter, body } => {
+                let hdr_ex = unif_walk_expr(mut c, iter, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                let iv = unif_expr_varying(c, iter, tg_var, simd_var, 0)
+                let l_tg = cur_tg || unif_exit_any_tg(hdr_ex) || iv.0
+                let l_simd = cur_simd || unif_exit_any_simd(hdr_ex) || iv.1
+                let prev_tg = tg_var.contains(var)
+                let prev_simd = simd_var.contains(var)
+                if var != "_" {
+                    unif_set_var(mut tg_var, var, l_tg)
+                    unif_set_var(mut simd_var, var, l_simd)
+                }
+                let lb_depth = ctx.loop_binds.len()
+                let pre_exit = unif_exit_none()
+                if ctx.emit {
+                    let snap_tg = unif_clone_set(tg_var)
+                    let snap_simd = unif_clone_set(simd_var)
+                    ctx.emit = false
+                    ctx.loop_binds.push([])
+                    pre_exit = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, l_tg, l_simd, depth + 1)
+                    ctx.loop_binds.truncate(lb_depth)
+                    ctx.emit = true
+                    unif_union_into(mut tg_var, snap_tg)
+                    unif_union_into(mut simd_var, snap_simd)
+                }
+                ctx.loop_binds.push([])
+                let be = unif_walk_block(mut c, body, mut tg_var, mut simd_var, mut ctx, l_tg || pre_exit.ret_tg || pre_exit.brk_tg, l_simd || pre_exit.ret_simd || pre_exit.brk_simd, depth + 1)
+                ctx.loop_binds.truncate(lb_depth)
+                if var != "_" {
+                    unif_set_var(mut tg_var, var, prev_tg)
+                    unif_set_var(mut simd_var, var, prev_simd)
+                }
+                unif_exit_or(hdr_ex, unif_exit_clear_loop(unif_exit_or(pre_exit, be)))
+            }
+            .LetElse { pattern, init, else_block } => {
+                let ie_exit = unif_walk_expr(mut c, init, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+                let iv = unif_expr_varying(c, init, tg_var, simd_var, 0)
+                let b_tg = cur_tg || unif_exit_any_tg(ie_exit) || iv.0
+                let b_simd = cur_simd || unif_exit_any_simd(ie_exit) || iv.1
+                let ee_exit = unif_walk_block(mut c, else_block, mut tg_var, mut simd_var, mut ctx, b_tg, b_simd, depth + 1)
+                let bnames: Vec<str> = []
+                pat_collect_bindings(pattern, mut bnames)
+                for bn in bnames {
+                    saved.push((bn.clone(), tg_var.contains(bn), simd_var.contains(bn)))
+                    unif_set_var(mut tg_var, bn, b_tg)
+                    unif_set_var(mut simd_var, bn, b_simd)
+                }
+                unif_exit_or(ie_exit, ee_exit)
+            }
+            .StaticAssert { .. } | .Pragma { .. } => unif_exit_none()
+        }
+        exit = unif_exit_or(exit, se)
+        cur_tg = cur_tg || unif_exit_any_tg(se)
+        cur_simd = cur_simd || unif_exit_any_simd(se)
+    }
+    if blk.tail is .Some(te) {
+        let tex = unif_walk_expr(mut c, te, mut tg_var, mut simd_var, mut ctx, cur_tg, cur_simd, depth + 1)
+        exit = unif_exit_or(exit, tex)
+    }
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        unif_set_var(mut tg_var, saved[i].0, saved[i].1)
+        unif_set_var(mut simd_var, saved[i].0, saved[i].2)
+    }
+    exit
+}
+
+/// Emits conservative warnings for barriers, collectives, and derivatives executed under
+/// potentially divergent control flow in entry points.
+priv fn c_check_uniformity(mut c: Checker) {
+    for fi in 0..c.fn_infos.len() {
+        let finfo = c.fn_infos[fi].clone()
+        if (finfo.stage is .Helper) || fi >= c.ast.fns.len() { continue }
+        let .Some(bid) = c.ast.fns[fi].body else { continue }
+        let tg_var: Set<str> = Set.new()
+        let simd_var: Set<str> = Set.new()
+        for p in finfo.params {
+            if unif_is_uniform_ty(c.ts, p.ty) { continue }
+            match p.binding {
+                .Builtin { name } => {
+                    let bv = unif_builtin_varying(name)
+                    if bv.0 { let _ = tg_var.insert(p.name.clone()) }
+                    if bv.1 { let _ = simd_var.insert(p.name.clone()) }
+                }
+                .StageIn | .Color { .. } | .ImageblockData { .. } => {
+                    let _ = tg_var.insert(p.name.clone())
+                    let _ = simd_var.insert(p.name.clone())
+                }
+                _ => ()
+            }
+        }
+        let is_fragment = finfo.stage is .Fragment
+        let ctx = UnifCtx { emit: true, is_fragment, loop_binds: [] }
+        let _ = unif_walk_block(mut c, bid, mut tg_var, mut simd_var, mut ctx, false, false, 0)
+    }
+}

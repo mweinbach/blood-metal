@@ -1,0 +1,1798 @@
+namespace blood_metal_graph
+
+// Exact CPU IEEE-754 `f64` reference evaluators for spatial, vision, signal-processing,
+// order-statistic, and strided/padding backward IR operations (pure Blood, zero FFI).
+
+priv const VV_PI: f64 = 3.14159265358979323846
+priv const VV_HALF_PI: f64 = 1.57079632679489661923
+priv const VV_QTR_PI: f64 = 0.78539816339744830962
+priv const VV_THREE_QTR_PI: f64 = 2.35619449019234492885
+priv const VV_TWO_PI: f64 = 6.28318530717958647692
+
+priv fn vv_signbit(x: f64) -> bool {
+    (f64_to_bits(x) & 0x8000_0000_0000_0000) != 0
+}
+
+priv fn vv_is_inf(x: f64) -> bool {
+    (f64_to_bits(x) & 0x7FFF_FFFF_FFFF_FFFF) == 0x7FF0_0000_0000_0000
+}
+
+priv fn vv_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn vv_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn vv_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+// ============================================================================
+// IEEE-754 FP64 atan2 (half-angle reduction + degree-13 odd Taylor polynomial)
+// ============================================================================
+
+priv fn vv_atan_unit(t: f64) -> f64 {
+    // Reduces `t in [0, 1]` via `atan(u) = 2 * atan(u / (1 + sqrt(1 + u^2)))`
+    // until `u <= 0.05` (at most 4 steps), where the degree-13 odd Maclaurin
+    // remainder is < 2e-21 (full 53-bit IEEE-754 f64 accuracy).
+    let u = t
+    let scale: f64 = 1.0
+    while u > 0.05 {
+        u = u / (1.0 + std.f64.sqrt(1.0 + u * u))
+        scale *= 2.0
+    }
+    let u2 = u * u
+    let p: f64 = 1.0 / 13.0
+    p = 1.0 / 11.0 - u2 * p
+    p = 1.0 / 9.0 - u2 * p
+    p = 1.0 / 7.0 - u2 * p
+    p = 1.0 / 5.0 - u2 * p
+    p = 1.0 / 3.0 - u2 * p
+    p = 1.0 - u2 * p
+    scale * u * p
+}
+
+priv fn vv_atan2(y: f64, x: f64) -> f64 {
+    if vr_is_nan(y) || vr_is_nan(x) {
+        return vr_nan()
+    }
+    let y_neg = vv_signbit(y)
+    let x_neg = vv_signbit(x)
+    if y == 0.0 {
+        if x_neg {
+            return if y_neg { -VV_PI } else { VV_PI }
+        }
+        return y
+    }
+    if x == 0.0 {
+        return if y_neg { -VV_HALF_PI } else { VV_HALF_PI }
+    }
+    if vv_is_inf(y) {
+        if vv_is_inf(x) {
+            if x_neg {
+                return if y_neg { -VV_THREE_QTR_PI } else { VV_THREE_QTR_PI }
+            }
+            return if y_neg { -VV_QTR_PI } else { VV_QTR_PI }
+        }
+        return if y_neg { -VV_HALF_PI } else { VV_HALF_PI }
+    }
+    if vv_is_inf(x) {
+        if x_neg {
+            return if y_neg { -VV_PI } else { VV_PI }
+        }
+        return if y_neg { -0.0 } else { 0.0 }
+    }
+    let ay = vr_abs(y)
+    let ax = vr_abs(x)
+    let mag: f64 = if ay <= ax {
+        vv_atan_unit(ay / ax)
+    } else {
+        VV_HALF_PI - vv_atan_unit(ax / ay)
+    }
+    let angle: f64 = if x_neg { VV_PI - mag } else { mag }
+    if y_neg { -angle } else { angle }
+}
+
+// ============================================================================
+// Pad (Reflect / Replicate) & PadBackward & SliceBackward
+// ============================================================================
+
+priv fn vv_pad_validate_axes(
+    sx: Shape,
+    pad_sh: Shape,
+    mode: PadMode,
+    before: [u64],
+    after: [u64],
+    tag: str,
+) fails { GraphError } {
+    let r = sx.rank()
+    if pad_sh.rank() != r {
+        fail graph_err(tag, "rank mismatch: $r vs ${pad_sh.rank()}")
+    }
+    for d in 0..r {
+        let dim = sx.dims[d]
+        let bf = if d < before.len() { before[d] } else { 0 }
+        let af = if d < after.len() { after[d] } else { 0 }
+        if pad_sh.dims[d] != dim + bf + af {
+            fail graph_err(tag, "axis $d padded dim ${pad_sh.dims[d]} != $dim + $bf + $af")
+        }
+        if mode is .Reflect {
+            if (bf > 0 || af > 0) && (dim == 0 || bf >= dim || af >= dim) {
+                fail graph_err(tag, "Reflect pad axis $d requires before ($bf) < dim ($dim) and after ($af) < dim ($dim) with dim >= 1")
+            }
+        } else if mode is .Replicate {
+            if bf + af > 0 && dim == 0 {
+                fail graph_err(tag, "Replicate pad axis $d requires dim >= 1 when padding is non-zero")
+            }
+        }
+    }
+}
+
+priv fn vv_pad_map_coord(coord: u64, dim: u64, bf: u64, mode: PadMode) -> Option<u64> {
+    let c = coord.to_i64() - bf.to_i64()
+    let d_i = dim.to_i64()
+    match mode {
+        .Constant => {
+            if c < 0 || c >= d_i { .None } else { .Some(c.to_u64()) }
+        }
+        .Reflect => {
+            let rc = c
+            if rc < 0 { rc = -rc }
+            if rc >= d_i { rc = 2 * d_i - 2 - rc }
+            .Some(rc.to_u64())
+        }
+        .Replicate => {
+            let cc = vv_clamp_i64(c, 0, d_i - 1)
+            .Some(cc.to_u64())
+        }
+    }
+}
+
+priv fn vv_pad_mode(
+    x: [f64],
+    sx: Shape,
+    out_sh: Shape,
+    mode: PadMode,
+    before: [u64],
+    after: [u64],
+) -> Vec<f64> fails { GraphError } {
+    vv_pad_validate_axes(sx, out_sh, mode, before, after, "pad")?
+    let r = sx.rank()
+    let in_st = sx.is_contiguous_strides()
+    let out_st = out_sh.is_contiguous_strides()
+    let n = out_sh.numel()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for flat in 0..n {
+        let rem = flat
+        let src_i: u64 = 0
+        for d in 0..r {
+            let st = out_st[d]
+            let coord = if st > 0 { rem / st } else { 0 }
+            if st > 0 { rem -= coord * st }
+            let bf = if d < before.len() { before[d] } else { 0 }
+            if vv_pad_map_coord(coord, sx.dims[d], bf, mode) is .Some(sc) {
+                src_i += sc * in_st[d]
+            }
+        }
+        out.push(x[src_i])
+    }
+    out
+}
+
+priv fn vv_pad_backward(
+    dy: [f64],
+    sdy: Shape,
+    dx_sh: Shape,
+    mode: PadMode,
+    before: [u64],
+    after: [u64],
+) -> Vec<f64> fails { GraphError } {
+    vv_pad_validate_axes(dx_sh, sdy, mode, before, after, "pad_backward")?
+    let r = dx_sh.rank()
+    let dx_st = dx_sh.is_contiguous_strides()
+    let dy_st = sdy.is_contiguous_strides()
+    let dx = vr_zeros(dx_sh.numel())
+    let n = sdy.numel()
+    for flat in 0..n {
+        let rem = flat
+        let dst_i: u64 = 0
+        let valid = true
+        for d in 0..r {
+            let st = dy_st[d]
+            let coord = if st > 0 { rem / st } else { 0 }
+            if st > 0 { rem -= coord * st }
+            let bf = if d < before.len() { before[d] } else { 0 }
+            if vv_pad_map_coord(coord, dx_sh.dims[d], bf, mode) is .Some(sc) {
+                dst_i += sc * dx_st[d]
+            } else {
+                valid = false
+            }
+        }
+        if valid {
+            dx[dst_i] += dy[flat]
+        }
+    }
+    dx
+}
+
+priv fn vv_slice_backward(
+    dy: [f64],
+    sdy: Shape,
+    dx_sh: Shape,
+    starts: [u64],
+    steps: [u64],
+) -> Vec<f64> fails { GraphError } {
+    let r = dx_sh.rank()
+    if sdy.rank() != r {
+        fail graph_err("slice_backward", "rank mismatch: dy rank ${sdy.rank()} != dx rank $r")
+    }
+    for d in 0..r {
+        let sp = if d < steps.len() { steps[d] } else { 1 }
+        if sp == 0 {
+            fail graph_err("slice_backward", "axis $d has step 0")
+        }
+        let st = if d < starts.len() { starts[d] } else { 0 }
+        let dim = dx_sh.dims[d]
+        let out_d = sdy.dims[d]
+        if out_d > 0 {
+            if st >= dim || (out_d - 1) > (dim - 1 - st) / sp {
+                fail graph_err("slice_backward", "axis $d slice range (start=$st, len=$out_d, step=$sp) exceeds dim $dim")
+            }
+        } else if st > dim {
+            fail graph_err("slice_backward", "axis $d start $st exceeds dim $dim")
+        }
+    }
+    let dx_st = dx_sh.is_contiguous_strides()
+    let dy_st = sdy.is_contiguous_strides()
+    let dx = vr_zeros(dx_sh.numel())
+    let n = sdy.numel()
+    for flat in 0..n {
+        let rem = flat
+        let dst_i: u64 = 0
+        for d in 0..r {
+            let st = dy_st[d]
+            let coord = if st > 0 { rem / st } else { 0 }
+            if st > 0 { rem -= coord * st }
+            let sb = if d < starts.len() { starts[d] } else { 0 }
+            let sp = if d < steps.len() { steps[d] } else { 1 }
+            dst_i += (sb + coord * sp) * dx_st[d]
+        }
+        dx[dst_i] += dy[flat]
+    }
+    dx
+}
+
+// ============================================================================
+// Conv2d & Conv2dBackward (NCHW, stride/pad/dilation/groups/optional bias)
+// ============================================================================
+
+priv fn vv_conv2d(
+    x: [f64],
+    sx: Shape,
+    w: [f64],
+    sw: Shape,
+    has_bias: bool,
+    bias: [f64],
+    out_sh: Shape,
+    attr: Conv2dAttr,
+) -> Vec<f64> fails { GraphError } {
+    if sx.rank() != 4 || sw.rank() != 4 || out_sh.rank() != 4 {
+        fail graph_err("conv2d", "Conv2d expects 4D NCHW tensors")
+    }
+    if attr.groups == 0 {
+        fail graph_err("conv2d", "Conv2d requires groups >= 1")
+    }
+    let n = sx.dims[0]
+    let ci = sx.dims[1]
+    let ih = sx.dims[2]
+    let iw = sx.dims[3]
+    let co = sw.dims[0]
+    let kh = sw.dims[2]
+    let kw = sw.dims[3]
+    let g_cnt = attr.groups.to_u64()
+    if (ci % g_cnt) != 0 || (co % g_cnt) != 0 {
+        fail graph_err("conv2d", "Conv2d ci ($ci) and co ($co) must be divisible by groups ($g_cnt)")
+    }
+    let ci_g = ci / g_cnt
+    let co_g = co / g_cnt
+    if sw.dims[1] != ci_g {
+        fail graph_err("conv2d", "Conv2d weight dim[1] (${sw.dims[1]}) != ci / groups ($ci_g)")
+    }
+    if co_g == 0 {
+        fail graph_err("conv2d", "Conv2d output channels per group must be >= 1")
+    }
+    let exp_oh = conv2d_output_dim(ih, kh, attr.stride_h, attr.pad_h, attr.dilation_h)?
+    let exp_ow = conv2d_output_dim(iw, kw, attr.stride_w, attr.pad_w, attr.dilation_w)?
+    let oh = out_sh.dims[2]
+    let ow = out_sh.dims[3]
+    if out_sh.dims[0] != n || out_sh.dims[1] != co || oh != exp_oh || ow != exp_ow {
+        fail graph_err("conv2d", "Conv2d output shape ${out_sh.format()} != [$n, $co, $exp_oh, $exp_ow]")
+    }
+    let sh = attr.stride_h.to_i64()
+    let swi = attr.stride_w.to_i64()
+    let ph = attr.pad_h.to_i64()
+    let pw = attr.pad_w.to_i64()
+    let dh = attr.dilation_h.to_i64()
+    let dw = attr.dilation_w.to_i64()
+    let out = vr_zeros(n * co * oh * ow)
+    for b in 0..n {
+        for oc in 0..co {
+            let gi = oc / co_g
+            let ic_base = gi * ci_g
+            let bi = if has_bias && oc < bias.len() { bias[oc] } else { 0.0 }
+            for y in 0..oh {
+                let y_base = y.to_i64() * sh - ph
+                for xp in 0..ow {
+                    let x_base = xp.to_i64() * swi - pw
+                    let acc = bi
+                    for ic in 0..ci_g {
+                        for ky in 0..kh {
+                            let iy = y_base + ky.to_i64() * dh
+                            if iy < 0 || iy.to_u64() >= ih { continue }
+                            for kx in 0..kw {
+                                let ix = x_base + kx.to_i64() * dw
+                                if ix < 0 || ix.to_u64() >= iw { continue }
+                                let xi = ((b * ci + (ic_base + ic)) * ih + iy.to_u64()) * iw + ix.to_u64()
+                                let wi = ((oc * ci_g + ic) * kh + ky) * kw + kx
+                                acc += x[xi] * w[wi]
+                            }
+                        }
+                    }
+                    out[((b * co + oc) * oh + y) * ow + xp] = acc
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vv_conv2d_backward(
+    dy: [f64],
+    sdy: Shape,
+    x: [f64],
+    sx: Shape,
+    w: [f64],
+    sw: Shape,
+    attr: Conv2dAttr,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sdy.rank() != 4 || sx.rank() != 4 || sw.rank() != 4 {
+        fail graph_err("conv2d_backward", "Conv2dBackward expects 4D NCHW tensors")
+    }
+    if attr.groups == 0 {
+        fail graph_err("conv2d_backward", "Conv2dBackward requires groups >= 1")
+    }
+    let n = sx.dims[0]
+    let ci = sx.dims[1]
+    let ih = sx.dims[2]
+    let iw = sx.dims[3]
+    let co = sw.dims[0]
+    let kh = sw.dims[2]
+    let kw = sw.dims[3]
+    let g_cnt = attr.groups.to_u64()
+    if (ci % g_cnt) != 0 || (co % g_cnt) != 0 {
+        fail graph_err("conv2d_backward", "Conv2dBackward ci ($ci) and co ($co) must be divisible by groups ($g_cnt)")
+    }
+    let ci_g = ci / g_cnt
+    let co_g = co / g_cnt
+    if sw.dims[1] != ci_g || co_g == 0 {
+        fail graph_err("conv2d_backward", "Conv2dBackward weight shape mismatch")
+    }
+    let oh = conv2d_output_dim(ih, kh, attr.stride_h, attr.pad_h, attr.dilation_h)?
+    let ow = conv2d_output_dim(iw, kw, attr.stride_w, attr.pad_w, attr.dilation_w)?
+    if sdy.dims[0] != n || sdy.dims[1] != co || sdy.dims[2] != oh || sdy.dims[3] != ow {
+        fail graph_err("conv2d_backward", "Conv2dBackward dy shape ${sdy.format()} != [$n, $co, $oh, $ow]")
+    }
+    let sh = attr.stride_h.to_i64()
+    let swi = attr.stride_w.to_i64()
+    let ph = attr.pad_h.to_i64()
+    let pw = attr.pad_w.to_i64()
+    let dh = attr.dilation_h.to_i64()
+    let dw = attr.dilation_w.to_i64()
+    let dx = vr_zeros(x.len())
+    let dw_out = vr_zeros(w.len())
+    let db = vr_zeros(if attr.has_bias { co } else { 0 })
+    for b in 0..n {
+        for oc in 0..co {
+            let gi = oc / co_g
+            let ic_base = gi * ci_g
+            for y in 0..oh {
+                let y_base = y.to_i64() * sh - ph
+                for xp in 0..ow {
+                    let x_base = xp.to_i64() * swi - pw
+                    let gv = dy[((b * co + oc) * oh + y) * ow + xp]
+                    if attr.has_bias {
+                        db[oc] += gv
+                    }
+                    for ic in 0..ci_g {
+                        for ky in 0..kh {
+                            let iy = y_base + ky.to_i64() * dh
+                            if iy < 0 || iy.to_u64() >= ih { continue }
+                            for kx in 0..kw {
+                                let ix = x_base + kx.to_i64() * dw
+                                if ix < 0 || ix.to_u64() >= iw { continue }
+                                let xi = ((b * ci + (ic_base + ic)) * ih + iy.to_u64()) * iw + ix.to_u64()
+                                let wi = ((oc * ci_g + ic) * kh + ky) * kw + kx
+                                dx[xi] += gv * w[wi]
+                                dw_out[wi] += gv * x[xi]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (dx, dw_out, db)
+}
+
+// ============================================================================
+// Pool2d & Pool2dBackward (NCHW Avg / Max, matching PyTorch)
+// ============================================================================
+
+priv fn vv_pool2d(
+    x: [f64],
+    sx: Shape,
+    out_sh: Shape,
+    attr: Pool2dAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sx.rank() != 4 || out_sh.rank() != 4 {
+        fail graph_err("pool2d", "Pool2d expects 4D NCHW tensors")
+    }
+    let n = sx.dims[0]
+    let c = sx.dims[1]
+    let ih = sx.dims[2]
+    let iw = sx.dims[3]
+    let exp_oh = pool2d_output_dim(ih, attr.kernel_h, attr.stride_h, attr.pad_h, attr.ceil_mode)?
+    let exp_ow = pool2d_output_dim(iw, attr.kernel_w, attr.stride_w, attr.pad_w, attr.ceil_mode)?
+    if out_sh.dims[0] != n || out_sh.dims[1] != c || out_sh.dims[2] != exp_oh || out_sh.dims[3] != exp_ow {
+        fail graph_err("pool2d", "Pool2d output shape ${out_sh.format()} != [$n, $c, $exp_oh, $exp_ow]")
+    }
+    let oh = exp_oh
+    let ow = exp_ow
+    let is_max = attr.kind is .Max
+    let kh = attr.kernel_h.to_i64()
+    let kw = attr.kernel_w.to_i64()
+    let sh = attr.stride_h.to_i64()
+    let sw = attr.stride_w.to_i64()
+    let ph = attr.pad_h.to_i64()
+    let pw = attr.pad_w.to_i64()
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    let out_n = n * c * oh * ow
+    let vals = vr_zeros(out_n)
+    let idxs = vr_zeros(if is_max { out_n } else { 0 })
+    for b in 0..n {
+        for ch in 0..c {
+            let in_base = (b * c + ch) * ih * iw
+            let out_base = (b * c + ch) * oh * ow
+            for oy in 0..oh {
+                let hstart = oy.to_i64() * sh - ph
+                let hend = vv_min_i64(hstart + kh, ih_i + ph)
+                let hs_c = vv_max_i64(hstart, 0)
+                let he_c = vv_min_i64(hend, ih_i)
+                for ox in 0..ow {
+                    let wstart = ox.to_i64() * sw - pw
+                    let wend = vv_min_i64(wstart + kw, iw_i + pw)
+                    let ws_c = vv_max_i64(wstart, 0)
+                    let we_c = vv_min_i64(wend, iw_i)
+                    let oi = out_base + oy * ow + ox
+                    if is_max {
+                        let found = false
+                        let best_is_nan = false
+                        let best_v: f64 = 0.0
+                        let best_idx: i64 = -1
+                        let iy = hs_c
+                        while iy < he_c {
+                            let ix = ws_c
+                            while ix < we_c {
+                                let fi = iy.to_u64() * iw + ix.to_u64()
+                                let v = x[in_base + fi]
+                                let v_nan = vr_is_nan(v)
+                                if !found || (!best_is_nan && (v_nan || v > best_v)) {
+                                    found = true
+                                    best_is_nan = v_nan
+                                    best_v = v
+                                    best_idx = fi.to_i64()
+                                }
+                                ix += 1
+                            }
+                            iy += 1
+                        }
+                        vals[oi] = best_v
+                        idxs[oi] = best_idx.to_f64()
+                    } else {
+                        let sum: f64 = 0.0
+                        let valid_cnt: i64 = 0
+                        let iy = hs_c
+                        while iy < he_c {
+                            let ix = ws_c
+                            while ix < we_c {
+                                sum += x[in_base + iy.to_u64() * iw + ix.to_u64()]
+                                valid_cnt += 1
+                                ix += 1
+                            }
+                            iy += 1
+                        }
+                        let div_i: i64 = if attr.count_include_pad {
+                            let ps = (hend - hstart) * (wend - wstart)
+                            if ps >= 1 { ps } else { 1 }
+                        } else if valid_cnt >= 1 {
+                            valid_cnt
+                        } else {
+                            1
+                        }
+                        vals[oi] = sum / div_i.to_f64()
+                    }
+                }
+            }
+        }
+    }
+    (vals, idxs)
+}
+
+priv fn vv_pool2d_backward(
+    dy: [f64],
+    sdy: Shape,
+    has_indices: bool,
+    indices: [f64],
+    dx_sh: Shape,
+    attr: Pool2dAttr,
+) -> Vec<f64> fails { GraphError } {
+    if sdy.rank() != 4 || dx_sh.rank() != 4 {
+        fail graph_err("pool2d_backward", "Pool2dBackward expects 4D NCHW tensors")
+    }
+    let n = dx_sh.dims[0]
+    let c = dx_sh.dims[1]
+    let ih = dx_sh.dims[2]
+    let iw = dx_sh.dims[3]
+    let exp_oh = pool2d_output_dim(ih, attr.kernel_h, attr.stride_h, attr.pad_h, attr.ceil_mode)?
+    let exp_ow = pool2d_output_dim(iw, attr.kernel_w, attr.stride_w, attr.pad_w, attr.ceil_mode)?
+    if sdy.dims[0] != n || sdy.dims[1] != c || sdy.dims[2] != exp_oh || sdy.dims[3] != exp_ow {
+        fail graph_err("pool2d_backward", "Pool2dBackward dy shape ${sdy.format()} != [$n, $c, $exp_oh, $exp_ow]")
+    }
+    let oh = exp_oh
+    let ow = exp_ow
+    let is_max = attr.kind is .Max
+    if is_max && (!has_indices || indices.len() != dy.len()) {
+        fail graph_err("pool2d_backward", "Max Pool2dBackward requires indices matching dy")
+    }
+    let dx = vr_zeros(n * c * ih * iw)
+    let hw = ih * iw
+    let kh = attr.kernel_h.to_i64()
+    let kw = attr.kernel_w.to_i64()
+    let sh = attr.stride_h.to_i64()
+    let sw = attr.stride_w.to_i64()
+    let ph = attr.pad_h.to_i64()
+    let pw = attr.pad_w.to_i64()
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    for b in 0..n {
+        for ch in 0..c {
+            let in_base = (b * c + ch) * hw
+            let out_base = (b * c + ch) * oh * ow
+            for oy in 0..oh {
+                let hstart = oy.to_i64() * sh - ph
+                let hend = vv_min_i64(hstart + kh, ih_i + ph)
+                let hs_c = vv_max_i64(hstart, 0)
+                let he_c = vv_min_i64(hend, ih_i)
+                for ox in 0..ow {
+                    let oi = out_base + oy * ow + ox
+                    let gv = dy[oi]
+                    if is_max {
+                        let fi = std.f64.round(indices[oi]).to_i64()
+                        if fi >= 0 && fi.to_u64() < hw {
+                            dx[in_base + fi.to_u64()] += gv
+                        }
+                    } else {
+                        let wstart = ox.to_i64() * sw - pw
+                        let wend = vv_min_i64(wstart + kw, iw_i + pw)
+                        let ws_c = vv_max_i64(wstart, 0)
+                        let we_c = vv_min_i64(wend, iw_i)
+                        let valid_h = if he_c > hs_c { he_c - hs_c } else { 0 }
+                        let valid_w = if we_c > ws_c { we_c - ws_c } else { 0 }
+                        let valid_cnt = valid_h * valid_w
+                        let div_i: i64 = if attr.count_include_pad {
+                            let ps = (hend - hstart) * (wend - wstart)
+                            if ps >= 1 { ps } else { 1 }
+                        } else if valid_cnt >= 1 {
+                            valid_cnt
+                        } else {
+                            1
+                        }
+                        let share = gv / div_i.to_f64()
+                        let iy = hs_c
+                        while iy < he_c {
+                            let ix = ws_c
+                            while ix < we_c {
+                                dx[in_base + iy.to_u64() * iw + ix.to_u64()] += share
+                                ix += 1
+                            }
+                            iy += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dx
+}
+
+// ============================================================================
+// Keys Cubic Kernel (a = -0.75, matching PyTorch upsample_bicubic2d & grid_sample)
+// ============================================================================
+
+priv fn vv_cubic_w1(x: f64) -> f64 {
+    (1.25 * x - 2.25) * x * x + 1.0
+}
+
+priv fn vv_cubic_w2(x: f64) -> f64 {
+    ((-0.75 * x + 3.75) * x - 6.0) * x + 3.0
+}
+
+priv fn vv_cubic_dw1(x: f64) -> f64 {
+    (3.75 * x - 4.5) * x
+}
+
+priv fn vv_cubic_dw2(x: f64) -> f64 {
+    (-2.25 * x + 7.5) * x - 6.0
+}
+
+priv fn vv_cubic_weights(t: f64) -> [f64; 4] {
+    [
+        vv_cubic_w2(t + 1.0),
+        vv_cubic_w1(t),
+        vv_cubic_w1(1.0 - t),
+        vv_cubic_w2(2.0 - t),
+    ]
+}
+
+priv fn vv_cubic_dweights(t: f64) -> [f64; 4] {
+    [
+        vv_cubic_dw2(t + 1.0),
+        vv_cubic_dw1(t),
+        -vv_cubic_dw1(1.0 - t),
+        -vv_cubic_dw2(2.0 - t),
+    ]
+}
+
+// ============================================================================
+// Resize2d & Resize2dBackward (Nearest / Bilinear / Bicubic, NCHW)
+// ============================================================================
+
+priv fn vv_resize_coord(out_i: u64, in_sz: u64, out_sz: u64, align_corners: bool, clamp_nonneg: bool) -> f64 {
+    if align_corners {
+        if out_sz > 1 {
+            out_i.to_f64() * (in_sz - 1).to_f64() / (out_sz - 1).to_f64()
+        } else {
+            0.0
+        }
+    } else {
+        let c = (out_i.to_f64() + 0.5) * in_sz.to_f64() / out_sz.to_f64() - 0.5
+        if clamp_nonneg && c < 0.0 { 0.0 } else { c }
+    }
+}
+
+priv fn vv_resize2d_impl(
+    src: [f64],
+    in_sh: Shape,
+    out_sh: Shape,
+    attr: Resize2dAttr,
+    is_backward: bool,
+) -> Vec<f64> fails { GraphError } {
+    if in_sh.rank() != 4 || out_sh.rank() != 4 {
+        fail graph_err("resize2d", "Resize2d expects 4D NCHW tensors")
+    }
+    let n = in_sh.dims[0]
+    let c = in_sh.dims[1]
+    let ih = in_sh.dims[2]
+    let iw = in_sh.dims[3]
+    let oh = attr.out_h.to_u64()
+    let ow = attr.out_w.to_u64()
+    if ih == 0 || iw == 0 || oh == 0 || ow == 0 {
+        fail graph_err("resize2d", "Resize2d spatial dimensions must be >= 1")
+    }
+    if out_sh.dims[0] != n || out_sh.dims[1] != c || out_sh.dims[2] != oh || out_sh.dims[3] != ow {
+        fail graph_err("resize2d", "Resize2d shape mismatch")
+    }
+    let dst = vr_zeros(if is_backward { n * c * ih * iw } else { n * c * oh * ow })
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    for oy in 0..oh {
+        match attr.mode {
+            .Nearest => {
+                let iy = oy * ih / oh
+                let iy_c = if iy < ih { iy } else { ih - 1 }
+                for ox in 0..ow {
+                    let ix = ox * iw / ow
+                    let ix_c = if ix < iw { ix } else { iw - 1 }
+                    for b in 0..n {
+                        for ch in 0..c {
+                            let ii = ((b * c + ch) * ih + iy_c) * iw + ix_c
+                            let oi = ((b * c + ch) * oh + oy) * ow + ox
+                            if is_backward { dst[ii] += src[oi] } else { dst[oi] = src[ii] }
+                        }
+                    }
+                }
+            }
+            .Bilinear => {
+                let cy = vv_resize_coord(oy, ih, oh, attr.align_corners, true)
+                let y0_i = vv_clamp_i64(std.f64.floor(cy).to_i64(), 0, ih_i - 1)
+                let y1_i = vv_min_i64(y0_i + 1, ih_i - 1)
+                let ly = vr_clamp(cy - y0_i.to_f64(), 0.0, 1.0)
+                let hy = 1.0 - ly
+                let y0 = y0_i.to_u64()
+                let y1 = y1_i.to_u64()
+                for ox in 0..ow {
+                    let cx = vv_resize_coord(ox, iw, ow, attr.align_corners, true)
+                    let x0_i = vv_clamp_i64(std.f64.floor(cx).to_i64(), 0, iw_i - 1)
+                    let x1_i = vv_min_i64(x0_i + 1, iw_i - 1)
+                    let lx = vr_clamp(cx - x0_i.to_f64(), 0.0, 1.0)
+                    let hx = 1.0 - lx
+                    let x0 = x0_i.to_u64()
+                    let x1 = x1_i.to_u64()
+                    let w00 = hy * hx
+                    let w01 = hy * lx
+                    let w10 = ly * hx
+                    let w11 = ly * lx
+                    for b in 0..n {
+                        for ch in 0..c {
+                            let ib = (b * c + ch) * ih * iw
+                            let oi = ((b * c + ch) * oh + oy) * ow + ox
+                            let i00 = ib + y0 * iw + x0
+                            let i01 = ib + y0 * iw + x1
+                            let i10 = ib + y1 * iw + x0
+                            let i11 = ib + y1 * iw + x1
+                            if is_backward {
+                                let gv = src[oi]
+                                dst[i00] += gv * w00
+                                dst[i01] += gv * w01
+                                dst[i10] += gv * w10
+                                dst[i11] += gv * w11
+                            } else {
+                                dst[oi] = src[i00] * w00 + src[i01] * w01 + src[i10] * w10 + src[i11] * w11
+                            }
+                        }
+                    }
+                }
+            }
+            .Bicubic => {
+                let cy = vv_resize_coord(oy, ih, oh, attr.align_corners, false)
+                let fy = std.f64.floor(cy)
+                let ty = cy - fy
+                let yb = fy.to_i64()
+                let wy = vv_cubic_weights(ty)
+                let ys: [u64; 4] = [
+                    vv_clamp_i64(yb - 1, 0, ih_i - 1).to_u64(),
+                    vv_clamp_i64(yb, 0, ih_i - 1).to_u64(),
+                    vv_clamp_i64(yb + 1, 0, ih_i - 1).to_u64(),
+                    vv_clamp_i64(yb + 2, 0, ih_i - 1).to_u64(),
+                ]
+                for ox in 0..ow {
+                    let cx = vv_resize_coord(ox, iw, ow, attr.align_corners, false)
+                    let fx = std.f64.floor(cx)
+                    let tx = cx - fx
+                    let xb = fx.to_i64()
+                    let wx = vv_cubic_weights(tx)
+                    let xs: [u64; 4] = [
+                        vv_clamp_i64(xb - 1, 0, iw_i - 1).to_u64(),
+                        vv_clamp_i64(xb, 0, iw_i - 1).to_u64(),
+                        vv_clamp_i64(xb + 1, 0, iw_i - 1).to_u64(),
+                        vv_clamp_i64(xb + 2, 0, iw_i - 1).to_u64(),
+                    ]
+                    for b in 0..n {
+                        for ch in 0..c {
+                            let ib = (b * c + ch) * ih * iw
+                            let oi = ((b * c + ch) * oh + oy) * ow + ox
+                            if is_backward {
+                                let gv = src[oi]
+                                for ky in 0u64..4 {
+                                    let row = ib + ys[ky] * iw
+                                    let gwy = gv * wy[ky]
+                                    for kx in 0u64..4 {
+                                        dst[row + xs[kx]] += gwy * wx[kx]
+                                    }
+                                }
+                            } else {
+                                let acc: f64 = 0.0
+                                for ky in 0u64..4 {
+                                    let row = ib + ys[ky] * iw
+                                    let racc: f64 = 0.0
+                                    for kx in 0u64..4 {
+                                        racc += src[row + xs[kx]] * wx[kx]
+                                    }
+                                    acc += wy[ky] * racc
+                                }
+                                dst[oi] = acc
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+priv fn vv_resize2d(x: [f64], sx: Shape, out_sh: Shape, attr: Resize2dAttr) -> Vec<f64> fails { GraphError } {
+    vv_resize2d_impl(x, sx, out_sh, attr, false)?
+}
+
+priv fn vv_resize2d_backward(dy: [f64], sdy: Shape, dx_sh: Shape, attr: Resize2dAttr) -> Vec<f64> fails { GraphError } {
+    vv_resize2d_impl(dy, dx_sh, sdy, attr, true)?
+}
+
+// ============================================================================
+// GridSample2d & GridSample2dBackward (matching PyTorch F.grid_sample)
+// ============================================================================
+
+priv fn vv_grid_unnorm_set_grad(coord: f64, size: u64, align_corners: bool) -> (f64, f64) {
+    if align_corners {
+        if size > 1 {
+            let half_span = (size - 1).to_f64() * 0.5
+            ((coord + 1.0) * half_span, half_span)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        let sz = size.to_f64()
+        (((coord + 1.0) * sz - 1.0) * 0.5, sz * 0.5)
+    }
+}
+
+priv fn vv_grid_clip_set_grad(coord: f64, size: u64) -> (f64, f64) {
+    if coord <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let max_c = (size - 1).to_f64()
+    if coord >= max_c {
+        return (max_c, 0.0)
+    }
+    (coord, 1.0)
+}
+
+priv fn vv_grid_reflect_set_grad(coord: f64, size: u64, align_corners: bool) -> (f64, f64) {
+    if !std.f64.is_finite(coord) || vr_abs(coord) > 1.0e15 {
+        return (0.0, 0.0)
+    }
+    let lo: f64 = if align_corners { 0.0 } else { -0.5 }
+    let span: f64 = if align_corners { (size - 1).to_f64() } else { size.to_f64() }
+    if span <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let v = coord - lo
+    let g: f64 = 1.0
+    if v < 0.0 {
+        g = -1.0
+        v = -v
+    }
+    let flips_f = std.f64.floor(v / span)
+    let extra = v - flips_f * span
+    let parity = flips_f - std.f64.floor(flips_f * 0.5) * 2.0
+    if parity == 0.0 {
+        (extra + lo, g)
+    } else {
+        (span - extra + lo, -g)
+    }
+}
+
+priv fn vv_grid_compute_index_set_grad(
+    coord: f64,
+    size: u64,
+    padding: GridPaddingMode,
+    align_corners: bool,
+) -> (f64, f64) {
+    let (u, gu) = vv_grid_unnorm_set_grad(coord, size, align_corners)
+    match padding {
+        .Zeros => (u, gu)
+        .Border => {
+            let (c, gc) = vv_grid_clip_set_grad(u, size)
+            (c, gu * gc)
+        }
+        .Reflection => {
+            let (r, gr) = vv_grid_reflect_set_grad(u, size, align_corners)
+            let (c, gc) = vv_grid_clip_set_grad(r, size)
+            (c, gu * gr * gc)
+        }
+    }
+}
+
+priv fn vv_grid_bicubic_index_set_grad(
+    coord: f64,
+    size: u64,
+    padding: GridPaddingMode,
+    align_corners: bool,
+) -> (f64, f64) {
+    let (u, gu) = vv_grid_unnorm_set_grad(coord, size, align_corners)
+    match padding {
+        .Zeros => (u, gu)
+        .Border => {
+            if vr_is_nan(u) {
+                (0.0, 0.0)
+            } else if u < -4.0 {
+                (-4.0, 0.0)
+            } else {
+                let hi = size.to_f64() + 4.0
+                if u > hi { (hi, 0.0) } else { (u, gu) }
+            }
+        }
+        .Reflection => {
+            if !std.f64.is_finite(u) || vr_abs(u) > 1.0e15 {
+                (0.0, 0.0)
+            } else {
+                (u, gu)
+            }
+        }
+    }
+}
+
+priv fn vv_grid_tap_index(idx: i64, size: u64, padding: GridPaddingMode, align_corners: bool) -> Option<u64> {
+    let sz_i = size.to_i64()
+    match padding {
+        .Zeros => {
+            if idx >= 0 && idx < sz_i { .Some(idx.to_u64()) } else { .None }
+        }
+        .Border => .Some(vv_clamp_i64(idx, 0, sz_i - 1).to_u64())
+        .Reflection => {
+            let (r, _) = vv_grid_reflect_set_grad(idx.to_f64(), size, align_corners)
+            if !std.f64.is_finite(r) { return .None }
+            .Some(vv_clamp_i64(std.f64.round(r).to_i64(), 0, sz_i - 1).to_u64())
+        }
+    }
+}
+
+priv fn vv_rint(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    let frac = x - f
+    if frac < 0.5 {
+        f
+    } else if frac > 0.5 {
+        f + 1.0
+    } else if (f.to_i64() & 1) == 0 {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+priv fn vv_grid_in_bounds(iy: i64, ix: i64, ih_i: i64, iw_i: i64) -> bool {
+    iy >= 0 && iy < ih_i && ix >= 0 && ix < iw_i
+}
+
+priv fn vv_grid_sample2d(
+    x: [f64],
+    sx: Shape,
+    grid: [f64],
+    sg: Shape,
+    out_sh: Shape,
+    attr: GridSample2dAttr,
+) -> Vec<f64> fails { GraphError } {
+    if sx.rank() != 4 || sg.rank() != 4 || out_sh.rank() != 4 {
+        fail graph_err("grid_sample2d", "GridSample2d expects 4D tensors")
+    }
+    let n = sx.dims[0]
+    let c = sx.dims[1]
+    let ih = sx.dims[2]
+    let iw = sx.dims[3]
+    let ho = sg.dims[1]
+    let wo = sg.dims[2]
+    if sg.dims[0] != n || sg.dims[3] != 2 || out_sh.dims[0] != n || out_sh.dims[1] != c || out_sh.dims[2] != ho || out_sh.dims[3] != wo {
+        fail graph_err("grid_sample2d", "GridSample2d shape mismatch")
+    }
+    if ho == 0 || wo == 0 {
+        return []
+    }
+    if ih == 0 || iw == 0 {
+        fail graph_err("grid_sample2d", "GridSample2d input spatial dims must be >= 1")
+    }
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    let out = vr_zeros(n * c * ho * wo)
+    for b in 0..n {
+        for oy in 0..ho {
+            for ox in 0..wo {
+                let gi = ((b * ho + oy) * wo + ox) * 2
+                let gx = grid[gi]
+                let gy = grid[gi + 1]
+                if vr_is_nan(gx) || vr_is_nan(gy) {
+                    continue
+                }
+                let (ix, _) = if attr.mode is .Bicubic {
+                    vv_grid_bicubic_index_set_grad(gx, iw, attr.padding, attr.align_corners)
+                } else {
+                    vv_grid_compute_index_set_grad(gx, iw, attr.padding, attr.align_corners)
+                }
+                let (iy, _) = if attr.mode is .Bicubic {
+                    vv_grid_bicubic_index_set_grad(gy, ih, attr.padding, attr.align_corners)
+                } else {
+                    vv_grid_compute_index_set_grad(gy, ih, attr.padding, attr.align_corners)
+                }
+                if !std.f64.is_finite(ix) || !std.f64.is_finite(iy) || vr_abs(ix) > 1.0e15 || vr_abs(iy) > 1.0e15 {
+                    continue
+                }
+                match attr.mode {
+                    .Nearest => {
+                        let ix_n = vv_rint(ix).to_i64()
+                        let iy_n = vv_rint(iy).to_i64()
+                        if vv_grid_in_bounds(iy_n, ix_n, ih_i, iw_i) {
+                            let sy = iy_n.to_u64()
+                            let sx_u = ix_n.to_u64()
+                            for ch in 0..c {
+                                out[((b * c + ch) * ho + oy) * wo + ox] = x[((b * c + ch) * ih + sy) * iw + sx_u]
+                            }
+                        }
+                    }
+                    .Bilinear => {
+                        let fx = std.f64.floor(ix)
+                        let fy = std.f64.floor(iy)
+                        let ix_nw = fx.to_i64()
+                        let iy_nw = fy.to_i64()
+                        let ix_se = ix_nw + 1
+                        let iy_se = iy_nw + 1
+                        let tx = ix - fx
+                        let ty = iy - fy
+                        let nw = (1.0 - tx) * (1.0 - ty)
+                        let ne = tx * (1.0 - ty)
+                        let sw_w = (1.0 - tx) * ty
+                        let se = tx * ty
+                        let ok_nw = vv_grid_in_bounds(iy_nw, ix_nw, ih_i, iw_i)
+                        let ok_ne = vv_grid_in_bounds(iy_nw, ix_se, ih_i, iw_i)
+                        let ok_sw = vv_grid_in_bounds(iy_se, ix_nw, ih_i, iw_i)
+                        let ok_se = vv_grid_in_bounds(iy_se, ix_se, ih_i, iw_i)
+                        for ch in 0..c {
+                            let ib = (b * c + ch) * ih * iw
+                            let acc: f64 = 0.0
+                            if ok_nw { acc += x[ib + iy_nw.to_u64() * iw + ix_nw.to_u64()] * nw }
+                            if ok_ne { acc += x[ib + iy_nw.to_u64() * iw + ix_se.to_u64()] * ne }
+                            if ok_sw { acc += x[ib + iy_se.to_u64() * iw + ix_nw.to_u64()] * sw_w }
+                            if ok_se { acc += x[ib + iy_se.to_u64() * iw + ix_se.to_u64()] * se }
+                            out[((b * c + ch) * ho + oy) * wo + ox] = acc
+                        }
+                    }
+                    .Bicubic => {
+                        let fx = std.f64.floor(ix)
+                        let fy = std.f64.floor(iy)
+                        let xb = fx.to_i64()
+                        let yb = fy.to_i64()
+                        let wx = vv_cubic_weights(ix - fx)
+                        let wy = vv_cubic_weights(iy - fy)
+                        let tx_opts: [Option<u64>; 4] = [
+                            vv_grid_tap_index(xb - 1, iw, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(xb, iw, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(xb + 1, iw, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(xb + 2, iw, attr.padding, attr.align_corners),
+                        ]
+                        let ty_opts: [Option<u64>; 4] = [
+                            vv_grid_tap_index(yb - 1, ih, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(yb, ih, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(yb + 1, ih, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(yb + 2, ih, attr.padding, attr.align_corners),
+                        ]
+                        for ch in 0..c {
+                            let ib = (b * c + ch) * ih * iw
+                            let acc: f64 = 0.0
+                            for ky in 0u64..4 {
+                                if ty_opts[ky] is .Some(sy) {
+                                    let row = ib + sy * iw
+                                    let racc: f64 = 0.0
+                                    for kx in 0u64..4 {
+                                        if tx_opts[kx] is .Some(sx_u) {
+                                            racc += x[row + sx_u] * wx[kx]
+                                        }
+                                    }
+                                    acc += wy[ky] * racc
+                                }
+                            }
+                            out[((b * c + ch) * ho + oy) * wo + ox] = acc
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vv_grid_sample2d_backward(
+    dy: [f64],
+    sdy: Shape,
+    x: [f64],
+    sx: Shape,
+    grid: [f64],
+    sg: Shape,
+    attr: GridSample2dAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sdy.rank() != 4 || sx.rank() != 4 || sg.rank() != 4 {
+        fail graph_err("grid_sample2d_backward", "GridSample2dBackward expects 4D tensors")
+    }
+    let n = sx.dims[0]
+    let c = sx.dims[1]
+    let ih = sx.dims[2]
+    let iw = sx.dims[3]
+    let ho = sg.dims[1]
+    let wo = sg.dims[2]
+    if sg.dims[0] != n || sg.dims[3] != 2 || sdy.dims[0] != n || sdy.dims[1] != c || sdy.dims[2] != ho || sdy.dims[3] != wo {
+        fail graph_err("grid_sample2d_backward", "GridSample2dBackward shape mismatch")
+    }
+    let dx = vr_zeros(x.len())
+    let dgrid = vr_zeros(grid.len())
+    if ho == 0 || wo == 0 {
+        return (dx, dgrid)
+    }
+    if ih == 0 || iw == 0 {
+        fail graph_err("grid_sample2d_backward", "GridSample2dBackward input spatial dims must be >= 1")
+    }
+    let ih_i = ih.to_i64()
+    let iw_i = iw.to_i64()
+    for b in 0..n {
+        for oy in 0..ho {
+            for ox in 0..wo {
+                let gi = ((b * ho + oy) * wo + ox) * 2
+                let gx = grid[gi]
+                let gy = grid[gi + 1]
+                if vr_is_nan(gx) || vr_is_nan(gy) {
+                    continue
+                }
+                let (ix, gix_mult) = if attr.mode is .Bicubic {
+                    vv_grid_bicubic_index_set_grad(gx, iw, attr.padding, attr.align_corners)
+                } else {
+                    vv_grid_compute_index_set_grad(gx, iw, attr.padding, attr.align_corners)
+                }
+                let (iy, giy_mult) = if attr.mode is .Bicubic {
+                    vv_grid_bicubic_index_set_grad(gy, ih, attr.padding, attr.align_corners)
+                } else {
+                    vv_grid_compute_index_set_grad(gy, ih, attr.padding, attr.align_corners)
+                }
+                if !std.f64.is_finite(ix) || !std.f64.is_finite(iy) || vr_abs(ix) > 1.0e15 || vr_abs(iy) > 1.0e15 {
+                    continue
+                }
+                match attr.mode {
+                    .Nearest => {
+                        let ix_n = vv_rint(ix).to_i64()
+                        let iy_n = vv_rint(iy).to_i64()
+                        if vv_grid_in_bounds(iy_n, ix_n, ih_i, iw_i) {
+                            let sy = iy_n.to_u64()
+                            let sx_u = ix_n.to_u64()
+                            for ch in 0..c {
+                                dx[((b * c + ch) * ih + sy) * iw + sx_u] += dy[((b * c + ch) * ho + oy) * wo + ox]
+                            }
+                        }
+                    }
+                    .Bilinear => {
+                        let fx = std.f64.floor(ix)
+                        let fy = std.f64.floor(iy)
+                        let ix_nw = fx.to_i64()
+                        let iy_nw = fy.to_i64()
+                        let ix_se = ix_nw + 1
+                        let iy_se = iy_nw + 1
+                        let tx = ix - fx
+                        let ty = iy - fy
+                        let nw = (1.0 - tx) * (1.0 - ty)
+                        let ne = tx * (1.0 - ty)
+                        let sw_w = (1.0 - tx) * ty
+                        let se = tx * ty
+                        let ok_nw = vv_grid_in_bounds(iy_nw, ix_nw, ih_i, iw_i)
+                        let ok_ne = vv_grid_in_bounds(iy_nw, ix_se, ih_i, iw_i)
+                        let ok_sw = vv_grid_in_bounds(iy_se, ix_nw, ih_i, iw_i)
+                        let ok_se = vv_grid_in_bounds(iy_se, ix_se, ih_i, iw_i)
+                        let gix: f64 = 0.0
+                        let giy: f64 = 0.0
+                        for ch in 0..c {
+                            let ib = (b * c + ch) * ih * iw
+                            let gv = dy[((b * c + ch) * ho + oy) * wo + ox]
+                            if ok_nw {
+                                let idx = ib + iy_nw.to_u64() * iw + ix_nw.to_u64()
+                                let v = x[idx]
+                                dx[idx] += gv * nw
+                                gix -= v * (1.0 - ty) * gv
+                                giy -= v * (1.0 - tx) * gv
+                            }
+                            if ok_ne {
+                                let idx = ib + iy_nw.to_u64() * iw + ix_se.to_u64()
+                                let v = x[idx]
+                                dx[idx] += gv * ne
+                                gix += v * (1.0 - ty) * gv
+                                giy -= v * tx * gv
+                            }
+                            if ok_sw {
+                                let idx = ib + iy_se.to_u64() * iw + ix_nw.to_u64()
+                                let v = x[idx]
+                                dx[idx] += gv * sw_w
+                                gix -= v * ty * gv
+                                giy += v * (1.0 - tx) * gv
+                            }
+                            if ok_se {
+                                let idx = ib + iy_se.to_u64() * iw + ix_se.to_u64()
+                                let v = x[idx]
+                                dx[idx] += gv * se
+                                gix += v * ty * gv
+                                giy += v * tx * gv
+                            }
+                        }
+                        dgrid[gi] = gix * gix_mult
+                        dgrid[gi + 1] = giy * giy_mult
+                    }
+                    .Bicubic => {
+                        let fx = std.f64.floor(ix)
+                        let fy = std.f64.floor(iy)
+                        let xb = fx.to_i64()
+                        let yb = fy.to_i64()
+                        let tx = ix - fx
+                        let ty = iy - fy
+                        let wx = vv_cubic_weights(tx)
+                        let wy = vv_cubic_weights(ty)
+                        let dwx = vv_cubic_dweights(tx)
+                        let dwy = vv_cubic_dweights(ty)
+                        let tx_opts: [Option<u64>; 4] = [
+                            vv_grid_tap_index(xb - 1, iw, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(xb, iw, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(xb + 1, iw, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(xb + 2, iw, attr.padding, attr.align_corners),
+                        ]
+                        let ty_opts: [Option<u64>; 4] = [
+                            vv_grid_tap_index(yb - 1, ih, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(yb, ih, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(yb + 1, ih, attr.padding, attr.align_corners),
+                            vv_grid_tap_index(yb + 2, ih, attr.padding, attr.align_corners),
+                        ]
+                        let gix: f64 = 0.0
+                        let giy: f64 = 0.0
+                        for ch in 0..c {
+                            let ib = (b * c + ch) * ih * iw
+                            let gv = dy[((b * c + ch) * ho + oy) * wo + ox]
+                            for ky in 0u64..4 {
+                                if ty_opts[ky] is .Some(sy) {
+                                    let row = ib + sy * iw
+                                    let wyk = wy[ky]
+                                    let dwyk = dwy[ky]
+                                    for kx in 0u64..4 {
+                                        if tx_opts[kx] is .Some(sx_u) {
+                                            let idx = row + sx_u
+                                            let v = x[idx]
+                                            dx[idx] += gv * wyk * wx[kx]
+                                            gix += gv * wyk * dwx[kx] * v
+                                            giy += gv * dwyk * wx[kx] * v
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        dgrid[gi] = gix * gix_mult
+                        dgrid[gi + 1] = giy * giy_mult
+                    }
+                }
+            }
+        }
+    }
+    (dx, dgrid)
+}
+
+// ============================================================================
+// Rfft2 & Irfft2 (mixed-radix 2/3/5 Cooley-Tukey + exact DFT fallback in FP64)
+// ============================================================================
+
+priv fn vv_fft1d(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n = re.len()
+    if n <= 1 { return }
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    if (n & (n - 1)) == 0 {
+        let j: u64 = 0
+        for i in 1..n {
+            let bit = n >> 1
+            while (j & bit) != 0 {
+                j = j ^ bit
+                bit >>= 1
+            }
+            j = j ^ bit
+            if i < j {
+                let tr = re[i]
+                re[i] = re[j]
+                re[j] = tr
+                let ti = im[i]
+                im[i] = im[j]
+                im[j] = ti
+            }
+        }
+        let len: u64 = 2
+        while len <= n {
+            let half = len >> 1
+            let ang_step = sign * VV_TWO_PI / len.to_f64()
+            let start: u64 = 0
+            while start < n {
+                for k in 0..half {
+                    let ang = ang_step * k.to_f64()
+                    let wr = std.f64.cos(ang)
+                    let wi = std.f64.sin(ang)
+                    let u_idx = start + k
+                    let v_idx = u_idx + half
+                    let vr = re[v_idx]
+                    let vi = im[v_idx]
+                    let tr = vr * wr - vi * wi
+                    let ti = vr * wi + vi * wr
+                    let ur = re[u_idx]
+                    let ui = im[u_idx]
+                    re[u_idx] = ur + tr
+                    im[u_idx] = ui + ti
+                    re[v_idx] = ur - tr
+                    im[v_idx] = ui - ti
+                }
+                start += len
+            }
+            len <<= 1
+        }
+        return
+    }
+    let rad: u64 = if (n % 2) == 0 { 2 } else if (n % 3) == 0 { 3 } else if (n % 5) == 0 { 5 } else { n }
+    if rad < n && n >= 8 {
+        let m = n / rad
+        let y_re = vr_zeros(n)
+        let y_im = vr_zeros(n)
+        let sub_re = vr_zeros(m)
+        let sub_im = vr_zeros(m)
+        for j0 in 0..rad {
+            for j1 in 0..m {
+                let src = j1 * rad + j0
+                sub_re[j1] = re[src]
+                sub_im[j1] = im[src]
+            }
+            vv_fft1d(mut sub_re, mut sub_im, inverse)
+            for k0 in 0..m {
+                let ang = sign * VV_TWO_PI * (j0 * k0).to_f64() / n.to_f64()
+                let wr = std.f64.cos(ang)
+                let wi = std.f64.sin(ang)
+                let sr = sub_re[k0]
+                let si = sub_im[k0]
+                y_re[j0 * m + k0] = sr * wr - si * wi
+                y_im[j0 * m + k0] = sr * wi + si * wr
+            }
+        }
+        for k0 in 0..m {
+            for k1 in 0..rad {
+                let acc_r: f64 = 0.0
+                let acc_i: f64 = 0.0
+                for j0 in 0..rad {
+                    let ang = sign * VV_TWO_PI * ((j0 * k1) % rad).to_f64() / rad.to_f64()
+                    let wr = std.f64.cos(ang)
+                    let wi = std.f64.sin(ang)
+                    let yr = y_re[j0 * m + k0]
+                    let yi = y_im[j0 * m + k0]
+                    acc_r += yr * wr - yi * wi
+                    acc_i += yr * wi + yi * wr
+                }
+                re[k1 * m + k0] = acc_r
+                im[k1 * m + k0] = acc_i
+            }
+        }
+        return
+    }
+    let out_r = vr_zeros(n)
+    let out_i = vr_zeros(n)
+    for k in 0..n {
+        let acc_r: f64 = 0.0
+        let acc_i: f64 = 0.0
+        for j in 0..n {
+            let ang = sign * VV_TWO_PI * ((j * k) % n).to_f64() / n.to_f64()
+            let wr = std.f64.cos(ang)
+            let wi = std.f64.sin(ang)
+            acc_r += re[j] * wr - im[j] * wi
+            acc_i += re[j] * wi + im[j] * wr
+        }
+        out_r[k] = acc_r
+        out_i[k] = acc_i
+    }
+    for k in 0..n {
+        re[k] = out_r[k]
+        im[k] = out_i[k]
+    }
+}
+
+priv fn vv_fft_scale(hw: u64, norm: FftNorm, is_inverse: bool) -> f64 {
+    let nf = hw.to_f64()
+    if !is_inverse {
+        match norm {
+            .Backward => 1.0
+            .Forward => 1.0 / nf
+            .Ortho => 1.0 / std.f64.sqrt(nf)
+        }
+    } else {
+        match norm {
+            .Backward => 1.0 / nf
+            .Forward => 1.0
+            .Ortho => 1.0 / std.f64.sqrt(nf)
+        }
+    }
+}
+
+priv fn vv_rfft2(x: [f64], sx: Shape, norm: FftNorm) -> Vec<f64> fails { GraphError } {
+    let r = sx.rank()
+    if r < 2 {
+        fail graph_err("rfft2", "Rfft2 requires rank >= 2, got $r")
+    }
+    let h = sx.dims[r - 2]
+    let w = sx.dims[r - 1]
+    if h == 0 || w == 0 {
+        fail graph_err("rfft2", "Rfft2 requires H >= 1 and W >= 1")
+    }
+    let w_spec = w / 2 + 1
+    let batch: u64 = 1
+    for d in 0..(r - 2) { batch *= sx.dims[d] }
+    let scale = vv_fft_scale(h * w, norm, false)
+    let out = vr_zeros(batch * h * w_spec * 2)
+    let buf_r = vr_zeros(h * w_spec)
+    let buf_i = vr_zeros(h * w_spec)
+    let row_r = vr_zeros(w)
+    let row_i = vr_zeros(w)
+    let col_r = vr_zeros(h)
+    let col_i = vr_zeros(h)
+    for b in 0..batch {
+        let in_b = b * h * w
+        for y in 0..h {
+            let ry = in_b + y * w
+            for xp in 0..w {
+                row_r[xp] = x[ry + xp]
+                row_i[xp] = 0.0
+            }
+            vv_fft1d(mut row_r, mut row_i, false)
+            for v in 0..w_spec {
+                buf_r[y * w_spec + v] = row_r[v]
+                buf_i[y * w_spec + v] = row_i[v]
+            }
+        }
+        let out_b = b * h * w_spec * 2
+        for v in 0..w_spec {
+            for y in 0..h {
+                col_r[y] = buf_r[y * w_spec + v]
+                col_i[y] = buf_i[y * w_spec + v]
+            }
+            vv_fft1d(mut col_r, mut col_i, false)
+            for u in 0..h {
+                let oi = out_b + (u * w_spec + v) * 2
+                out[oi] = col_r[u] * scale
+                out[oi + 1] = col_i[u] * scale
+            }
+        }
+    }
+    out
+}
+
+priv fn vv_irfft2(x: [f64], sx: Shape, norm: FftNorm, out_w: u32) -> Vec<f64> fails { GraphError } {
+    let r = sx.rank()
+    if r < 3 || sx.dims[r - 1] != 2 {
+        fail graph_err("irfft2", "Irfft2 requires rank >= 3 with last dim == 2")
+    }
+    let h = sx.dims[r - 3]
+    let w_spec = sx.dims[r - 2]
+    let w = out_w.to_u64()
+    if h == 0 || w == 0 || (w / 2 + 1) != w_spec {
+        fail graph_err("irfft2", "Irfft2 invalid shape (H=$h, W_spec=$w_spec, out_w=$w)")
+    }
+    let batch: u64 = 1
+    for d in 0..(r - 3) { batch *= sx.dims[d] }
+    let scale = vv_fft_scale(h * w, norm, true)
+    let out = vr_zeros(batch * h * w)
+    let buf_r = vr_zeros(h * w_spec)
+    let buf_i = vr_zeros(h * w_spec)
+    let col_r = vr_zeros(h)
+    let col_i = vr_zeros(h)
+    let row_r = vr_zeros(w)
+    let row_i = vr_zeros(w)
+    let w_even = (w % 2) == 0
+    let last_int = if w_even { w / 2 } else { w_spec }
+    for b in 0..batch {
+        let in_b = b * h * w_spec * 2
+        for v in 0..w_spec {
+            for u in 0..h {
+                let ii = in_b + (u * w_spec + v) * 2
+                col_r[u] = x[ii]
+                col_i[u] = x[ii + 1]
+            }
+            vv_fft1d(mut col_r, mut col_i, true)
+            for y in 0..h {
+                buf_r[y * w_spec + v] = col_r[y]
+                buf_i[y * w_spec + v] = col_i[y]
+            }
+        }
+        let out_b = b * h * w
+        for y in 0..h {
+            row_r[0] = buf_r[y * w_spec]
+            row_i[0] = 0.0
+            if w_even {
+                let nyq = w / 2
+                row_r[nyq] = buf_r[y * w_spec + nyq]
+                row_i[nyq] = 0.0
+            }
+            for v in 1..last_int {
+                let rr = buf_r[y * w_spec + v]
+                let ri = buf_i[y * w_spec + v]
+                row_r[v] = rr
+                row_i[v] = ri
+                row_r[w - v] = rr
+                row_i[w - v] = -ri
+            }
+            vv_fft1d(mut row_r, mut row_i, true)
+            for xp in 0..w {
+                out[out_b + y * w + xp] = row_r[xp] * scale
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// OrderStat (NaN ordered last, ascending orig_idx tie-break)
+// ============================================================================
+
+priv fn vv_order_less(va: f64, ia: u64, vb: f64, ib: u64) -> bool {
+    let na = vr_is_nan(va)
+    let nb = vr_is_nan(vb)
+    if na && nb { return ia < ib }
+    if na { return false }
+    if nb { return true }
+    if va < vb { return true }
+    if va > vb { return false }
+    ia < ib
+}
+
+priv fn vv_heapsort_pairs(mut vals: Vec<f64>, mut idxs: Vec<u64>) {
+    let n = vals.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if vv_order_less(vals[swap_i], idxs[swap_i], vals[child], idxs[child]) {
+                swap_i = child
+            }
+            if child + 1 < n && vv_order_less(vals[swap_i], idxs[swap_i], vals[child + 1], idxs[child + 1]) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tv = vals[root]
+            vals[root] = vals[swap_i]
+            vals[swap_i] = tv
+            let ti = idxs[root]
+            idxs[root] = idxs[swap_i]
+            idxs[swap_i] = ti
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tv = vals[end]
+        vals[end] = vals[0]
+        vals[0] = tv
+        let ti = idxs[end]
+        idxs[end] = idxs[0]
+        idxs[0] = ti
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if vv_order_less(vals[swap_i], idxs[swap_i], vals[child], idxs[child]) {
+                swap_i = child
+            }
+            if child + 1 < end && vv_order_less(vals[swap_i], idxs[swap_i], vals[child + 1], idxs[child + 1]) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tv2 = vals[root]
+            vals[root] = vals[swap_i]
+            vals[swap_i] = tv2
+            let ti2 = idxs[root]
+            idxs[root] = idxs[swap_i]
+            idxs[swap_i] = ti2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn vv_order_stat(x: [f64], sx: Shape, axis: i32, k: u64) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    let ax = normalize_axis(axis, sx.rank())?
+    let (outer, len, inner) = vr_axis_extents(sx, ax)
+    if k >= len {
+        fail graph_err("order_stat", "OrderStat k=$k out of range for axis length $len")
+    }
+    let out_n = outer * inner
+    let vals = vr_zeros(out_n)
+    let idxs = vr_zeros(out_n)
+    let lane_v = vr_zeros(len)
+    let lane_i: Vec<u64> = Vec.with_capacity(len)
+    for _ in 0..len { lane_i.push(0) }
+    for o in 0..outer {
+        let base_o = o * len * inner
+        for inn in 0..inner {
+            for j in 0..len {
+                lane_v[j] = x[base_o + j * inner + inn]
+                lane_i[j] = j
+            }
+            vv_heapsort_pairs(mut lane_v, mut lane_i)
+            // Contract (`op.blood`): return the first (minimum) index matching the k-th value.
+            let pick = k
+            let kv = lane_v[k]
+            let kv_nan = vr_is_nan(kv)
+            while pick > 0 {
+                let pv = lane_v[pick - 1]
+                let pv_nan = vr_is_nan(pv)
+                if (kv_nan && pv_nan) || (!kv_nan && !pv_nan && pv == kv) {
+                    pick -= 1
+                } else {
+                    break
+                }
+            }
+            let oi = o * inner + inn
+            vals[oi] = lane_v[pick]
+            idxs[oi] = lane_i[pick].to_f64()
+        }
+    }
+    (vals, idxs)
+}
+
+// ============================================================================
+// Flip, CumSum, Unfold2d, Fold2d
+// ============================================================================
+
+priv fn vv_flip(x: [f64], sx: Shape, axes: [u32]) -> Vec<f64> fails { GraphError } {
+    let r = sx.rank()
+    let mask: Vec<bool> = Vec.with_capacity(r)
+    for _ in 0..r { mask.push(false) }
+    for i in 0..axes.len() {
+        let a = axes[i].to_u64()
+        if a >= r {
+            fail graph_err("flip", "Flip axis $a out of range for rank $r")
+        }
+        if mask[a] {
+            fail graph_err("flip", "Flip duplicate axis $a")
+        }
+        mask[a] = true
+    }
+    let st = sx.is_contiguous_strides()
+    let n = sx.numel()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for flat in 0..n {
+        let rem = flat
+        let src_i: u64 = 0
+        for d in 0..r {
+            let sd = st[d]
+            let coord = if sd > 0 { rem / sd } else { 0 }
+            if sd > 0 { rem -= coord * sd }
+            let sc = if mask[d] { sx.dims[d] - 1 - coord } else { coord }
+            src_i += sc * sd
+        }
+        out.push(x[src_i])
+    }
+    out
+}
+
+priv fn vv_cumsum(x: [f64], sx: Shape, axis: i32, exclusive: bool, reverse: bool) -> Vec<f64> fails { GraphError } {
+    let ax = normalize_axis(axis, sx.rank())?
+    let (outer, len, inner) = vr_axis_extents(sx, ax)
+    let out = vr_zeros(x.len())
+    for o in 0..outer {
+        let base_o = o * len * inner
+        for inn in 0..inner {
+            let acc: f64 = 0.0
+            if !reverse {
+                for j in 0..len {
+                    let p = base_o + j * inner + inn
+                    if exclusive {
+                        out[p] = acc
+                        acc += x[p]
+                    } else {
+                        acc += x[p]
+                        out[p] = acc
+                    }
+                }
+            } else {
+                let j = len
+                while j > 0 {
+                    j -= 1
+                    let p = base_o + j * inner + inn
+                    if exclusive {
+                        out[p] = acc
+                        acc += x[p]
+                    } else {
+                        acc += x[p]
+                        out[p] = acc
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vv_unfold2d(x: [f64], sx: Shape, out_sh: Shape, attr: Patch2dAttr) -> Vec<f64> fails { GraphError } {
+    if sx.rank() != 4 || out_sh.rank() != 3 {
+        fail graph_err("unfold2d", "Unfold2d expects 4D input and 3D output")
+    }
+    let n = sx.dims[0]
+    let c = sx.dims[1]
+    let ih = sx.dims[2]
+    let iw = sx.dims[3]
+    let kh = attr.kernel_h.to_u64()
+    let kw = attr.kernel_w.to_u64()
+    let oh = conv2d_output_dim(ih, kh, attr.stride_h, attr.pad_h, attr.dilation_h)?
+    let ow = conv2d_output_dim(iw, kw, attr.stride_w, attr.pad_w, attr.dilation_w)?
+    let cols = c * kh * kw
+    let locs = oh * ow
+    if out_sh.dims[0] != n || out_sh.dims[1] != cols || out_sh.dims[2] != locs {
+        fail graph_err("unfold2d", "Unfold2d output shape ${out_sh.format()} != [$n, $cols, $locs]")
+    }
+    let sh = attr.stride_h.to_i64()
+    let sw = attr.stride_w.to_i64()
+    let ph = attr.pad_h.to_i64()
+    let pw = attr.pad_w.to_i64()
+    let dh = attr.dilation_h.to_i64()
+    let dw = attr.dilation_w.to_i64()
+    let out = vr_zeros(n * cols * locs)
+    for b in 0..n {
+        for ch in 0..c {
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    let col = (ch * kh + ky) * kw + kx
+                    for oy in 0..oh {
+                        let iy = oy.to_i64() * sh - ph + ky.to_i64() * dh
+                        if iy < 0 || iy.to_u64() >= ih { continue }
+                        for ox in 0..ow {
+                            let ix = ox.to_i64() * sw - pw + kx.to_i64() * dw
+                            if ix < 0 || ix.to_u64() >= iw { continue }
+                            let loc = oy * ow + ox
+                            out[(b * cols + col) * locs + loc] = x[((b * c + ch) * ih + iy.to_u64()) * iw + ix.to_u64()]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vv_fold2d(x: [f64], sx: Shape, out_sh: Shape, attr: Patch2dAttr) -> Vec<f64> fails { GraphError } {
+    if sx.rank() != 3 || out_sh.rank() != 4 {
+        fail graph_err("fold2d", "Fold2d expects 3D input and 4D output")
+    }
+    let n = out_sh.dims[0]
+    let c = out_sh.dims[1]
+    let out_h = out_sh.dims[2]
+    let out_w = out_sh.dims[3]
+    let kh = attr.kernel_h.to_u64()
+    let kw = attr.kernel_w.to_u64()
+    let oh = conv2d_output_dim(out_h, kh, attr.stride_h, attr.pad_h, attr.dilation_h)?
+    let ow = conv2d_output_dim(out_w, kw, attr.stride_w, attr.pad_w, attr.dilation_w)?
+    let cols = c * kh * kw
+    let locs = oh * ow
+    if sx.dims[0] != n || sx.dims[1] != cols || sx.dims[2] != locs {
+        fail graph_err("fold2d", "Fold2d input shape ${sx.format()} != [$n, $cols, $locs]")
+    }
+    let sh = attr.stride_h.to_i64()
+    let sw = attr.stride_w.to_i64()
+    let ph = attr.pad_h.to_i64()
+    let pw = attr.pad_w.to_i64()
+    let dh = attr.dilation_h.to_i64()
+    let dw = attr.dilation_w.to_i64()
+    let out = vr_zeros(n * c * out_h * out_w)
+    for b in 0..n {
+        for ch in 0..c {
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    let col = (ch * kh + ky) * kw + kx
+                    for oy in 0..oh {
+                        let iy = oy.to_i64() * sh - ph + ky.to_i64() * dh
+                        if iy < 0 || iy.to_u64() >= out_h { continue }
+                        for ox in 0..ow {
+                            let ix = ox.to_i64() * sw - pw + kx.to_i64() * dw
+                            if ix < 0 || ix.to_u64() >= out_w { continue }
+                            let loc = oy * ow + ox
+                            out[((b * c + ch) * out_h + iy.to_u64()) * out_w + ix.to_u64()] += x[(b * cols + col) * locs + loc]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

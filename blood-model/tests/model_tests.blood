@@ -1,0 +1,2158 @@
+namespace blood_model
+
+priv fn t_chip() -> blood_metal.ChipSpec {
+    blood_metal.ChipModel.M3Ultra.spec()
+}
+
+priv fn t_fill_env_by_name_or_rand(g: blood_metal_graph.Graph, seed: u64, int_mod: u64) -> blood_metal_graph.EvalEnv {
+    let env = blood_metal_graph.EvalEnv.new()
+    let rng = blood_metal_graph.Rng.new(seed)
+    for i in 0..g.inputs.len() {
+        let id = g.inputs[i]
+        let nd = g.nodes[id.to_u64()]
+        let n = nd.meta.shape.numel()
+        if nd.meta.dtype.is_int() {
+            let vals: Vec<i32> = Vec.with_capacity(n)
+            for j in 0..n {
+                let v: i32 = if nd.name.contains("pos") {
+                    j.to_i32()
+                } else {
+                    (rng.next_u64() % (if int_mod > 0 { int_mod } else { 4 })).to_i32()
+                }
+                vals.push(v)
+            }
+            env.set_tensor_i32(id, vals)
+        } else {
+            let vals: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                vals.push((rng.next_normal() * 0.3).to_f32())
+            }
+            env.set_tensor_f32(id, vals)
+        }
+    }
+    for i in 0..g.params.len() {
+        let id = g.params[i]
+        let nd = g.nodes[id.to_u64()]
+        let n = nd.meta.shape.numel()
+        let vals: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            vals.push((rng.next_normal() * 0.2).to_f32())
+        }
+        env.set_tensor_f32(id, vals)
+    }
+    env
+}
+
+priv fn t_assert_gpu_matches_cpu(
+    label: str,
+    g: blood_metal_graph.Graph,
+    preset: blood_metal_graph.GatePreset,
+    prefer_metal4: bool,
+    seed: u64,
+    int_mod: u64,
+    opt: blood_metal_graph.OptConfig,
+) needs { blood_metal_rt.MetalSys, std.sys.Stdio } {
+    let opts = blood_metal_graph.CompileOptions {
+        mode: .InferencePrefill
+        opt: opt.clone()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+    let plan = try { blood_metal_graph.compile_graph(g, t_chip(), opts)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [$label] compile_graph: [${e.kind}] ${e.message}")
+            assert false
+            return
+        }
+    }
+    let env = t_fill_env_by_name_or_rand(plan.graph, seed, int_mod)
+    let res = try { verify_gpu_vs_cpu(plan, env, preset, prefer_metal4)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [$label] verify_gpu_vs_cpu: ${e.message}")
+            assert false
+            return
+        }
+    }
+    let (ok, metrics, _) = res
+    if !ok {
+        std.sys.Stdio.eprintln("FAIL [$label] mismatch:")
+        for i in 0..metrics.len() {
+            std.sys.Stdio.eprintln("  out[$i]: ${blood_metal_graph.format_diff_metrics(metrics[i])}")
+        }
+    }
+    assert ok
+}
+
+priv fn t_make_rand_f32(n: u64, scale: f64, seed: u64) -> Vec<f32> {
+    let rng = blood_metal_graph.Rng.new(seed)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push((rng.next_normal() * scale).to_f32())
+    }
+    out
+}
+
+priv fn t_max_abs_f32(a: [f32], b: [f32]) -> f64 {
+    assert a.len() == b.len()
+    let m: f64 = 0.0
+    for i in 0..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > m {
+            m = ad
+        }
+    }
+    m
+}
+
+// 1. Metal 4 MLP forward vs CPU FP64
+test "gpu_mlp_forward_matches_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let g = blood_metal_graph.build_mlp_graph(8, 24, 48, 12, false)
+        t_assert_gpu_matches_cpu("mlp_m4", g, .F32, true, 101, 4, blood_metal_graph.OptConfig.default_infer())
+    }
+}
+
+// 2. Classic CommandQueue MLP forward vs CPU FP64
+test "gpu_mlp_forward_classic_queue_matches_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let g = blood_metal_graph.build_mlp_graph(8, 24, 48, 12, false)
+        t_assert_gpu_matches_cpu("mlp_classic", g, .F32, false, 102, 4, blood_metal_graph.OptConfig.default_infer())
+    }
+}
+
+// 3. Fused elemwise, norms, GLU variants, Softmax (incl. all -inf row), RoPE split-half
+test "gpu_fused_elemwise_norms_glu_softmax_rope_match_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let sh = blood_metal_graph.Shape.d2(4, 16)
+        let wsh = blood_metal_graph.Shape.d1(16)
+
+        // Fused elementwise + ResidualRmsNorm + RmsOnePlusW + LayerNorm + SwiGlu + GeGlu + ClampedAlphaSwiGlu
+        let g = blood_metal_graph.Graph.new("norms_glu")
+        let x = g.input("x", .F32, sh)
+        let r = g.input("r", .F32, sh)
+        let w = g.param("w", .F32, wsh, false)
+        let b = g.param("b", .F32, wsh, false)
+        let ew = g.add(g.silu(x), g.mul(r, g.const_f32(0.5)))
+        let rrn = g.residual_rmsnorm(ew, r, .Some(w), blood_metal_graph.NormAttr.rms(.RmsOnePlusW, 1.0e-5))
+        let rrn_norm = g.tuple_get(rrn, 0)
+        let rrn_sum = g.tuple_get(rrn, 1)
+        let rms1 = g.rmsnorm(rrn_sum, .Some(w), blood_metal_graph.NormAttr.rms(.RmsOnePlusW, 1.0e-5))
+        let ln = g.layernorm(rrn_sum, .Some(w), .Some(b), 1.0e-5)
+        let swi = g.swiglu(rrn_norm, rms1)
+        let geg = g.geglu(rms1, ln)
+        let clamped_attr = blood_metal_graph.GluAttr {
+            kind: .ClampedAlphaSwiGlu
+            alpha_bits: blood_metal_graph.f32_to_bits(1.702)
+            limit_bits: blood_metal_graph.f32_to_bits(7.0)
+            plus_one: true
+        }
+        let cswi = g.gated_glu(rrn_norm, ln, clamped_attr)
+        g.mark_output(swi)
+        g.mark_output(geg)
+        g.mark_output(cswi)
+        g.mark_output(ln)
+        t_assert_gpu_matches_cpu("norms_glu", g, .F32, true, 203, 4, blood_metal_graph.OptConfig.default_infer())
+
+        // Softmax including an all -inf row (must yield finite 0s without NaN, matching CPU)
+        let gs = blood_metal_graph.Graph.new("softmax_neginf")
+        let sx = gs.input("sx", .F32, blood_metal_graph.Shape.d2(3, 8))
+        let sy = gs.softmax(sx, -1)
+        gs.mark_output(sy)
+        let splan = try { blood_metal_graph.compile_graph(gs, t_chip(), blood_metal_graph.CompileOptions.infer_prefill())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [softmax] compile: ${e.message}")
+                assert false
+                return
+            }
+        }
+        let senv = blood_metal_graph.EvalEnv.new()
+        let ninf = std.f32.NEG_INFINITY
+        let svals: Vec<f32> = [
+            0.1, -0.5, 1.2, 0.0, 2.0, -1.0, 0.3, 0.7,
+            ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf,
+            100.0, 100.5, 99.0, 101.0, 98.0, 100.2, 99.8, 100.1,
+        ]
+        senv.set_tensor_f32(splan.graph.inputs[0], svals)
+        let (sok, sm, _) = try { verify_gpu_vs_cpu(splan, senv, .F32, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [softmax] verify: ${e.message}")
+                assert false
+                return
+            }
+        }
+        if !sok {
+            std.sys.Stdio.eprintln("FAIL [softmax]: ${blood_metal_graph.format_diff_metrics(sm[0])}")
+        }
+        assert sok
+        assert sm[0].nan_inf_count == 0
+
+        // RoPE split-half
+        let gr = blood_metal_graph.Graph.new("rope_split")
+        let rx = gr.input("rx", .F32, blood_metal_graph.Shape.d4(1, 2, 4, 16))
+        let rpos = gr.input("positions", .I32, blood_metal_graph.Shape.d1(4))
+        let rattr = blood_metal_graph.RopeAttr {
+            kind: .SplitHalf
+            theta_bits: blood_metal_graph.f32_to_bits(10000.0)
+            rotary_dim: 16
+            offset_pos: 0
+            interleaved: false
+            yarn_scale_bits: blood_metal_graph.f32_to_bits(1.0)
+        }
+        let ry = gr.rope(rx, rpos, rattr)
+        gr.mark_output(ry)
+        t_assert_gpu_matches_cpu("rope_split", gr, .F32, true, 204, 4, blood_metal_graph.OptConfig.default_infer())
+    }
+}
+
+// 4. Causal GQA SDPA w/ softcap, RecurrenceDelta vs CPU FP64, prefill(T=4) vs 4x decode(1), MTP rollback
+test "gpu_sdpa_and_gated_deltanet_match_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 4a. Causal GQA SDPA with logit softcap
+        let gq = blood_metal_graph.Graph.new("sdpa_gqa_softcap")
+        let q = gq.input("q", .F32, blood_metal_graph.Shape.d4(1, 4, 6, 16))
+        let k = gq.input("k", .F32, blood_metal_graph.Shape.d4(1, 2, 6, 16))
+        let v = gq.input("v", .F32, blood_metal_graph.Shape.d4(1, 2, 6, 16))
+        let sattr = blood_metal_graph.SdpaAttr {
+            num_q_heads: 4
+            num_kv_heads: 2
+            head_dim_qk: 16
+            head_dim_v: 16
+            scale_bits: blood_metal_graph.f32_to_bits(0.25)
+            mask_kind: .Causal
+            window: 0
+            chunk_size: 0
+            softcap_bits: blood_metal_graph.f32_to_bits(30.0)
+            has_sinks: false
+            has_mask_tensor: false
+            has_sparse_idx: false
+            pos_temp_beta_bits: 0
+            is_gated_out: false
+            return_lse: false
+        }
+        let so = gq.sdpa(q, k, v, .None, .None, .None, sattr)
+        gq.mark_output(so)
+        t_assert_gpu_matches_cpu("sdpa_gqa", gq, .F32, true, 301, 4, blood_metal_graph.OptConfig.default_infer())
+
+        // 4b. RecurrenceDelta (GatedDeltaNet) prefill(T=4) vs CPU FP64
+        let b_sz: u64 = 1
+        let hk: u64 = 2
+        let hv: u64 = 2
+        let seq_t: u64 = 4
+        let dk: u64 = 8
+        let dv: u64 = 20
+        let rattr = blood_metal_graph.RecurrenceAttr {
+            kind: .GatedDeltaNet
+            num_k_heads: hk.to_u32()
+            num_v_heads: hv.to_u32()
+            head_dim_k: dk.to_u32()
+            head_dim_v: dv.to_u32()
+            chunk_size: 64
+            l2_norm_qk: true
+            is_decode: false
+            is_verify: false
+        }
+        let gp = blood_metal_graph.Graph.new("gdn_prefill")
+        let pq = gp.input("q", .F32, blood_metal_graph.Shape.d4(b_sz, hk, seq_t, dk))
+        let pk = gp.input("k", .F32, blood_metal_graph.Shape.d4(b_sz, hk, seq_t, dk))
+        let pv = gp.input("v", .F32, blood_metal_graph.Shape.d4(b_sz, hv, seq_t, dv))
+        let pbeta = gp.input("beta", .F32, blood_metal_graph.Shape.d3(b_sz, seq_t, hv))
+        let palpha = gp.input("alpha", .F32, blood_metal_graph.Shape.d3(b_sz, seq_t, hv))
+        let (st_slot_p, st_read_p) = gp.state("h", .F32, blood_metal_graph.Shape.d4(b_sz, hv, dk, dv), .RecurrentState, .SnapshotRing(4))
+        let prec = gp.recurrence_delta(pq, pk, pv, pbeta, .Some(palpha), .Some(st_read_p), rattr)
+        let pout = gp.tuple_get(prec, 0)
+        let pstate = gp.tuple_get(prec, 1)
+        let _ = gp.state_write(st_slot_p, pstate)
+        gp.mark_output(pout)
+        gp.mark_output(pstate)
+
+        let pplan = try { blood_metal_graph.compile_graph(gp, t_chip(), blood_metal_graph.CompileOptions.infer_prefill())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn_prefill] compile: ${e.message}")
+                assert false
+                return
+            }
+        }
+        let q_data = t_make_rand_f32(b_sz * hk * seq_t * dk, 0.5, 401)
+        let k_data = t_make_rand_f32(b_sz * hk * seq_t * dk, 0.5, 402)
+        let v_data = t_make_rand_f32(b_sz * hv * seq_t * dv, 0.5, 403)
+        let rng = blood_metal_graph.Rng.new(404)
+        let beta_data: Vec<f32> = Vec.with_capacity(b_sz * seq_t * hv)
+        let alpha_data: Vec<f32> = Vec.with_capacity(b_sz * seq_t * hv)
+        for _ in 0..(b_sz * seq_t * hv) {
+            beta_data.push((0.1 + 0.4 * rng.next_f64()).to_f32())
+            alpha_data.push((-0.05 - 0.3 * rng.next_f64()).to_f32())
+        }
+        let st_init: Vec<f64> = Vec.with_capacity(b_sz * hv * dk * dv)
+        for _ in 0..(b_sz * hv * dk * dv) {
+            st_init.push(0.0)
+        }
+        let penv = blood_metal_graph.EvalEnv.new()
+        penv.set_tensor_f32(pplan.graph.inputs[0], q_data)
+        penv.set_tensor_f32(pplan.graph.inputs[1], k_data)
+        penv.set_tensor_f32(pplan.graph.inputs[2], v_data)
+        penv.set_tensor_f32(pplan.graph.inputs[3], beta_data)
+        penv.set_tensor_f32(pplan.graph.inputs[4], alpha_data)
+        penv.set_state(0, st_init)
+        let (gok, gm, _) = try { verify_gpu_vs_cpu(pplan, penv, .F32, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn_prefill] verify: ${e.message}")
+                assert false
+                return
+            }
+        }
+        if !gok {
+            std.sys.Stdio.eprintln("FAIL [gdn_prefill] out0: ${blood_metal_graph.format_diff_metrics(gm[0])}")
+            std.sys.Stdio.eprintln("FAIL [gdn_prefill] out1: ${blood_metal_graph.format_diff_metrics(gm[1])}")
+        }
+        assert gok
+
+        // Run prefill on GPU to get final output and final state for prefill vs 4x decode comparison.
+        let psess = try { GpuSession.new(pplan, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn_prefill] session: ${e.message}")
+                assert false
+                return
+            }
+        }
+        defer { GpuSession.release(move psess) }
+        try {
+            psess.write_input_f32(0, q_data)?
+            psess.write_input_f32(1, k_data)?
+            psess.write_input_f32(2, v_data)?
+            psess.write_input_f32(3, beta_data)?
+            psess.write_input_f32(4, alpha_data)?
+            let _ = psess.run()?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn_prefill] run: ${e.message}")
+                assert false
+                return
+            }
+        }
+        let pref_out = psess.read_output_f32(0)?
+        let pref_state = psess.read_state_f32(0)?
+
+        // 4c. 4x decode(T=1) + SnapshotRing MTP rollback check
+        let dattr = rattr
+        dattr.is_decode = true
+        let gd = blood_metal_graph.Graph.new("gdn_decode")
+        let dq = gd.input("q", .F32, blood_metal_graph.Shape.d4(b_sz, hk, 1, dk))
+        let dk_in = gd.input("k", .F32, blood_metal_graph.Shape.d4(b_sz, hk, 1, dk))
+        let dv_in = gd.input("v", .F32, blood_metal_graph.Shape.d4(b_sz, hv, 1, dv))
+        let dbeta = gd.input("beta", .F32, blood_metal_graph.Shape.d3(b_sz, 1, hv))
+        let dalpha = gd.input("alpha", .F32, blood_metal_graph.Shape.d3(b_sz, 1, hv))
+        let (st_slot_d, st_read_d) = gd.state("h", .F32, blood_metal_graph.Shape.d4(b_sz, hv, dk, dv), .RecurrentState, .SnapshotRing(4))
+        let drec = gd.recurrence_delta(dq, dk_in, dv_in, dbeta, .Some(dalpha), .Some(st_read_d), dattr)
+        let dout = gd.tuple_get(drec, 0)
+        let dstate = gd.tuple_get(drec, 1)
+        let _ = gd.state_write(st_slot_d, dstate)
+        gd.mark_output(dout)
+
+        let dplan = try { blood_metal_graph.compile_graph(gd, t_chip(), blood_metal_graph.CompileOptions.infer_decode())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn_decode] compile: ${e.message}")
+                assert false
+                return
+            }
+        }
+        let dsess = try { GpuSession.new(dplan, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn_decode] session: ${e.message}")
+                assert false
+                return
+            }
+        }
+        defer { GpuSession.release(move dsess) }
+
+        let ring = SnapshotRing.new(4)
+        let step2_out_first: Vec<f32> = []
+        let dec_last_out: Vec<f32> = []
+        for t in 0..seq_t {
+            if t == 2 {
+                let snap = dsess.snapshot_states()?
+                ring.push(2, snap)
+            }
+            let qt: Vec<f32> = []
+            let kt: Vec<f32> = []
+            for h in 0..hk {
+                let base = (h * seq_t + t) * dk
+                for d in 0..dk {
+                    qt.push(q_data[base + d])
+                    kt.push(k_data[base + d])
+                }
+            }
+            let vt: Vec<f32> = []
+            for h in 0..hv {
+                let base = (h * seq_t + t) * dv
+                for d in 0..dv {
+                    vt.push(v_data[base + d])
+                }
+            }
+            let bt: Vec<f32> = []
+            let at_: Vec<f32> = []
+            for h in 0..hv {
+                bt.push(beta_data[t * hv + h])
+                at_.push(alpha_data[t * hv + h])
+            }
+            try {
+                dsess.write_input_f32(0, qt)?
+                dsess.write_input_f32(1, kt)?
+                dsess.write_input_f32(2, vt)?
+                dsess.write_input_f32(3, bt)?
+                dsess.write_input_f32(4, at_)?
+                let _ = dsess.run()?
+                let o = dsess.read_output_f32(0)?
+                if t == 2 { step2_out_first = o.clone() }
+                dec_last_out = o
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("FAIL [gdn_decode] t=$t: ${e.message}")
+                    assert false
+                    return
+                }
+            }
+            // Compare step t decode output against slice t of prefill output.
+            let pref_slice: Vec<f32> = []
+            for h in 0..hv {
+                let base = (h * seq_t + t) * dv
+                for d in 0..dv {
+                    pref_slice.push(pref_out[base + d])
+                }
+            }
+            let diff_t = t_max_abs_f32(dec_last_out, pref_slice)
+            if diff_t >= 1.0e-4 {
+                std.sys.Stdio.eprintln("FAIL [gdn prefill vs decode] t=$t max_abs=$diff_t")
+            }
+            assert diff_t < 1.0e-4
+        }
+        let dec_state = dsess.read_state_f32(0)?
+        let st_diff = t_max_abs_f32(dec_state, pref_state)
+        assert st_diff < 1.0e-4
+
+        // Roll back to snapshot tag 2 (before token 2) and replay token 2; output must match bit-identically!
+        let .Some(snap2) = ring.get_by_tag(2) else {
+            assert false
+            return
+        }
+        let q2: Vec<f32> = []
+        let k2: Vec<f32> = []
+        for h in 0..hk {
+            let base = (h * seq_t + 2) * dk
+            for d in 0..dk {
+                q2.push(q_data[base + d])
+                k2.push(k_data[base + d])
+            }
+        }
+        let v2: Vec<f32> = []
+        for h in 0..hv {
+            let base = (h * seq_t + 2) * dv
+            for d in 0..dv {
+                v2.push(v_data[base + d])
+            }
+        }
+        let b2: Vec<f32> = []
+        let a2: Vec<f32> = []
+        for h in 0..hv {
+            b2.push(beta_data[2 * hv + h])
+            a2.push(alpha_data[2 * hv + h])
+        }
+        let step2_out_replay = try {
+            dsess.restore_states(snap2)?
+            dsess.write_input_f32(0, q2)?
+            dsess.write_input_f32(1, k2)?
+            dsess.write_input_f32(2, v2)?
+            dsess.write_input_f32(3, b2)?
+            dsess.write_input_f32(4, a2)?
+            let _ = dsess.run()?
+            dsess.read_output_f32(0)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [gdn rollback]: ${e.message}")
+                assert false
+                return
+            }
+        }
+        assert step2_out_replay.len() == step2_out_first.len()
+        for i in 0..step2_out_first.len() {
+            assert blood_metal_graph.f32_to_bits(step2_out_replay[i]) == blood_metal_graph.f32_to_bits(step2_out_first[i])
+        }
+    }
+}
+
+// 5. MoE RouterTopK + MoEDispatch + GroupedMatMulQ + MoECombine + CrossEntropy vs CPU FP64
+test "gpu_moe_router_and_combine_match_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let tokens: u64 = 6
+        let d_in: u64 = 16
+        let d_out: u64 = 12
+        let num_exp: u32 = 4
+        let top_k: u32 = 2
+
+        let g = blood_metal_graph.Graph.new("moe_ce")
+        let x = g.input("x", .F32, blood_metal_graph.Shape.d2(tokens, d_in))
+        let rlogits = g.input("rlogits", .F32, blood_metal_graph.Shape.d2(tokens, num_exp.to_u64()))
+        let ew = g.param("ew", .F32, blood_metal_graph.Shape.d3(num_exp.to_u64(), d_out, d_in), false)
+        let targets = g.input("targets", .I32, blood_metal_graph.Shape.d1(tokens))
+
+        let rt_attr = blood_metal_graph.RouterAttr {
+            num_experts: num_exp
+            top_k
+            score_kind: .Softmax
+            num_groups: 1
+            topk_groups: 1
+            has_bias: false
+            renorm: true
+            route_scale_bits: blood_metal_graph.f32_to_bits(1.0)
+        }
+        let rt = g.router_topk(rlogits, .None, rt_attr)
+        let rweights = g.tuple_get(rt, 0)
+        let ridx = g.tuple_get(rt, 1)
+
+        let moe_attr = blood_metal_graph.MoeAttr {
+            num_experts: num_exp
+            top_k
+            has_shared: false
+            shared_sigmoid_gate: false
+            is_latent: false
+            latent_dim: 0
+        }
+        let disp = g.moe_dispatch(x, ridx, moe_attr)
+        let perm = g.tuple_get(disp, 0)
+        let offs = g.tuple_get(disp, 1)
+        let gath = g.tuple_get(disp, 2)
+        let exp_out = g.grouped_matmul_q(perm, ew, offs, .None, true, .None, num_exp)
+        let comb = g.moe_combine(exp_out, rweights, gath, tokens, moe_attr)
+        let ce = g.cross_entropy(comb, targets, blood_metal_graph.CrossEntropyAttr {})
+        g.mark_output(comb)
+        g.mark_output(ce)
+
+        t_assert_gpu_matches_cpu("moe_ce", g, .F32, true, 501, d_out, blood_metal_graph.OptConfig.default_infer())
+    }
+}
+
+// 6. MLP train step matches CPU FP64 on step 1 and 15 GPU AdamW steps reduce loss > 40%
+test "gpu_mlp_train_step_matches_cpu_and_converges" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let batch: u64 = 8
+        let d_in: u64 = 12
+        let d_hid: u64 = 24
+        let d_out: u64 = 4
+        let fwd = blood_metal_graph.build_mlp_graph(batch, d_in, d_hid, d_out, true)
+        let loss_id = fwd.outputs[0]
+
+        let tcfg = blood_metal_graph.TrainConfig {
+            optimizer: .AdamW { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.01, decoupled: true }
+            step: 1
+            grad_clip_norm: 0.0
+            grad_scale: 1.0
+            enable_remat: false
+            write_back_outputs: true
+        }
+        let init: Map<str, Vec<f32>> = Map.new()
+        init.insert("w1", t_make_rand_f32(d_hid * d_in, 0.25, 601))
+        init.insert("b1", t_make_rand_f32(d_hid, 0.05, 602))
+        init.insert("w2", t_make_rand_f32(d_out * d_hid, 0.25, 603))
+        init.insert("b2", t_make_rand_f32(d_out, 0.05, 604))
+
+        let x_data = t_make_rand_f32(batch * d_in, 0.8, 605)
+        let y_data: Vec<i32> = [0, 1, 2, 3, 0, 1, 2, 3]
+
+        // 6a. Compare step-1 train graph (loss + updated params) against CPU FP64
+        let (tp, cplan) = try {
+            blood_metal_graph.compile_train_step(fwd, loss_id, t_chip(), tcfg, blood_metal_graph.CompileOptions.train())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [mlp_train] compile: ${e.message}")
+                assert false
+                return
+            }
+        }
+        let env = blood_metal_graph.EvalEnv.new()
+        env.set_tensor_f32(cplan.graph.inputs[0], x_data)
+        env.set_tensor_i32(cplan.graph.inputs[1], y_data)
+        for pi in 0..cplan.graph.params.len() {
+            let pid = cplan.graph.params[pi]
+            let nd = cplan.graph.nodes[pid.to_u64()]
+            if init.get_view(nd.name) is .Some(v) {
+                env.set_tensor_f32(pid, v.view_of())
+            } else {
+                let zeros: Vec<f32> = Vec.with_capacity(nd.meta.shape.numel())
+                for _ in 0..nd.meta.shape.numel() { zeros.push(0.0) }
+                env.set_tensor_f32(pid, zeros)
+            }
+        }
+        let (ok1, m1, _) = try { verify_gpu_vs_cpu(cplan, env, .F32, true)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [mlp_train] step1 verify: ${e.message}")
+                assert false
+                return
+            }
+        }
+        if !ok1 {
+            for i in 0..m1.len() {
+                std.sys.Stdio.eprintln("  out[$i]: ${blood_metal_graph.format_diff_metrics(m1[i])}")
+            }
+        }
+        assert ok1
+        assert tp.param_nodes.len() == 4
+
+        // 6b. Run 15 GPU AdamW steps and verify > 40% loss drop with 0 NaNs
+        let tr = try {
+            GpuTrainer.new(fwd, loss_id, tcfg, blood_metal_graph.OptConfig.default_train(), t_chip(), init)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [mlp_train] GpuTrainer.new: ${e.message}")
+                assert false
+                return
+            }
+        }
+        defer { GpuTrainer.release(move tr) }
+
+        let i32_in: Map<u64, Vec<i32>> = Map.new()
+        i32_in.insert(1, y_data)
+        let first_loss: f32 = 0.0
+        let last_loss: f32 = 0.0
+        for s in 0..15 {
+            let met = try { tr.step([x_data.clone()], i32_in)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("FAIL [mlp_train] step $s: ${e.message}")
+                    assert false
+                    return
+                }
+            }
+            assert std.f32.is_finite(met.loss)
+            if s == 0 { first_loss = met.loss }
+            last_loss = met.loss
+        }
+        if !(last_loss < first_loss * 0.6) {
+            std.sys.Stdio.eprintln("FAIL [mlp_train] did not drop >40%: first=$first_loss last=$last_loss")
+        }
+        assert last_loss < first_loss * 0.6
+    }
+}
+
+// 7. LoRA fine-tuning freezes base weights bit-identically and converges
+test "gpu_lora_finetune_freezes_base_and_converges" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let batch: u64 = 8
+        let d_in: u64 = 16
+        let d_hid: u64 = 32
+        let d_out: u64 = 4
+        let base_fwd = blood_metal_graph.build_mlp_graph(batch, d_in, d_hid, d_out, true)
+        let lcfg = blood_metal_graph.LoraConfig {
+            rank: 4
+            alpha: 8.0
+            target_suffixes: ["w1", "w2"]
+            freeze_base: true
+        }
+        let (fwd, adapters) = blood_metal_graph.inject_lora(base_fwd, lcfg)
+        assert adapters == 2
+        let loss_id = fwd.outputs[0]
+
+        let w1_init = t_make_rand_f32(d_hid * d_in, 0.25, 701)
+        let w2_init = t_make_rand_f32(d_out * d_hid, 0.25, 702)
+        let init: Map<str, Vec<f32>> = Map.new()
+        init.insert("w1", w1_init.clone())
+        init.insert("b1", t_make_rand_f32(d_hid, 0.01, 703))
+        init.insert("w2", w2_init.clone())
+        init.insert("b2", t_make_rand_f32(d_out, 0.01, 704))
+
+        let tcfg = blood_metal_graph.TrainConfig {
+            optimizer: .AdamW { lr: 0.08, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+            step: 1
+            grad_clip_norm: 0.0
+            grad_scale: 1.0
+            enable_remat: false
+            write_back_outputs: true
+        }
+        let tr = try {
+            GpuTrainer.new(fwd, loss_id, tcfg, blood_metal_graph.OptConfig.default_train(), t_chip(), init)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [lora] new: ${e.message}")
+                assert false
+                return
+            }
+        }
+        defer { GpuTrainer.release(move tr) }
+
+        let x_data = t_make_rand_f32(batch * d_in, 0.8, 705)
+        let i32_in: Map<u64, Vec<i32>> = Map.new()
+        i32_in.insert(1, [0, 1, 2, 3, 0, 1, 2, 3])
+
+        let first_loss: f32 = 0.0
+        let last_loss: f32 = 0.0
+        for s in 0..8 {
+            let met = try { tr.step([x_data.clone()], i32_in)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("FAIL [lora] step $s: ${e.message}")
+                    assert false
+                    return
+                }
+            }
+            assert std.f32.is_finite(met.loss)
+            if s == 0 { first_loss = met.loss }
+            last_loss = met.loss
+        }
+        if !(last_loss < first_loss) {
+            std.sys.Stdio.eprintln("FAIL [lora] loss did not decrease: first=$first_loss last=$last_loss")
+        }
+        assert last_loss < first_loss
+
+        // Verify base weights `w1` and `w2` remain bit-identical!
+        let w1_after = tr.read_param("w1")?
+        let w2_after = tr.read_param("w2")?
+        assert w1_after.len() == w1_init.len()
+        for i in 0..w1_init.len() {
+            assert blood_metal_graph.f32_to_bits(w1_after[i]) == blood_metal_graph.f32_to_bits(w1_init[i])
+        }
+        assert w2_after.len() == w2_init.len()
+        for i in 0..w2_init.len() {
+            assert blood_metal_graph.f32_to_bits(w2_after[i]) == blood_metal_graph.f32_to_bits(w2_init[i])
+        }
+
+        // Verify LoRA B adapter moved away from 0!
+        let lb1 = tr.read_param("w1.lora_B")?
+        let max_b: f32 = 0.0
+        for i in 0..lb1.len() {
+            let av = if lb1[i] < 0.0 { -lb1[i] } else { lb1[i] }
+            if av > max_b { max_b = av }
+        }
+        assert max_b > 1.0e-5
+    }
+}
+
+// 8. Autotune matmul verifies and caches
+test "gpu_autotune_matmul_verifies_and_caches" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmdl_tune_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let cache = std.path.join(tmp.path(), "tune_cache.json")
+
+        let r1 = autotune_matmul(1, 256, 256, .F16, true, t_chip(), 1, 4, .Some(cache.clone()))?
+        assert !r1.cache_hit
+        assert !r1.candidates.is_empty()
+        assert r1.candidates[r1.best_idx].verify_ok
+        assert r1.best_ns > 0
+
+        let r1_hit = autotune_matmul(1, 256, 256, .F16, true, t_chip(), 1, 4, .Some(cache.clone()))?
+        assert r1_hit.cache_hit
+        assert r1_hit.best_ns == r1.best_ns
+
+        let r2 = autotune_matmul(16, 256, 256, .F16, true, t_chip(), 1, 4, .Some(cache.clone()))?
+        assert !r2.cache_hit
+        assert r2.candidates[r2.best_idx].verify_ok
+        assert r2.best_ns > 0
+        let _ = format_tune_report(r2)
+    }
+}
+
+// 9. `.bmdl` and `.safetensors` zero-copy mmap roundtrip
+test "gpu_bmdl_and_safetensors_mmap_roundtrip" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmdl_rt_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let bmdl_path = std.path.join(tmp.path(), "mlp.bmdl")
+        let st_path = std.path.join(tmp.path(), "mlp.safetensors")
+
+        // Export and reload `.bmdl`
+        let fwd = blood_metal_graph.build_mlp_graph(4, 8, 16, 4, true)
+        let plan = try { blood_metal_graph.compile_graph(fwd, t_chip(), blood_metal_graph.CompileOptions.infer_decode())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [bmdl] compile: ${e.message}")
+                assert false
+                return
+            }
+        }
+        let bundle = blood_metal_graph.export_bmdl(plan, "0.1.0-test")
+        try { save_bmdl_file(bmdl_path, bundle)? } catch {
+            e => { std.sys.Stdio.eprintln("FAIL [bmdl] save: ${e.message}"); assert false; return }
+        }
+        let reloaded = try { load_bmdl_file(bmdl_path)? } catch {
+            e => { std.sys.Stdio.eprintln("FAIL [bmdl] load: ${e.message}"); assert false; return }
+        }
+        assert reloaded.model_name == plan.name
+        assert reloaded.fingerprint == plan.fingerprint
+        assert reloaded.kernels.len() == plan.codegen.kernels.len()
+        assert reloaded.weights.len() == plan.graph.params.len()
+
+        // Train 2 steps, save `.safetensors`, zero-copy mmap back, and verify exact float values
+        let tcfg = blood_metal_graph.TrainConfig {
+            optimizer: .AdamW { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+            step: 1
+            grad_clip_norm: 0.0
+            grad_scale: 1.0
+            enable_remat: false
+            write_back_outputs: true
+        }
+        let empty_init: Map<str, Vec<f32>> = Map.new()
+        let tr = try { GpuTrainer.new(fwd, fwd.outputs[0], tcfg, blood_metal_graph.OptConfig.default_train(), t_chip(), empty_init)? } catch {
+            e => { std.sys.Stdio.eprintln("FAIL [st] trainer: ${e.message}"); assert false; return }
+        }
+        defer { GpuTrainer.release(move tr) }
+        let x = t_make_rand_f32(32, 0.5, 901)
+        let i32_in: Map<u64, Vec<i32>> = Map.new()
+        i32_in.insert(1, [0, 1, 2, 3])
+        let _ = tr.step([x.clone()], i32_in)?
+        let _ = tr.step([x], i32_in)?
+        let expected_b1 = tr.read_param("b1")?
+        tr.save_checkpoint(st_path)?
+
+        let dev = blood_metal_rt.Device.default()?
+        defer { blood_metal_rt.Device.release(move dev) }
+        let (hdr, buf, flen) = inspect_safetensors_mmap(dev, st_path)?
+        defer { blood_metal_rt.Buffer.release(move buf) }
+        assert flen > 0
+        assert hdr.tensors.len() == 4
+        let .Some(b1_idx) = hdr.index.lookup("b1") else { assert false; return }
+        let b1_ent = hdr.tensors[b1_idx]
+        let b1_raw = buf.read_f32s(hdr.data_base_offset + b1_ent.data_start, 16)?
+        assert b1_raw.len() == expected_b1.len()
+        for i in 0..expected_b1.len() {
+            assert blood_metal_graph.f32_to_bits(b1_raw[i]) == blood_metal_graph.f32_to_bits(expected_b1[i])
+        }
+        let rep = inspect_path(bmdl_path)?
+        assert !rep.is_empty()
+    }
+}
+
+// 10. Real 2.3 GB Gemma 4 E2B zero-copy mmap inspect (skips cleanly if BLOOD_MODEL_TEST_HF_DIR is unset or absent)
+test "gpu_real_gemma4_e2b_mmap_inspect" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("BLOOD_MODEL_TEST_HF_DIR") else {
+            return
+        }
+        let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        let cfg = load_model_config(dir)?
+        assert cfg.arch is .Gemma4
+        let rep = inspect_path(dir)?
+        assert rep.contains("Gemma4")
+        let st_p = std.path.join(dir, "model.safetensors")
+        let dev = blood_metal_rt.Device.default()?
+        defer { blood_metal_rt.Device.release(move dev) }
+        let (hdr, buf, flen) = inspect_safetensors_mmap(dev, st_p)?
+        defer { blood_metal_rt.Buffer.release(move buf) }
+        assert flen > 1_000_000_000
+        assert hdr.tensors.len() > 100
+    }
+}
+
+// 11. Persistent plan compiled for M5 runs safely on M3 Ultra without hanging
+test "gpu_persistent_plan_falls_back_cleanly" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let g = blood_metal_graph.Graph.new("tiny_decode_pers")
+        let x = g.input("x", .F32, blood_metal_graph.Shape.d1(64))
+        let y = g.input("y", .F32, blood_metal_graph.Shape.d1(64))
+        let w = g.param("w", .F32, blood_metal_graph.Shape.d1(64), false)
+        let s = g.add(x, y)
+        let n = g.rmsnorm(s, .Some(w), blood_metal_graph.NormAttr.rms(.RmsW, 1.0e-5))
+        g.mark_output(n)
+
+        let opts = blood_metal_graph.CompileOptions.infer_decode()
+        opts.opt.enable_persistent = true
+        let m5 = blood_metal.ChipModel.M5.spec()
+        let plan = try { blood_metal_graph.compile_graph(g, m5, opts)? } catch {
+            e => { std.sys.Stdio.eprintln("FAIL [persistent] compile: ${e.message}"); assert false; return }
+        }
+        let has_pers_kernel = false
+        for i in 0..plan.codegen.kernels.len() {
+            if plan.codegen.kernels[i].is_persistent {
+                has_pers_kernel = true
+                break
+            }
+        }
+        assert plan.fusion.persistent.enabled
+        assert !has_pers_kernel
+        assert plan.codegen.persistent_kernel_id.is_none()
+        assert plan.codegen.persistent_tasks.is_empty()
+        assert plan.codegen.max_metal_major == 3 && plan.codegen.max_metal_minor == 2
+        assert !plan.codegen.warnings.is_empty()
+
+        let env = t_fill_env_by_name_or_rand(plan.graph, 1101, 4)
+        let (ok, metrics, _) = try { verify_gpu_vs_cpu(plan, env, .F32, true)? } catch {
+            e => { std.sys.Stdio.eprintln("FAIL [persistent] run: ${e.message}"); assert false; return }
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("FAIL [persistent] mismatch: ${blood_metal_graph.format_diff_metrics(metrics[0])}")
+        }
+        assert ok
+    }
+}
+
+// 12. Regression: Reduce.Any/All (outer=17), GeGluTanh (fwd+bwd, plus_one), SgdWStep, ConstScalar output
+test "gpu_regression_reduce_bool_geglutanh_sgdw_constscalar" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 12a. Reduce.Any / Reduce.All on [17, 5] (non-multiple-of-4/16 outer; Bool output)
+        let gr = blood_metal_graph.Graph.new("red_any_all")
+        let rx = gr.input("x", .F32, blood_metal_graph.Shape.d2(17, 5))
+        let r_any = gr.reduce(.Any, rx, -1, false)
+        let r_all = gr.reduce(.All, rx, -1, false)
+        gr.mark_output(r_any)
+        gr.mark_output(r_all)
+        let rplan = blood_metal_graph.compile_graph(gr, t_chip(), blood_metal_graph.CompileOptions.infer_prefill())?
+        let rvals: Vec<f32> = Vec.with_capacity(85)
+        for row in 0..17 {
+            for col in 0..5 {
+                let v: f32 = if row % 3 == 0 {
+                    0.0
+                } else if row % 3 == 1 {
+                    if col == (row % 5) { -2.5 } else { 0.0 }
+                } else {
+                    (col + 1).to_f32()
+                }
+                rvals.push(v)
+            }
+        }
+        let renv = blood_metal_graph.EvalEnv.new()
+        renv.set_tensor_f32(rplan.graph.inputs[0], rvals)
+        let (rok, rm, _) = verify_gpu_vs_cpu(rplan, renv, .F32, true)?
+        if !rok {
+            std.sys.Stdio.eprintln("FAIL [red_any_all] any=${blood_metal_graph.format_diff_metrics(rm[0])} all=${blood_metal_graph.format_diff_metrics(rm[1])}")
+        }
+        assert rok
+
+        // 12b. GeGluTanh (plus_one=false & true) forward + backward
+        let gg = blood_metal_graph.Graph.new("geglutanh")
+        let ga = gg.input("g", .F32, blood_metal_graph.Shape.d2(4, 16))
+        let up = gg.input("u", .F32, blood_metal_graph.Shape.d2(4, 16))
+        let lw = gg.input("lw", .F32, blood_metal_graph.Shape.d2(4, 16))
+        let y0 = gg.gated_glu(ga, up, blood_metal_graph.GluAttr { kind: .GeGluTanh, plus_one: false })
+        let y1 = gg.gated_glu(ga, up, blood_metal_graph.GluAttr { kind: .GeGluTanh, plus_one: true })
+        let ysum = gg.add(y0, y1)
+        let loss = gg.reduce(.Sum, gg.reduce(.Sum, gg.mul(ysum, lw), -1, false), -1, false)
+        gg.mark_output(y0)
+        gg.mark_output(y1)
+        let dg = blood_metal_graph.grad(gg, loss, [ga, up], blood_metal_graph.DiffConfig {})?
+        let d_ga = dg.grad_of(ga) ?? blood_metal_graph.NO_NODE
+        let d_up = dg.grad_of(up) ?? blood_metal_graph.NO_NODE
+        let g_bwd = dg.graph
+        g_bwd.outputs.clear()
+        g_bwd.mark_output(loss)
+        g_bwd.mark_output(d_ga)
+        g_bwd.mark_output(d_up)
+        t_assert_gpu_matches_cpu("geglutanh_fwd", gg, .F32, true, 1201, 4, blood_metal_graph.OptConfig.default_infer())
+        t_assert_gpu_matches_cpu("geglutanh_bwd", g_bwd, .F32, true, 1202, 4, blood_metal_graph.OptConfig.default_train())
+
+        // 12c. SgdWStep with momentum != 0 && weight_decay != 0 (decoupled)
+        let gs = blood_metal_graph.Graph.new("sgdw")
+        let sp = gs.input("p", .F32, blood_metal_graph.Shape.d1(32))
+        let sg = gs.input("g", .F32, blood_metal_graph.Shape.d1(32))
+        let sm = gs.input("m", .F32, blood_metal_graph.Shape.d1(32))
+        let sattr = blood_metal_graph.SgdWAttr {
+            lr_bits: blood_metal_graph.f32_to_bits(0.1)
+            momentum_bits: blood_metal_graph.f32_to_bits(0.9)
+            weight_decay_bits: blood_metal_graph.f32_to_bits(0.05)
+            nesterov: false
+        }
+        let su = gs.sgdw_step(sp, sg, .Some(sm), sattr)
+        gs.mark_output(gs.tuple_get(su, 0))
+        gs.mark_output(gs.tuple_get(su, 1))
+        t_assert_gpu_matches_cpu("sgdw_step", gs, .F32, true, 1203, 4, blood_metal_graph.OptConfig.o0())
+
+        // 12d. ConstScalar graph output
+        let gc = blood_metal_graph.Graph.new("const_out")
+        let cx = gc.input("x", .F32, blood_metal_graph.Shape.d1(4))
+        let cval = gc.const_f32(3.25)
+        gc.mark_output(cval)
+        gc.mark_output(gc.add(cx, gc.const_f32(1.0)))
+        t_assert_gpu_matches_cpu("const_scalar_out", gc, .F32, true, 1204, 4, blood_metal_graph.OptConfig.o0())
+    }
+}
+
+// 13. Regression: RoPE (None, Yarn, 3D [B,T,D], 1-elem pos), batch=3 LinearQ bwd dx, Softmax/LayerNorm inner=512
+test "gpu_regression_rope_bmm_bwd_and_wide_reductions" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 13a. RopeKind.None
+        let gn = blood_metal_graph.Graph.new("rope_none")
+        let nx = gn.input("x", .F32, blood_metal_graph.Shape.d4(1, 2, 3, 8))
+        let npos = gn.input("positions", .I32, blood_metal_graph.Shape.d1(3))
+        gn.mark_output(gn.rope(nx, npos, blood_metal_graph.RopeAttr { kind: .None, rotary_dim: 8 }))
+        t_assert_gpu_matches_cpu("rope_none", gn, .F32, true, 1301, 4, blood_metal_graph.OptConfig.o0())
+
+        // 13b. RopeKind.Yarn with yarn_scale = 2.0
+        let gy = blood_metal_graph.Graph.new("rope_yarn")
+        let yx = gy.input("x", .F32, blood_metal_graph.Shape.d4(1, 2, 4, 8))
+        let ypos = gy.input("positions", .I32, blood_metal_graph.Shape.d1(4))
+        gy.mark_output(gy.rope(yx, ypos, blood_metal_graph.RopeAttr {
+            kind: .Yarn
+            theta_bits: blood_metal_graph.f32_to_bits(10000.0)
+            rotary_dim: 8
+            yarn_scale_bits: blood_metal_graph.f32_to_bits(2.0)
+        }))
+        t_assert_gpu_matches_cpu("rope_yarn", gy, .F32, true, 1302, 4, blood_metal_graph.OptConfig.o0())
+
+        // 13c. 3D [B, T, D] RoPE with 1-element positions
+        let g3 = blood_metal_graph.Graph.new("rope_3d")
+        let x3 = g3.input("x", .F32, blood_metal_graph.Shape.d3(2, 4, 8))
+        let p3 = g3.input("positions", .I32, blood_metal_graph.Shape.d1(1))
+        g3.mark_output(g3.rope(x3, p3, blood_metal_graph.RopeAttr { kind: .SplitHalf, rotary_dim: 8 }))
+        t_assert_gpu_matches_cpu("rope_3d_pos1", g3, .F32, true, 1303, 4, blood_metal_graph.OptConfig.o0())
+
+        // 13d. batch=3 3D LinearQ backward dx (broadcasted BMM)
+        let gl = blood_metal_graph.Graph.new("lin3d_bwd")
+        let lx = gl.input("x", .F32, blood_metal_graph.Shape.d3(3, 4, 8))
+        let lw = gl.param("w", .F32, blood_metal_graph.Shape.d2(12, 8), true)
+        let lwt = gl.input("wt", .F32, blood_metal_graph.Shape.d3(3, 4, 12))
+        let ly = gl.linear(lx, lw, .None)
+        let loss = gl.reduce(.Sum, gl.reduce(.Sum, gl.reduce(.Sum, gl.mul(ly, lwt), -1, false), -1, false), -1, false)
+        let dl = blood_metal_graph.grad(gl, loss, [lx, lw], blood_metal_graph.DiffConfig {})?
+        let d_lx = dl.grad_of(lx) ?? blood_metal_graph.NO_NODE
+        let d_lw = dl.grad_of(lw) ?? blood_metal_graph.NO_NODE
+        let lb = dl.graph
+        lb.outputs.clear()
+        lb.mark_output(d_lx)
+        lb.mark_output(d_lw)
+        t_assert_gpu_matches_cpu("lin3d_bwd", lb, .F32, true, 1304, 4, blood_metal_graph.OptConfig.default_train())
+
+        // 13e. Softmax & LayerNorm with inner = 512 (tg = 256, multi-SG reduction barrier)
+        let gw = blood_metal_graph.Graph.new("wide_red")
+        let wx = gw.input("x", .F32, blood_metal_graph.Shape.d2(4, 512))
+        let ww = gw.param("w", .F32, blood_metal_graph.Shape.d1(512), false)
+        let wb = gw.param("b", .F32, blood_metal_graph.Shape.d1(512), false)
+        gw.mark_output(gw.softmax(wx, -1))
+        gw.mark_output(gw.layernorm(wx, .Some(ww), .Some(wb), 1.0e-5))
+        t_assert_gpu_matches_cpu("wide_sm_ln", gw, .F32, true, 1305, 4, blood_metal_graph.OptConfig.o0())
+    }
+}
+
+// 14. Regression: MppMatMul2d FP16 -> FP16 runs on GPU with uses_tensors == true & autotune reports verified mpp(...)
+test "gpu_regression_mpp_f16_and_autotune" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let gm = blood_metal_graph.Graph.new("mpp_f16")
+        let a = gm.input("a", .F16, blood_metal_graph.Shape.d2(16, 32))
+        let b = gm.param("b", .F16, blood_metal_graph.Shape.d2(32, 32), false)
+        let c = gm.linear(a, b, .None)
+        gm.mark_output(c)
+        let plan = blood_metal_graph.compile_graph(gm, t_chip(), blood_metal_graph.CompileOptions.infer_prefill())?
+        let used_tensor = false
+        for i in 0..plan.codegen.kernels.len() {
+            let ck = plan.codegen.kernels[i]
+            if ck.uses_tensors && ck.compile_ok { used_tensor = true }
+        }
+        assert used_tensor
+        let env = t_fill_env_by_name_or_rand(plan.graph, 1401, 4)
+        let (ok, metrics, _) = verify_gpu_vs_cpu(plan, env, .F16, true)?
+        if !ok {
+            std.sys.Stdio.eprintln("FAIL [mpp_f16]: ${blood_metal_graph.format_diff_metrics(metrics[0])}")
+        }
+        assert ok
+
+        let rep = autotune_matmul(16, 32, 32, .F16, true, t_chip(), 1, 2, .None)?
+        let has_verified_mpp = false
+        for i in 0..rep.candidates.len() {
+            let cr = rep.candidates[i]
+            if cr.compile_ok && cr.verify_ok && cr.label.starts_with("mpp(") {
+                has_verified_mpp = true
+            }
+        }
+        if !has_verified_mpp {
+            std.sys.Stdio.eprintln("FAIL [mpp_autotune] no verified mpp candidate:\n${format_tune_report(rep)}")
+        }
+        assert has_verified_mpp
+    }
+}
+
+// 15. Regression: SnapshotRing wraparound get_by_tag, GpuTrainer 1D norm init & interleaved inputs
+test "gpu_regression_snapshot_ring_and_trainer" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 15a. SnapshotRing wraparound returns newest matching tag
+        let ring = SnapshotRing.new(3)
+        ring.push(1, [StateSnapshot { slot: 0, data: [10] }])
+        ring.push(2, [StateSnapshot { slot: 0, data: [20] }])
+        ring.push(3, [StateSnapshot { slot: 0, data: [30] }])
+        ring.push(2, [StateSnapshot { slot: 0, data: [42] }])
+        assert ring.get_by_tag(1).is_none()
+        let .Some(s2) = ring.get_by_tag(2) else { assert false; return }
+        assert s2[0].data == [42]
+        let .Some(s3) = ring.get_by_tag(3) else { assert false; return }
+        assert s3[0].data == [30]
+
+        // 15b. GpuTrainer 1D norm init (RmsW = 1.0, RmsOnePlusW = 0.0, bias = 0.0)
+        let gn = blood_metal_graph.Graph.new("tr_init")
+        let x = gn.input("x", .F32, blood_metal_graph.Shape.d2(2, 4))
+        let nw = gn.param("norm_w", .F32, blood_metal_graph.Shape.d1(4), true)
+        let n1 = gn.param("norm_1p", .F32, blood_metal_graph.Shape.d1(4), true)
+        let w = gn.param("proj.weight", .F32, blood_metal_graph.Shape.d2(4, 4), true)
+        let bi = gn.param("proj.bias", .F32, blood_metal_graph.Shape.d1(4), true)
+        let h0 = gn.rmsnorm(x, .Some(nw), blood_metal_graph.NormAttr.rms(.RmsW, 1.0e-5))
+        let h1 = gn.rmsnorm(h0, .Some(n1), blood_metal_graph.NormAttr.rms(.RmsOnePlusW, 1.0e-5))
+        let h2 = gn.linear(h1, w, .Some(bi))
+        let loss = gn.reduce(.Sum, gn.reduce(.Sum, gn.square(h2), -1, false), -1, false)
+        gn.mark_output(loss)
+        let tcfg = blood_metal_graph.TrainConfig {
+            optimizer: .AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+            step: 1
+        }
+        let empty_init: Map<str, Vec<f32>> = Map.new()
+        let tr = GpuTrainer.new(gn, loss, tcfg, blood_metal_graph.OptConfig.default_train(), t_chip(), empty_init)?
+        defer { GpuTrainer.release(move tr) }
+        let nw_v = tr.read_param("norm_w")?
+        let n1_v = tr.read_param("norm_1p")?
+        let bi_v = tr.read_param("proj.bias")?
+        for i in 0..4 {
+            assert nw_v[i] == 1.0
+            assert n1_v[i] == 0.0
+            assert bi_v[i] == 0.0
+        }
+
+        // 15c. Interleaved input_i32s / input_f32s: packed vs direct must match identically
+        let gi = blood_metal_graph.Graph.new("tr_interleaved")
+        let idx0 = gi.input("idx0", .I32, blood_metal_graph.Shape.d1(2))
+        let f0 = gi.input("f0", .F32, blood_metal_graph.Shape.d2(2, 4))
+        let idx1 = gi.input("idx1", .I32, blood_metal_graph.Shape.d1(2))
+        let f1 = gi.input("f1", .F32, blood_metal_graph.Shape.d2(2, 4))
+        let emb = gi.param("emb", .F32, blood_metal_graph.Shape.d2(4, 4), true)
+        let e0 = gi.embedding(emb, idx0)
+        let e1 = gi.embedding(emb, idx1)
+        let sum = gi.add(gi.add(e0, f0), gi.mul(e1, f1))
+        let iloss = gi.reduce(.Sum, gi.reduce(.Sum, gi.square(sum), -1, false), -1, false)
+        gi.mark_output(iloss)
+        let e_init: Map<str, Vec<f32>> = Map.new()
+        e_init.insert("emb", t_make_rand_f32(16, 0.25, 1501))
+        let tr_packed = GpuTrainer.new(gi, iloss, tcfg, blood_metal_graph.OptConfig.o0(), t_chip(), e_init)?
+        defer { GpuTrainer.release(move tr_packed) }
+        let tr_direct = GpuTrainer.new(gi, iloss, tcfg, blood_metal_graph.OptConfig.o0(), t_chip(), e_init)?
+        defer { GpuTrainer.release(move tr_direct) }
+        let f0_d = t_make_rand_f32(8, 0.5, 1502)
+        let f1_d = t_make_rand_f32(8, 0.5, 1503)
+        let i_map: Map<u64, Vec<i32>> = Map.new()
+        i_map.insert(0, [0, 1])
+        i_map.insert(2, [2, 3])
+        let m_packed = tr_packed.step([f0_d.clone(), f1_d.clone()], i_map)?
+        let empty_f: Vec<f32> = []
+        let m_direct = tr_direct.step([empty_f.clone(), f0_d, empty_f, f1_d], i_map)?
+        assert std.f32.is_finite(m_packed.loss)
+        assert blood_metal_graph.f32_to_bits(m_packed.loss) == blood_metal_graph.f32_to_bits(m_direct.loss)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6C live GPU tests (M3 Ultra under MTL_DEBUG_LAYER=1)
+// ---------------------------------------------------------------------------
+
+test "gpu_mla_attend_matches_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let g1 = blood_metal_graph.Graph.new("mla_3d_auto")
+        let qn1 = g1.input("qn", .F32, blood_metal_graph.Shape.d4(2, 2, 3, 6))
+        let qp1 = g1.input("qp", .F32, blood_metal_graph.Shape.d4(2, 2, 3, 4))
+        let lat1 = g1.input("lat", .F32, blood_metal_graph.Shape.d3(2, 5, 16))
+        let kp1 = g1.input("kp", .F32, blood_metal_graph.Shape.d3(2, 5, 4))
+        let w1 = g1.param("w", .F32, blood_metal_graph.Shape.d3(2, 14, 16), false)
+        let o1 = g1.mla_attend(qn1, qp1, lat1, kp1, w1, blood_metal_graph.MlaAttr { num_heads: 2, d_c: 16, d_r: 4, d_nope: 6, d_v: 8, scale_bits: 0, absorbed: true })
+        g1.mark_output(o1)
+        t_assert_gpu_matches_cpu("mla_3d_auto", g1, .F32, true, 6101, 4, blood_metal_graph.OptConfig.o0())
+
+        let g2 = blood_metal_graph.Graph.new("mla_4d_exp")
+        let qn2 = g2.input("qn", .F32, blood_metal_graph.Shape.d4(1, 3, 3, 6))
+        let qp2 = g2.input("qp", .F32, blood_metal_graph.Shape.d4(1, 3, 3, 4))
+        let lat2 = g2.input("lat", .F32, blood_metal_graph.Shape.d3(1, 5, 16))
+        let kp2 = g2.input("kp", .F32, blood_metal_graph.Shape.d4(1, 3, 5, 4))
+        let w2 = g2.param("w", .F32, blood_metal_graph.Shape.d3(3, 14, 16), false)
+        let o2 = g2.mla_attend(qn2, qp2, lat2, kp2, w2, blood_metal_graph.MlaAttr { num_heads: 3, d_c: 16, d_r: 4, d_nope: 6, d_v: 8, scale_bits: blood_metal_graph.f32_to_bits(0.25), absorbed: true })
+        g2.mark_output(o2)
+        t_assert_gpu_matches_cpu("mla_4d_exp", g2, .F32, true, 6102, 4, blood_metal_graph.OptConfig.o0())
+    }
+}
+
+test "gpu_conv2d_matches_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 1. Standard + bias (F32)
+        let g1 = blood_metal_graph.Graph.new("c2d_std")
+        let x1 = g1.input("x", .F32, blood_metal_graph.Shape.d4(2, 3, 7, 7))
+        let w1 = g1.param("w", .F32, blood_metal_graph.Shape.d4(5, 3, 3, 3), false)
+        let b1 = g1.param("b", .F32, blood_metal_graph.Shape.d1(5), false)
+        let o1 = g1.add_node(.Conv2d(blood_metal_graph.Conv2dAttr { stride_h: 1, stride_w: 1, pad_h: 0, pad_w: 0, groups: 1, has_bias: true }), [x1, w1, b1], blood_metal_graph.TensorMeta.contiguous(.F32, blood_metal_graph.Shape.d4(2, 5, 5, 5), .Intermediate), "o")
+        g1.mark_output(o1)
+        t_assert_gpu_matches_cpu("c2d_std_f32", g1, .F32, true, 6201, 4, blood_metal_graph.OptConfig.o0())
+
+        // 2. Strided + padded (F32)
+        let g2 = blood_metal_graph.Graph.new("c2d_sp")
+        let x2 = g2.input("x", .F32, blood_metal_graph.Shape.d4(1, 2, 6, 8))
+        let w2 = g2.param("w", .F32, blood_metal_graph.Shape.d4(4, 2, 3, 3), false)
+        let o2 = g2.add_node(.Conv2d(blood_metal_graph.Conv2dAttr { stride_h: 2, stride_w: 2, pad_h: 1, pad_w: 1, groups: 1, has_bias: false }), [x2, w2], blood_metal_graph.TensorMeta.contiguous(.F32, blood_metal_graph.Shape.d4(1, 4, 3, 4), .Intermediate), "o")
+        g2.mark_output(o2)
+        t_assert_gpu_matches_cpu("c2d_sp_f32", g2, .F32, true, 6202, 4, blood_metal_graph.OptConfig.o0())
+
+        // 3. Depthwise (groups == ci)
+        let g3 = blood_metal_graph.Graph.new("c2d_dw")
+        let x3 = g3.input("x", .F32, blood_metal_graph.Shape.d4(1, 4, 5, 5))
+        let w3 = g3.param("w", .F32, blood_metal_graph.Shape.d4(4, 1, 3, 3), false)
+        let b3 = g3.param("b", .F32, blood_metal_graph.Shape.d1(4), false)
+        let o3 = g3.add_node(.Conv2d(blood_metal_graph.Conv2dAttr { stride_h: 1, stride_w: 1, pad_h: 1, pad_w: 1, groups: 4, has_bias: true }), [x3, w3, b3], blood_metal_graph.TensorMeta.contiguous(.F32, blood_metal_graph.Shape.d4(1, 4, 5, 5), .Intermediate), "o")
+        g3.mark_output(o3)
+        t_assert_gpu_matches_cpu("c2d_dw_f32", g3, .F32, true, 6203, 4, blood_metal_graph.OptConfig.o0())
+
+        // 4. Grouped (groups = 2) in F16
+        let g4 = blood_metal_graph.Graph.new("c2d_grp_f16")
+        let x4 = g4.input("x", .F16, blood_metal_graph.Shape.d4(1, 4, 6, 6))
+        let w4 = g4.param("w", .F16, blood_metal_graph.Shape.d4(6, 2, 3, 3), false)
+        let b4 = g4.param("b", .F16, blood_metal_graph.Shape.d1(6), false)
+        let o4 = g4.add_node(.Conv2d(blood_metal_graph.Conv2dAttr { stride_h: 1, stride_w: 1, pad_h: 1, pad_w: 1, groups: 2, has_bias: true }), [x4, w4, b4], blood_metal_graph.TensorMeta.contiguous(.F16, blood_metal_graph.Shape.d4(1, 6, 6, 6), .Intermediate), "o")
+        g4.mark_output(o4)
+        t_assert_gpu_matches_cpu("c2d_grp_f16", g4, .F16, true, 6204, 4, blood_metal_graph.OptConfig.o0())
+    }
+}
+
+priv fn t_u32s_to_le_bytes(words: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for i in 0..words.len() { b.push_u32_le(words[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_f32s_to_le_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for i in 0..vals.len() { b.push_u32_le(blood_metal_graph.f32_to_bits(vals[i])) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_assert_close_f32_f64(label: str, gpu: [f32], cpu: [f64], preset: blood_metal_graph.GatePreset) needs { std.sys.Stdio } {
+    let (ok, dm) = blood_metal_graph.compare_f32_to_f64(gpu, cpu, preset)
+    if !ok {
+        std.sys.Stdio.eprintln("FAIL [$label]: ${blood_metal_graph.format_diff_metrics(dm)}")
+    }
+    assert ok
+}
+
+priv fn t_run_quant_linear_case(
+    label: str,
+    m: u64,
+    n: u64,
+    k: u64,
+    trans_b: bool,
+    qspec: blood_metal_graph.QuantSpec,
+    w_dt: blood_metal_graph.DType,
+    w_bytes: [u8],
+    w_cpu_f32: [f32],
+    sc_dt: Option<blood_metal_graph.DType>,
+    sc_sh: Option<blood_metal_graph.Shape>,
+    sc_bytes: [u8],
+    sc_cpu_f32: [f32],
+    qb_dt: Option<blood_metal_graph.DType>,
+    qb_bytes: [u8],
+    qb_cpu_f32: [f32],
+    seed: u64,
+) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError, blood_metal_graph.GraphError } {
+    let g = blood_metal_graph.Graph.new(label)
+    let x = g.input("x", .F32, blood_metal_graph.Shape.d2(m, k))
+    let w_sh = if trans_b { blood_metal_graph.Shape.d2(n, k) } else { blood_metal_graph.Shape.d2(k, n) }
+    let w = g.param("w", w_dt, w_sh, false)
+    let sc_id: Option<blood_metal_graph.NodeId> = match (sc_dt, sc_sh) {
+        (.Some(dt), .Some(sh)) => .Some(g.param("s", dt, sh, false))
+        _ => .None
+    }
+    let qb_id: Option<blood_metal_graph.NodeId> = match (qb_dt, sc_sh) {
+        (.Some(dt), .Some(sh)) => .Some(g.param("qb", dt, sh, false))
+        _ => .None
+    }
+    let y = g.linear_q(x, w, sc_id, qb_id, .None, blood_metal_graph.LinearQAttr {
+        trans_a: false, trans_b, has_bias: false, quant: qspec,
+        has_scales: sc_id.is_some(), has_qbias: qb_id.is_some(), accum_dtype: .F32,
+    })
+    g.mark_output(y)
+    let opts = blood_metal_graph.CompileOptions { mode: .InferenceDecode, opt: blood_metal_graph.OptConfig.o0(), compile_msl: true, arena_alignment: 256, run_layer3_verify: true }
+    let plan = blood_metal_graph.compile_graph(g, t_chip(), opts)?
+    let x_vals = t_make_rand_f32(m * k, 0.5, seed)
+    let env = blood_metal_graph.EvalEnv.new()
+    env.set_tensor_f32(x, x_vals)
+    env.set_tensor_f32(w, w_cpu_f32)
+    if sc_id is .Some(sid) { env.set_tensor_f32(sid, sc_cpu_f32) }
+    if qb_id is .Some(qid) { env.set_tensor_f32(qid, qb_cpu_f32) }
+    let cpu = blood_metal_graph.eval_graph_cpu_f64(plan.graph, env)?
+
+    let sess = GpuSession.new(plan, true)?
+    defer { GpuSession.release(move sess) }
+    sess.write_input_f32(0, x_vals)?
+    sess.write_param_bytes_at(0, 0, w_bytes)?
+    let pi: u64 = 1
+    if sc_id.is_some() {
+        sess.write_param_bytes_at(pi, 0, sc_bytes)?
+        pi += 1
+    }
+    if qb_id.is_some() {
+        sess.write_param_bytes_at(pi, 0, qb_bytes)?
+    }
+    let _ = sess.run()?
+    let gpu = sess.read_output_f32(0)?
+    t_assert_close_f32_f64(label, gpu, cpu.outputs[0], .F32)
+}
+
+test "gpu_quant_gemv_all_formats_match_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let empty_u8: Vec<u8> = []
+        let empty_f32: Vec<f32> = []
+        let n: u64 = 6
+        let k: u64 = 64
+
+        // 1. Mxfp8E4m3
+        let mx8_raw: Vec<u8> = Vec.with_capacity(n * k)
+        for i in 0..(n * k) { mx8_raw.push(blood_metal_graph.fp8_e4m3_encode((((i % 13).to_f32()) - 6.0) * 0.25)) }
+        let mx8_sc: Vec<u8> = Vec.with_capacity(n * 2)
+        for i in 0..(n * 2) { mx8_sc.push((125 + (i % 5)).to_u8()) }
+        t_run_quant_linear_case(
+            "mxfp8_e4m3", 3, n, k, true, .Mxfp8E4m3 { block: 32 },
+            .F8E4M3, mx8_raw, blood_metal_graph.decode_tensor_to_f32(mx8_raw, .F8E4M3, n * k)?,
+            .Some(.F8UE8M0), .Some(blood_metal_graph.Shape.d2(n, 2)), mx8_sc, blood_metal_graph.decode_tensor_to_f32(mx8_sc, .F8UE8M0, n * 2)?,
+            .None, empty_u8, empty_f32, 6301,
+        )?
+
+        // 2. Mxfp8E5m2 (also test trans_b = false via emit_dequant_rows_kernel!)
+        let e5_raw: Vec<u8> = Vec.with_capacity(n * k)
+        for i in 0..(n * k) {
+            let sign: u8 = if (i & 1) != 0 { 0x80 } else { 0 }
+            let exp: u8 = (12 + (i % 5)).to_u8() << 2
+            let man: u8 = (i % 4).to_u8()
+            e5_raw.push(sign | exp | man)
+        }
+        t_run_quant_linear_case(
+            "mxfp8_e5m2", 2, n, k, true, .Mxfp8E5m2 { block: 32 },
+            .F8E5M2, e5_raw, blood_metal_graph.decode_tensor_to_f32(e5_raw, .F8E5M2, n * k)?,
+            .Some(.F8UE8M0), .Some(blood_metal_graph.Shape.d2(n, 2)), mx8_sc, blood_metal_graph.decode_tensor_to_f32(mx8_sc, .F8UE8M0, n * 2)?,
+            .None, empty_u8, empty_f32, 6302,
+        )?
+        // trans_b = false: x=[2, 6], w=[6, 64]
+        t_run_quant_linear_case(
+            "mxfp8_e4m3_notrans", 2, k, n, false, .Mxfp8E4m3 { block: 32 },
+            .F8E4M3, mx8_raw, blood_metal_graph.decode_tensor_to_f32(mx8_raw, .F8E4M3, n * k)?,
+            .Some(.F8UE8M0), .Some(blood_metal_graph.Shape.d2(n, 2)), mx8_sc, blood_metal_graph.decode_tensor_to_f32(mx8_sc, .F8UE8M0, n * 2)?,
+            .None, empty_u8, empty_f32, 6303,
+        )?
+
+        // 3. Fp8Block2D (block_r=3, block_c=16)
+        let b2d_sc: Vec<f32> = [0.25, 0.5, 0.75, 1.0, 0.3, 0.6, 0.9, 1.2]
+        t_run_quant_linear_case(
+            "fp8_block2d", 2, n, k, true, .Fp8Block2D { block_r: 3, block_c: 16 },
+            .F8E4M3, mx8_raw, blood_metal_graph.decode_tensor_to_f32(mx8_raw, .F8E4M3, n * k)?,
+            .Some(.F32), .Some(blood_metal_graph.Shape.d2(2, 4)), t_f32s_to_le_bytes(b2d_sc), b2d_sc,
+            .None, empty_u8, empty_f32, 6304,
+        )?
+
+        // 4. Int4Sym (group_size=16)
+        let i4_raw: Vec<u8> = Vec.with_capacity(n * k / 2)
+        for i in 0..(n * k / 2) { i4_raw.push(((i * 37 + 11) & 0xFF).to_u8()) }
+        let i4_sc = t_make_rand_f32(n * 4, 0.2, 6305)
+        t_run_quant_linear_case(
+            "int4_sym", 2, n, k, true, .Int4Sym { group_size: 16 },
+            .I4, i4_raw, blood_metal_graph.decode_tensor_to_f32(i4_raw, .I4, n * k)?,
+            .Some(.F32), .Some(blood_metal_graph.Shape.d2(n, 4)), t_f32s_to_le_bytes(i4_sc), i4_sc,
+            .None, empty_u8, empty_f32, 6306,
+        )?
+
+        // 5. Int8Sym (group_size=16)
+        let i8_raw: Vec<u8> = Vec.with_capacity(n * k)
+        for i in 0..(n * k) { i8_raw.push(((i * 53 + 7) & 0xFF).to_u8()) }
+        t_run_quant_linear_case(
+            "int8_sym", 2, n, k, true, .Int8Sym { group_size: 16 },
+            .I8, i8_raw, blood_metal_graph.decode_tensor_to_f32(i8_raw, .I8, n * k)?,
+            .Some(.F32), .Some(blood_metal_graph.Shape.d2(n, 4)), t_f32s_to_le_bytes(i4_sc), i4_sc,
+            .None, empty_u8, empty_f32, 6307,
+        )?
+
+        // 6. MlxAffine (2-bit, 4-bit w/ bias F16 scales, 8-bit w/o bias F32 scales)
+        let mlx_vals2: Vec<u8> = Vec.with_capacity(n * k)
+        for i in 0..(n * k) { mlx_vals2.push((i % 4).to_u8()) }
+        let mlx_w2 = t_u32s_to_le_bytes(blood_metal_graph.pack_mlx_affine_u32(mlx_vals2, 2)?)
+        let mlx_u2 = blood_metal_graph.unpack_mlx_affine_u32(blood_metal_graph.pack_mlx_affine_u32(mlx_vals2, 2)?, 2, n * k)?
+        let mlx_sc_f32 = t_make_rand_f32(n * 4, 0.25, 6308)
+        t_run_quant_linear_case(
+            "mlx_2bit_f32", 2, n, k, true, .MlxAffine { bits: 2, group_size: 16, has_bias: false },
+            .U32, mlx_w2, mlx_u2,
+            .Some(.F32), .Some(blood_metal_graph.Shape.d2(n, 4)), t_f32s_to_le_bytes(mlx_sc_f32), mlx_sc_f32,
+            .None, empty_u8, empty_f32, 6309,
+        )?
+
+        let mlx_vals4: Vec<u8> = Vec.with_capacity(n * k)
+        for i in 0..(n * k) { mlx_vals4.push(((i * 5 + 1) % 16).to_u8()) }
+        let p4 = blood_metal_graph.pack_mlx_affine_u32(mlx_vals4, 4)?
+        let mlx_u4 = blood_metal_graph.unpack_mlx_affine_u32(p4, 4, n * k)?
+        let sc_f16_bytes = blood_metal_graph.encode_f32_to_bytes(mlx_sc_f32, .F16)?
+        let sc_f16_cpu = blood_metal_graph.decode_tensor_to_f32(sc_f16_bytes, .F16, n * 4)?
+        let qb_f16_bytes = blood_metal_graph.encode_f32_to_bytes(t_make_rand_f32(n * 4, 0.1, 6310), .F16)?
+        let qb_f16_cpu = blood_metal_graph.decode_tensor_to_f32(qb_f16_bytes, .F16, n * 4)?
+        t_run_quant_linear_case(
+            "mlx_4bit_bias_f16", 2, n, k, true, .MlxAffine { bits: 4, group_size: 16, has_bias: true },
+            .U32, t_u32s_to_le_bytes(p4), mlx_u4,
+            .Some(.F16), .Some(blood_metal_graph.Shape.d2(n, 4)), sc_f16_bytes, sc_f16_cpu,
+            .Some(.F16), qb_f16_bytes, qb_f16_cpu, 6311,
+        )?
+
+        let mlx_vals8: Vec<u8> = Vec.with_capacity(n * k)
+        for i in 0..(n * k) { mlx_vals8.push(((i * 19 + 3) % 256).to_u8()) }
+        let p8 = blood_metal_graph.pack_mlx_affine_u32(mlx_vals8, 8)?
+        let mlx_u8 = blood_metal_graph.unpack_mlx_affine_u32(p8, 8, n * k)?
+        t_run_quant_linear_case(
+            "mlx_8bit_f32", 2, n, k, true, .MlxAffine { bits: 8, group_size: 16, has_bias: false },
+            .U32, t_u32s_to_le_bytes(p8), mlx_u8,
+            .Some(.F32), .Some(blood_metal_graph.Shape.d2(n, 4)), t_f32s_to_le_bytes(mlx_sc_f32), mlx_sc_f32,
+            .None, empty_u8, empty_f32, 6312,
+        )?
+
+        // 7. Q4_K (K = 256, N = 4)
+        let qn: u64 = 4
+        let qk: u64 = 256
+        let q4_b = std.bytes.Bytes.new()
+        for r in 0..qn {
+            q4_b.push_u16_le(blood_metal_graph.f32_to_f16_bits(0.05 * (r + 1).to_f32()))
+            q4_b.push_u16_le(blood_metal_graph.f32_to_f16_bits(0.02 * (r + 1).to_f32()))
+            for s in 0u64..12 { q4_b.push_byte(((r * 7 + s * 13 + 1) & 0xFF).to_u8()) }
+            for q in 0u64..128 { q4_b.push_byte(((r * 31 + q * 17 + 3) & 0xFF).to_u8()) }
+        }
+        let q4_raw = std.bytes.Bytes.into_vec(move q4_b)
+        t_run_quant_linear_case(
+            "gguf_q4_k", 2, qn, qk, true, .Gguf { fmt: .Q4_K },
+            .Q4_K, q4_raw, blood_metal_graph.decode_tensor_to_f32(q4_raw, .Q4_K, qn * qk)?,
+            .None, .None, empty_u8, empty_f32, .None, empty_u8, empty_f32, 6313,
+        )?
+
+        // 8. Q6_K (K = 256, N = 4)
+        let q6_b = std.bytes.Bytes.new()
+        for r in 0..qn {
+            for q in 0u64..128 { q6_b.push_byte(((r * 23 + q * 11 + 5) & 0xFF).to_u8()) }
+            for q in 0u64..64 { q6_b.push_byte(((r * 19 + q * 7 + 2) & 0xFF).to_u8()) }
+            for s in 0u64..16 { q6_b.push_byte(((r * 5 + s * 3) & 0xFF).to_u8()) }
+            q6_b.push_u16_le(blood_metal_graph.f32_to_f16_bits(0.01 * (r + 1).to_f32()))
+        }
+        let q6_raw = std.bytes.Bytes.into_vec(move q6_b)
+        t_run_quant_linear_case(
+            "gguf_q6_k", 2, qn, qk, true, .Gguf { fmt: .Q6_K },
+            .Q6_K, q6_raw, blood_metal_graph.decode_tensor_to_f32(q6_raw, .Q6_K, qn * qk)?,
+            .None, .None, empty_u8, empty_f32, .None, empty_u8, empty_f32, 6314,
+        )?
+
+        // 9. Quantized GroupedMatMulQ (Mxfp8E4m3 + MlxAffine)
+        let e_cnt: u64 = 2
+        let en: u64 = 4
+        let ek: u64 = 32
+        let gm1 = blood_metal_graph.Graph.new("gmm_mxfp8")
+        let gx1 = gm1.input("x", .F32, blood_metal_graph.Shape.d2(3, ek))
+        let goff1 = gm1.input("off", .I32, blood_metal_graph.Shape.d1(e_cnt + 1))
+        let gw1 = gm1.param("w", .F8E4M3, blood_metal_graph.Shape.d3(e_cnt, en, ek), false)
+        let gs1 = gm1.param("s", .F8UE8M0, blood_metal_graph.Shape.d3(e_cnt, en, 1), false)
+        let gy1 = gm1.grouped_matmul_q(gx1, gw1, goff1, .Some(gs1), true, .Mxfp8E4m3 { block: 32 }, e_cnt.to_u32())
+        gm1.mark_output(gy1)
+        let p_g1 = blood_metal_graph.compile_graph(gm1, t_chip(), blood_metal_graph.CompileOptions { mode: .InferenceDecode, opt: blood_metal_graph.OptConfig.o0(), compile_msl: true, arena_alignment: 256, run_layer3_verify: true })?
+        let gw_raw: Vec<u8> = Vec.with_capacity(e_cnt * en * ek)
+        for i in 0..(e_cnt * en * ek) { gw_raw.push(blood_metal_graph.fp8_e4m3_encode((((i % 11).to_f32()) - 5.0) * 0.25)) }
+        let gs_raw: Vec<u8> = [126, 127, 128, 127, 125, 127, 128, 126]
+        let gx_vals = t_make_rand_f32(3 * ek, 0.5, 6315)
+        let env1 = blood_metal_graph.EvalEnv.new()
+        env1.set_tensor_f32(gx1, gx_vals)
+        env1.set_tensor_i32(goff1, [0, 2, 3])
+        env1.set_tensor_f32(gw1, blood_metal_graph.decode_tensor_to_f32(gw_raw, .F8E4M3, e_cnt * en * ek)?)
+        env1.set_tensor_f32(gs1, blood_metal_graph.decode_tensor_to_f32(gs_raw, .F8UE8M0, e_cnt * en)?)
+        let cpu_g1 = blood_metal_graph.eval_graph_cpu_f64(p_g1.graph, env1)?
+        let sg1 = GpuSession.new(p_g1, true)?
+        defer { GpuSession.release(move sg1) }
+        sg1.write_input_f32(0, gx_vals)?
+        sg1.write_input_i32(1, [0, 2, 3])?
+        sg1.write_param_bytes_at(0, 0, gw_raw)?
+        sg1.write_param_bytes_at(1, 0, gs_raw)?
+        let _ = sg1.run()?
+        t_assert_close_f32_f64("gmm_mxfp8", sg1.read_output_f32(0)?, cpu_g1.outputs[0], .F32)
+
+        // GroupedMatMulQ MlxAffine (4-bit, w/o qbias)
+        let gm2 = blood_metal_graph.Graph.new("gmm_mlx")
+        let gx2 = gm2.input("x", .F32, blood_metal_graph.Shape.d2(3, ek))
+        let goff2 = gm2.input("off", .I32, blood_metal_graph.Shape.d1(e_cnt + 1))
+        let gw2 = gm2.param("w", .U32, blood_metal_graph.Shape.d3(e_cnt, en, ek), false)
+        let gs2 = gm2.param("s", .F32, blood_metal_graph.Shape.d3(e_cnt, en, 2), false)
+        let gy2 = gm2.grouped_matmul_q(gx2, gw2, goff2, .Some(gs2), true, .MlxAffine { bits: 4, group_size: 16, has_bias: false }, e_cnt.to_u32())
+        gm2.mark_output(gy2)
+        let p_g2 = blood_metal_graph.compile_graph(gm2, t_chip(), blood_metal_graph.CompileOptions { mode: .InferenceDecode, opt: blood_metal_graph.OptConfig.o0(), compile_msl: true, arena_alignment: 256, run_layer3_verify: true })?
+        let mv: Vec<u8> = Vec.with_capacity(e_cnt * en * ek)
+        for i in 0..(e_cnt * en * ek) { mv.push(((i * 7 + 2) % 16).to_u8()) }
+        let mp = blood_metal_graph.pack_mlx_affine_u32(mv, 4)?
+        let mu = blood_metal_graph.unpack_mlx_affine_u32(mp, 4, e_cnt * en * ek)?
+        let ms = t_make_rand_f32(e_cnt * en * 2, 0.2, 6316)
+        let env2 = blood_metal_graph.EvalEnv.new()
+        env2.set_tensor_f32(gx2, gx_vals)
+        env2.set_tensor_i32(goff2, [0, 1, 3])
+        env2.set_tensor_f32(gw2, mu)
+        env2.set_tensor_f32(gs2, ms)
+        let cpu_g2 = blood_metal_graph.eval_graph_cpu_f64(p_g2.graph, env2)?
+        let sg2 = GpuSession.new(p_g2, true)?
+        defer { GpuSession.release(move sg2) }
+        sg2.write_input_f32(0, gx_vals)?
+        sg2.write_input_i32(1, [0, 1, 3])?
+        sg2.write_param_bytes_at(0, 0, t_u32s_to_le_bytes(mp))?
+        sg2.write_param_bytes_at(1, 0, t_f32s_to_le_bytes(ms))?
+        let _ = sg2.run()?
+        t_assert_close_f32_f64("gmm_mlx", sg2.read_output_f32(0)?, cpu_g2.outputs[0], .F32)
+    }
+}
+
+test "gpu_router_group_limited_sigmoid_matches_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let g = blood_metal_graph.Graph.new("router_gls")
+        let logits = g.input("logits", .F32, blood_metal_graph.Shape.d2(4, 16))
+        let bias = g.param("bias", .F32, blood_metal_graph.Shape.d1(16), false)
+        let rt = g.router_topk(logits, .Some(bias), blood_metal_graph.RouterAttr {
+            num_experts: 16, top_k: 3, score_kind: .GroupLimitedSigmoid,
+            num_groups: 4, topk_groups: 2, has_bias: true, renorm: true,
+            route_scale_bits: blood_metal_graph.f32_to_bits(2.5),
+        })
+        let idxs = g.tuple_get(rt, 1)
+        g.mark_outputs([rt, idxs])
+        t_assert_gpu_matches_cpu("router_gls", g, .F32, true, 6401, 4, blood_metal_graph.OptConfig.o0())
+    }
+}
+
+priv fn t_run_splitk_case(
+    label: str,
+    m: u64,
+    n: u64,
+    k: u64,
+    in_dt: blood_metal_graph.DType,
+    out_dt: blood_metal_graph.DType,
+    has_bias: bool,
+    backend: blood_metal_graph.MatMulBackend,
+    split_k: u32,
+    preset: blood_metal_graph.GatePreset,
+    seed: u64,
+) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError, blood_metal_graph.GraphError } {
+    let g = blood_metal_graph.Graph.new(label)
+    let a = g.input("a", in_dt, blood_metal_graph.Shape.d2(m, k))
+    let b = g.param("b", in_dt, blood_metal_graph.Shape.d2(n, k), false)
+    let bias: Option<blood_metal_graph.NodeId> = if has_bias { .Some(g.param("bias", .F32, blood_metal_graph.Shape.d1(n), false)) } else { .None }
+    let c = g.linear(a, b, bias)
+    g.nodes[c.to_u64()].meta.dtype = out_dt
+    g.mark_output(c)
+    let chip = t_chip()
+    let base = blood_metal_graph.compile_graph(g, chip, blood_metal_graph.CompileOptions { mode: .InferencePrefill, opt: blood_metal_graph.OptConfig.o0(), compile_msl: false, arena_alignment: 256, run_layer3_verify: true })?
+    let grp = base.fusion.groups[0].clone()
+    let sc = grp.schedule.clone()
+    sc.backend = backend
+    sc.tile_m = if backend is .MppMatMul2d { 32 } else { 16 }
+    sc.tile_n = if backend is .MppMatMul2d { 32 } else { 16 }
+    sc.tile_k = if backend is .MppMatMul2d { 32 } else { 16 }
+    sc.bk_dynamic = false
+    sc.split_k = split_k
+    let cg = blood_metal_graph.compile_group_candidate(base.graph, grp, sc, chip, 2, label)?
+    assert cg.dispatches.len() == 2
+    assert cg.dispatches[0].grid_z == split_k
+    let plan = blood_metal_graph.CompiledPlan {
+        name: base.name, fingerprint: base.fingerprint, chip_id: base.chip_id, chip_name: base.chip_name,
+        gpu_gen: base.gpu_gen, mode: base.mode, graph: base.graph,
+        original_op_count: base.original_op_count, cse_eliminated: base.cse_eliminated,
+        const_folded: base.const_folded, egraph_stats: base.egraph_stats,
+        fusion: base.fusion, arena: base.arena, cost: base.cost, codegen: cg,
+        layer3_errors: base.layer3_errors,
+    }
+    let env = t_fill_env_by_name_or_rand(plan.graph, seed, 4)
+    let (ok, metrics, _) = verify_gpu_vs_cpu(plan, env, preset, true)?
+    if !ok {
+        std.sys.Stdio.eprintln("FAIL [$label]: ${blood_metal_graph.format_diff_metrics(metrics[0])}")
+    }
+    assert ok
+}
+
+test "gpu_splitk_matmul2d_and_tiled_match_cpu_f64" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        t_run_splitk_case("mpp_sk4_32x32x256_f16", 32, 32, 256, .F16, .F16, false, .MppMatMul2d, 4, .F16, 6501)?
+        t_run_splitk_case("mpp_sk4_24x32x104_f16", 24, 32, 104, .F16, .F16, false, .MppMatMul2d, 4, .F16, 6502)?
+        t_run_splitk_case("mpp_sk4_24x40x256_f32", 24, 40, 256, .F16, .F32, false, .MppMatMul2d, 4, .F16, 6503)?
+        t_run_splitk_case("tiled_sk4_bias_f32", 19, 27, 130, .F32, .F32, true, .NaiveTiled, 4, .F32, 6504)?
+    }
+}
+
+test "gpu_task_graph_emu_shell_live_and_watchdog" {
+    provide { blood_metal_rt.MetalSys } {
+        let no_ev: u32 = 0xFFFF_FFFF
+        let tasks: Vec<blood_metal_graph.PersistentTaskWord> = [
+            blood_metal_graph.PersistentTaskWord { op_kind: 1, a_off: 0, b_off: 0, out_off: 8, n: 4, param0: 0, wait_ev: no_ev, wait_thr: 0, sig_ev: 0 },
+            blood_metal_graph.PersistentTaskWord { op_kind: 2, a_off: 8, b_off: 4, out_off: 12, n: 4, param0: 0, wait_ev: 0, wait_thr: 1, sig_ev: 1 },
+            blood_metal_graph.PersistentTaskWord { op_kind: 3, a_off: 12, b_off: 4, out_off: 16, n: 4, param0: 0, wait_ev: 1, wait_thr: 1, sig_ev: 2 },
+            blood_metal_graph.PersistentTaskWord { op_kind: 4, a_off: 16, b_off: 0, out_off: 20, n: 4, param0: blood_metal_graph.f32_to_bits(2.0), wait_ev: 2, wait_thr: 1, sig_ev: 3 },
+            blood_metal_graph.PersistentTaskWord { op_kind: 5, a_off: 20, b_off: 0, out_off: 24, n: 4, param0: 0, wait_ev: 3, wait_thr: 1, sig_ev: 4 },
+            blood_metal_graph.PersistentTaskWord { op_kind: 6, a_off: 24, b_off: 4, out_off: 28, n: 4, param0: blood_metal_graph.f32_to_bits(1.0e-5), wait_ev: 4, wait_thr: 1, sig_ev: 5 },
+            blood_metal_graph.PersistentTaskWord { op_kind: 7, a_off: 0, b_off: 0, out_off: 32, n: 4, param0: blood_metal_graph.f32_to_bits(-3.5), wait_ev: 5, wait_thr: 1, sig_ev: no_ev },
+        ]
+        let arena: Vec<f32> = Vec.with_capacity(36)
+        for _ in 0u64..36 { arena.push(0.0) }
+        arena[0] = 1.0
+        arena[1] = -2.0
+        arena[2] = 0.5
+        arena[3] = 3.0
+        arena[4] = 0.5
+        arena[5] = 1.0
+        arena[6] = 2.0
+        arena[7] = 0.25
+
+        // Compute expected CPU reference
+        let exp: Vec<f32> = arena.clone()
+        for i in 0u64..4 { exp[8 + i] = exp[i] }
+        for i in 0u64..4 { exp[12 + i] = exp[8 + i] + exp[4 + i] }
+        for i in 0u64..4 { exp[16 + i] = exp[12 + i] * exp[4 + i] }
+        for i in 0u64..4 { exp[20 + i] = exp[16 + i] * 2.0 }
+        let sq: f64 = 0.0
+        for i in 0u64..4 {
+            let v = exp[20 + i].to_f64()
+            let sv = v / (1.0 + std.f64.exp(-v))
+            exp[24 + i] = sv.to_f32()
+            sq += sv * sv
+        }
+        let inv = 1.0 / std.f64.sqrt(sq / 4.0 + 1.0e-5)
+        for i in 0u64..4 { exp[28 + i] = (exp[24 + i].to_f64() * inv * exp[4 + i].to_f64()).to_f32() }
+        for i in 0u64..4 { exp[32 + i] = -3.5 }
+
+        let grids: [u32; 2] = [1, 4]
+        for gi in 0u64..2 {
+            let (out, cur, to) = run_task_graph_emulated(tasks, 6, arena, grids[gi], 1_000_000)?
+            assert to == 0
+            assert cur >= 7
+            assert t_max_abs_f32(out, exp) < 1.0e-4
+        }
+
+        let stuck: Vec<blood_metal_graph.PersistentTaskWord> = [
+            blood_metal_graph.PersistentTaskWord { op_kind: 7, a_off: 0, b_off: 0, out_off: 0, n: 4, param0: blood_metal_graph.f32_to_bits(9.0), wait_ev: 0, wait_thr: 1, sig_ev: no_ev },
+        ]
+        let (_, _, wto) = run_task_graph_emulated(stuck, 1, [0.0, 0.0, 0.0, 0.0], 1, 100)?
+        assert wto == 1
+    }
+}
+
+priv fn t_write_sharded_model_and_verify_gen(
+    dir: str,
+    cfg: blood_metal_graph.ModelConfig,
+    cfg_json: str,
+    seed: u64,
+) needs { blood_metal_rt.MetalSys, std.sys.Fs, std.sys.Stdio } fails { ModelError, std.sys.IoError, blood_metal_graph.GraphError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "config.json"), cfg_json)?
+    // Simple tokenizer where single ASCII lowercase chars map to distinct IDs (0..15)
+    let tb = std.text.Builder.new()
+    tb.push_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{")
+    for i in 0..cfg.vocab_size {
+        if i > 0 { tb.push_str(",") }
+        let tok_s = if i == 0 { "a" } else if i == 1 { "b" } else if i == 2 { "c" } else if i == 3 { "d" } else if i == 4 { "e" } else if i == 5 { "f" } else { "x$i" }
+        tb.push_str("\"")
+        tb.push_str(tok_s)
+        tb.push_str("\":")
+        tb.push_u64(i)
+    }
+    tb.push_str("},\"merges\":[]}}")
+    std.sys.write_text(std.path.join(dir, "tokenizer.json"), std.text.Builder.finish(move tb))?
+
+    let ref_g = blood_metal_graph.build_causal_lm_graph(cfg, 1, 1, 15, .InferenceDecode, 2)
+    let rng = blood_metal_graph.Rng.new(seed)
+    let shard1: Vec<blood_metal_graph.SafeTensorWrite> = []
+    let shard2: Vec<blood_metal_graph.SafeTensorWrite> = []
+    let wm_b = std.text.Builder.new()
+    wm_b.push_str("{\"weight_map\":{")
+    let weights_by_name: Map<str, Vec<f32>> = Map.new()
+
+    for pi in 0..ref_g.params.len() {
+        let pid = ref_g.params[pi]
+        let nd = ref_g.nodes[pid.to_u64()]
+        let nm = nd.name.clone()
+        let n_el = nd.meta.shape.numel()
+        let is_norm = nm.contains("norm") && nd.meta.shape.rank() == 1
+        let raw_f32: Vec<f32> = Vec.with_capacity(n_el)
+        for _ in 0..n_el {
+            raw_f32.push(if is_norm { 0.8 } else { (rng.next_normal() * 0.2).to_f32() })
+        }
+        let use_bf16 = (pi % 2) == 1
+        let (store_dt, payload, eff_f32): (blood_metal_graph.DType, Vec<u8>, Vec<f32>) = if use_bf16 {
+            let enc = blood_metal_graph.encode_f32_to_bytes(raw_f32, .BF16)?
+            let dec = blood_metal_graph.decode_tensor_to_f32(enc, .BF16, n_el)?
+            (.BF16, enc, dec)
+        } else {
+            (.F32, blood_metal_graph.encode_f32_to_bytes(raw_f32, .F32)?, raw_f32)
+        }
+        weights_by_name.insert(nm.clone(), eff_f32)
+        let entry = blood_metal_graph.SafeTensorWrite {
+            name: nm.clone(), dtype: store_dt, shape: nd.meta.shape.dims.clone(), data: payload,
+        }
+        let sf = if pi < ref_g.params.len() / 2 {
+            shard1.push(move entry)
+            "model-00001-of-00002.safetensors"
+        } else {
+            shard2.push(move entry)
+            "model-00002-of-00002.safetensors"
+        }
+        if pi > 0 { wm_b.push_str(",") }
+        wm_b.push_str("\"")
+        wm_b.push_str(nm)
+        wm_b.push_str("\":\"")
+        wm_b.push_str(sf)
+        wm_b.push_str("\"")
+    }
+    wm_b.push_str("}}")
+    let empty_meta: Map<str, str> = Map.new()
+    save_safetensors_file(std.path.join(dir, "model-00001-of-00002.safetensors"), shard1, empty_meta)?
+    save_safetensors_file(std.path.join(dir, "model-00002-of-00002.safetensors"), shard2, empty_meta)?
+    std.sys.write_text(std.path.join(dir, "model.safetensors.index.json"), std.text.Builder.finish(move wm_b))?
+
+    let scfg = SampleConfig { max_new_tokens: 4, temperature: 0.0, top_k: 0, top_p: 1.0, seed: 42, ignore_eos: true, add_bos: false }
+    let res = generate_text(dir, "abc", .None, scfg, t_chip(), 16, 2, true)?
+    assert res.load_report.missing.is_empty()
+    assert res.load_report.shards_opened == 2
+    assert res.load_report.direct_blit_count > 0
+    assert res.load_report.streamed_cast_count > 0
+    assert res.prompt_tokens == [0, 1, 2]
+    assert res.generated_tokens.len() == 4
+
+    // Compare against full-sequence CPU FP64 prefill argmax logits
+    let seq: Vec<i32> = [0, 1, 2]
+    for step in 0u64..4 {
+        let tlen = seq.len()
+        let fg = blood_metal_graph.build_causal_lm_graph(cfg, 1, tlen, 0, .InferencePrefill, 2)
+        let env = blood_metal_graph.EvalEnv.new()
+        env.set_tensor_i32(fg.inputs[0], seq)
+        let pos_v: Vec<i32> = Vec.with_capacity(tlen)
+        for p in 0..tlen { pos_v.push(p.to_i32()) }
+        env.set_tensor_i32(fg.inputs[1], pos_v)
+        for pi in 0..fg.params.len() {
+            let pid = fg.params[pi]
+            let nm = fg.nodes[pid.to_u64()].name
+            if weights_by_name.get_view(nm) is .Some(wv) {
+                env.set_tensor_f32(pid, wv.view_of())
+            }
+        }
+        for si in 0..fg.states.len() {
+            let sd = fg.states[si]
+            let zs: Vec<f64> = Vec.with_capacity(sd.meta.shape.numel())
+            for _ in 0..sd.meta.shape.numel() { zs.push(0.0) }
+            env.set_state(sd.slot, zs)
+        }
+        let cpu = blood_metal_graph.eval_graph_cpu_f64(fg, env)?
+        let logits = cpu.outputs[0]
+        let base = (tlen - 1) * cfg.vocab_size
+        let best_i: i32 = 0
+        let best_v: f64 = logits[base]
+        for vi in 1..cfg.vocab_size {
+            if logits[base + vi] > best_v {
+                best_v = logits[base + vi]
+                best_i = vi.to_i32()
+            }
+        }
+        if res.generated_tokens[step] != best_i {
+            std.sys.Stdio.eprintln("FAIL [${cfg.model_type}] step $step: gpu=${res.generated_tokens[step]} cpu=$best_i")
+        }
+        assert res.generated_tokens[step] == best_i
+        seq.push(best_i)
+    }
+}
+
+test "gpu_sharded_safetensors_streaming_and_e2e_generate" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmg_gen_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        // 1. tiny_gpt (2L)
+        let gpt_cfg = blood_metal_graph.ModelConfig.tiny_gpt(2, 16, 2, 16)
+        let gpt_json = "{\"model_type\":\"llama\",\"vocab_size\":16,\"hidden_size\":16,\"intermediate_size\":48,\"num_hidden_layers\":2,\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":8,\"tie_word_embeddings\":true,\"torch_dtype\":\"float32\"}"
+        t_write_sharded_model_and_verify_gen(std.path.join(tmp.path(), "gpt"), gpt_cfg, gpt_json, 6601)?
+
+        // 2. tiny_hybrid_gdn (2L)
+        let gdn_cfg = blood_metal_graph.ModelConfig.tiny_hybrid_gdn(2, 16, 2, 16)
+        let gdn_json = "{\"model_type\":\"qwen3_next\",\"vocab_size\":16,\"hidden_size\":16,\"intermediate_size\":48,\"num_hidden_layers\":2,\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":8,\"partial_rotary_factor\":0.5,\"linear_num_key_heads\":2,\"linear_num_value_heads\":2,\"linear_key_head_dim\":8,\"linear_conv_kernel_dim\":4,\"layer_types\":[\"linear_attention\",\"full_attention\"],\"tie_word_embeddings\":true,\"torch_dtype\":\"float32\"}"
+        t_write_sharded_model_and_verify_gen(std.path.join(tmp.path(), "gdn"), gdn_cfg, gdn_json, 6602)?
+
+        // 3. Alias resolution: model.language_model.* and tied lm_head.weight
+        let alias_dir = std.path.join(tmp.path(), "alias")
+        std.sys.Fs.make_dir_all(alias_dir)?
+        let emb_vals: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+        let norm_vals: Vec<f32> = [0.5, 1.5]
+        let st_writes: Vec<blood_metal_graph.SafeTensorWrite> = [
+            blood_metal_graph.SafeTensorWrite { name: "model.language_model.embed_tokens.weight", dtype: .F32, shape: [2, 2], data: t_f32s_to_le_bytes(emb_vals) },
+            blood_metal_graph.SafeTensorWrite { name: "model.language_model.norm.weight", dtype: .F32, shape: [2], data: t_f32s_to_le_bytes(norm_vals) },
+        ]
+        save_safetensors_file(std.path.join(alias_dir, "model.safetensors"), st_writes, Map.new())?
+        let ga = blood_metal_graph.Graph.new("alias_test")
+        let ax = ga.input("x", .F32, blood_metal_graph.Shape.d2(1, 2))
+        let aw_lm = ga.param_named("lm_head.weight", .F32, blood_metal_graph.Shape.d2(2, 2), .None, false)
+        let aw_n = ga.param_named("model.norm.weight", .F32, blood_metal_graph.Shape.d1(2), .None, false)
+        let ay = ga.linear(ga.mul(ax, aw_n), aw_lm, .None)
+        ga.mark_output(ay)
+        let pa = blood_metal_graph.compile_graph(ga, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+        let sa = GpuSession.new(pa, true)?
+        defer { GpuSession.release(move sa) }
+        let rep = load_safetensors_weights_into_session(mut sa, alias_dir, true)?
+        assert rep.loaded == 2 && rep.missing.is_empty() && rep.direct_blit_count == 2 && rep.unused == 0
+        assert sa.read_node_f32(sa.plan.graph.params[0])? == emb_vals
+        assert sa.read_node_f32(sa.plan.graph.params[1])? == norm_vals
+    }
+}
+
+test "gpu_real_gemma4_e2b_partial_stream" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("BLOOD_MODEL_TEST_HF_DIR") else {
+            return
+        }
+        let p = std.path.join(dir, "model.safetensors")
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if !exists { return }
+        let g = blood_metal_graph.Graph.new("gemma4_norm_probe")
+        let x = g.input("x", .F32, blood_metal_graph.Shape.d1(1536))
+        let w = g.param_named("model.norm.weight", .F32, blood_metal_graph.Shape.d1(1536), .None, false)
+        g.mark_output(g.mul(x, w))
+        let plan = blood_metal_graph.compile_graph(g, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+        let sess = GpuSession.new(plan, true)?
+        defer { GpuSession.release(move sess) }
+        let rep = load_safetensors_weights_into_session(mut sess, p, true)?
+        assert rep.loaded == 1
+        assert rep.missing.is_empty()
+        assert rep.shards_opened == 1
+        assert rep.direct_blit_count + rep.streamed_cast_count + rep.unaligned_copy_count == 1
+        let vals = sess.read_node_f32(sess.plan.graph.params[0])?
+        assert vals.len() == 1536
+        let any_nz = false
+        for i in 0..vals.len() {
+            assert std.f32.is_finite(vals[i])
+            if vals[i] != 0.0 { any_nz = true }
+        }
+        assert any_nz
+    }
+}
+
+test "gpu_autotune_splitk_mpp_candidate" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let rep = autotune_matmul(16, 64, 1024, .F16, true, t_chip(), 1, 4, .None)?
+        let found_sk = false
+        for i in 0..rep.candidates.len() {
+            let c = rep.candidates[i]
+            if (c.sched.backend is .MppMatMul2d) && c.sched.split_k > 1 && c.compile_ok && c.verify_ok && c.median_ns > 0 {
+                found_sk = true
+                break
+            }
+        }
+        assert found_sk
+    }
+}
+
+test "gpu_wave8_mla_decode_and_session_resets" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 1. Standalone non-KV-cache SDPA is NOT tagged or patched by set_sdpa_valid_kv_len
+        {
+            let gs = blood_metal_graph.Graph.new("sdpa_nonkv")
+            let q = gs.input("q", .F32, blood_metal_graph.Shape.d4(1, 2, 3, 4))
+            let k = gs.input("k", .F32, blood_metal_graph.Shape.d4(1, 2, 3, 4))
+            let v = gs.input("v", .F32, blood_metal_graph.Shape.d4(1, 2, 3, 4))
+            let sattr = blood_metal_graph.SdpaAttr { num_q_heads: 2, num_kv_heads: 2, head_dim_qk: 4, head_dim_v: 4, scale_bits: 0, mask_kind: .None }
+            gs.mark_output(gs.sdpa(q, k, v, .None, .None, .None, sattr))
+            let ps = blood_metal_graph.compile_graph(gs, t_chip(), blood_metal_graph.CompileOptions.infer_prefill())?
+            let ss = GpuSession.new(ps, true)?
+            defer { GpuSession.release(move ss) }
+            assert ss.compiled_kv_cap().is_none()
+            assert ss.set_sdpa_valid_kv_len(2) == 0
+        }
+
+        // 2. MLAAttend decode valid_kv_len patching matches CPU FP64 (kv_cap = 8, pos = 0, 1, 2)
+        {
+            let cap: u64 = 8
+            let nh: u64 = 2
+            let dc: u64 = 8
+            let dr: u64 = 4
+            let dn: u64 = 4
+            let dv: u64 = 6
+            let g = blood_metal_graph.Graph.new("mla_kv_dec")
+            let qn = g.input("qn", .F32, blood_metal_graph.Shape.d4(1, nh, 1, dn))
+            let qp = g.input("qp", .F32, blood_metal_graph.Shape.d4(1, nh, 1, dr))
+            let nlat = g.input("nlat", .F32, blood_metal_graph.Shape.d3(1, 1, dc))
+            let nkp = g.input("nkp", .F32, blood_metal_graph.Shape.d3(1, 1, dr))
+            let pos_in = g.input("positions", .I32, blood_metal_graph.Shape.d1(1))
+            let sk = blood_metal_graph.StateKind.KVCache { window: 0, k_eq_v: false, alias_layer: -1, is_mla_latent: true, is_indexer_key: false }
+            let (ls, lr) = g.state("lat_cache", .F32, blood_metal_graph.Shape.d3(1, cap, dc), sk, .None)
+            let lat_u = g.kv_cache_update(lr, nlat, pos_in, 1)
+            let _ = g.state_write(ls, lat_u)
+            let (ps_id, pr) = g.state("kp_cache", .F32, blood_metal_graph.Shape.d3(1, cap, dr), sk, .None)
+            let kp_u = g.kv_cache_update(pr, nkp, pos_in, 1)
+            let _ = g.state_write(ps_id, kp_u)
+            let w = g.param("w", .F32, blood_metal_graph.Shape.d3(nh, dn + dv, dc), false)
+            let out = g.mla_attend(qn, qp, lat_u, kp_u, w, blood_metal_graph.MlaAttr { num_heads: nh.to_u32(), d_c: dc.to_u32(), d_r: dr.to_u32(), d_nope: dn.to_u32(), d_v: dv.to_u32(), scale_bits: 0, absorbed: true })
+            g.mark_output(out)
+
+            let opts = blood_metal_graph.CompileOptions { mode: .InferenceDecode, opt: blood_metal_graph.OptConfig.o0(), compile_msl: true, arena_alignment: 256, run_layer3_verify: true }
+            let plan = blood_metal_graph.compile_graph(g, t_chip(), opts)?
+            let sess = GpuSession.new(plan, true)?
+            defer { GpuSession.release(move sess) }
+            assert sess.compiled_kv_cap() == .Some(cap)
+
+            // Seed uninitialized tail of KV cache with large poison values to verify masking
+            let poison_lat: Vec<f32> = Vec.with_capacity(cap * dc)
+            for _ in 0..(cap * dc) { poison_lat.push(50.0) }
+            let poison_kp: Vec<f32> = Vec.with_capacity(cap * dr)
+            for _ in 0..(cap * dr) { poison_kp.push(-50.0) }
+            sess.restore_states([
+                StateSnapshot { slot: ls, data: t_f32s_to_le_bytes(poison_lat) },
+                StateSnapshot { slot: ps_id, data: t_f32s_to_le_bytes(poison_kp) },
+            ])?
+
+            let rng = blood_metal_graph.Rng.new(8801)
+            let wv: Vec<f32> = Vec.with_capacity(nh * (dn + dv) * dc)
+            for _ in 0..(nh * (dn + dv) * dc) { wv.push((rng.next_normal() * 0.2).to_f32()) }
+            sess.write_node_f32(sess.plan.graph.params[0], wv)?
+
+            let hist_lat: Vec<f32> = []
+            let hist_kp: Vec<f32> = []
+            for p in 0u64..3 {
+                let qnv: Vec<f32> = Vec.with_capacity(nh * dn)
+                for _ in 0..(nh * dn) { qnv.push((rng.next_normal() * 0.3).to_f32()) }
+                let qpv: Vec<f32> = Vec.with_capacity(nh * dr)
+                for _ in 0..(nh * dr) { qpv.push((rng.next_normal() * 0.3).to_f32()) }
+                let lv: Vec<f32> = Vec.with_capacity(dc)
+                for _ in 0..dc {
+                    let v = (rng.next_normal() * 0.3).to_f32()
+                    lv.push(v)
+                    hist_lat.push(v)
+                }
+                let kv: Vec<f32> = Vec.with_capacity(dr)
+                for _ in 0..dr {
+                    let v = (rng.next_normal() * 0.3).to_f32()
+                    kv.push(v)
+                    hist_kp.push(v)
+                }
+                assert sess.set_sdpa_valid_kv_len((p + 1).to_u32()) == 1
+                sess.write_input_f32(0, qnv)?
+                sess.write_input_f32(1, qpv)?
+                sess.write_input_f32(2, lv)?
+                sess.write_input_f32(3, kv)?
+                sess.write_input_i32(4, [p.to_i32()])?
+                let _ = sess.run()?
+                let gpu_out = sess.read_output_f32(0)?
+
+                // Compare against exact truncated CPU FP64 MLA with tk = p + 1
+                let cg = blood_metal_graph.Graph.new("mla_cpu_ref")
+                let cqn = cg.input("qn", .F32, blood_metal_graph.Shape.d4(1, nh, 1, dn))
+                let cqp = cg.input("qp", .F32, blood_metal_graph.Shape.d4(1, nh, 1, dr))
+                let clat = cg.input("lat", .F32, blood_metal_graph.Shape.d3(1, p + 1, dc))
+                let ckp = cg.input("kp", .F32, blood_metal_graph.Shape.d3(1, p + 1, dr))
+                let cw = cg.param("w", .F32, blood_metal_graph.Shape.d3(nh, dn + dv, dc), false)
+                cg.mark_output(cg.mla_attend(cqn, cqp, clat, ckp, cw, blood_metal_graph.MlaAttr { num_heads: nh.to_u32(), d_c: dc.to_u32(), d_r: dr.to_u32(), d_nope: dn.to_u32(), d_v: dv.to_u32(), scale_bits: 0, absorbed: true }))
+                let env = blood_metal_graph.EvalEnv.new()
+                env.set_tensor_f32(cqn, qnv)
+                env.set_tensor_f32(cqp, qpv)
+                env.set_tensor_f32(clat, hist_lat)
+                env.set_tensor_f32(ckp, hist_kp)
+                env.set_tensor_f32(cw, wv)
+                let cpu = blood_metal_graph.eval_graph_cpu_f64(cg, env)?
+                let cpu_f32: Vec<f32> = Vec.with_capacity(cpu.outputs[0].len())
+                for j in 0..cpu.outputs[0].len() { cpu_f32.push(cpu.outputs[0][j].to_f32()) }
+                assert t_max_abs_f32(gpu_out, cpu_f32) < 1.0e-4
+            }
+        }
+
+        // 3. Tiny MLA model generate_from_session matches CPU FP64, rejects > compiled_kv_cap, and reset_states gives identical repeat runs
+        {
+            let mla_json = "{\"model_type\":\"deepseek_v3\",\"vocab_size\":12,\"hidden_size\":16,\"intermediate_size\":32,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":2,\"head_dim\":8,\"kv_lora_rank\":8,\"qk_rope_head_dim\":4,\"tie_word_embeddings\":true,\"torch_dtype\":\"float32\",\"layer_types\":[\"mla\"]}"
+            let mcfg = blood_metal_graph.parse_hf_config(mla_json)?
+            mcfg.mla_d_r = 4
+            mcfg.num_experts = 0
+            mcfg.num_experts_per_tok = 0
+            mcfg.num_shared_experts = 0
+            mcfg.layer_mixers = [.MlaAttn]
+            let dg = blood_metal_graph.build_causal_lm_graph(mcfg, 1, 1, 7, .InferenceDecode, 1)
+            let dplan = blood_metal_graph.compile_graph(dg, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+            let dsess = GpuSession.new(dplan, true)?
+            defer { GpuSession.release(move dsess) }
+            assert dsess.compiled_kv_cap() == .Some(8)
+
+            let rng = blood_metal_graph.Rng.new(8802)
+            let wmap: Map<str, Vec<f32>> = Map.new()
+            for pi in 0..dsess.plan.graph.params.len() {
+                let pid = dsess.plan.graph.params[pi]
+                let nd = dsess.plan.graph.nodes[pid.to_u64()]
+                let n = nd.meta.shape.numel()
+                let is_norm = nd.name.contains("norm") && nd.meta.shape.rank() == 1
+                let vals: Vec<f32> = Vec.with_capacity(n)
+                for _ in 0..n { vals.push(if is_norm { 0.9 } else { (rng.next_normal() * 0.25).to_f32() }) }
+                dsess.write_node_f32(pid, vals)?
+                wmap.insert(nd.name.clone(), vals)
+            }
+            let tok = blood_metal_graph.Tokenizer.from_bpe_tables(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"], [], false, false, false)
+            let scfg = SampleConfig { max_new_tokens: 3, temperature: 0.0, top_k: 0, top_p: 1.0, seed: 1, ignore_eos: true, add_bos: false }
+            let (gen1, _, _, _) = generate_from_session(mut dsess, tok, [0, 1, 2], scfg, 8)?
+            let (gen2, _, _, _) = generate_from_session(mut dsess, tok, [0, 1, 2], scfg, 8)?
+            assert gen1 == gen2
+            assert gen1.len() == 3
+
+            // Verify against CPU FP64 prefill argmax
+            let seq: Vec<i32> = [0, 1, 2]
+            for step in 0u64..3 {
+                let tlen = seq.len()
+                let fg = blood_metal_graph.build_causal_lm_graph(mcfg, 1, tlen, 0, .InferencePrefill, 1)
+                let env = blood_metal_graph.EvalEnv.new()
+                env.set_tensor_i32(fg.inputs[0], seq)
+                let pv: Vec<i32> = Vec.with_capacity(tlen)
+                for p in 0..tlen { pv.push(p.to_i32()) }
+                env.set_tensor_i32(fg.inputs[1], pv)
+                for pi in 0..fg.params.len() {
+                    let pid = fg.params[pi]
+                    let nm = fg.nodes[pid.to_u64()].name
+                    if wmap.get_view(nm) is .Some(wv) { env.set_tensor_f32(pid, wv.view_of()) }
+                }
+                for si in 0..fg.states.len() {
+                    let sd = fg.states[si]
+                    let zs: Vec<f64> = Vec.with_capacity(sd.meta.shape.numel())
+                    for _ in 0..sd.meta.shape.numel() { zs.push(0.0) }
+                    env.set_state(sd.slot, zs)
+                }
+                let cpu = blood_metal_graph.eval_graph_cpu_f64(fg, env)?
+                let logits = cpu.outputs[0]
+                let base = (tlen - 1) * mcfg.vocab_size
+                let best_idx: i32 = 0
+                let best_val = logits[base]
+                for vi in 1..mcfg.vocab_size {
+                    if logits[base + vi] > best_val {
+                        best_val = logits[base + vi]
+                        best_idx = vi.to_i32()
+                    }
+                }
+                assert gen1[step] == best_idx
+                seq.push(best_idx)
+            }
+
+            // Reject total_need > compiled_kv_cap even when caller passes larger kv_cap
+            let over_cfg = SampleConfig { max_new_tokens: 7, temperature: 0.0, top_k: 0, top_p: 1.0, seed: 1, ignore_eos: true, add_bos: false }
+            let over_res = try generate_from_session(mut dsess, tok, [0, 1, 2], over_cfg, 64)
+            assert over_res.is_err()
+        }
+    }
+}
+
+test "gpu_wave8_sampler_loader_emulated_blit" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 1. sample_next_token with temperature = NaN and +Inf logit
+        {
+            let rng = blood_metal_graph.Rng.new(77)
+            let nan_cfg = SampleConfig { max_new_tokens: 1, temperature: std.f32.NAN, top_k: 0, top_p: 1.0, seed: 77, ignore_eos: true, add_bos: false }
+            assert sample_next_token([0.5, 3.25, -1.0, 2.0], nan_cfg, mut rng) == 1
+
+            let inf_cfg = SampleConfig { max_new_tokens: 1, temperature: 1.0, top_k: 0, top_p: 1.0, seed: 77, ignore_eos: true, add_bos: false }
+            let pick = sample_next_token([1.0, std.f32.INFINITY, 2.0, std.f32.INFINITY], inf_cfg, mut rng)
+            assert pick == 1 || pick == 3
+            let pick_single = sample_next_token([10.0, 20.0, std.f32.INFINITY], inf_cfg, mut rng)
+            assert pick_single == 2
+        }
+
+        // 2. Loader dtype & alignment checks
+        let tmp = std.r#test.TempDir.with_prefix("bmg_w8_ld_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        // 2a. Reject F8E4M3 -> F8E5M2 cross-blit
+        {
+            let p = std.path.join(tmp.path(), "fp8_cross.safetensors")
+            let raw: Vec<u8> = [0x38, 0x40, 0x44, 0x48]
+            save_safetensors_file(p, [blood_metal_graph.SafeTensorWrite { name: "w", dtype: .F8E4M3, shape: [4], data: raw }], Map.new())?
+            let g = blood_metal_graph.Graph.new("fp8_e5m2_dst")
+            let w = g.param_named("w", .F8E5M2, blood_metal_graph.Shape.d1(4), .None, false)
+            g.mark_output(w)
+            let plan = blood_metal_graph.compile_graph(g, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+            let sess = GpuSession.new(plan, true)?
+            defer { GpuSession.release(move sess) }
+            let res = try load_safetensors_weights_into_session(mut sess, p, true)
+            assert res.is_err()
+        }
+
+        // 2b. Allow U8 -> F4E2M1 ([2, 4] U8 -> [2, 8] F4E2M1, 8 bytes)
+        {
+            let p = std.path.join(tmp.path(), "u8_fp4.safetensors")
+            let raw: Vec<u8> = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0]
+            save_safetensors_file(p, [blood_metal_graph.SafeTensorWrite { name: "w", dtype: .U8, shape: [2, 4], data: raw.clone() }], Map.new())?
+            let g = blood_metal_graph.Graph.new("fp4_dst")
+            let w = g.param_named("w", .F4E2M1, blood_metal_graph.Shape.d2(2, 8), .None, false)
+            g.mark_output(w)
+            let plan = blood_metal_graph.compile_graph(g, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+            let sess = GpuSession.new(plan, true)?
+            defer { GpuSession.release(move sess) }
+            let rep = load_safetensors_weights_into_session(mut sess, p, true)?
+            assert rep.loaded == 1 && rep.direct_blit_count == 1 && rep.total_bytes_loaded == 8
+            assert sess.read_node_bytes(sess.plan.graph.params[0])? == raw
+        }
+
+        // 2c. Handle unaligned 2-byte BF16 tensor (layer_scalar) + subsequent F32 tensor at offset 2
+        {
+            let p = std.path.join(tmp.path(), "unaligned_bf16.safetensors")
+            let bf_bits = blood_metal_graph.f32_to_bf16_bits(1.5)
+            let bf_raw: Vec<u8> = [(bf_bits & 0xFF).to_u8(), ((bf_bits >> 8) & 0xFF).to_u8()]
+            let f32_vals: Vec<f32> = [2.25, -3.5]
+            let f32_raw = t_f32s_to_le_bytes(f32_vals)
+            save_safetensors_file(p, [
+                blood_metal_graph.SafeTensorWrite { name: "layer_scalar", dtype: .BF16, shape: [1], data: bf_raw.clone() },
+                blood_metal_graph.SafeTensorWrite { name: "after", dtype: .F32, shape: [2], data: f32_raw },
+            ], Map.new())?
+            let g = blood_metal_graph.Graph.new("unaligned_dst")
+            let ls = g.param_named("layer_scalar", .BF16, blood_metal_graph.Shape.d1(1), .None, false)
+            let af = g.param_named("after", .F32, blood_metal_graph.Shape.d1(2), .None, false)
+            g.mark_output(ls)
+            g.mark_output(af)
+            let plan = blood_metal_graph.compile_graph(g, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+            let sess = GpuSession.new(plan, true)?
+            defer { GpuSession.release(move sess) }
+            let rep = load_safetensors_weights_into_session(mut sess, p, true)?
+            assert rep.loaded == 2 && rep.unaligned_copy_count == 2 && rep.direct_blit_count == 0
+            assert sess.read_node_bytes(sess.plan.graph.params[0])? == bf_raw
+            assert sess.read_node_f32(sess.plan.graph.params[1])? == f32_vals
+        }
+
+        // 2d. Reject Mxfp4AoS cleanly (via synthetic header since safetensors has no Mxfp4AoS wire tag)
+        {
+            let g = blood_metal_graph.Graph.new("mxfp4_aos_dst")
+            let w = g.param_named("w", .F4E2M1, blood_metal_graph.Shape.d1(32), .None, false)
+            g.mark_output(w)
+            let plan = blood_metal_graph.compile_graph(g, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+            let sess = GpuSession.new(plan, true)?
+            defer { GpuSession.release(move sess) }
+            let raw: Vec<u8> = Vec.with_capacity(32)
+            for _ in 0u64..32 { raw.push(0) }
+            let sbuf = try { blood_metal_rt.Buffer.from_bytes(sess.dev, raw)? } catch { e => fail wrap_metal_err("buf", e) }
+            defer { blood_metal_rt.Buffer.release(move sbuf) }
+            let idx: Map<str, u64> = Map.new()
+            idx.insert("w", 0)
+            let hdr = blood_metal_graph.SafeTensorsHeader {
+                header_bytes: 0
+                data_base_offset: 0
+                metadata: Map.new()
+                tensors: [blood_metal_graph.SafeTensorEntry { name: "w", dtype: .Mxfp4AoS, shape: [32], data_start: 0, data_end: 17 }]
+                index: idx
+            }
+            let rep = WeightLoadReport { loaded: 0, missing: [], unused: 0, direct_blit_count: 0, streamed_cast_count: 0, repacked_count: 0, total_bytes_loaded: 0, shards_opened: 1 }
+            let mres = try ld_process_shard_assignments(mut sess, sbuf, 32, hdr, "synthetic.safetensors", [(0, "w")], mut rep)
+            assert mres.is_err()
+        }
+
+        // 3. run_task_graph_emulated rejects OOB task arena offset & invalid op_kind
+        {
+            let no_ev: u32 = 0xFFFF_FFFF
+            let oob_tasks: Vec<blood_metal_graph.PersistentTaskWord> = [
+                blood_metal_graph.PersistentTaskWord { op_kind: 7, a_off: 0, b_off: 0, out_off: 2, n: 4, param0: 0, wait_ev: no_ev, wait_thr: 0, sig_ev: no_ev },
+            ]
+            let r1 = try run_task_graph_emulated(oob_tasks, 1, [0.0, 0.0, 0.0, 0.0], 1, 100)
+            assert r1.is_err()
+
+            let bad_op: Vec<blood_metal_graph.PersistentTaskWord> = [
+                blood_metal_graph.PersistentTaskWord { op_kind: 9, a_off: 0, b_off: 0, out_off: 0, n: 1, param0: 0, wait_ev: no_ev, wait_thr: 0, sig_ev: no_ev },
+            ]
+            let r2 = try run_task_graph_emulated(bad_op, 1, [0.0], 1, 100)
+            assert r2.is_err()
+        }
+
+        // 4. blit_upload_params rejects src_off + len > src_logical_len and handles overlapping duplicate param_idx
+        {
+            let g = blood_metal_graph.Graph.new("blit_test")
+            let x = g.input("x", .F32, blood_metal_graph.Shape.d1(4))
+            let w = g.param_named("w", .F32, blood_metal_graph.Shape.d1(4), .None, false)
+            g.mark_output(g.mul(x, w))
+            let plan = blood_metal_graph.compile_graph(g, t_chip(), blood_metal_graph.CompileOptions.infer_decode())?
+            let sess = GpuSession.new(plan, true)?
+            defer { GpuSession.release(move sess) }
+            let src_vals: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]
+            let src_bytes = t_f32s_to_le_bytes(src_vals)
+            let sbuf = try { blood_metal_rt.Buffer.from_bytes(sess.dev, src_bytes)? } catch { e => fail wrap_metal_err("sbuf", e) }
+            defer { blood_metal_rt.Buffer.release(move sbuf) }
+            // Logical length 8 < 16 bytes -> must reject without copying
+            let b_err = try sess.blit_upload_params(sbuf, 8, [(0, 0, 16)])
+            assert b_err.is_err()
+            assert sess.read_node_f32(sess.plan.graph.params[0])? == [0.0, 0.0, 0.0, 0.0]
+            // Overlapping duplicate destination param_idx = 0 -> second copy wins safely
+            sess.blit_upload_params(sbuf, 32, [(0, 0, 16), (0, 16, 16)])?
+            assert sess.read_node_f32(sess.plan.graph.params[0])? == [10.0, 20.0, 30.0, 40.0]
+        }
+    }
+}

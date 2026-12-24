@@ -1,0 +1,349 @@
+namespace blood_metal
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_hex_digit(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn keyword_kind(s: view str) -> TokenKind {
+    if s == "namespace" { return .KwNamespace }
+    if s == "pub" { return .KwPub }
+    if s == "priv" { return .KwPriv }
+    if s == "fn" { return .KwFn }
+    if s == "struct" { return .KwStruct }
+    if s == "enum" { return .KwEnum }
+    if s == "type" { return .KwType }
+    if s == "const" { return .KwConst }
+    if s == "let" { return .KwLet }
+    if s == "mut" { return .KwMut }
+    if s == "move" { return .KwMove }
+    if s == "if" { return .KwIf }
+    if s == "else" { return .KwElse }
+    if s == "for" { return .KwFor }
+    if s == "in" { return .KwIn }
+    if s == "while" { return .KwWhile }
+    if s == "loop" { return .KwLoop }
+    if s == "match" { return .KwMatch }
+    if s == "return" { return .KwReturn }
+    if s == "break" { return .KwBreak }
+    if s == "continue" { return .KwContinue }
+    if s == "true" { return .KwTrue }
+    if s == "false" { return .KwFalse }
+    .Ident
+}
+
+priv fn peek_byte(src: str, pos: u64) -> u8 {
+    if pos < src.len() { src.byte(pos) } else { 0 }
+}
+
+/// Lexes a Blood-to-Metal source file into tokens and diagnostics.
+pub fn lex(src: str) -> LexResult {
+    let tokens: Vec<Token> = []
+    let diags: Vec<Diagnostic> = []
+    let n = src.len()
+    let i: u64 = 0
+
+    while i < n {
+        let c = src.byte(i)
+        if is_ws(c) {
+            i += 1
+            continue
+        }
+
+        // Comments: `//` and `///` are valid; `/* */` is refused per Blood syntax.
+        if c == '/' && peek_byte(src, i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && peek_byte(src, i + 1) == '*' {
+            let start = i
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if src.byte(i) == '*' && src.byte(i + 1) == '/' {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                i = n
+            }
+            diags.push(diag_error(
+                "block_comment",
+                "",
+                Span.range(start, start + 2),
+                "Blood does not support `/* */` block comments; use `//` line comments instead"
+            ))
+            continue
+        }
+
+        // Preprocessor `#pragma ...` passthrough line (MSL §1.5.3, §1.6.3)
+        if c == '#' {
+            let start = i
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            let text: view str = src[start..i]
+            if text.starts_with("#pragma") {
+                tokens.push(Token { kind: .Pragma, span: Span.range(start, i) })
+            } else {
+                diags.push(diag_error("unexpected_char", "§1.5.3", Span.range(start, start + 1), "unexpected `#` outside a `#pragma` directive (run preprocessor first)"))
+            }
+            continue
+        }
+
+        // Raw identifier `r#name`
+        if c == 'r' && peek_byte(src, i + 1) == '#' && is_ident_start(peek_byte(src, i + 2)) {
+            let start = i
+            i += 3
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            tokens.push(Token { kind: .Ident, span: Span.range(start, i) })
+            continue
+        }
+
+        // Identifiers and keywords
+        if is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            let text: view str = src[start..i]
+            let kind = keyword_kind(text)
+            tokens.push(Token { kind, span: Span.range(start, i) })
+            continue
+        }
+
+        // Numeric literals (decimal, hex, binary, octal, floats, suffixes)
+        if is_digit(c) {
+            let start = i
+            let is_float = false
+            let is_bin_or_oct = false
+            if c == '0' && (peek_byte(src, i + 1) == 'x' || peek_byte(src, i + 1) == 'X') {
+                i += 2
+                let digits: u64 = 0
+                while i < n && (is_hex_digit(src.byte(i)) || src.byte(i) == '_') {
+                    if src.byte(i) != '_' { digits += 1 }
+                    i += 1
+                }
+                if digits == 0 {
+                    diags.push(diag_error("invalid_number", "§2.1", Span.range(start, i), "expected hexadecimal digits after `0x`"))
+                }
+            } else if c == '0' && (peek_byte(src, i + 1) == 'b' || peek_byte(src, i + 1) == 'B') {
+                is_bin_or_oct = true
+                i += 2
+                let digits: u64 = 0
+                while i < n && (src.byte(i) == '0' || src.byte(i) == '1' || src.byte(i) == '_') {
+                    if src.byte(i) != '_' { digits += 1 }
+                    i += 1
+                }
+                if digits == 0 {
+                    diags.push(diag_error("invalid_number", "§2.1", Span.range(start, i), "expected binary digits after `0b`"))
+                }
+            } else if c == '0' && (peek_byte(src, i + 1) == 'o' || peek_byte(src, i + 1) == 'O') {
+                is_bin_or_oct = true
+                i += 2
+                let digits: u64 = 0
+                while i < n && ((src.byte(i) >= '0' && src.byte(i) <= '7') || src.byte(i) == '_') {
+                    if src.byte(i) != '_' { digits += 1 }
+                    i += 1
+                }
+                if i < n && (src.byte(i) == '8' || src.byte(i) == '9') {
+                    while i < n && is_ident_cont(src.byte(i)) {
+                        i += 1
+                    }
+                    diags.push(diag_error("invalid_number", "§2.1", Span.range(start, i), "invalid digit in octal literal"))
+                } else if digits == 0 {
+                    diags.push(diag_error("invalid_number", "§2.1", Span.range(start, i), "expected octal digits after `0o`"))
+                }
+            } else {
+                while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') {
+                    i += 1
+                }
+                if peek_byte(src, i) == '.' && is_digit(peek_byte(src, i + 1)) {
+                    is_float = true
+                    i += 1
+                    while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') {
+                        i += 1
+                    }
+                }
+                if peek_byte(src, i) == 'e' || peek_byte(src, i) == 'E' {
+                    is_float = true
+                    i += 1
+                    if peek_byte(src, i) == '+' || peek_byte(src, i) == '-' {
+                        i += 1
+                    }
+                    let exp_digits: u64 = 0
+                    while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') {
+                        if src.byte(i) != '_' { exp_digits += 1 }
+                        i += 1
+                    }
+                    if exp_digits == 0 {
+                        diags.push(diag_error("invalid_number", "§2.1", Span.range(start, i), "expected exponent digits in floating-point literal"))
+                    }
+                }
+            }
+            // Optional type suffix: f32, f16, bf16, f64, f, h, bf, i8..i64, u8..u64, u, l, ul
+            let suf_start = i
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            if i > suf_start {
+                let suf: view str = src[suf_start..i]
+                if suf == "f32" || suf == "f16" || suf == "bf16" || suf == "f64" || suf == "f" || suf == "F" || suf == "h" || suf == "H" || suf == "bf" || suf == "BF" {
+                    if is_bin_or_oct {
+                        diags.push(diag_error("invalid_number", "§2.1", Span.range(start, i), "float suffix not valid on binary/octal literal"))
+                    } else {
+                        is_float = true
+                    }
+                }
+            }
+            let kind = if is_float { TokenKind.FloatLit } else { TokenKind.IntLit }
+            tokens.push(Token { kind, span: Span.range(start, i) })
+            continue
+        }
+
+        // String literal (for `@host_name("...")` and `@user_annotation("...")`)
+        if c == '"' {
+            let start = i
+            i += 1
+            let closed = false
+            while i < n {
+                let ch = src.byte(i)
+                if ch == '\\' {
+                    i = if i + 1 < n { i + 2 } else { n }
+                    continue
+                }
+                if ch == '"' {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if ch == '\n' {
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                diags.push(diag_error("unterminated_string", "", Span.range(start, i), "unterminated string literal"))
+            }
+            tokens.push(Token { kind: .StringLit, span: Span.range(start, i) })
+            continue
+        }
+
+        // Multi-character operators & punctuation
+        let start = i
+        let c1 = peek_byte(src, i + 1)
+        let c2 = peek_byte(src, i + 2)
+
+        if c == '.' && c1 == '.' && c2 == '=' {
+            tokens.push(Token { kind: .DotDotEq, span: Span.range(start, start + 3) })
+            i += 3
+            continue
+        }
+        if c == '<' && c1 == '<' && c2 == '=' {
+            tokens.push(Token { kind: .ShlEq, span: Span.range(start, start + 3) })
+            i += 3
+            continue
+        }
+        if c == '>' && c1 == '>' && c2 == '=' {
+            tokens.push(Token { kind: .ShrEq, span: Span.range(start, start + 3) })
+            i += 3
+            continue
+        }
+
+        let two_kind: Option<TokenKind> = match c {
+            '.' if c1 == '.' => .Some(.DotDot)
+            ':' if c1 == ':' => .Some(.ColonColon)
+            '-' if c1 == '>' => .Some(.Arrow)
+            '=' if c1 == '>' => .Some(.FatArrow)
+            '=' if c1 == '=' => .Some(.EqEq)
+            '!' if c1 == '=' => .Some(.BangEq)
+            '<' if c1 == '=' => .Some(.LtEq)
+            '>' if c1 == '=' => .Some(.GtEq)
+            '<' if c1 == '<' => .Some(.Shl)
+            '>' if c1 == '>' => .Some(.Shr)
+            '&' if c1 == '&' => .Some(.AmpAmp)
+            '|' if c1 == '|' => .Some(.PipePipe)
+            '+' if c1 == '=' => .Some(.PlusEq)
+            '-' if c1 == '=' => .Some(.MinusEq)
+            '*' if c1 == '=' => .Some(.StarEq)
+            '/' if c1 == '=' => .Some(.SlashEq)
+            '%' if c1 == '=' => .Some(.PercentEq)
+            '&' if c1 == '=' => .Some(.AmpEq)
+            '|' if c1 == '=' => .Some(.PipeEq)
+            '^' if c1 == '=' => .Some(.CaretEq)
+            _ => .None
+        }
+        if two_kind is .Some(tk) {
+            tokens.push(Token { kind: tk, span: Span.range(start, start + 2) })
+            i += 2
+            continue
+        }
+
+        let one_kind: Option<TokenKind> = match c {
+            '(' => .Some(.LParen)
+            ')' => .Some(.RParen)
+            '{' => .Some(.LBrace)
+            '}' => .Some(.RBrace)
+            '[' => .Some(.LBracket)
+            ']' => .Some(.RBracket)
+            '@' => .Some(.At)
+            ',' => .Some(.Comma)
+            ':' => .Some(.Colon)
+            ';' => .Some(.Semi)
+            '.' => .Some(.Dot)
+            '?' => .Some(.Question)
+            '+' => .Some(.Plus)
+            '-' => .Some(.Minus)
+            '*' => .Some(.Star)
+            '/' => .Some(.Slash)
+            '%' => .Some(.Percent)
+            '&' => .Some(.Amp)
+            '|' => .Some(.Pipe)
+            '^' => .Some(.Caret)
+            '~' => .Some(.Tilde)
+            '!' => .Some(.Bang)
+            '=' => .Some(.Eq)
+            '<' => .Some(.Lt)
+            '>' => .Some(.Gt)
+            _ => .None
+        }
+        if one_kind is .Some(ok) {
+            tokens.push(Token { kind: ok, span: Span.range(start, start + 1) })
+            i += 1
+            continue
+        }
+
+        // Skip one UTF-8 scalar on unexpected input to stay on char boundaries.
+        let step = if c < 128 { 1u64 } else { std.text.scalar_len(c) }
+        let end = if start + step <= n { start + step } else { n }
+        diags.push(diag_error("unexpected_char", "", Span.range(start, end), "unexpected character in input"))
+        i = end
+    }
+
+    tokens.push(Token { kind: .Eof, span: Span.at(n) })
+    LexResult { tokens, diagnostics: diags }
+}

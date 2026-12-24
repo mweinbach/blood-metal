@@ -1,0 +1,3734 @@
+namespace blood_metal_rt
+
+/// GPU family raw values matching `MTLGPUFamily`.
+pub const APPLE7: i64 = 1007
+pub const APPLE8: i64 = 1008
+pub const APPLE9: i64 = 1009
+pub const APPLE10: i64 = 1010
+pub const APPLE11: i64 = 1011
+pub const METAL3: i64 = 5001
+pub const METAL4: i64 = 5002
+
+/// Tensor usage bit flags matching `MTLTensorUsage`.
+pub const TENSOR_USAGE_COMPUTE: u64 = 1
+pub const TENSOR_USAGE_RENDER: u64 = 2
+pub const TENSOR_USAGE_ML: u64 = 4
+
+/// Pixel format and texture usage raw values matching `Metal.framework`.
+pub const MTL_PIXEL_FORMAT_RGBA8_UNORM: u64 = 70
+pub const MTL_PIXEL_FORMAT_RGBA32_FLOAT: u64 = 125
+pub const MTL_TEXTURE_USAGE_SHADER_READ: u64 = 1
+pub const MTL_TEXTURE_USAGE_RENDER_TARGET: u64 = 4
+
+/// Error returned by Metal host runtime operations.
+@derive(Eq, Show)
+pub struct MetalError {
+    pub message: str
+}
+
+/// Low-level C-ABI bindings to `src/metal_shim.m`.
+pub extern service MetalSys {
+    fn release(handle: u64) = "bm_release";
+    fn last_error(mut out: [u8]) -> u64 = "bm_last_error";
+    fn create_default_device() -> u64 = "bm_create_default_device";
+    fn device_name(dev: u64, mut out: [u8]) -> u64 = "bm_device_name";
+    fn device_supports_family(dev: u64, family_raw: i64) -> i32 = "bm_device_supports_family";
+    fn device_max_tg_mem(dev: u64) -> u64 = "bm_device_max_tg_mem";
+    fn new_command_queue(dev: u64) -> u64 = "bm_new_command_queue";
+    fn new_library_source(dev: u64, src: [u8], lang_ver_raw: u64) -> u64 = "bm_new_library_source";
+    fn new_library_file(dev: u64, path: [u8]) -> u64 = "bm_new_library_file";
+    fn new_function(lib: u64, name: [u8]) -> u64 = "bm_new_function";
+    fn new_compute_pipeline(dev: u64, func: u64) -> u64 = "bm_new_compute_pipeline";
+    fn compute_pipeline_max_threads(pso: u64) -> u64 = "bm_compute_pipeline_max_threads";
+    fn compute_pipeline_static_tg_mem(pso: u64) -> u64 = "bm_compute_pipeline_static_tg_mem";
+    fn new_buffer(dev: u64, len_bytes: u64) -> u64 = "bm_new_buffer";
+    fn new_buffer_bytes(dev: u64, data: [u8]) -> u64 = "bm_new_buffer_bytes";
+    fn buffer_length(buffer: u64) -> u64 = "bm_buffer_length";
+    fn buffer_write(buffer: u64, offset: u64, data: [u8]) -> i32 = "bm_buffer_write";
+    fn buffer_read(buffer: u64, offset: u64, mut out: [u8]) -> i32 = "bm_buffer_read";
+    fn new_texture_2d(dev: u64, width: u64, height: u64, pixel_format_raw: u64, usage_raw: u64) -> u64 = "bm_new_texture_2d";
+    fn texture_width(tex: u64) -> u64 = "bm_texture_width";
+    fn texture_height(tex: u64) -> u64 = "bm_texture_height";
+    fn texture_read_rgba8(tex: u64, x: u64, y: u64, w: u64, h: u64, mut out: [u8]) -> i32 = "bm_texture_read_rgba8";
+    fn new_render_pipeline(dev: u64, vert_fn: u64, frag_fn: u64, color0_fmt_raw: u64) -> u64 = "bm_new_render_pipeline";
+    fn new_mesh_pipeline(dev: u64, obj_fn: u64, mesh_fn: u64, frag_fn: u64, color0_fmt_raw: u64, payload_len: u64) -> u64 = "bm_new_mesh_pipeline";
+    fn dispatch_compute_grid(queue: u64, pso: u64, bufs: [u64], slots: [u64], texs: [u64], tslots: [u64], tg_mem_bytes: u64, tg_mem_slot: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64) -> i32 = "bm_dispatch_compute_grid";
+    fn render_clear_draw(queue: u64, pso: u64, color_tex: u64, vert_count: u64, r: f32, g: f32, b: f32, a: f32) -> i32 = "bm_render_clear_draw";
+    fn device_supports_metal4(dev: u64) -> i32 = "bm_device_supports_metal4";
+    fn device_supports_neural_accelerators(dev: u64) -> i32 = "bm_device_supports_neural_accelerators";
+    fn device_supports_native_fp8(dev: u64) -> i32 = "bm_device_supports_native_fp8";
+    fn device_new_tensor(dev: u64, dims: [u64], dtype_raw: u64, usage_raw: u64, has_scales_ue8m0: i32) -> u64 = "bm_device_new_tensor";
+    fn device_new_tensor_from_buffers(dev: u64, data_buf: u64, data_offset: u64, scale_buf: u64, scale_offset: u64, @ptr dims: [u64], @ptr strides: [u64], rank: u64, dtype_raw: u64, usage_raw: u64) -> u64 = "bm_device_new_tensor_from_buffers";
+    fn tensor_rank(ten: u64) -> u64 = "bm_tensor_rank";
+    fn tensor_dim(ten: u64, axis: u64) -> u64 = "bm_tensor_dim";
+    fn tensor_dtype(ten: u64) -> u64 = "bm_tensor_dtype";
+    fn tensor_has_scales(ten: u64) -> i32 = "bm_tensor_has_scales";
+    fn tensor_write_plane(ten: u64, plane: u64, @ptr origin: [u64], @ptr dims: [u64], @ptr strides: [u64], rank: u64, bytes: [u8]) -> i32 = "bm_tensor_write_plane";
+    fn tensor_read_plane(ten: u64, plane: u64, @ptr origin: [u64], @ptr dims: [u64], @ptr strides: [u64], rank: u64, mut out_bytes: [u8]) -> i32 = "bm_tensor_read_plane";
+    fn device_new_queue4(dev: u64) -> u64 = "bm_device_new_queue4";
+    fn queue4_dispatch_grid(q4: u64, pso: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64, @ptr buf_slots: [u64], @ptr buf_handles: [u64], buf_count: u64, @ptr tex_slots: [u64], @ptr tex_handles: [u64], tex_count: u64, @ptr ten_slots: [u64], @ptr ten_handles: [u64], ten_count: u64) -> i32 = "bm_queue4_dispatch_grid";
+    fn last_gpu_time_ns() -> u64 = "bm_last_gpu_time_ns";
+    fn device_render_caps(dev: u64) -> u64 = "bm_device_render_caps";
+    fn device_sparse_tile_bytes(dev: u64) -> u64 = "bm_device_sparse_tile_bytes";
+    fn new_buffer_private(dev: u64, len_bytes: u64) -> u64 = "bm_new_buffer_private";
+    fn buffer_gpu_address(buf: u64) -> u64 = "bm_buffer_gpu_address";
+    fn new_texture_2d_ex(dev: u64, w: u64, h: u64, mip_levels: u64, sample_count: u64, pixel_format_raw: u64, storage_mode_raw: u64, usage_raw: u64, compression_type_raw: u64) -> u64 = "bm_new_texture_2d_ex";
+    fn texture_read_bytes(tex: u64, x: u64, y: u64, w: u64, h: u64, bpp: u64, mut out: [u8]) -> i32 = "bm_texture_read_bytes";
+    fn blit_copy_buffer(queue: u64, src: u64, src_off: u64, dst: u64, dst_off: u64, len: u64) -> i32 = "bm_blit_copy_buffer";
+    fn blit_copy_texture_to_buffer(queue: u64, tex: u64, mip: u64, dst_buf: u64, dst_off: u64, bytes_per_row: u64) -> i32 = "bm_blit_copy_texture_to_buffer";
+    fn new_render_pipeline_mrt(dev: u64, vert_fn: u64, frag_fn: u64, color_fmts: [u64], depth_fmt_raw: u64, sample_count: u64, blend_mode: u64, support_icb: u64) -> u64 = "bm_new_render_pipeline_mrt";
+    fn new_mesh_pipeline_mrt(dev: u64, obj_fn: u64, mesh_fn: u64, frag_fn: u64, color_fmts: [u64], depth_fmt_raw: u64, sample_count: u64, payload_len: u64, support_icb: u64) -> u64 = "bm_new_mesh_pipeline_mrt";
+    fn new_tile_pipeline(dev: u64, tile_fn: u64, color_fmts: [u64], sample_count: u64, tg_matches_tile: u64) -> u64 = "bm_new_tile_pipeline";
+    fn render_pso_imageblock_sample_len(pso: u64) -> u64 = "bm_render_pso_imageblock_sample_len";
+    fn new_depth_stencil_state(dev: u64, compare_fn_raw: u64, depth_write: u64) -> u64 = "bm_new_depth_stencil_state";
+    fn device_new_icb(dev: u64, max_cmds: u64, cmd_types_raw: u64, inherit_pso: u64, inherit_bufs: u64, max_vbufs: u64, max_fbufs: u64, max_obufs: u64, max_mbufs: u64) -> u64 = "bm_device_new_icb";
+    fn icb_gpu_resource_id(icb: u64) -> u64 = "bm_icb_gpu_resource_id";
+    fn icb_reset(icb: u64, start: u64, count: u64) -> i32 = "bm_icb_reset";
+    fn queue_optimize_icb(queue: u64, icb: u64, start: u64, count: u64) -> i32 = "bm_queue_optimize_icb";
+    fn device_new_residency_set(dev: u64, initial_cap: u64) -> u64 = "bm_device_new_residency_set";
+    fn residency_set_add(rs: u64, alloc: u64) -> i32 = "bm_residency_set_add";
+    fn residency_set_commit(rs: u64) -> i32 = "bm_residency_set_commit";
+    fn dispatch_compute_grid_ex(queue: u64, pso: u64, bufs: [u64], slots: [u64], texs: [u64], tslots: [u64], tg_mem_bytes: u64, tg_mem_slot: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64, use_handles: [u64], use_usages: [u64]) -> i32 = "bm_dispatch_compute_grid_ex";
+    fn queue_submit_render_pass(queue: u64, color_cfg: [u64], color_clear: [f32], depth_cfg: [u64], depth_clear: f64, pass_cfg: [u64], ops: [u64], mut out_gpu_ns: [u64]) -> i32 = "bm_queue_submit_render_pass";
+    fn queue4_submit_render_pass(q4: u64, color_cfg: [u64], color_clear: [f32], depth_cfg: [u64], depth_clear: f64, pass_cfg: [u64], ops: [u64], mut out_gpu_ns: [u64]) -> i32 = "bm_queue4_submit_render_pass";
+    fn new_buffer_mmap_ro(dev: u64, path: [u8], mut out_logical_len: [u64]) -> u64 = "bm_new_buffer_mmap_ro";
+    fn buffer_fill_zero(buf: u64, offset: u64, len: u64) -> i32 = "bm_buffer_fill_zero";
+    fn device_recommended_max_working_set_size(dev: u64) -> u64 = "bm_device_recommended_max_working_set_size";
+    fn device_max_buffer_length(dev: u64) -> u64 = "bm_device_max_buffer_length";
+    fn device_current_allocated_size(dev: u64) -> u64 = "bm_device_current_allocated_size";
+    fn device_set_maximize_concurrent_compilation(dev: u64, enable: i32) -> i32 = "bm_device_set_maximize_concurrent_compilation";
+    fn device_timestamp_frequency(dev: u64) -> u64 = "bm_device_timestamp_frequency";
+    fn compute_pipeline_thread_execution_width(pso: u64) -> u64 = "bm_compute_pipeline_thread_execution_width";
+    fn compute_pipeline_recommended_persistent_tgs(pso: u64, tx: u64, ty: u64, tz: u64) -> u64 = "bm_compute_pipeline_recommended_persistent_tgs";
+    fn compute_pipeline_forward_progress_usage(pso: u64) -> u64 = "bm_compute_pipeline_forward_progress_usage";
+    fn new_library_data(dev: u64, data: [u8]) -> u64 = "bm_new_library_data";
+    fn new_function_with_constants(lib: u64, name: [u8], indices: [u64], types: [u64], values: [u64]) -> u64 = "bm_new_function_with_constants";
+    fn new_compute_pipeline_ex(dev: u64, func: u64, tg_mult_of_simd: i32, max_threads_per_tg: u64, req_tx: u64, req_ty: u64, req_tz: u64, optimize_persistent: i32, support_icb: i32, support_indirect: i32, label: [u8]) -> u64 = "bm_new_compute_pipeline_ex";
+    fn new_compute_pipeline_cached(dev: u64, func: u64, tg_mult_of_simd: i32, max_threads_per_tg: u64, req_tx: u64, req_ty: u64, req_tz: u64, optimize_persistent: i32, support_icb: i32, support_indirect: i32, label: [u8], archive: u64) -> u64 = "bm_new_compute_pipeline_cached";
+    fn new_binary_archive(dev: u64, path: [u8]) -> u64 = "bm_new_binary_archive";
+    fn binary_archive_add_compute_pso(arch: u64, func: u64) -> i32 = "bm_binary_archive_add_compute_pso";
+    fn binary_archive_add_compute_pso_ex(arch: u64, func: u64, tg_mult_of_simd: i32, max_threads_per_tg: u64, req_tx: u64, req_ty: u64, req_tz: u64, optimize_persistent: i32, support_icb: i32, support_indirect: i32, label: [u8]) -> i32 = "bm_binary_archive_add_compute_pso_ex";
+    fn binary_archive_serialize(arch: u64, path: [u8]) -> i32 = "bm_binary_archive_serialize";
+    fn device_new_compute_icb(dev: u64, max_cmds: u64, inherit_pso: i32, inherit_bufs: i32, max_kbufs: u64) -> u64 = "bm_device_new_compute_icb";
+    fn queue4_add_residency_set(q4: u64, rs: u64) -> i32 = "bm_queue4_add_residency_set";
+    fn queue4_remove_residency_set(q4: u64, rs: u64) -> i32 = "bm_queue4_remove_residency_set";
+    fn queue_add_residency_set(q: u64, rs: u64) -> i32 = "bm_queue_add_residency_set";
+    fn queue_remove_residency_set(q: u64, rs: u64) -> i32 = "bm_queue_remove_residency_set";
+    fn device_new_shared_event(dev: u64, initial_value: u64) -> u64 = "bm_device_new_shared_event";
+    fn shared_event_signaled_value(ev: u64) -> u64 = "bm_shared_event_signaled_value";
+    fn shared_event_set_value(ev: u64, value: u64) -> i32 = "bm_shared_event_set_value";
+    fn shared_event_wait(ev: u64, value: u64, timeout_ms: u64) -> i32 = "bm_shared_event_wait";
+    fn device_new_timestamp_counter_heap(dev: u64, count: u64) -> u64 = "bm_device_new_timestamp_counter_heap";
+    fn counter_heap_count(heap: u64) -> u64 = "bm_counter_heap_count";
+    fn counter_heap_resolve_timestamps(heap: u64, start: u64, count: u64, mut out_ticks: [u64]) -> i32 = "bm_counter_heap_resolve_timestamps";
+    fn device_new_compute_ctx4(dev: u64, max_buffers: u64, max_textures: u64, max_samplers: u64) -> u64 = "bm_device_new_compute_ctx4";
+    fn queue_submit_compute_pass(q: u64, ops: [u64], inline_bytes: [u8], flags: u64, mut out_gpu_ns: [u64]) -> i32 = "bm_queue_submit_compute_pass";
+    fn queue4_submit_compute_pass(q4: u64, ctx4: u64, ops: [u64], inline_bytes: [u8], flags: u64, wait_ev: u64, wait_val: u64, sig_ev: u64, sig_val: u64, mut out_gpu_ns: [u64]) -> i32 = "bm_queue4_submit_compute_pass";
+}
+
+priv fn last_error(fallback: str) -> MetalError needs { MetalSys } {
+    let raw: [u8; 2048] = [0; 2048]
+    let total = MetalSys.last_error(mut raw)
+    let n = if total < raw.len() { total } else { raw.len() }
+    if n == 0 {
+        return MetalError { message: fallback.clone() }
+    }
+    let msg = std.text.from_utf8_lossy(raw[0..n])
+    MetalError { message: msg }
+}
+
+priv fn alloc_zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0)
+    }
+    out
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1].to_u32()
+    let b2 = bytes[at + 2].to_u32()
+    let b3 = bytes[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn u32_bits_to_i32(bits: u32) -> i32 {
+    if bits < 0x8000_0000 {
+        bits.to_i32()
+    } else {
+        (bits.to_i64() - 0x1_0000_0000).to_i32()
+    }
+}
+
+priv fn tensor_dtype_bits(raw: u64) -> u64 {
+    match raw {
+        149 => 2
+        150 => 2
+        143 => 4
+        144 => 4
+        148 => 4
+        45 => 8
+        49 => 8
+        141 => 8
+        142 => 8
+        145 => 8
+        16 => 16
+        37 => 16
+        41 => 16
+        121 => 16
+        3 => 32
+        29 => 32
+        33 => 32
+        _ => 0
+    }
+}
+
+priv fn compute_tensor_min_bytes(dims: [u64], strides: [u64], bits: u64) -> u64 fails { MetalError } {
+    let rank = dims.len()
+    if rank == 0 || rank > 16 {
+        fail MetalError { message: "tensor rank $rank out of valid range (1..=16)" }
+    }
+    if strides.len() != rank {
+        fail MetalError { message: "tensor strides length (${strides.len()}) does not match dims length ($rank)" }
+    }
+    if bits != 2 && bits != 4 && bits != 8 && bits != 16 && bits != 32 {
+        fail MetalError { message: "invalid tensor element bit width $bits" }
+    }
+    let max_ext = std.i64.MAX.to_u64()
+    for i in 0..rank {
+        if dims[i] == 0 {
+            fail MetalError { message: "tensor dims[$i] must be greater than zero" }
+        }
+        if dims[i] > max_ext {
+            fail MetalError { message: "tensor dims[$i] (${dims[i]}) exceeds NSIntegerMax" }
+        }
+        if strides[i] == 0 {
+            fail MetalError { message: "tensor strides[$i] must be greater than zero" }
+        }
+        if strides[i] > max_ext {
+            fail MetalError { message: "tensor strides[$i] (${strides[i]}) exceeds NSIntegerMax" }
+        }
+    }
+    let epb: u64 = if bits < 8 { 8 / bits } else { 1 }
+    if bits < 8 && strides[0] != 1 {
+        fail MetalError { message: "sub-byte tensor strides[0] must be 1 (got ${strides[0]})" }
+    }
+    if bits >= 8 {
+        let bpe = bits / 8
+        for i in 0..rank {
+            if strides[i] > std.u64.MAX / bpe {
+                fail MetalError { message: "tensor strides[$i] (${strides[i]}) overflows byte stride" }
+            }
+        }
+    }
+    for i in 1..rank {
+        if strides[i - 1] > std.u64.MAX / dims[i - 1] {
+            fail MetalError { message: "tensor stride overflow at axis $i" }
+        }
+        let min_stride = strides[i - 1] * dims[i - 1]
+        if strides[i] < min_stride {
+            fail MetalError { message: "tensor strides[$i] (${strides[i]}) must be >= $min_stride" }
+        }
+        if epb > 1 && strides[i] % epb != 0 {
+            fail MetalError { message: "sub-byte tensor strides[$i] (${strides[i]}) must be a multiple of $epb" }
+        }
+    }
+    let max_idx: u64 = 0
+    for i in 0..rank {
+        let span = dims[i] - 1
+        if span > 0 && strides[i] > std.u64.MAX / span {
+            fail MetalError { message: "tensor byte length overflow at axis $i" }
+        }
+        let term = span * strides[i]
+        if term > std.u64.MAX - max_idx {
+            fail MetalError { message: "tensor max element index overflow at axis $i" }
+        }
+        max_idx += term
+    }
+    if max_idx == std.u64.MAX {
+        fail MetalError { message: "tensor element count overflow" }
+    }
+    let elem_count = max_idx + 1
+    if bits < 8 {
+        (elem_count - 1) / epb + 1
+    } else {
+        let bpe = bits / 8
+        if elem_count > std.u64.MAX / bpe {
+            fail MetalError { message: "tensor byte length overflow" }
+        }
+        elem_count * bpe
+    }
+}
+
+/// Element data types matching `MTLTensorDataType`.
+@derive(Copy, Eq, Show)
+pub enum TensorDataType {
+    Float32
+    Float16
+    BFloat16
+    Int8
+    UInt8
+    Int16
+    UInt16
+    Int32
+    UInt32
+    Fp8E5m2
+    Fp8E4m3
+    Int4
+    UInt4
+    Fp8Ue8m0
+    Fp4E2m1
+    UInt2
+    Int2
+}
+
+pub fn TensorDataType.raw_value(dt: TensorDataType) -> u64 {
+    match dt {
+        .Float32 => 3
+        .Float16 => 16
+        .Int32 => 29
+        .UInt32 => 33
+        .Int16 => 37
+        .UInt16 => 41
+        .Int8 => 45
+        .UInt8 => 49
+        .BFloat16 => 121
+        .Fp8E5m2 => 141
+        .Fp8E4m3 => 142
+        .Int4 => 143
+        .UInt4 => 144
+        .Fp8Ue8m0 => 145
+        .Fp4E2m1 => 148
+        .UInt2 => 149
+        .Int2 => 150
+    }
+}
+
+pub fn TensorDataType.from_raw(raw: u64) -> Option<TensorDataType> {
+    match raw {
+        3 => .Some(.Float32)
+        16 => .Some(.Float16)
+        29 => .Some(.Int32)
+        33 => .Some(.UInt32)
+        37 => .Some(.Int16)
+        41 => .Some(.UInt16)
+        45 => .Some(.Int8)
+        49 => .Some(.UInt8)
+        121 => .Some(.BFloat16)
+        141 => .Some(.Fp8E5m2)
+        142 => .Some(.Fp8E4m3)
+        143 => .Some(.Int4)
+        144 => .Some(.UInt4)
+        145 => .Some(.Fp8Ue8m0)
+        148 => .Some(.Fp4E2m1)
+        149 => .Some(.UInt2)
+        150 => .Some(.Int2)
+        _ => .None
+    }
+}
+
+/// Plane selector matching `MTLTensorPlaneType`.
+@derive(Copy, Eq, Show)
+pub enum TensorPlane {
+    Data
+    Scales
+}
+
+priv fn TensorPlane.raw_value(plane: TensorPlane) -> u64 {
+    match plane {
+        .Data => 0
+        .Scales => 1
+    }
+}
+
+/// Owned handle to an `id<MTLDevice>`.
+pub linear struct Device {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLCommandQueue>`.
+pub linear struct CommandQueue {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLLibrary>`.
+pub linear struct Library {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLFunction>`.
+pub linear struct Function {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLComputePipelineState>`.
+pub linear struct ComputePipeline {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLRenderPipelineState>` (vertex/fragment).
+pub linear struct RenderPipeline {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLRenderPipelineState>` (object/mesh/fragment).
+pub linear struct MeshPipeline {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLBuffer>`.
+pub linear struct Buffer {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLTexture>`.
+pub linear struct Texture {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLTensor>`.
+pub linear struct Tensor {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTL4CommandQueue>`.
+pub linear struct CommandQueue4 {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLRenderPipelineState>` (tile shader).
+pub linear struct TilePipeline {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLDepthStencilState>`.
+pub linear struct DepthStencilState {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLIndirectCommandBuffer>`.
+pub linear struct IndirectCommandBuffer {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLResidencySet>`.
+pub linear struct ResidencySet {
+    priv handle: u64
+}
+
+/// Typed resource bindings passed to `CommandQueue.dispatch_grid` and `dispatch_1d`.
+pub struct ComputeBindings {
+    priv buffers: Vec<u64>
+    priv buffer_slots: Vec<u64>
+    priv textures: Vec<u64>
+    priv texture_slots: Vec<u64>
+    priv use_handles: Vec<u64>
+    priv use_usages: Vec<u64>
+    priv tg_mem_bytes: u64
+    priv tg_mem_slot: u64
+}
+
+pub fn ComputeBindings.new() -> ComputeBindings {
+    ComputeBindings {
+        buffers: []
+        buffer_slots: []
+        textures: []
+        texture_slots: []
+        use_handles: []
+        use_usages: []
+        tg_mem_bytes: 0
+        tg_mem_slot: 0
+    }
+}
+
+pub fn ComputeBindings.buffer(mut bindings: ComputeBindings, slot: u64, b: Buffer) {
+    bindings.buffers.push(b.handle)
+    bindings.buffer_slots.push(slot)
+}
+
+pub fn ComputeBindings.texture(mut bindings: ComputeBindings, slot: u64, t: Texture) {
+    bindings.textures.push(t.handle)
+    bindings.texture_slots.push(slot)
+}
+
+pub fn ComputeBindings.use_buffer(mut bindings: ComputeBindings, b: Buffer, usage: u64) {
+    bindings.use_handles.push(b.handle)
+    bindings.use_usages.push(usage)
+}
+
+pub fn ComputeBindings.use_texture(mut bindings: ComputeBindings, t: Texture, usage: u64) {
+    bindings.use_handles.push(t.handle)
+    bindings.use_usages.push(usage)
+}
+
+pub fn ComputeBindings.use_tensor(mut bindings: ComputeBindings, t: Tensor, usage: u64) {
+    bindings.use_handles.push(t.handle)
+    bindings.use_usages.push(usage)
+}
+
+pub fn ComputeBindings.use_icb(mut bindings: ComputeBindings, icb: IndirectCommandBuffer, usage: u64) {
+    bindings.use_handles.push(icb.handle)
+    bindings.use_usages.push(usage)
+}
+
+pub fn ComputeBindings.threadgroup_memory(mut bindings: ComputeBindings, slot: u64, bytes: u64) {
+    bindings.tg_mem_slot = slot
+    bindings.tg_mem_bytes = bytes
+}
+
+/// Typed resource bindings passed to `CommandQueue4.dispatch_grid` and `dispatch_1d`.
+///
+/// Buffers and tensors share the 0..30 buffer slot namespace on `MTL4ArgumentTable`.
+pub struct Compute4Bindings {
+    priv buffer_slots: Vec<u64>
+    priv buffers: Vec<u64>
+    priv texture_slots: Vec<u64>
+    priv textures: Vec<u64>
+    priv tensor_slots: Vec<u64>
+    priv tensors: Vec<u64>
+}
+
+pub fn Compute4Bindings.new() -> Compute4Bindings {
+    Compute4Bindings {
+        buffer_slots: []
+        buffers: []
+        texture_slots: []
+        textures: []
+        tensor_slots: []
+        tensors: []
+    }
+}
+
+pub fn Compute4Bindings.buffer(mut bindings: Compute4Bindings, slot: u64, b: Buffer) {
+    bindings.buffer_slots.push(slot)
+    bindings.buffers.push(b.handle)
+}
+
+pub fn Compute4Bindings.texture(mut bindings: Compute4Bindings, slot: u64, t: Texture) {
+    bindings.texture_slots.push(slot)
+    bindings.textures.push(t.handle)
+}
+
+pub fn Compute4Bindings.tensor(mut bindings: Compute4Bindings, slot: u64, t: Tensor) {
+    bindings.tensor_slots.push(slot)
+    bindings.tensors.push(t.handle)
+}
+
+// --- Device ---
+
+pub fn Device.default() -> Device needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.create_default_device()
+    if h == 0 {
+        fail last_error("failed to create default Metal device")
+    }
+    Device { handle: h }
+}
+
+pub fn Device.release(move d: Device) needs { MetalSys } {
+    let Device { handle } = d
+    MetalSys.release(handle)
+}
+
+pub fn Device.name(d: Device) -> str needs { MetalSys } {
+    let small: [u8; 256] = [0; 256]
+    let total = MetalSys.device_name(d.handle, mut small)
+    if total == 0 {
+        return ""
+    }
+    if total <= small.len() {
+        return std.text.from_utf8_lossy(small[0..total])
+    }
+    let big = alloc_zero_vec(total)
+    let got = MetalSys.device_name(d.handle, mut big.items.slice_mut(0, total))
+    let n = if got < total { got } else { total }
+    std.text.from_utf8_lossy(big[0..n])
+}
+
+pub fn Device.supports_family(d: Device, family_raw: i64) -> bool needs { MetalSys } {
+    MetalSys.device_supports_family(d.handle, family_raw) != 0
+}
+
+pub fn Device.supports_metal4(d: Device) -> bool needs { MetalSys } {
+    MetalSys.device_supports_metal4(d.handle) != 0
+}
+
+pub fn Device.supports_neural_accelerators(d: Device) -> bool needs { MetalSys } {
+    MetalSys.device_supports_neural_accelerators(d.handle) != 0
+}
+
+pub fn Device.supports_native_fp8(d: Device) -> bool needs { MetalSys } {
+    MetalSys.device_supports_native_fp8(d.handle) != 0
+}
+
+pub fn Device.max_threadgroup_memory(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_max_tg_mem(d.handle)
+}
+
+pub fn Device.new_command_queue(d: Device) -> CommandQueue needs { MetalSys } fails { MetalError } {
+    CommandQueue.new(d)?
+}
+
+pub fn Device.new_library_source(d: Device, source: str, language_version: u64) -> Library needs { MetalSys } fails { MetalError } {
+    Library.from_source(d, source, language_version)?
+}
+
+pub fn Device.new_library_file(d: Device, path: str) -> Library needs { MetalSys } fails { MetalError } {
+    Library.from_file(d, path)?
+}
+
+pub fn Device.new_compute_pipeline(d: Device, func: Function) -> ComputePipeline needs { MetalSys } fails { MetalError } {
+    ComputePipeline.new(d, func)?
+}
+
+pub fn Device.new_render_pipeline(d: Device, vert: Function, frag: Function, color0_fmt_raw: u64) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    RenderPipeline.new(d, vert, frag, color0_fmt_raw)?
+}
+
+pub fn Device.new_render_pipeline_no_fragment(d: Device, vert: Function) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    RenderPipeline.new_no_fragment(d, vert)?
+}
+
+pub fn Device.new_mesh_pipeline(d: Device, mesh: Function, frag: Function, color0_fmt_raw: u64) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    MeshPipeline.new(d, mesh, frag, color0_fmt_raw)?
+}
+
+pub fn Device.new_mesh_pipeline_with_object(
+    d: Device,
+    obj: Function,
+    mesh: Function,
+    frag: Function,
+    color0_fmt_raw: u64,
+    payload_len: u64,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    MeshPipeline.new_with_object(d, obj, mesh, frag, color0_fmt_raw, payload_len)?
+}
+
+pub fn Device.new_buffer(d: Device, len_bytes: u64) -> Buffer needs { MetalSys } fails { MetalError } {
+    Buffer.new(d, len_bytes)?
+}
+
+pub fn Device.new_buffer_bytes(d: Device, data: [u8]) -> Buffer needs { MetalSys } fails { MetalError } {
+    Buffer.from_bytes(d, data)?
+}
+
+pub fn Device.new_texture_2d(d: Device, width: u64, height: u64, pixel_format: u64, usage: u64) -> Texture needs { MetalSys } fails { MetalError } {
+    Texture.new_2d(d, width, height, pixel_format, usage)?
+}
+
+pub fn Device.new_tensor(
+    d: Device,
+    dims: [u64],
+    dtype: TensorDataType,
+    usage: u64,
+    has_scales_ue8m0: bool,
+) -> Tensor needs { MetalSys } fails { MetalError } {
+    let scaled: i32 = if has_scales_ue8m0 { 1 } else { 0 }
+    let h = MetalSys.device_new_tensor(d.handle, dims, dtype.raw_value(), usage, scaled)
+    if h == 0 {
+        fail last_error("failed to create Metal tensor")
+    }
+    Tensor { handle: h }
+}
+
+/// Allocates a 2D shared-storage tensor with `dim0` as the innermost (contiguous) dimension.
+pub fn Device.new_tensor_2d(d: Device, dim0: u64, dim1: u64, dtype: TensorDataType) -> Tensor needs { MetalSys } fails { MetalError } {
+    let dims: [u64; 2] = [dim0, dim1]
+    d.new_tensor(dims, dtype, TENSOR_USAGE_COMPUTE, false)?
+}
+
+/// Allocates a 2D multi-plane MX tensor with block-32 `UE8M0` scales (`dim0` must be a multiple of 32).
+pub fn Device.new_mx_tensor_2d(d: Device, dim0: u64, dim1: u64, dtype: TensorDataType) -> Tensor needs { MetalSys } fails { MetalError } {
+    let dims: [u64; 2] = [dim0, dim1]
+    d.new_tensor(dims, dtype, TENSOR_USAGE_COMPUTE, true)?
+}
+
+pub fn Device.new_tensor_from_buffer(
+    d: Device,
+    data_buf: Buffer,
+    data_offset: u64,
+    dims: [u64],
+    strides: [u64],
+    dtype: TensorDataType,
+    usage: u64,
+) -> Tensor needs { MetalSys } fails { MetalError } {
+    if dims.len() != strides.len() {
+        fail MetalError { message: "tensor dims length (${dims.len()}) does not match strides length (${strides.len()})" }
+    }
+    if dims.len() == 0 {
+        fail MetalError { message: "tensor rank 0 out of valid range (1..=16)" }
+    }
+    let h = MetalSys.device_new_tensor_from_buffers(
+        d.handle,
+        data_buf.handle,
+        data_offset,
+        0,
+        0,
+        dims,
+        strides,
+        dims.len(),
+        dtype.raw_value(),
+        usage,
+    )
+    if h == 0 {
+        fail last_error("failed to create buffer-backed Metal tensor")
+    }
+    Tensor { handle: h }
+}
+
+pub fn Device.new_scaled_tensor_from_buffers(
+    d: Device,
+    data_buf: Buffer,
+    data_offset: u64,
+    scale_buf: Buffer,
+    scale_offset: u64,
+    dims: [u64],
+    strides: [u64],
+    dtype: TensorDataType,
+    usage: u64,
+) -> Tensor needs { MetalSys } fails { MetalError } {
+    if dims.len() != strides.len() {
+        fail MetalError { message: "tensor dims length (${dims.len()}) does not match strides length (${strides.len()})" }
+    }
+    if dims.len() == 0 {
+        fail MetalError { message: "tensor rank 0 out of valid range (1..=16)" }
+    }
+    let h = MetalSys.device_new_tensor_from_buffers(
+        d.handle,
+        data_buf.handle,
+        data_offset,
+        scale_buf.handle,
+        scale_offset,
+        dims,
+        strides,
+        dims.len(),
+        dtype.raw_value(),
+        usage,
+    )
+    if h == 0 {
+        fail last_error("failed to create scaled buffer-backed Metal tensor")
+    }
+    Tensor { handle: h }
+}
+
+pub fn Device.new_command_queue_4(d: Device) -> CommandQueue4 needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_queue4(d.handle)
+    if h == 0 {
+        fail last_error("failed to create Metal 4 command queue")
+    }
+    CommandQueue4 { handle: h }
+}
+
+// --- CommandQueue ---
+
+pub fn CommandQueue.new(d: Device) -> CommandQueue needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_command_queue(d.handle)
+    if h == 0 {
+        fail last_error("failed to create Metal command queue")
+    }
+    CommandQueue { handle: h }
+}
+
+pub fn CommandQueue.release(move q: CommandQueue) needs { MetalSys } {
+    let CommandQueue { handle } = q
+    MetalSys.release(handle)
+}
+
+pub fn CommandQueue.dispatch_grid(
+    q: CommandQueue,
+    pso: ComputePipeline,
+    bindings: ComputeBindings,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) needs { MetalSys } fails { MetalError } {
+    let rc = if bindings.use_handles.is_empty() {
+        MetalSys.dispatch_compute_grid(
+            q.handle,
+            pso.handle,
+            bindings.buffers,
+            bindings.buffer_slots,
+            bindings.textures,
+            bindings.texture_slots,
+            bindings.tg_mem_bytes,
+            bindings.tg_mem_slot,
+            gx,
+            gy,
+            gz,
+            tx,
+            ty,
+            tz,
+        )
+    } else {
+        MetalSys.dispatch_compute_grid_ex(
+            q.handle,
+            pso.handle,
+            bindings.buffers,
+            bindings.buffer_slots,
+            bindings.textures,
+            bindings.texture_slots,
+            bindings.tg_mem_bytes,
+            bindings.tg_mem_slot,
+            gx,
+            gy,
+            gz,
+            tx,
+            ty,
+            tz,
+            bindings.use_handles,
+            bindings.use_usages,
+        )
+    }
+    if rc != 0 {
+        fail last_error("compute dispatch failed")
+    }
+}
+
+pub fn CommandQueue.dispatch_1d(
+    q: CommandQueue,
+    pso: ComputePipeline,
+    bindings: ComputeBindings,
+    grid_x: u64,
+    tg_x: u64,
+) needs { MetalSys } fails { MetalError } {
+    q.dispatch_grid(pso, bindings, grid_x, 1, 1, tg_x, 1, 1)?
+}
+
+pub fn CommandQueue.render_clear(
+    q: CommandQueue,
+    mut color_tex: Texture,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.render_clear_draw(q.handle, 0, color_tex.handle, 0, r, g, b, a)
+    if rc != 0 {
+        fail last_error("render clear failed")
+    }
+}
+
+pub fn CommandQueue.render_clear_draw(
+    q: CommandQueue,
+    pso: RenderPipeline,
+    mut color_tex: Texture,
+    vert_count: u64,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.render_clear_draw(q.handle, pso.handle, color_tex.handle, vert_count, r, g, b, a)
+    if rc != 0 {
+        fail last_error("render clear/draw failed")
+    }
+}
+
+// --- Library ---
+
+pub fn Library.from_source(d: Device, source: str, language_version: u64) -> Library needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_library_source(d.handle, source, language_version)
+    if h == 0 {
+        fail last_error("failed to compile Metal library from source")
+    }
+    Library { handle: h }
+}
+
+pub fn Library.from_file(d: Device, path: str) -> Library needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_library_file(d.handle, path)
+    if h == 0 {
+        fail last_error("failed to load Metal library from file")
+    }
+    Library { handle: h }
+}
+
+pub fn Library.release(move lib: Library) needs { MetalSys } {
+    let Library { handle } = lib
+    MetalSys.release(handle)
+}
+
+pub fn Library.function(lib: Library, name: str) -> Function needs { MetalSys } fails { MetalError } {
+    Function.new(lib, name)?
+}
+
+// --- Function ---
+
+pub fn Function.new(lib: Library, name: str) -> Function needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_function(lib.handle, name)
+    if h == 0 {
+        fail last_error("failed to look up Metal function")
+    }
+    Function { handle: h }
+}
+
+pub fn Function.release(move func: Function) needs { MetalSys } {
+    let Function { handle } = func
+    MetalSys.release(handle)
+}
+
+// --- ComputePipeline ---
+
+pub fn ComputePipeline.new(d: Device, func: Function) -> ComputePipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_compute_pipeline(d.handle, func.handle)
+    if h == 0 {
+        fail last_error("failed to create compute pipeline")
+    }
+    ComputePipeline { handle: h }
+}
+
+pub fn ComputePipeline.release(move pso: ComputePipeline) needs { MetalSys } {
+    let ComputePipeline { handle } = pso
+    MetalSys.release(handle)
+}
+
+pub fn ComputePipeline.max_threads_per_threadgroup(pso: ComputePipeline) -> u64 needs { MetalSys } {
+    MetalSys.compute_pipeline_max_threads(pso.handle)
+}
+
+pub fn ComputePipeline.static_threadgroup_memory(pso: ComputePipeline) -> u64 needs { MetalSys } {
+    MetalSys.compute_pipeline_static_tg_mem(pso.handle)
+}
+
+// --- RenderPipeline ---
+
+pub fn RenderPipeline.new(d: Device, vert: Function, frag: Function, color0_fmt_raw: u64) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_render_pipeline(d.handle, vert.handle, frag.handle, color0_fmt_raw)
+    if h == 0 {
+        fail last_error("failed to create render pipeline")
+    }
+    RenderPipeline { handle: h }
+}
+
+pub fn RenderPipeline.new_no_fragment(d: Device, vert: Function) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_render_pipeline(d.handle, vert.handle, 0, 0)
+    if h == 0 {
+        fail last_error("failed to create vertex-only render pipeline")
+    }
+    RenderPipeline { handle: h }
+}
+
+pub fn RenderPipeline.release(move pso: RenderPipeline) needs { MetalSys } {
+    let RenderPipeline { handle } = pso
+    MetalSys.release(handle)
+}
+
+// --- MeshPipeline ---
+
+pub fn MeshPipeline.new(
+    d: Device,
+    mesh: Function,
+    frag: Function,
+    color0_fmt_raw: u64,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_mesh_pipeline(d.handle, 0, mesh.handle, frag.handle, color0_fmt_raw, 0)
+    if h == 0 {
+        fail last_error("failed to create mesh pipeline")
+    }
+    MeshPipeline { handle: h }
+}
+
+pub fn MeshPipeline.new_with_object(
+    d: Device,
+    obj: Function,
+    mesh: Function,
+    frag: Function,
+    color0_fmt_raw: u64,
+    payload_len: u64,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_mesh_pipeline(d.handle, obj.handle, mesh.handle, frag.handle, color0_fmt_raw, payload_len)
+    if h == 0 {
+        fail last_error("failed to create mesh pipeline")
+    }
+    MeshPipeline { handle: h }
+}
+
+pub fn MeshPipeline.release(move pso: MeshPipeline) needs { MetalSys } {
+    let MeshPipeline { handle } = pso
+    MetalSys.release(handle)
+}
+
+// --- Buffer ---
+
+pub fn Buffer.new(d: Device, len_bytes: u64) -> Buffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_buffer(d.handle, len_bytes)
+    if h == 0 {
+        fail last_error("failed to allocate Metal buffer")
+    }
+    Buffer { handle: h }
+}
+
+pub fn Buffer.from_bytes(d: Device, data: [u8]) -> Buffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_buffer_bytes(d.handle, data)
+    if h == 0 {
+        fail last_error("failed to allocate Metal buffer from bytes")
+    }
+    Buffer { handle: h }
+}
+
+pub fn Buffer.release(move b: Buffer) needs { MetalSys } {
+    let Buffer { handle } = b
+    MetalSys.release(handle)
+}
+
+pub fn Buffer.length(b: Buffer) -> u64 needs { MetalSys } {
+    MetalSys.buffer_length(b.handle)
+}
+
+pub fn Buffer.write_bytes(mut b: Buffer, offset: u64, data: [u8]) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.buffer_write(b.handle, offset, data)
+    if rc != 0 {
+        fail last_error("buffer write failed")
+    }
+}
+
+pub fn Buffer.read_bytes_into(b: Buffer, offset: u64, mut out: [u8]) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.buffer_read(b.handle, offset, mut out)
+    if rc != 0 {
+        fail last_error("buffer read failed")
+    }
+}
+
+pub fn Buffer.read_bytes(b: Buffer, offset: u64, len: u64) -> Vec<u8> needs { MetalSys } fails { MetalError } {
+    if b.handle == 0 {
+        fail MetalError { message: "null Metal buffer handle" }
+    }
+    let buflen = MetalSys.buffer_length(b.handle)
+    if offset > buflen || len > buflen - offset {
+        fail MetalError { message: "buffer read out of bounds: offset=$offset len=$len buffer_len=$buflen" }
+    }
+    if len == 0 {
+        return []
+    }
+    let out = alloc_zero_vec(len)
+    let rc = MetalSys.buffer_read(b.handle, offset, mut out.items.slice_mut(0, len))
+    if rc != 0 {
+        fail last_error("buffer read failed")
+    }
+    out
+}
+
+pub fn Buffer.write_u32s(mut b: Buffer, offset: u64, values: [u32]) needs { MetalSys } fails { MetalError } {
+    if values.len() > std.u64.MAX / 4 {
+        fail MetalError { message: "u32 slice byte length overflow" }
+    }
+    let packed = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        packed.push_u32_le(v)
+    }
+    b.write_bytes(offset, packed)?
+}
+
+pub fn Buffer.read_u32s(b: Buffer, offset: u64, count: u64) -> Vec<u32> needs { MetalSys } fails { MetalError } {
+    if count > std.u64.MAX / 4 {
+        fail MetalError { message: "u32 read byte length overflow" }
+    }
+    let raw = b.read_bytes(offset, count * 4)?
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(read_u32_le(raw, i * 4))
+    }
+    out
+}
+
+pub fn Buffer.write_f32s(mut b: Buffer, offset: u64, values: [f32]) needs { MetalSys } fails { MetalError } {
+    if values.len() > std.u64.MAX / 4 {
+        fail MetalError { message: "f32 slice byte length overflow" }
+    }
+    let packed = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        packed.push_u32_le(v.to_bits())
+    }
+    b.write_bytes(offset, packed)?
+}
+
+pub fn Buffer.read_f32s(b: Buffer, offset: u64, count: u64) -> Vec<f32> needs { MetalSys } fails { MetalError } {
+    if count > std.u64.MAX / 4 {
+        fail MetalError { message: "f32 read byte length overflow" }
+    }
+    let raw = b.read_bytes(offset, count * 4)?
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.f32.from_bits(read_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+// --- Texture ---
+
+pub fn Texture.new_2d(d: Device, width: u64, height: u64, pixel_format: u64, usage: u64) -> Texture needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_texture_2d(d.handle, width, height, pixel_format, usage)
+    if h == 0 {
+        fail last_error("failed to create 2D Metal texture")
+    }
+    Texture { handle: h }
+}
+
+pub fn Texture.release(move t: Texture) needs { MetalSys } {
+    let Texture { handle } = t
+    MetalSys.release(handle)
+}
+
+pub fn Texture.width(t: Texture) -> u64 needs { MetalSys } {
+    MetalSys.texture_width(t.handle)
+}
+
+pub fn Texture.height(t: Texture) -> u64 needs { MetalSys } {
+    MetalSys.texture_height(t.handle)
+}
+
+pub fn Texture.read_rgba8_into(t: Texture, x: u64, y: u64, w: u64, h: u64, mut out: [u8]) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.texture_read_rgba8(t.handle, x, y, w, h, mut out)
+    if rc != 0 {
+        fail last_error("texture RGBA8 read failed")
+    }
+}
+
+pub fn Texture.read_rgba8(t: Texture, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> needs { MetalSys } fails { MetalError } {
+    if t.handle == 0 {
+        fail MetalError { message: "null Metal texture handle" }
+    }
+    let tw = MetalSys.texture_width(t.handle)
+    let th = MetalSys.texture_height(t.handle)
+    if x > tw || w > tw - x || y > th || h > th - y {
+        fail MetalError { message: "texture read region ($x,$y ${w}x${h}) out of bounds for ${tw}x${th}" }
+    }
+    if w == 0 || h == 0 {
+        return []
+    }
+    if w > std.u64.MAX / 4 {
+        fail MetalError { message: "texture read row byte size overflow" }
+    }
+    let row_bytes = w * 4
+    if h > std.u64.MAX / row_bytes {
+        fail MetalError { message: "texture read total byte size overflow" }
+    }
+    let total = row_bytes * h
+    let out = alloc_zero_vec(total)
+    let rc = MetalSys.texture_read_rgba8(t.handle, x, y, w, h, mut out.items.slice_mut(0, total))
+    if rc != 0 {
+        fail last_error("texture RGBA8 read failed")
+    }
+    out
+}
+
+// --- Tensor ---
+
+pub fn Tensor.release(move t: Tensor) needs { MetalSys } {
+    let Tensor { handle } = t
+    MetalSys.release(handle)
+}
+
+pub fn Tensor.rank(t: Tensor) -> u64 needs { MetalSys } {
+    MetalSys.tensor_rank(t.handle)
+}
+
+pub fn Tensor.dim(t: Tensor, axis: u64) -> u64 needs { MetalSys } {
+    MetalSys.tensor_dim(t.handle, axis)
+}
+
+pub fn Tensor.dtype_raw(t: Tensor) -> u64 needs { MetalSys } {
+    MetalSys.tensor_dtype(t.handle)
+}
+
+pub fn Tensor.has_scales(t: Tensor) -> bool needs { MetalSys } {
+    MetalSys.tensor_has_scales(t.handle) != 0
+}
+
+pub fn Tensor.write_plane(
+    mut t: Tensor,
+    plane: TensorPlane,
+    origin: [u64],
+    dims: [u64],
+    strides: [u64],
+    bytes: [u8],
+) needs { MetalSys } fails { MetalError } {
+    let rank = dims.len()
+    if origin.len() != rank || strides.len() != rank {
+        fail MetalError { message: "tensor slice rank mismatch: origin=${origin.len()} dims=$rank strides=${strides.len()}" }
+    }
+    if rank == 0 {
+        fail MetalError { message: "tensor slice rank 0 out of valid range (1..=16)" }
+    }
+    let rc = MetalSys.tensor_write_plane(t.handle, plane.raw_value(), origin, dims, strides, rank, bytes)
+    if rc != 0 {
+        fail last_error("tensor plane write failed")
+    }
+}
+
+pub fn Tensor.read_plane_into(
+    t: Tensor,
+    plane: TensorPlane,
+    origin: [u64],
+    dims: [u64],
+    strides: [u64],
+    mut out: [u8],
+) needs { MetalSys } fails { MetalError } {
+    let rank = dims.len()
+    if origin.len() != rank || strides.len() != rank {
+        fail MetalError { message: "tensor slice rank mismatch: origin=${origin.len()} dims=$rank strides=${strides.len()}" }
+    }
+    if rank == 0 {
+        fail MetalError { message: "tensor slice rank 0 out of valid range (1..=16)" }
+    }
+    let rc = MetalSys.tensor_read_plane(t.handle, plane.raw_value(), origin, dims, strides, rank, mut out)
+    if rc != 0 {
+        fail last_error("tensor plane read failed")
+    }
+}
+
+pub fn Tensor.read_plane(
+    t: Tensor,
+    plane: TensorPlane,
+    origin: [u64],
+    dims: [u64],
+    strides: [u64],
+) -> Vec<u8> needs { MetalSys } fails { MetalError } {
+    if t.handle == 0 {
+        fail MetalError { message: "null Metal tensor handle" }
+    }
+    let t_rank = MetalSys.tensor_rank(t.handle)
+    if t_rank == 0 || t_rank > 16 {
+        fail last_error("invalid Metal tensor handle")
+    }
+    let rank = dims.len()
+    if rank != t_rank || origin.len() != t_rank || strides.len() != t_rank {
+        fail MetalError { message: "tensor slice rank mismatch: expected $t_rank, got origin=${origin.len()} dims=$rank strides=${strides.len()}" }
+    }
+    let bits: u64 = match plane {
+        .Data => tensor_dtype_bits(MetalSys.tensor_dtype(t.handle))
+        .Scales => {
+            if !t.has_scales() {
+                fail MetalError { message: "tensor has no auxiliary scales plane" }
+            }
+            8
+        }
+    }
+    if bits == 0 {
+        fail MetalError { message: "unsupported tensor data type" }
+    }
+    if bits < 8 {
+        let epb = 8 / bits
+        if origin[0] % epb != 0 {
+            fail MetalError { message: "tensor read origin[0] (${origin[0]}) must be a multiple of $epb elements" }
+        }
+        if dims[0] % epb != 0 {
+            fail MetalError { message: "tensor read dims[0] (${dims[0]}) must be a multiple of $epb elements" }
+        }
+    }
+    for i in 0..t_rank {
+        let base_dim = MetalSys.tensor_dim(t.handle, i)
+        let plane_dim = if plane == .Scales && i == 0 {
+            if base_dim % 32 != 0 {
+                fail MetalError { message: "scaled tensor dim[0] ($base_dim) is not divisible by 32" }
+            }
+            base_dim / 32
+        } else {
+            base_dim
+        }
+        if dims[i] == 0 {
+            fail MetalError { message: "tensor slice dims[$i] must be greater than zero" }
+        }
+        if origin[i] > plane_dim || dims[i] > plane_dim - origin[i] {
+            fail MetalError { message: "tensor slice out of bounds at axis $i" }
+        }
+    }
+    let total = compute_tensor_min_bytes(dims, strides, bits)?
+    let out = alloc_zero_vec(total)
+    let rc = MetalSys.tensor_read_plane(
+        t.handle,
+        plane.raw_value(),
+        origin,
+        dims,
+        strides,
+        rank,
+        mut out.items.slice_mut(0, total),
+    )
+    if rc != 0 {
+        fail last_error("tensor plane read failed")
+    }
+    out
+}
+
+pub fn Tensor.write_data_2d(mut t: Tensor, bytes: [u8]) needs { MetalSys } fails { MetalError } {
+    let r = t.rank()
+    if r != 2 {
+        fail MetalError { message: "write_data_2d requires rank-2 tensor (got rank $r)" }
+    }
+    let d0 = t.dim(0)
+    let d1 = t.dim(1)
+    let origin: [u64; 2] = [0, 0]
+    let dims: [u64; 2] = [d0, d1]
+    let strides: [u64; 2] = [1, d0]
+    t.write_plane(.Data, origin, dims, strides, bytes)?
+}
+
+pub fn Tensor.write_scales_2d(mut t: Tensor, scales: [u8]) needs { MetalSys } fails { MetalError } {
+    let r = t.rank()
+    if r != 2 {
+        fail MetalError { message: "write_scales_2d requires rank-2 tensor (got rank $r)" }
+    }
+    if !t.has_scales() {
+        fail MetalError { message: "tensor has no auxiliary scales plane" }
+    }
+    let d0 = t.dim(0)
+    let d1 = t.dim(1)
+    if d0 % 32 != 0 {
+        fail MetalError { message: "scaled tensor dim[0] ($d0) is not divisible by 32" }
+    }
+    let s0 = d0 / 32
+    let origin: [u64; 2] = [0, 0]
+    let dims: [u64; 2] = [s0, d1]
+    let strides: [u64; 2] = [1, s0]
+    t.write_plane(.Scales, origin, dims, strides, scales)?
+}
+
+pub fn Tensor.read_f32s_2d(t: Tensor) -> Vec<f32> needs { MetalSys } fails { MetalError } {
+    let r = t.rank()
+    if r != 2 {
+        fail MetalError { message: "read_f32s_2d requires rank-2 tensor (got rank $r)" }
+    }
+    let dt = t.dtype_raw()
+    if dt != TensorDataType.Float32.raw_value() {
+        fail MetalError { message: "read_f32s_2d requires Float32 tensor (got dtype $dt)" }
+    }
+    let d0 = t.dim(0)
+    let d1 = t.dim(1)
+    let origin: [u64; 2] = [0, 0]
+    let dims: [u64; 2] = [d0, d1]
+    let strides: [u64; 2] = [1, d0]
+    let raw = t.read_plane(.Data, origin, dims, strides)?
+    let count = d0 * d1
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.f32.from_bits(read_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+pub fn Tensor.read_i32s_2d(t: Tensor) -> Vec<i32> needs { MetalSys } fails { MetalError } {
+    let r = t.rank()
+    if r != 2 {
+        fail MetalError { message: "read_i32s_2d requires rank-2 tensor (got rank $r)" }
+    }
+    let dt = t.dtype_raw()
+    if dt != TensorDataType.Int32.raw_value() {
+        fail MetalError { message: "read_i32s_2d requires Int32 tensor (got dtype $dt)" }
+    }
+    let d0 = t.dim(0)
+    let d1 = t.dim(1)
+    let origin: [u64; 2] = [0, 0]
+    let dims: [u64; 2] = [d0, d1]
+    let strides: [u64; 2] = [1, d0]
+    let raw = t.read_plane(.Data, origin, dims, strides)?
+    let count = d0 * d1
+    let out: Vec<i32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(u32_bits_to_i32(read_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+// --- CommandQueue4 ---
+
+pub fn CommandQueue4.release(move q: CommandQueue4) needs { MetalSys } {
+    let CommandQueue4 { handle } = q
+    MetalSys.release(handle)
+}
+
+/// Dispatches a compute grid of `(gx, gy, gz)` threadgroups of size `(tx, ty, tz)` on Metal 4.
+pub fn CommandQueue4.dispatch_grid(
+    q: CommandQueue4,
+    pso: ComputePipeline,
+    bindings: Compute4Bindings,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) needs { MetalSys } fails { MetalError } {
+    let empty: [u64; 1] = [0]
+    let bs = if bindings.buffer_slots.is_empty() { empty[0..1] } else { bindings.buffer_slots.view_of() }
+    let bh = if bindings.buffers.is_empty() { empty[0..1] } else { bindings.buffers.view_of() }
+    let ts = if bindings.texture_slots.is_empty() { empty[0..1] } else { bindings.texture_slots.view_of() }
+    let th = if bindings.textures.is_empty() { empty[0..1] } else { bindings.textures.view_of() }
+    let ns = if bindings.tensor_slots.is_empty() { empty[0..1] } else { bindings.tensor_slots.view_of() }
+    let nh = if bindings.tensors.is_empty() { empty[0..1] } else { bindings.tensors.view_of() }
+    let rc = MetalSys.queue4_dispatch_grid(
+        q.handle,
+        pso.handle,
+        gx,
+        gy,
+        gz,
+        tx,
+        ty,
+        tz,
+        bs,
+        bh,
+        bindings.buffers.len(),
+        ts,
+        th,
+        bindings.textures.len(),
+        ns,
+        nh,
+        bindings.tensors.len(),
+    )
+    if rc != 0 {
+        fail last_error("Metal 4 compute dispatch failed")
+    }
+}
+
+/// Dispatches `grid_x` threadgroups of `(tg_x, 1, 1)` threads on Metal 4.
+pub fn CommandQueue4.dispatch_1d(
+    q: CommandQueue4,
+    pso: ComputePipeline,
+    bindings: Compute4Bindings,
+    grid_x: u64,
+    tg_x: u64,
+) needs { MetalSys } fails { MetalError } {
+    q.dispatch_grid(pso, bindings, grid_x, 1, 1, tg_x, 1, 1)?
+}
+
+
+// --- v0.3.0 Fast Rendering Constants, Enums & Descriptors ---
+
+/// Pixel format raw values matching `MTLPixelFormat`.
+pub const PIXEL_FORMAT_R8_UNORM: u64 = 10
+pub const PIXEL_FORMAT_R8_UINT: u64 = 13
+pub const PIXEL_FORMAT_R16_UNORM: u64 = 20
+pub const PIXEL_FORMAT_R16_UINT: u64 = 23
+pub const PIXEL_FORMAT_R16_FLOAT: u64 = 25
+pub const PIXEL_FORMAT_RG8_UNORM: u64 = 30
+pub const PIXEL_FORMAT_R32_UINT: u64 = 53
+pub const PIXEL_FORMAT_R32_SINT: u64 = 54
+pub const PIXEL_FORMAT_R32_FLOAT: u64 = 55
+pub const PIXEL_FORMAT_RG16_UNORM: u64 = 60
+pub const PIXEL_FORMAT_RG16_UINT: u64 = 63
+pub const PIXEL_FORMAT_RG16_FLOAT: u64 = 65
+pub const PIXEL_FORMAT_RGBA8_UNORM: u64 = 70
+pub const PIXEL_FORMAT_RGBA8_UNORM_SRGB: u64 = 71
+pub const PIXEL_FORMAT_RGBA8_SNORM: u64 = 72
+pub const PIXEL_FORMAT_RGBA8_UINT: u64 = 73
+pub const PIXEL_FORMAT_RGBA8_SINT: u64 = 74
+pub const PIXEL_FORMAT_BGRA8_UNORM: u64 = 80
+pub const PIXEL_FORMAT_BGRA8_UNORM_SRGB: u64 = 81
+pub const PIXEL_FORMAT_RGB10A2_UNORM: u64 = 90
+pub const PIXEL_FORMAT_RG11B10_FLOAT: u64 = 92
+pub const PIXEL_FORMAT_RGB9E5_FLOAT: u64 = 93
+pub const PIXEL_FORMAT_RG32_FLOAT: u64 = 105
+pub const PIXEL_FORMAT_RGBA16_UNORM: u64 = 110
+pub const PIXEL_FORMAT_RGBA16_UINT: u64 = 113
+pub const PIXEL_FORMAT_RGBA16_FLOAT: u64 = 115
+pub const PIXEL_FORMAT_RGBA32_UINT: u64 = 123
+pub const PIXEL_FORMAT_RGBA32_SINT: u64 = 124
+pub const PIXEL_FORMAT_RGBA32_FLOAT: u64 = 125
+pub const PIXEL_FORMAT_DEPTH16_UNORM: u64 = 250
+pub const PIXEL_FORMAT_DEPTH32_FLOAT: u64 = 252
+pub const PIXEL_FORMAT_STENCIL8: u64 = 253
+pub const PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8: u64 = 260
+
+/// Texture usage bit flags matching `MTLTextureUsage`.
+pub const TEXTURE_USAGE_SHADER_READ: u64 = 1
+pub const TEXTURE_USAGE_SHADER_WRITE: u64 = 2
+pub const TEXTURE_USAGE_RENDER_TARGET: u64 = 4
+pub const TEXTURE_USAGE_PIXEL_FORMAT_VIEW: u64 = 16
+pub const TEXTURE_USAGE_SHADER_ATOMIC: u64 = 32
+
+/// Indirect command buffer command type bits matching `MTLIndirectCommandType`.
+pub const ICB_CMD_DRAW: u64 = 1
+pub const ICB_CMD_DRAW_INDEXED: u64 = 2
+pub const ICB_CMD_CONCURRENT_DISPATCH: u64 = 32
+pub const ICB_CMD_CONCURRENT_DISPATCH_THREADS: u64 = 64
+pub const ICB_CMD_DRAW_MESH_THREADGROUPS: u64 = 128
+pub const ICB_CMD_DRAW_MESH_THREADS: u64 = 256
+
+/// Render stage bit flags matching `MTLRenderStages`.
+pub const RENDER_STAGE_VERTEX: u64 = 1
+pub const RENDER_STAGE_FRAGMENT: u64 = 2
+pub const RENDER_STAGE_TILE: u64 = 4
+pub const RENDER_STAGE_OBJECT: u64 = 8
+pub const RENDER_STAGE_MESH: u64 = 16
+
+/// Resource residency usage flags matching `MTLResourceUsage`.
+pub const RESOURCE_USAGE_READ: u64 = 1
+pub const RESOURCE_USAGE_WRITE: u64 = 2
+
+/// Device render capability bits returned by `Device.render_caps`.
+pub const RENDER_CAP_RAYTRACING: u64 = 1
+pub const RENDER_CAP_RAYTRACING_FROM_RENDER: u64 = 1 << 1
+pub const RENDER_CAP_SHADER_BARYCENTRICS: u64 = 1 << 2
+pub const RENDER_CAP_PULL_MODEL_INTERP: u64 = 1 << 3
+pub const RENDER_CAP_MSAA_32BIT: u64 = 1 << 4
+pub const RENDER_CAP_FLOAT32_FILTERING: u64 = 1 << 5
+pub const RENDER_CAP_BC_COMPRESSION: u64 = 1 << 6
+pub const RENDER_CAP_RASTER_ORDER_GROUPS: u64 = 1 << 7
+pub const RENDER_CAP_FUNCTION_POINTERS_RENDER: u64 = 1 << 8
+pub const RENDER_CAP_RASTERIZATION_RATE_MAP: u64 = 1 << 9
+pub const RENDER_CAP_VERTEX_AMPLIFICATION_2: u64 = 1 << 10
+pub const RENDER_CAP_SAMPLE_COUNT_4: u64 = 1 << 11
+pub const RENDER_CAP_SAMPLE_COUNT_8: u64 = 1 << 12
+pub const RENDER_CAP_DYNAMIC_CACHING: u64 = 1 << 13
+pub const RENDER_CAP_MESH_SHADERS: u64 = 1 << 14
+pub const RENDER_CAP_PLACEMENT_SPARSE: u64 = 1 << 15
+pub const RENDER_CAP_LOSSY_COMPRESSION: u64 = 1 << 16
+
+/// Storage mode matching `MTLStorageMode`.
+@derive(Copy, Eq, Show)
+pub enum StorageMode {
+    Shared
+    Private
+    Memoryless
+}
+
+pub fn StorageMode.raw_value(m: StorageMode) -> u64 {
+    match m {
+        .Shared => 0
+        .Private => 2
+        .Memoryless => 3
+    }
+}
+
+/// Render attachment load action matching `MTLLoadAction`.
+@derive(Copy, Eq, Show)
+pub enum LoadAction {
+    DontCare
+    Load
+    Clear
+}
+
+pub fn LoadAction.raw_value(a: LoadAction) -> u64 {
+    match a {
+        .DontCare => 0
+        .Load => 1
+        .Clear => 2
+    }
+}
+
+/// Render attachment store action matching `MTLStoreAction`.
+@derive(Copy, Eq, Show)
+pub enum StoreAction {
+    DontCare
+    Store
+    MultisampleResolve
+    StoreAndMultisampleResolve
+}
+
+pub fn StoreAction.raw_value(a: StoreAction) -> u64 {
+    match a {
+        .DontCare => 0
+        .Store => 1
+        .MultisampleResolve => 2
+        .StoreAndMultisampleResolve => 3
+    }
+}
+
+/// Texture compression mode matching `MTLTextureCompressionType`.
+@derive(Copy, Eq, Show)
+pub enum CompressionType {
+    Lossless
+    Lossy
+}
+
+pub fn CompressionType.raw_value(c: CompressionType) -> u64 {
+    match c {
+        .Lossless => 0
+        .Lossy => 1
+    }
+}
+
+/// Depth/stencil compare function matching `MTLCompareFunction`.
+@derive(Copy, Eq, Show)
+pub enum CompareFn {
+    Never
+    Less
+    Equal
+    LessEqual
+    Greater
+    NotEqual
+    GreaterEqual
+    Always
+}
+
+pub fn CompareFn.raw_value(f: CompareFn) -> u64 {
+    match f {
+        .Never => 0
+        .Less => 1
+        .Equal => 2
+        .LessEqual => 3
+        .Greater => 4
+        .NotEqual => 5
+        .GreaterEqual => 6
+        .Always => 7
+    }
+}
+
+/// Preset color-attachment blending modes for MRT render pipelines.
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    None
+    Alpha
+    Additive
+    PremulAlpha
+}
+
+pub fn BlendMode.raw_value(b: BlendMode) -> u64 {
+    match b {
+        .None => 0
+        .Alpha => 1
+        .Additive => 2
+        .PremulAlpha => 3
+    }
+}
+
+/// Primitive culling mode matching `MTLCullMode`.
+@derive(Copy, Eq, Show)
+pub enum CullMode {
+    None
+    Front
+    Back
+}
+
+pub fn CullMode.raw_value(c: CullMode) -> u64 {
+    match c {
+        .None => 0
+        .Front => 1
+        .Back => 2
+    }
+}
+
+/// Front-face winding order matching `MTLWinding`.
+@derive(Copy, Eq, Show)
+pub enum Winding {
+    Clockwise
+    CounterClockwise
+}
+
+pub fn Winding.raw_value(w: Winding) -> u64 {
+    match w {
+        .Clockwise => 0
+        .CounterClockwise => 1
+    }
+}
+
+/// Primitive topology matching `MTLPrimitiveType`.
+@derive(Copy, Eq, Show)
+pub enum PrimitiveType {
+    Point
+    Line
+    LineStrip
+    Triangle
+    TriangleStrip
+}
+
+pub fn PrimitiveType.raw_value(p: PrimitiveType) -> u64 {
+    match p {
+        .Point => 0
+        .Line => 1
+        .LineStrip => 2
+        .Triangle => 3
+        .TriangleStrip => 4
+    }
+}
+
+/// Index element type matching `MTLIndexType`.
+@derive(Copy, Eq, Show)
+pub enum IndexType {
+    UInt16
+    UInt32
+}
+
+pub fn IndexType.raw_value(t: IndexType) -> u64 {
+    match t {
+        .UInt16 => 0
+        .UInt32 => 1
+    }
+}
+
+/// Bitmask of device rendering capabilities returned by `Device.render_caps`.
+@derive(Copy, Eq, Show)
+pub struct RenderCaps {
+    pub bits: u64
+}
+
+pub fn RenderCaps.has(caps: RenderCaps, flag: u64) -> bool {
+    (caps.bits & flag) == flag
+}
+
+pub fn RenderCaps.raytracing(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_RAYTRACING)
+}
+
+pub fn RenderCaps.raytracing_from_render(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_RAYTRACING_FROM_RENDER)
+}
+
+pub fn RenderCaps.shader_barycentrics(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_SHADER_BARYCENTRICS)
+}
+
+pub fn RenderCaps.pull_model_interpolation(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_PULL_MODEL_INTERP)
+}
+
+pub fn RenderCaps.msaa_32bit(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_MSAA_32BIT)
+}
+
+pub fn RenderCaps.float32_filtering(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_FLOAT32_FILTERING)
+}
+
+pub fn RenderCaps.bc_compression(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_BC_COMPRESSION)
+}
+
+pub fn RenderCaps.raster_order_groups(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_RASTER_ORDER_GROUPS)
+}
+
+pub fn RenderCaps.function_pointers_from_render(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_FUNCTION_POINTERS_RENDER)
+}
+
+pub fn RenderCaps.rasterization_rate_map(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_RASTERIZATION_RATE_MAP)
+}
+
+pub fn RenderCaps.vertex_amplification_2(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_VERTEX_AMPLIFICATION_2)
+}
+
+pub fn RenderCaps.sample_count_4(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_SAMPLE_COUNT_4)
+}
+
+pub fn RenderCaps.sample_count_8(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_SAMPLE_COUNT_8)
+}
+
+pub fn RenderCaps.dynamic_caching(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_DYNAMIC_CACHING)
+}
+
+pub fn RenderCaps.mesh_shaders(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_MESH_SHADERS)
+}
+
+pub fn RenderCaps.placement_sparse(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_PLACEMENT_SPARSE)
+}
+
+pub fn RenderCaps.lossy_compression(caps: RenderCaps) -> bool {
+    caps.has(RENDER_CAP_LOSSY_COMPRESSION)
+}
+
+/// Descriptor for `Texture.new_2d_ex` and `Device.new_texture_2d_ex`.
+@derive(Copy, Eq, Show)
+pub struct Texture2dDesc {
+    pub width: u64
+    pub height: u64
+    pub mip_levels: u64
+    pub sample_count: u64
+    pub pixel_format: u64
+    pub storage_mode: StorageMode
+    pub usage: u64
+    pub compression: CompressionType
+}
+
+pub fn Texture2dDesc.new(width: u64, height: u64, pixel_format: u64) -> Texture2dDesc {
+    Texture2dDesc {
+        width: width
+        height: height
+        mip_levels: 1
+        sample_count: 1
+        pixel_format: pixel_format
+        storage_mode: .Shared
+        usage: TEXTURE_USAGE_SHADER_READ
+        compression: .Lossless
+    }
+}
+
+/// Descriptor for `RenderPipeline.new_mrt` and `RenderPipeline.new_mrt_no_fragment`.
+@derive(Eq, Show)
+pub struct RenderPipelineDesc {
+    pub color_formats: [u64; 8]
+    pub color_count: u64
+    pub depth_format: u64
+    pub sample_count: u64
+    pub blend_mode: BlendMode
+    pub support_icb: bool
+}
+
+pub fn RenderPipelineDesc.new() -> RenderPipelineDesc {
+    RenderPipelineDesc {
+        color_formats: [0; 8]
+        color_count: 0
+        depth_format: 0
+        sample_count: 1
+        blend_mode: .None
+        support_icb: false
+    }
+}
+
+pub fn RenderPipelineDesc.single(color0_format: u64) -> RenderPipelineDesc {
+    let fmts: [u64; 8] = [0; 8]
+    fmts[0] = color0_format
+    RenderPipelineDesc {
+        color_formats: fmts
+        color_count: 1
+        depth_format: 0
+        sample_count: 1
+        blend_mode: .None
+        support_icb: false
+    }
+}
+
+/// Descriptor for `MeshPipeline.new_mrt` and `MeshPipeline.new_mrt_with_object`.
+@derive(Eq, Show)
+pub struct MeshPipelineDesc {
+    pub color_formats: [u64; 8]
+    pub color_count: u64
+    pub depth_format: u64
+    pub sample_count: u64
+    pub payload_len: u64
+    pub support_icb: bool
+}
+
+pub fn MeshPipelineDesc.new() -> MeshPipelineDesc {
+    MeshPipelineDesc {
+        color_formats: [0; 8]
+        color_count: 0
+        depth_format: 0
+        sample_count: 1
+        payload_len: 0
+        support_icb: false
+    }
+}
+
+pub fn MeshPipelineDesc.single(color0_format: u64) -> MeshPipelineDesc {
+    let fmts: [u64; 8] = [0; 8]
+    fmts[0] = color0_format
+    MeshPipelineDesc {
+        color_formats: fmts
+        color_count: 1
+        depth_format: 0
+        sample_count: 1
+        payload_len: 0
+        support_icb: false
+    }
+}
+
+/// Descriptor for `TilePipeline.new`.
+@derive(Eq, Show)
+pub struct TilePipelineDesc {
+    pub color_formats: [u64; 8]
+    pub color_count: u64
+    pub sample_count: u64
+    pub threadgroup_matches_tile: bool
+}
+
+pub fn TilePipelineDesc.new() -> TilePipelineDesc {
+    TilePipelineDesc {
+        color_formats: [0; 8]
+        color_count: 0
+        sample_count: 1
+        threadgroup_matches_tile: false
+    }
+}
+
+pub fn TilePipelineDesc.single(color0_format: u64) -> TilePipelineDesc {
+    let fmts: [u64; 8] = [0; 8]
+    fmts[0] = color0_format
+    TilePipelineDesc {
+        color_formats: fmts
+        color_count: 1
+        sample_count: 1
+        threadgroup_matches_tile: false
+    }
+}
+
+/// Descriptor for `DepthStencilState.new`.
+@derive(Copy, Eq, Show)
+pub struct DepthStencilDesc {
+    pub compare: CompareFn
+    pub depth_write: bool
+}
+
+pub fn DepthStencilDesc.new(compare: CompareFn) -> DepthStencilDesc {
+    DepthStencilDesc {
+        compare: compare
+        depth_write: false
+    }
+}
+
+/// Descriptor for `IndirectCommandBuffer.new`.
+@derive(Copy, Eq, Show)
+pub struct IcbDesc {
+    pub max_commands: u64
+    pub command_types: u64
+    pub inherit_pipeline_state: bool
+    pub inherit_buffers: bool
+    pub max_vertex_buffers: u64
+    pub max_fragment_buffers: u64
+    pub max_object_buffers: u64
+    pub max_mesh_buffers: u64
+}
+
+pub fn IcbDesc.new(max_commands: u64, command_types: u64) -> IcbDesc {
+    IcbDesc {
+        max_commands: max_commands
+        command_types: command_types
+        inherit_pipeline_state: false
+        inherit_buffers: false
+        max_vertex_buffers: 0
+        max_fragment_buffers: 0
+        max_object_buffers: 0
+        max_mesh_buffers: 0
+    }
+}
+
+priv fn bool_u64(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+priv fn i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0 {
+        v.to_u64()
+    } else {
+        (v + 0x4000_0000_0000_0000 + 0x4000_0000_0000_0000).to_u64() | 0x8000_0000_0000_0000
+    }
+}
+
+/// Returns the GPU execution duration in nanoseconds of the most recent submission on this thread.
+pub fn last_gpu_time_ns() -> u64 needs { MetalSys } {
+    MetalSys.last_gpu_time_ns()
+}
+
+// --- Device v0.3.0 extensions ---
+
+pub fn Device.render_caps(d: Device) -> RenderCaps needs { MetalSys } {
+    RenderCaps { bits: MetalSys.device_render_caps(d.handle) }
+}
+
+pub fn Device.sparse_tile_bytes(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_sparse_tile_bytes(d.handle)
+}
+
+pub fn Device.new_buffer_private(d: Device, len_bytes: u64) -> Buffer needs { MetalSys } fails { MetalError } {
+    Buffer.new_private(d, len_bytes)?
+}
+
+pub fn Device.new_texture_2d_ex(d: Device, desc: Texture2dDesc) -> Texture needs { MetalSys } fails { MetalError } {
+    Texture.new_2d_ex(d, desc)?
+}
+
+pub fn Device.new_render_pipeline_mrt(
+    d: Device,
+    vert: Function,
+    frag: Function,
+    desc: RenderPipelineDesc,
+) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    RenderPipeline.new_mrt(d, vert, frag, desc)?
+}
+
+pub fn Device.new_render_pipeline_mrt_no_fragment(
+    d: Device,
+    vert: Function,
+    desc: RenderPipelineDesc,
+) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    RenderPipeline.new_mrt_no_fragment(d, vert, desc)?
+}
+
+pub fn Device.new_mesh_pipeline_mrt(
+    d: Device,
+    mesh: Function,
+    frag: Function,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    MeshPipeline.new_mrt(d, mesh, frag, desc)?
+}
+
+pub fn Device.new_mesh_pipeline_mrt_with_object(
+    d: Device,
+    obj: Function,
+    mesh: Function,
+    frag: Function,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    MeshPipeline.new_mrt_with_object(d, obj, mesh, frag, desc)?
+}
+
+pub fn Device.new_tile_pipeline(
+    d: Device,
+    tile: Function,
+    desc: TilePipelineDesc,
+) -> TilePipeline needs { MetalSys } fails { MetalError } {
+    TilePipeline.new(d, tile, desc)?
+}
+
+pub fn Device.new_depth_stencil_state(
+    d: Device,
+    desc: DepthStencilDesc,
+) -> DepthStencilState needs { MetalSys } fails { MetalError } {
+    DepthStencilState.new(d, desc)?
+}
+
+pub fn Device.new_icb(d: Device, desc: IcbDesc) -> IndirectCommandBuffer needs { MetalSys } fails { MetalError } {
+    IndirectCommandBuffer.new(d, desc)?
+}
+
+pub fn Device.new_residency_set(d: Device, initial_cap: u64) -> ResidencySet needs { MetalSys } fails { MetalError } {
+    ResidencySet.new(d, initial_cap)?
+}
+
+// --- Buffer & Texture v0.3.0 extensions ---
+
+pub fn Buffer.new_private(d: Device, len_bytes: u64) -> Buffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_buffer_private(d.handle, len_bytes)
+    if h == 0 {
+        fail last_error("failed to allocate private Metal buffer")
+    }
+    Buffer { handle: h }
+}
+
+pub fn Buffer.gpu_address(b: Buffer) -> u64 needs { MetalSys } {
+    MetalSys.buffer_gpu_address(b.handle)
+}
+
+pub fn Texture.new_2d_ex(d: Device, desc: Texture2dDesc) -> Texture needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_texture_2d_ex(
+        d.handle,
+        desc.width,
+        desc.height,
+        desc.mip_levels,
+        desc.sample_count,
+        desc.pixel_format,
+        desc.storage_mode.raw_value(),
+        desc.usage,
+        desc.compression.raw_value(),
+    )
+    if h == 0 {
+        fail last_error("failed to create 2D Metal texture")
+    }
+    Texture { handle: h }
+}
+
+pub fn Texture.read_bytes_into(
+    t: Texture,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    bpp: u64,
+    mut out: [u8],
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.texture_read_bytes(t.handle, x, y, w, h, bpp, mut out)
+    if rc != 0 {
+        fail last_error("texture byte read failed")
+    }
+}
+
+pub fn Texture.read_bytes(
+    t: Texture,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    bpp: u64,
+) -> Vec<u8> needs { MetalSys } fails { MetalError } {
+    if t.handle == 0 {
+        fail MetalError { message: "null Metal texture handle" }
+    }
+    if w == 0 || h == 0 {
+        fail MetalError { message: "texture read region must be non-empty" }
+    }
+    if bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16 {
+        fail MetalError { message: "texture read bpp $bpp must be one of 1, 2, 4, 8, 16" }
+    }
+    let tw = MetalSys.texture_width(t.handle)
+    let th = MetalSys.texture_height(t.handle)
+    if x > tw || w > tw - x || y > th || h > th - y {
+        fail MetalError { message: "texture read region ($x,$y ${w}x${h}) out of bounds for ${tw}x${th}" }
+    }
+    if w > std.u64.MAX / bpp {
+        fail MetalError { message: "texture read row byte size overflow" }
+    }
+    let row_bytes = w * bpp
+    if h > std.u64.MAX / row_bytes {
+        fail MetalError { message: "texture read total byte size overflow" }
+    }
+    let total = row_bytes * h
+    let out = alloc_zero_vec(total)
+    let rc = MetalSys.texture_read_bytes(t.handle, x, y, w, h, bpp, mut out.items.slice_mut(0, total))
+    if rc != 0 {
+        fail last_error("texture byte read failed")
+    }
+    out
+}
+
+// --- Pipeline, DepthStencil, ICB & ResidencySet v0.3.0 extensions ---
+
+pub fn RenderPipeline.new_mrt(
+    d: Device,
+    vert: Function,
+    frag: Function,
+    desc: RenderPipelineDesc,
+) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    if desc.color_count > 8 {
+        fail MetalError { message: "render pipeline color_count ${desc.color_count} exceeds limit 8" }
+    }
+    let h = MetalSys.new_render_pipeline_mrt(
+        d.handle,
+        vert.handle,
+        frag.handle,
+        desc.color_formats[0..desc.color_count],
+        desc.depth_format,
+        desc.sample_count,
+        desc.blend_mode.raw_value(),
+        bool_u64(desc.support_icb),
+    )
+    if h == 0 {
+        fail last_error("failed to create MRT render pipeline")
+    }
+    RenderPipeline { handle: h }
+}
+
+pub fn RenderPipeline.new_mrt_no_fragment(
+    d: Device,
+    vert: Function,
+    desc: RenderPipelineDesc,
+) -> RenderPipeline needs { MetalSys } fails { MetalError } {
+    if desc.color_count > 8 {
+        fail MetalError { message: "render pipeline color_count ${desc.color_count} exceeds limit 8" }
+    }
+    let h = MetalSys.new_render_pipeline_mrt(
+        d.handle,
+        vert.handle,
+        0,
+        desc.color_formats[0..desc.color_count],
+        desc.depth_format,
+        desc.sample_count,
+        desc.blend_mode.raw_value(),
+        bool_u64(desc.support_icb),
+    )
+    if h == 0 {
+        fail last_error("failed to create fragment-less MRT render pipeline")
+    }
+    RenderPipeline { handle: h }
+}
+
+pub fn RenderPipeline.imageblock_sample_len(pso: RenderPipeline) -> u64 needs { MetalSys } {
+    MetalSys.render_pso_imageblock_sample_len(pso.handle)
+}
+
+pub fn MeshPipeline.new_mrt(
+    d: Device,
+    mesh: Function,
+    frag: Function,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    if desc.color_count > 8 {
+        fail MetalError { message: "mesh pipeline color_count ${desc.color_count} exceeds limit 8" }
+    }
+    let h = MetalSys.new_mesh_pipeline_mrt(
+        d.handle,
+        0,
+        mesh.handle,
+        frag.handle,
+        desc.color_formats[0..desc.color_count],
+        desc.depth_format,
+        desc.sample_count,
+        desc.payload_len,
+        bool_u64(desc.support_icb),
+    )
+    if h == 0 {
+        fail last_error("failed to create MRT mesh pipeline")
+    }
+    MeshPipeline { handle: h }
+}
+
+pub fn MeshPipeline.new_mrt_with_object(
+    d: Device,
+    obj: Function,
+    mesh: Function,
+    frag: Function,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    if desc.color_count > 8 {
+        fail MetalError { message: "mesh pipeline color_count ${desc.color_count} exceeds limit 8" }
+    }
+    let h = MetalSys.new_mesh_pipeline_mrt(
+        d.handle,
+        obj.handle,
+        mesh.handle,
+        frag.handle,
+        desc.color_formats[0..desc.color_count],
+        desc.depth_format,
+        desc.sample_count,
+        desc.payload_len,
+        bool_u64(desc.support_icb),
+    )
+    if h == 0 {
+        fail last_error("failed to create MRT mesh pipeline")
+    }
+    MeshPipeline { handle: h }
+}
+
+pub fn MeshPipeline.new_mrt_no_fragment(
+    d: Device,
+    mesh: Function,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { MetalSys } fails { MetalError } {
+    if desc.color_count > 8 {
+        fail MetalError { message: "mesh pipeline color_count ${desc.color_count} exceeds limit 8" }
+    }
+    let h = MetalSys.new_mesh_pipeline_mrt(
+        d.handle,
+        0,
+        mesh.handle,
+        0,
+        desc.color_formats[0..desc.color_count],
+        desc.depth_format,
+        desc.sample_count,
+        desc.payload_len,
+        bool_u64(desc.support_icb),
+    )
+    if h == 0 {
+        fail last_error("failed to create fragment-less MRT mesh pipeline")
+    }
+    MeshPipeline { handle: h }
+}
+
+pub fn MeshPipeline.imageblock_sample_len(pso: MeshPipeline) -> u64 needs { MetalSys } {
+    MetalSys.render_pso_imageblock_sample_len(pso.handle)
+}
+
+pub fn TilePipeline.new(
+    d: Device,
+    tile: Function,
+    desc: TilePipelineDesc,
+) -> TilePipeline needs { MetalSys } fails { MetalError } {
+    if desc.color_count > 8 {
+        fail MetalError { message: "tile pipeline color_count ${desc.color_count} exceeds limit 8" }
+    }
+    let h = MetalSys.new_tile_pipeline(
+        d.handle,
+        tile.handle,
+        desc.color_formats[0..desc.color_count],
+        desc.sample_count,
+        bool_u64(desc.threadgroup_matches_tile),
+    )
+    if h == 0 {
+        fail last_error("failed to create tile pipeline")
+    }
+    TilePipeline { handle: h }
+}
+
+pub fn TilePipeline.release(move pso: TilePipeline) needs { MetalSys } {
+    let TilePipeline { handle } = pso
+    MetalSys.release(handle)
+}
+
+pub fn TilePipeline.imageblock_sample_len(pso: TilePipeline) -> u64 needs { MetalSys } {
+    MetalSys.render_pso_imageblock_sample_len(pso.handle)
+}
+
+pub fn DepthStencilState.new(d: Device, desc: DepthStencilDesc) -> DepthStencilState needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_depth_stencil_state(d.handle, desc.compare.raw_value(), bool_u64(desc.depth_write))
+    if h == 0 {
+        fail last_error("failed to create depth-stencil state")
+    }
+    DepthStencilState { handle: h }
+}
+
+pub fn DepthStencilState.release(move dss: DepthStencilState) needs { MetalSys } {
+    let DepthStencilState { handle } = dss
+    MetalSys.release(handle)
+}
+
+pub fn IndirectCommandBuffer.new(d: Device, desc: IcbDesc) -> IndirectCommandBuffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_icb(
+        d.handle,
+        desc.max_commands,
+        desc.command_types,
+        bool_u64(desc.inherit_pipeline_state),
+        bool_u64(desc.inherit_buffers),
+        desc.max_vertex_buffers,
+        desc.max_fragment_buffers,
+        desc.max_object_buffers,
+        desc.max_mesh_buffers,
+    )
+    if h == 0 {
+        fail last_error("failed to create indirect command buffer")
+    }
+    IndirectCommandBuffer { handle: h }
+}
+
+pub fn IndirectCommandBuffer.release(move icb: IndirectCommandBuffer) needs { MetalSys } {
+    let IndirectCommandBuffer { handle } = icb
+    MetalSys.release(handle)
+}
+
+pub fn IndirectCommandBuffer.gpu_resource_id(icb: IndirectCommandBuffer) -> u64 needs { MetalSys } {
+    MetalSys.icb_gpu_resource_id(icb.handle)
+}
+
+pub fn IndirectCommandBuffer.reset(mut icb: IndirectCommandBuffer, start: u64, count: u64) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.icb_reset(icb.handle, start, count)
+    if rc != 0 {
+        fail last_error("indirect command buffer reset failed")
+    }
+}
+
+pub fn ResidencySet.new(d: Device, initial_cap: u64) -> ResidencySet needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_residency_set(d.handle, initial_cap)
+    if h == 0 {
+        fail last_error("failed to create residency set")
+    }
+    ResidencySet { handle: h }
+}
+
+pub fn ResidencySet.release(move rs: ResidencySet) needs { MetalSys } {
+    let ResidencySet { handle } = rs
+    MetalSys.release(handle)
+}
+
+pub fn ResidencySet.add_buffer(mut rs: ResidencySet, b: Buffer) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.residency_set_add(rs.handle, b.handle)
+    if rc != 0 {
+        fail last_error("failed to add buffer to residency set")
+    }
+}
+
+pub fn ResidencySet.add_texture(mut rs: ResidencySet, t: Texture) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.residency_set_add(rs.handle, t.handle)
+    if rc != 0 {
+        fail last_error("failed to add texture to residency set")
+    }
+}
+
+pub fn ResidencySet.add_tensor(mut rs: ResidencySet, t: Tensor) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.residency_set_add(rs.handle, t.handle)
+    if rc != 0 {
+        fail last_error("failed to add tensor to residency set")
+    }
+}
+
+pub fn ResidencySet.add_icb(mut rs: ResidencySet, icb: IndirectCommandBuffer) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.residency_set_add(rs.handle, icb.handle)
+    if rc != 0 {
+        fail last_error("failed to add indirect command buffer to residency set")
+    }
+}
+
+pub fn ResidencySet.add_compute_pipeline(mut rs: ResidencySet, pso: ComputePipeline) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.residency_set_add(rs.handle, pso.handle)
+    if rc != 0 {
+        fail last_error("failed to add compute pipeline to residency set")
+    }
+}
+
+pub fn ResidencySet.commit(mut rs: ResidencySet) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.residency_set_commit(rs.handle)
+    if rc != 0 {
+        fail last_error("failed to commit residency set")
+    }
+}
+
+// --- Atomic Batched TBDR Render Pass ---
+
+/// Color attachment configuration for `RenderPass.add_color`.
+@derive(Copy, Eq, Show)
+pub struct RenderAttachment {
+    priv texture: u64
+    priv resolve_texture: u64
+    pub load: LoadAction
+    pub store: StoreAction
+    pub clear_r: f32
+    pub clear_g: f32
+    pub clear_b: f32
+    pub clear_a: f32
+}
+
+pub fn RenderAttachment.color(tex: Texture, load: LoadAction, store: StoreAction) -> RenderAttachment {
+    RenderAttachment {
+        texture: tex.handle
+        resolve_texture: 0
+        load: load
+        store: store
+        clear_r: 0.0
+        clear_g: 0.0
+        clear_b: 0.0
+        clear_a: 1.0
+    }
+}
+
+pub fn RenderAttachment.color_clear(
+    tex: Texture,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    store: StoreAction,
+) -> RenderAttachment {
+    RenderAttachment {
+        texture: tex.handle
+        resolve_texture: 0
+        load: .Clear
+        store: store
+        clear_r: r
+        clear_g: g
+        clear_b: b
+        clear_a: a
+    }
+}
+
+pub fn RenderAttachment.color_resolve(
+    tex: Texture,
+    resolve: Texture,
+    load: LoadAction,
+    store: StoreAction,
+) -> RenderAttachment {
+    RenderAttachment {
+        texture: tex.handle
+        resolve_texture: resolve.handle
+        load: load
+        store: store
+        clear_r: 0.0
+        clear_g: 0.0
+        clear_b: 0.0
+        clear_a: 1.0
+    }
+}
+
+pub fn RenderAttachment.color_clear_resolve(
+    tex: Texture,
+    resolve: Texture,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    store: StoreAction,
+) -> RenderAttachment {
+    RenderAttachment {
+        texture: tex.handle
+        resolve_texture: resolve.handle
+        load: .Clear
+        store: store
+        clear_r: r
+        clear_g: g
+        clear_b: b
+        clear_a: a
+    }
+}
+
+/// Atomic batched TBDR render pass submitted via `CommandQueue.submit_render_pass` or `CommandQueue4.submit_render_pass`.
+///
+/// Referenced linear handles (`Texture`, `Buffer`, pipelines, `DepthStencilState`, `IndirectCommandBuffer`, `Tensor`)
+/// are stored as generation-counted handle IDs and must remain unreleased until `submit_render_pass` returns;
+/// stale or invalid handles are rejected with `MetalError`.
+pub struct RenderPass {
+    priv color_cfg: Vec<u64>
+    priv color_clear: Vec<f32>
+    priv depth_cfg: [u64; 3]
+    priv depth_clear: f64
+    priv pass_cfg: [u64; 7]
+    priv ops: Vec<u64>
+}
+
+pub fn RenderPass.new() -> RenderPass {
+    RenderPass {
+        color_cfg: []
+        color_clear: []
+        depth_cfg: [0; 3]
+        depth_clear: 1.0
+        pass_cfg: [0; 7]
+        ops: []
+    }
+}
+
+priv fn RenderPass.push_op(
+    mut pass: RenderPass,
+    opcode: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+) {
+    pass.ops.push(opcode)
+    pass.ops.push(a0)
+    pass.ops.push(a1)
+    pass.ops.push(a2)
+    pass.ops.push(a3)
+    pass.ops.push(a4)
+    pass.ops.push(a5)
+    pass.ops.push(a6)
+    pass.ops.push(a7)
+    pass.ops.push(a8)
+}
+
+pub fn RenderPass.add_color(mut pass: RenderPass, att: RenderAttachment) {
+    pass.color_cfg.push(att.texture)
+    pass.color_cfg.push(att.resolve_texture)
+    pass.color_cfg.push(att.load.raw_value())
+    pass.color_cfg.push(att.store.raw_value())
+    pass.color_clear.push(att.clear_r)
+    pass.color_clear.push(att.clear_g)
+    pass.color_clear.push(att.clear_b)
+    pass.color_clear.push(att.clear_a)
+}
+
+pub fn RenderPass.add_color_empty(mut pass: RenderPass) {
+    pass.color_cfg.push(0)
+    pass.color_cfg.push(0)
+    pass.color_cfg.push(0)
+    pass.color_cfg.push(0)
+    pass.color_clear.push(0.0)
+    pass.color_clear.push(0.0)
+    pass.color_clear.push(0.0)
+    pass.color_clear.push(0.0)
+}
+
+pub fn RenderPass.set_depth(
+    mut pass: RenderPass,
+    tex: Texture,
+    load: LoadAction,
+    store: StoreAction,
+    clear_depth: f64,
+) {
+    pass.depth_cfg[0] = tex.handle
+    pass.depth_cfg[1] = load.raw_value()
+    pass.depth_cfg[2] = store.raw_value()
+    pass.depth_clear = clear_depth
+}
+
+pub fn RenderPass.set_imageblock_sample_len(mut pass: RenderPass, bytes: u64) {
+    pass.pass_cfg[0] = bytes
+}
+
+pub fn RenderPass.set_threadgroup_memory_len(mut pass: RenderPass, bytes: u64) {
+    pass.pass_cfg[1] = bytes
+}
+
+pub fn RenderPass.set_tile_size(mut pass: RenderPass, width: u64, height: u64) {
+    pass.pass_cfg[2] = width
+    pass.pass_cfg[3] = height
+}
+
+pub fn RenderPass.set_default_sample_count(mut pass: RenderPass, count: u64) {
+    pass.pass_cfg[4] = count
+}
+
+pub fn RenderPass.set_render_target_size(mut pass: RenderPass, width: u64, height: u64) {
+    pass.pass_cfg[5] = width
+    pass.pass_cfg[6] = height
+}
+
+pub fn RenderPass.set_render_pipeline(mut pass: RenderPass, pso: RenderPipeline) {
+    pass.push_op(1, pso.handle, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_mesh_pipeline(mut pass: RenderPass, pso: MeshPipeline) {
+    pass.push_op(1, pso.handle, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_tile_pipeline(mut pass: RenderPass, pso: TilePipeline) {
+    pass.push_op(1, pso.handle, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_depth_stencil(mut pass: RenderPass, dss: DepthStencilState) {
+    pass.push_op(2, dss.handle, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_cull_winding(mut pass: RenderPass, cull: CullMode, winding: Winding) {
+    pass.push_op(3, cull.raw_value(), winding.raw_value(), 0, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_buffer(mut pass: RenderPass, stages: u64, slot: u64, buf: Buffer, offset: u64) {
+    pass.push_op(4, stages, slot, buf.handle, offset, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_texture(mut pass: RenderPass, stages: u64, slot: u64, tex: Texture) {
+    pass.push_op(5, stages, slot, tex.handle, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.draw(mut pass: RenderPass, prim: PrimitiveType, vertex_start: u64, vertex_count: u64) {
+    pass.push_op(6, prim.raw_value(), vertex_start, vertex_count, 1, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.draw_instanced(
+    mut pass: RenderPass,
+    prim: PrimitiveType,
+    vertex_start: u64,
+    vertex_count: u64,
+    instance_count: u64,
+    base_instance: u64,
+) {
+    pass.push_op(6, prim.raw_value(), vertex_start, vertex_count, instance_count, base_instance, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.draw_indexed(
+    mut pass: RenderPass,
+    prim: PrimitiveType,
+    index_count: u64,
+    index_type: IndexType,
+    index_buf: Buffer,
+    index_offset: u64,
+    instance_count: u64,
+    base_vertex: i64,
+    base_instance: u64,
+) {
+    pass.push_op(
+        7,
+        prim.raw_value(),
+        index_count,
+        index_type.raw_value(),
+        index_buf.handle,
+        index_offset,
+        instance_count,
+        i64_to_u64_bits(base_vertex),
+        base_instance,
+        0,
+    )
+}
+
+pub fn RenderPass.draw_mesh(
+    mut pass: RenderPass,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    ox: u64,
+    oy: u64,
+    oz: u64,
+    mx: u64,
+    my: u64,
+    mz: u64,
+) {
+    pass.push_op(8, gx, gy, gz, ox, oy, oz, mx, my, mz)
+}
+
+pub fn RenderPass.dispatch_tile(mut pass: RenderPass, width: u64, height: u64) {
+    pass.push_op(9, width, height, 0, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.execute_icb(mut pass: RenderPass, icb: IndirectCommandBuffer, start: u64, count: u64) {
+    pass.push_op(10, icb.handle, start, count, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.use_buffer(mut pass: RenderPass, buf: Buffer, usage: u64, stages: u64) {
+    pass.push_op(11, buf.handle, usage, stages, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.use_texture(mut pass: RenderPass, tex: Texture, usage: u64, stages: u64) {
+    pass.push_op(11, tex.handle, usage, stages, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.use_tensor(mut pass: RenderPass, ten: Tensor, usage: u64, stages: u64) {
+    pass.push_op(11, ten.handle, usage, stages, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.use_icb(mut pass: RenderPass, icb: IndirectCommandBuffer, usage: u64, stages: u64) {
+    pass.push_op(11, icb.handle, usage, stages, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn RenderPass.set_tile_threadgroup_memory(mut pass: RenderPass, length: u64, offset: u64, slot: u64) {
+    pass.push_op(12, length, offset, slot, 0, 0, 0, 0, 0, 0)
+}
+
+// --- CommandQueue & CommandQueue4 v0.3.0 extensions ---
+
+pub fn CommandQueue.blit_copy_buffer(
+    q: CommandQueue,
+    src: Buffer,
+    src_off: u64,
+    mut dst: Buffer,
+    dst_off: u64,
+    len: u64,
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.blit_copy_buffer(q.handle, src.handle, src_off, dst.handle, dst_off, len)
+    if rc != 0 {
+        fail last_error("buffer blit copy failed")
+    }
+}
+
+pub fn CommandQueue.blit_copy_texture_to_buffer(
+    q: CommandQueue,
+    tex: Texture,
+    mip: u64,
+    mut dst: Buffer,
+    dst_off: u64,
+    bytes_per_row: u64,
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.blit_copy_texture_to_buffer(q.handle, tex.handle, mip, dst.handle, dst_off, bytes_per_row)
+    if rc != 0 {
+        fail last_error("texture-to-buffer blit copy failed")
+    }
+}
+
+pub fn CommandQueue.optimize_icb(
+    q: CommandQueue,
+    mut icb: IndirectCommandBuffer,
+    start: u64,
+    count: u64,
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.queue_optimize_icb(q.handle, icb.handle, start, count)
+    if rc != 0 {
+        fail last_error("indirect command buffer optimization failed")
+    }
+}
+
+/// Submits `pass` on a classic `MTLCommandQueue`, waits for completion, and returns GPU duration in nanoseconds.
+pub fn CommandQueue.submit_render_pass(q: CommandQueue, pass: RenderPass) -> u64 needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue_submit_render_pass(
+        q.handle,
+        pass.color_cfg,
+        pass.color_clear,
+        pass.depth_cfg,
+        pass.depth_clear,
+        pass.pass_cfg,
+        pass.ops,
+        mut gpu_ns,
+    )
+    if rc != 0 {
+        fail last_error("render pass submission failed")
+    }
+    gpu_ns[0]
+}
+
+/// Submits `pass` on an `MTL4CommandQueue`, waits for completion, and returns GPU duration in nanoseconds.
+pub fn CommandQueue4.submit_render_pass(q: CommandQueue4, pass: RenderPass) -> u64 needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue4_submit_render_pass(
+        q.handle,
+        pass.color_cfg,
+        pass.color_clear,
+        pass.depth_cfg,
+        pass.depth_clear,
+        pass.pass_cfg,
+        pass.ops,
+        mut gpu_ns,
+    )
+    if rc != 0 {
+        fail last_error("Metal 4 render pass submission failed")
+    }
+    gpu_ns[0]
+}
+
+
+// --- v0.4.0 Compute Runtime, mmap, Queries, Caching, Events & CounterHeaps ---
+
+/// Compute stage bit flags matching `MTLStages` for Metal 4 compute barriers.
+pub const STAGE_DISPATCH: u64 = 1 << 27
+pub const STAGE_BLIT: u64 = 1 << 28
+pub const STAGE_ACCELERATION_STRUCTURE: u64 = 1 << 29
+
+/// Barrier visibility options matching `MTL4VisibilityOptions`.
+pub const VISIBILITY_NONE: u64 = 0
+pub const VISIBILITY_DEVICE: u64 = 1
+pub const VISIBILITY_RESOURCE_ALIAS: u64 = 2
+
+/// Forward progress scheduling mode matching `MTLForwardProgressUsage`.
+pub const FORWARD_PROGRESS_AUTOMATIC: u64 = 0
+pub const FORWARD_PROGRESS_WEAK: u64 = 1
+pub const FORWARD_PROGRESS_SIMDGROUP_PARALLEL: u64 = 2
+
+/// Flags for `CommandQueue.submit_compute_pass_with_flags` and `CommandQueue4.submit_compute_pass_*`.
+///
+/// On `CommandQueue4`, `COMPUTE_FLAG_CONCURRENT` is accepted for flag parity with classic
+/// `CommandQueue`; `MTL4ComputeCommandEncoder` already executes dispatches concurrently by
+/// default and relies on explicit intra-pass barriers rather than `MTLDispatchType`.
+pub const COMPUTE_FLAG_NONE: u64 = 0
+pub const COMPUTE_FLAG_CONCURRENT: u64 = 1
+pub const COMPUTE_FLAG_ASYNC: u64 = 2
+pub const COMPUTE_FLAG_NO_AUTO_RESIDENCY: u64 = 4
+
+/// Owned handle to an `id<MTLBinaryArchive>`.
+pub linear struct BinaryArchive {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTLSharedEvent>`.
+pub linear struct SharedEvent {
+    priv handle: u64
+}
+
+/// Owned handle to an `id<MTL4CounterHeap>`.
+pub linear struct CounterHeap {
+    priv handle: u64
+}
+
+/// Owned handle to a reusable Metal 4 compute submission context.
+///
+/// Holds a reusable `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`,
+/// growable staging buffer for inline `set_bytes` arguments, and residency sets so
+/// repeated compute passes allocate zero Metal objects in steady state.
+pub linear struct ComputeContext4 {
+    priv handle: u64
+}
+
+/// Function constant table passed to `Library.function_with_constants`.
+pub struct FunctionConstants {
+    priv indices: Vec<u64>
+    priv types: Vec<u64>
+    priv values: Vec<u64>
+}
+
+pub fn FunctionConstants.new() -> FunctionConstants {
+    FunctionConstants {
+        indices: []
+        types: []
+        values: []
+    }
+}
+
+pub fn FunctionConstants.set_bool(mut fc: FunctionConstants, index: u64, value: bool) {
+    fc.indices.push(index)
+    fc.types.push(0)
+    fc.values.push(bool_u64(value))
+}
+
+pub fn FunctionConstants.set_u32(mut fc: FunctionConstants, index: u64, value: u32) {
+    fc.indices.push(index)
+    fc.types.push(1)
+    fc.values.push(value.to_u64())
+}
+
+pub fn FunctionConstants.set_i32(mut fc: FunctionConstants, index: u64, value: i32) {
+    fc.indices.push(index)
+    fc.types.push(2)
+    fc.values.push(i32_to_u32_bits(value).to_u64())
+}
+
+pub fn FunctionConstants.set_f32(mut fc: FunctionConstants, index: u64, value: f32) {
+    fc.indices.push(index)
+    fc.types.push(3)
+    fc.values.push(value.to_bits().to_u64())
+}
+
+pub fn FunctionConstants.clear(mut fc: FunctionConstants) {
+    fc.indices.clear()
+    fc.types.clear()
+    fc.values.clear()
+}
+
+/// Descriptor for `IndirectCommandBuffer.new_compute` and `Device.new_compute_icb`.
+@derive(Copy, Eq, Show)
+pub struct ComputeIcbDesc {
+    pub max_commands: u64
+    pub inherit_pipeline_state: bool
+    pub inherit_buffers: bool
+    pub max_kernel_buffers: u64
+}
+
+pub fn ComputeIcbDesc.new(max_commands: u64) -> ComputeIcbDesc {
+    ComputeIcbDesc {
+        max_commands: max_commands
+        inherit_pipeline_state: false
+        inherit_buffers: false
+        max_kernel_buffers: 0
+    }
+}
+
+/// Descriptor for `ComputePipeline.new_with_desc` and `ComputePipeline.new_cached`.
+///
+/// Setting `threadgroup_size_is_multiple_of_execution_width = true` enforces
+/// `(tx * ty * tz) % thread_execution_width == 0` on every dispatch (`dispatch_grid`,
+/// `dispatch_threads`, `dispatch_indirect`, `CommandQueue.dispatch_*`, and
+/// `CommandQueue4.dispatch_*`). Callers using `dispatch_threads` are still responsible for
+/// passing grid dimensions divisible by the threadgroup dimensions if partial edge
+/// threadgroups must be avoided.
+@derive(Eq, Show)
+pub struct ComputePipelineDesc {
+    pub threadgroup_size_is_multiple_of_execution_width: bool
+    pub max_total_threads_per_threadgroup: u64
+    pub required_threads_per_threadgroup: [u64; 3]
+    pub optimize_for_persistent_kernel: bool
+    pub support_indirect_command_buffers: bool
+    pub label: str
+}
+
+pub fn ComputePipelineDesc.new() -> ComputePipelineDesc {
+    ComputePipelineDesc {
+        threadgroup_size_is_multiple_of_execution_width: false
+        max_total_threads_per_threadgroup: 0
+        required_threads_per_threadgroup: [0, 0, 0]
+        optimize_for_persistent_kernel: false
+        support_indirect_command_buffers: false
+        label: ""
+    }
+}
+
+priv fn bool_i32(v: bool) -> i32 {
+    if v { 1 } else { 0 }
+}
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    let b0 = bytes[at].to_u16()
+    let b1 = bytes[at + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn i32_to_u32_bits(v: i32) -> u32 {
+    if v >= 0 {
+        v.to_u32()
+    } else {
+        (v.to_i64() + 0x1_0000_0000).to_u32()
+    }
+}
+
+priv fn alloc_zero_u64_vec(len: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0)
+    }
+    out
+}
+
+// --- Buffer v0.4.0 extensions ---
+
+/// Maps a non-empty regular file read-only (`MAP_PRIVATE`, `PROT_READ`) as a zero-copy
+/// shared `Buffer` whose allocation length is rounded up to the OS page size.
+///
+/// Returns `(buffer, logical_byte_len)`. CPU writes, zero-fills, blit writes (including
+/// `blit_copy_texture_to_buffer`), `Tensor.write_plane` on mmap-backed planes, and
+/// `use_resource` / `use_buffer` / `use_tensor` with `RESOURCE_USAGE_WRITE` fail with
+/// `MetalError`. Direct GPU shader writes to a bound buffer or tensor cannot be statically
+/// blocked without shader reflection, so callers must only bind it to read-only shader slots.
+pub fn Buffer.from_mmap_ro(d: Device, path: str) -> (Buffer, u64) needs { MetalSys } fails { MetalError } {
+    let logical: [u64; 1] = [0]
+    let h = MetalSys.new_buffer_mmap_ro(d.handle, path, mut logical)
+    if h == 0 {
+        fail last_error("failed to mmap read-only Metal buffer")
+    }
+    (Buffer { handle: h }, logical[0])
+}
+
+pub fn Buffer.write_u16s(mut b: Buffer, offset: u64, values: [u16]) needs { MetalSys } fails { MetalError } {
+    if values.len() > std.u64.MAX / 2 {
+        fail MetalError { message: "u16 slice byte length overflow" }
+    }
+    let packed = std.bytes.Bytes.with_capacity(values.len() * 2)
+    for v in values {
+        packed.push_u16_le(v)
+    }
+    b.write_bytes(offset, packed)?
+}
+
+pub fn Buffer.read_u16s(b: Buffer, offset: u64, count: u64) -> Vec<u16> needs { MetalSys } fails { MetalError } {
+    if count > std.u64.MAX / 2 {
+        fail MetalError { message: "u16 read byte length overflow" }
+    }
+    let raw = b.read_bytes(offset, count * 2)?
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(read_u16_le(raw, i * 2))
+    }
+    out
+}
+
+pub fn Buffer.write_i32s(mut b: Buffer, offset: u64, values: [i32]) needs { MetalSys } fails { MetalError } {
+    if values.len() > std.u64.MAX / 4 {
+        fail MetalError { message: "i32 slice byte length overflow" }
+    }
+    let packed = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        packed.push_u32_le(i32_to_u32_bits(v))
+    }
+    b.write_bytes(offset, packed)?
+}
+
+pub fn Buffer.read_i32s(b: Buffer, offset: u64, count: u64) -> Vec<i32> needs { MetalSys } fails { MetalError } {
+    if count > std.u64.MAX / 4 {
+        fail MetalError { message: "i32 read byte length overflow" }
+    }
+    let raw = b.read_bytes(offset, count * 4)?
+    let out: Vec<i32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(u32_bits_to_i32(read_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+/// Zero-fills `len` bytes starting at `offset` on a writable `Shared` buffer via `memset`.
+pub fn Buffer.fill_zero(mut b: Buffer, offset: u64, len: u64) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.buffer_fill_zero(b.handle, offset, len)
+    if rc != 0 {
+        fail last_error("buffer fill_zero failed")
+    }
+}
+
+// --- Device v0.4.0 extensions ---
+
+pub fn Device.mmap_buffer_ro(d: Device, path: str) -> (Buffer, u64) needs { MetalSys } fails { MetalError } {
+    Buffer.from_mmap_ro(d, path)?
+}
+
+pub fn Device.recommended_max_working_set_size(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_recommended_max_working_set_size(d.handle)
+}
+
+pub fn Device.max_working_set_size(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_recommended_max_working_set_size(d.handle)
+}
+
+pub fn Device.max_buffer_length(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_max_buffer_length(d.handle)
+}
+
+pub fn Device.current_allocated_size(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_current_allocated_size(d.handle)
+}
+
+pub fn Device.set_maximize_concurrent_compilation(d: Device, enable: bool) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.device_set_maximize_concurrent_compilation(d.handle, bool_i32(enable))
+    if rc != 0 {
+        fail last_error("failed to set shouldMaximizeConcurrentCompilation")
+    }
+}
+
+/// Returns the GPU timestamp counter frequency in ticks per second, or `0` if unavailable.
+pub fn Device.timestamp_frequency(d: Device) -> u64 needs { MetalSys } {
+    MetalSys.device_timestamp_frequency(d.handle)
+}
+
+pub fn Device.new_library_data(d: Device, data: [u8]) -> Library needs { MetalSys } fails { MetalError } {
+    Library.from_data(d, data)?
+}
+
+pub fn Device.new_compute_pipeline_with_desc(
+    d: Device,
+    func: Function,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { MetalSys } fails { MetalError } {
+    ComputePipeline.new_with_desc(d, func, desc)?
+}
+
+pub fn Device.new_compute_pipeline_cached(
+    d: Device,
+    func: Function,
+    desc: ComputePipelineDesc,
+    archive: BinaryArchive,
+) -> ComputePipeline needs { MetalSys } fails { MetalError } {
+    ComputePipeline.new_cached(d, func, desc, archive)?
+}
+
+pub fn Device.new_binary_archive(d: Device) -> BinaryArchive needs { MetalSys } fails { MetalError } {
+    BinaryArchive.new(d)?
+}
+
+pub fn Device.open_binary_archive(d: Device, path: str) -> BinaryArchive needs { MetalSys } fails { MetalError } {
+    BinaryArchive.from_file(d, path)?
+}
+
+pub fn Device.new_compute_icb(
+    d: Device,
+    desc: ComputeIcbDesc,
+) -> IndirectCommandBuffer needs { MetalSys } fails { MetalError } {
+    IndirectCommandBuffer.new_compute(d, desc)?
+}
+
+pub fn Device.new_shared_event(d: Device, initial_value: u64) -> SharedEvent needs { MetalSys } fails { MetalError } {
+    SharedEvent.new(d, initial_value)?
+}
+
+pub fn Device.new_timestamp_counter_heap(d: Device, count: u64) -> CounterHeap needs { MetalSys } fails { MetalError } {
+    CounterHeap.new_timestamp(d, count)?
+}
+
+pub fn Device.new_compute_context_4(d: Device) -> ComputeContext4 needs { MetalSys } fails { MetalError } {
+    ComputeContext4.new(d)?
+}
+
+// --- Library, Function, ComputePipeline, BinaryArchive & ICB v0.4.0 extensions ---
+
+pub fn Library.from_data(d: Device, data: [u8]) -> Library needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_library_data(d.handle, data)
+    if h == 0 {
+        fail last_error("failed to load Metal library from bytes")
+    }
+    Library { handle: h }
+}
+
+pub fn Library.function_with_constants(
+    lib: Library,
+    name: str,
+    consts: FunctionConstants,
+) -> Function needs { MetalSys } fails { MetalError } {
+    Function.with_constants(lib, name, consts)?
+}
+
+pub fn Function.with_constants(
+    lib: Library,
+    name: str,
+    consts: FunctionConstants,
+) -> Function needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_function_with_constants(lib.handle, name, consts.indices, consts.types, consts.values)
+    if h == 0 {
+        fail last_error("failed to specialize Metal function with constants")
+    }
+    Function { handle: h }
+}
+
+pub fn ComputePipeline.new_with_desc(
+    d: Device,
+    func: Function,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_compute_pipeline_ex(
+        d.handle,
+        func.handle,
+        bool_i32(desc.threadgroup_size_is_multiple_of_execution_width),
+        desc.max_total_threads_per_threadgroup,
+        desc.required_threads_per_threadgroup[0],
+        desc.required_threads_per_threadgroup[1],
+        desc.required_threads_per_threadgroup[2],
+        bool_i32(desc.optimize_for_persistent_kernel),
+        bool_i32(desc.support_indirect_command_buffers),
+        0,
+        desc.label,
+    )
+    if h == 0 {
+        fail last_error("failed to create compute pipeline with descriptor")
+    }
+    ComputePipeline { handle: h }
+}
+
+pub fn ComputePipeline.new_cached(
+    d: Device,
+    func: Function,
+    desc: ComputePipelineDesc,
+    archive: BinaryArchive,
+) -> ComputePipeline needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.new_compute_pipeline_cached(
+        d.handle,
+        func.handle,
+        bool_i32(desc.threadgroup_size_is_multiple_of_execution_width),
+        desc.max_total_threads_per_threadgroup,
+        desc.required_threads_per_threadgroup[0],
+        desc.required_threads_per_threadgroup[1],
+        desc.required_threads_per_threadgroup[2],
+        bool_i32(desc.optimize_for_persistent_kernel),
+        bool_i32(desc.support_indirect_command_buffers),
+        0,
+        desc.label,
+        archive.handle,
+    )
+    if h == 0 {
+        fail last_error("failed to create cached compute pipeline")
+    }
+    ComputePipeline { handle: h }
+}
+
+pub fn ComputePipeline.thread_execution_width(pso: ComputePipeline) -> u64 needs { MetalSys } {
+    MetalSys.compute_pipeline_thread_execution_width(pso.handle)
+}
+
+/// Returns recommended persistent threadgroups per grid for `(tx, ty, tz)`, or `0` if unavailable
+/// or invalid (e.g. pipeline was not created with `optimize_for_persistent_kernel = true` or
+/// `(tx, ty, tz)` does not match `required_threads_per_threadgroup`).
+pub fn ComputePipeline.recommended_persistent_threadgroups(
+    pso: ComputePipeline,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) -> u64 needs { MetalSys } {
+    MetalSys.compute_pipeline_recommended_persistent_tgs(pso.handle, tx, ty, tz)
+}
+
+/// Returns `MTLForwardProgressUsage` raw value, or `0` if unavailable.
+pub fn ComputePipeline.forward_progress_usage(pso: ComputePipeline) -> u64 needs { MetalSys } {
+    MetalSys.compute_pipeline_forward_progress_usage(pso.handle)
+}
+
+pub fn BinaryArchive.new(d: Device) -> BinaryArchive needs { MetalSys } fails { MetalError } {
+    let empty: [u8; 0] = []
+    let h = MetalSys.new_binary_archive(d.handle, empty)
+    if h == 0 {
+        fail last_error("failed to create empty binary archive")
+    }
+    BinaryArchive { handle: h }
+}
+
+pub fn BinaryArchive.from_file(d: Device, path: str) -> BinaryArchive needs { MetalSys } fails { MetalError } {
+    if path.is_empty() {
+        fail MetalError { message: "binary archive file path is empty" }
+    }
+    let h = MetalSys.new_binary_archive(d.handle, path)
+    if h == 0 {
+        fail last_error("failed to open binary archive from file")
+    }
+    BinaryArchive { handle: h }
+}
+
+pub fn BinaryArchive.release(move arch: BinaryArchive) needs { MetalSys } {
+    let BinaryArchive { handle } = arch
+    MetalSys.release(handle)
+}
+
+pub fn BinaryArchive.add_compute_pso(mut arch: BinaryArchive, func: Function) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.binary_archive_add_compute_pso(arch.handle, func.handle)
+    if rc != 0 {
+        fail last_error("failed to add compute pipeline to binary archive")
+    }
+}
+
+pub fn BinaryArchive.add_compute_pso_with_desc(
+    mut arch: BinaryArchive,
+    func: Function,
+    desc: ComputePipelineDesc,
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.binary_archive_add_compute_pso_ex(
+        arch.handle,
+        func.handle,
+        bool_i32(desc.threadgroup_size_is_multiple_of_execution_width),
+        desc.max_total_threads_per_threadgroup,
+        desc.required_threads_per_threadgroup[0],
+        desc.required_threads_per_threadgroup[1],
+        desc.required_threads_per_threadgroup[2],
+        bool_i32(desc.optimize_for_persistent_kernel),
+        bool_i32(desc.support_indirect_command_buffers),
+        0,
+        desc.label,
+    )
+    if rc != 0 {
+        fail last_error("failed to add compute pipeline with descriptor to binary archive")
+    }
+}
+
+pub fn BinaryArchive.serialize(arch: BinaryArchive, path: str) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.binary_archive_serialize(arch.handle, path)
+    if rc != 0 {
+        fail last_error("failed to serialize binary archive")
+    }
+}
+
+pub fn IndirectCommandBuffer.new_compute(
+    d: Device,
+    desc: ComputeIcbDesc,
+) -> IndirectCommandBuffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_compute_icb(
+        d.handle,
+        desc.max_commands,
+        bool_i32(desc.inherit_pipeline_state),
+        bool_i32(desc.inherit_buffers),
+        desc.max_kernel_buffers,
+    )
+    if h == 0 {
+        fail last_error("failed to create compute indirect command buffer")
+    }
+    IndirectCommandBuffer { handle: h }
+}
+
+// --- Queue residency set attachment ---
+
+/// Attaches `rs` persistently to `q`. Metal limits each command queue to at most 32
+/// concurrently attached residency sets.
+pub fn CommandQueue.add_residency_set(q: CommandQueue, rs: ResidencySet) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.queue_add_residency_set(q.handle, rs.handle)
+    if rc != 0 {
+        fail last_error("failed to attach residency set to command queue")
+    }
+}
+
+pub fn CommandQueue.remove_residency_set(q: CommandQueue, rs: ResidencySet) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.queue_remove_residency_set(q.handle, rs.handle)
+    if rc != 0 {
+        fail last_error("failed to detach residency set from command queue")
+    }
+}
+
+/// Attaches `rs` persistently to `q`. Metal limits each command queue to at most 32
+/// concurrently attached residency sets.
+pub fn CommandQueue4.add_residency_set(q: CommandQueue4, rs: ResidencySet) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.queue4_add_residency_set(q.handle, rs.handle)
+    if rc != 0 {
+        fail last_error("failed to attach residency set to Metal 4 command queue")
+    }
+}
+
+pub fn CommandQueue4.remove_residency_set(q: CommandQueue4, rs: ResidencySet) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.queue4_remove_residency_set(q.handle, rs.handle)
+    if rc != 0 {
+        fail last_error("failed to detach residency set from Metal 4 command queue")
+    }
+}
+
+// --- SharedEvent ---
+
+pub fn SharedEvent.new(d: Device, initial_value: u64) -> SharedEvent needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_shared_event(d.handle, initial_value)
+    if h == 0 {
+        fail last_error("failed to create Metal shared event")
+    }
+    SharedEvent { handle: h }
+}
+
+pub fn SharedEvent.release(move ev: SharedEvent) needs { MetalSys } {
+    let SharedEvent { handle } = ev
+    MetalSys.release(handle)
+}
+
+pub fn SharedEvent.signaled_value(ev: SharedEvent) -> u64 needs { MetalSys } {
+    MetalSys.shared_event_signaled_value(ev.handle)
+}
+
+pub fn SharedEvent.set_value(ev: SharedEvent, value: u64) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.shared_event_set_value(ev.handle, value)
+    if rc != 0 {
+        fail last_error("failed to set shared event signaled value")
+    }
+}
+
+/// Waits up to `timeout_ms` milliseconds for `ev` to reach at least `value`.
+/// Returns `true` when reached, `false` on timeout.
+pub fn SharedEvent.wait(ev: SharedEvent, value: u64, timeout_ms: u64) -> bool needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.shared_event_wait(ev.handle, value, timeout_ms)
+    if rc == 0 {
+        return true
+    }
+    if rc == 1 {
+        return false
+    }
+    fail last_error("shared event wait failed")
+}
+
+// --- CounterHeap ---
+
+pub fn CounterHeap.new_timestamp(d: Device, count: u64) -> CounterHeap needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_timestamp_counter_heap(d.handle, count)
+    if h == 0 {
+        fail last_error("failed to create Metal 4 timestamp counter heap")
+    }
+    CounterHeap { handle: h }
+}
+
+pub fn CounterHeap.release(move heap: CounterHeap) needs { MetalSys } {
+    let CounterHeap { handle } = heap
+    MetalSys.release(handle)
+}
+
+pub fn CounterHeap.count(heap: CounterHeap) -> u64 needs { MetalSys } {
+    MetalSys.counter_heap_count(heap.handle)
+}
+
+/// Resolves `count` raw GPU timestamp ticks starting at `start` into `out_ticks`.
+///
+/// Values are in raw device timestamp ticks, not nanoseconds; divide deltas by
+/// `Device.timestamp_frequency()` to convert to seconds. The caller must wait for GPU
+/// completion of any command buffer writing the target range before resolving.
+pub fn CounterHeap.resolve_timestamps_into(
+    heap: CounterHeap,
+    start: u64,
+    count: u64,
+    mut out_ticks: [u64],
+) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.counter_heap_resolve_timestamps(heap.handle, start, count, mut out_ticks)
+    if rc != 0 {
+        fail last_error("failed to resolve counter heap timestamps")
+    }
+}
+
+/// Resolves `count` raw GPU timestamp ticks starting at `start` into a newly allocated `Vec`.
+///
+/// Values are in raw device timestamp ticks, not nanoseconds; divide deltas by
+/// `Device.timestamp_frequency()` to convert to seconds. The caller must wait for GPU
+/// completion of any command buffer writing the target range before resolving.
+pub fn CounterHeap.resolve_timestamps(heap: CounterHeap, start: u64, count: u64) -> Vec<u64> needs { MetalSys } fails { MetalError } {
+    if heap.handle == 0 {
+        fail MetalError { message: "null Metal counter heap handle" }
+    }
+    let total = MetalSys.counter_heap_count(heap.handle)
+    if total == 0 {
+        fail last_error("failed to resolve counter heap timestamps")
+    }
+    if start > total || count > total - start {
+        fail MetalError { message: "counter heap resolve range ($start..+$count) out of bounds for count $total" }
+    }
+    if count == 0 {
+        return []
+    }
+    let out = alloc_zero_u64_vec(count)
+    let rc = MetalSys.counter_heap_resolve_timestamps(heap.handle, start, count, mut out.items.slice_mut(0, count))
+    if rc != 0 {
+        fail last_error("failed to resolve counter heap timestamps")
+    }
+    out
+}
+
+// --- ComputeContext4 & Batched ComputePass ---
+
+/// Creates a reusable Metal 4 compute context with defaults `max_buffers=31` (Metal 4 max),
+/// `max_textures=8`, `max_samplers=0`.
+pub fn ComputeContext4.new(d: Device) -> ComputeContext4 needs { MetalSys } fails { MetalError } {
+    ComputeContext4.new_with_limits(d, 31, 8, 0)?
+}
+
+pub fn ComputeContext4.new_with_limits(
+    d: Device,
+    max_buffers: u64,
+    max_textures: u64,
+    max_samplers: u64,
+) -> ComputeContext4 needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.device_new_compute_ctx4(d.handle, max_buffers, max_textures, max_samplers)
+    if h == 0 {
+        fail last_error("failed to create Metal 4 compute context")
+    }
+    ComputeContext4 { handle: h }
+}
+
+pub fn ComputeContext4.release(move ctx: ComputeContext4) needs { MetalSys } {
+    let ComputeContext4 { handle } = ctx
+    MetalSys.release(handle)
+}
+
+/// Reusable batched compute command pass submitted on `CommandQueue` or `CommandQueue4`.
+///
+/// Referenced linear handles are stored as generation-counted handle IDs and must remain
+/// unreleased until submission returns (for async Metal 4 submits, the runtime retains the
+/// underlying Metal objects until GPU completion feedback fires).
+pub struct ComputePass {
+    priv ops: Vec<u64>
+    priv inline_bytes: Vec<u8>
+}
+
+pub fn ComputePass.new() -> ComputePass {
+    ComputePass {
+        ops: []
+        inline_bytes: []
+    }
+}
+
+pub fn ComputePass.clear(mut pass: ComputePass) {
+    pass.ops.clear()
+    pass.inline_bytes.clear()
+}
+
+pub fn ComputePass.op_count(pass: ComputePass) -> u64 {
+    pass.ops.len() / 8
+}
+
+priv fn ComputePass.push_op(
+    mut pass: ComputePass,
+    opcode: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) {
+    pass.ops.push(opcode)
+    pass.ops.push(a0)
+    pass.ops.push(a1)
+    pass.ops.push(a2)
+    pass.ops.push(a3)
+    pass.ops.push(a4)
+    pass.ops.push(a5)
+    pass.ops.push(a6)
+}
+
+pub fn ComputePass.set_pipeline(mut pass: ComputePass, pso: ComputePipeline) {
+    pass.push_op(1, pso.handle, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.set_buffer(mut pass: ComputePass, slot: u64, buf: Buffer, offset: u64) {
+    pass.push_op(2, slot, buf.handle, offset, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.unbind_buffer(mut pass: ComputePass, slot: u64) {
+    pass.push_op(2, slot, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.set_bytes(mut pass: ComputePass, slot: u64, data: [u8]) {
+    let off = pass.inline_bytes.len()
+    for b in data {
+        pass.inline_bytes.push(b)
+    }
+    pass.push_op(3, slot, off, data.len(), 0, 0, 0, 0)
+}
+
+pub fn ComputePass.set_u32(mut pass: ComputePass, slot: u64, value: u32) {
+    let packed = std.bytes.Bytes.with_capacity(4)
+    packed.push_u32_le(value)
+    pass.set_bytes(slot, packed)
+}
+
+pub fn ComputePass.set_u32s(mut pass: ComputePass, slot: u64, values: [u32]) {
+    let packed = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        packed.push_u32_le(v)
+    }
+    pass.set_bytes(slot, packed)
+}
+
+pub fn ComputePass.set_f32s(mut pass: ComputePass, slot: u64, values: [f32]) {
+    let packed = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values {
+        packed.push_u32_le(v.to_bits())
+    }
+    pass.set_bytes(slot, packed)
+}
+
+pub fn ComputePass.set_tensor(mut pass: ComputePass, slot: u64, ten: Tensor) {
+    pass.push_op(4, slot, ten.handle, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.set_texture(mut pass: ComputePass, slot: u64, tex: Texture) {
+    pass.push_op(5, slot, tex.handle, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.unbind_texture(mut pass: ComputePass, slot: u64) {
+    pass.push_op(5, slot, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.set_threadgroup_memory(mut pass: ComputePass, slot: u64, length_bytes: u64) {
+    pass.push_op(6, slot, length_bytes, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.dispatch_grid(
+    mut pass: ComputePass,
+    gx: u64,
+    gy: u64,
+    gz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) {
+    pass.push_op(7, gx, gy, gz, tx, ty, tz, 0)
+}
+
+pub fn ComputePass.dispatch_1d(mut pass: ComputePass, grid_x: u64, tg_x: u64) {
+    pass.push_op(7, grid_x, 1, 1, tg_x, 1, 1, 0)
+}
+
+pub fn ComputePass.dispatch_threads(
+    mut pass: ComputePass,
+    wx: u64,
+    wy: u64,
+    wz: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) {
+    pass.push_op(8, wx, wy, wz, tx, ty, tz, 0)
+}
+
+pub fn ComputePass.dispatch_indirect(
+    mut pass: ComputePass,
+    buf: Buffer,
+    offset: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) {
+    pass.push_op(9, buf.handle, offset, tx, ty, tz, 0, 0)
+}
+
+/// Inserts an intra-pass barrier synchronized between `after_stages` and `before_stages` with
+/// `visibility` (`VISIBILITY_NONE`..=`VISIBILITY_DEVICE | VISIBILITY_RESOURCE_ALIAS`).
+///
+/// Both classic and Metal 4 queues validate stage bits against
+/// `STAGE_DISPATCH | STAGE_BLIT | STAGE_ACCELERATION_STRUCTURE` and `visibility` in `0..=3`.
+/// Passing `0` for `after_stages` or `before_stages` defaults to `STAGE_DISPATCH` on Metal 4.
+/// Classic queues emit a full `MTLBarrierScopeBuffers | MTLBarrierScopeTextures` memory barrier.
+///
+/// On Metal 4, intra-pass stage barriers are **not transitive**: synchronizing `A -> B` and
+/// `B -> C` does not guarantee `A -> C` unless `A` is also included before `C` (or the same
+/// barrier covers both). Include `STAGE_BLIT` explicitly when ordering against `blit_copy` or
+/// `blit_fill`.
+pub fn ComputePass.barrier(mut pass: ComputePass, after_stages: u64, before_stages: u64, visibility: u64) {
+    pass.push_op(10, after_stages, before_stages, visibility, 0, 0, 0, 0)
+}
+
+/// Inserts a `STAGE_DISPATCH -> STAGE_DISPATCH` device-visible memory barrier.
+///
+/// On Metal 4 this orders compute dispatches against compute dispatches **only** — it does NOT
+/// synchronize `STAGE_BLIT` (`blit_copy` / `blit_fill`). Use `barrier(STAGE_BLIT, STAGE_DISPATCH, ...)`
+/// or `barrier(STAGE_DISPATCH, STAGE_BLIT, ...)` when ordering blits and dispatches.
+pub fn ComputePass.memory_barrier(mut pass: ComputePass) {
+    pass.push_op(10, STAGE_DISPATCH, STAGE_DISPATCH, VISIBILITY_DEVICE, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.blit_copy(
+    mut pass: ComputePass,
+    src: Buffer,
+    src_off: u64,
+    dst: Buffer,
+    dst_off: u64,
+    len: u64,
+) {
+    pass.push_op(11, src.handle, src_off, dst.handle, dst_off, len, 0, 0)
+}
+
+pub fn ComputePass.blit_fill(
+    mut pass: ComputePass,
+    dst: Buffer,
+    dst_off: u64,
+    len: u64,
+    byte_val: u8,
+) {
+    pass.push_op(12, dst.handle, dst_off, len, byte_val.to_u64(), 0, 0, 0)
+}
+
+pub fn ComputePass.sample_timestamp(
+    mut pass: ComputePass,
+    heap: CounterHeap,
+    index: u64,
+    is_precise: bool,
+) {
+    pass.push_op(13, heap.handle, index, bool_u64(is_precise), 0, 0, 0, 0)
+}
+
+pub fn ComputePass.execute_icb(
+    mut pass: ComputePass,
+    icb: IndirectCommandBuffer,
+    start: u64,
+    count: u64,
+) {
+    pass.push_op(14, icb.handle, start, count, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.use_buffer(mut pass: ComputePass, buf: Buffer, usage: u64) {
+    pass.push_op(15, buf.handle, usage, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.use_texture(mut pass: ComputePass, tex: Texture, usage: u64) {
+    pass.push_op(15, tex.handle, usage, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.use_tensor(mut pass: ComputePass, ten: Tensor, usage: u64) {
+    pass.push_op(15, ten.handle, usage, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.use_icb(mut pass: ComputePass, icb: IndirectCommandBuffer, usage: u64) {
+    pass.push_op(15, icb.handle, usage, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.wait_event(mut pass: ComputePass, ev: SharedEvent, value: u64) {
+    pass.push_op(16, ev.handle, value, 0, 0, 0, 0, 0)
+}
+
+pub fn ComputePass.signal_event(mut pass: ComputePass, ev: SharedEvent, value: u64) {
+    pass.push_op(17, ev.handle, value, 0, 0, 0, 0, 0)
+}
+
+/// Submits `pass` synchronously on a classic `MTLCommandQueue` (`MTLDispatchTypeSerial`)
+/// and returns GPU duration in nanoseconds.
+pub fn CommandQueue.submit_compute_pass(q: CommandQueue, pass: ComputePass) -> u64 needs { MetalSys } fails { MetalError } {
+    q.submit_compute_pass_with_flags(pass, COMPUTE_FLAG_NONE)?
+}
+
+/// Submits `pass` synchronously on a classic `MTLCommandQueue` with `flags`
+/// (`COMPUTE_FLAG_NONE` or `COMPUTE_FLAG_CONCURRENT`) and returns GPU duration in nanoseconds.
+pub fn CommandQueue.submit_compute_pass_with_flags(
+    q: CommandQueue,
+    pass: ComputePass,
+    flags: u64,
+) -> u64 needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue_submit_compute_pass(q.handle, pass.ops, pass.inline_bytes, flags, mut gpu_ns)
+    if rc != 0 {
+        fail last_error("compute pass submission failed")
+    }
+    gpu_ns[0]
+}
+
+/// Submits `pass` synchronously on an `MTL4CommandQueue` using temporary per-pass allocator state
+/// and returns GPU duration in nanoseconds.
+pub fn CommandQueue4.submit_compute_pass(q: CommandQueue4, pass: ComputePass) -> u64 needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue4_submit_compute_pass(
+        q.handle, 0, pass.ops, pass.inline_bytes, COMPUTE_FLAG_NONE, 0, 0, 0, 0, mut gpu_ns
+    )
+    if rc != 0 {
+        fail last_error("Metal 4 compute pass submission failed")
+    }
+    gpu_ns[0]
+}
+
+/// Submits `pass` synchronously on an `MTL4CommandQueue` reusing `ctx` and returns GPU duration in nanoseconds.
+///
+/// Rejects `COMPUTE_FLAG_ASYNC`; use `submit_compute_pass_async` for non-blocking submits.
+pub fn CommandQueue4.submit_compute_pass_with_ctx(
+    q: CommandQueue4,
+    mut ctx: ComputeContext4,
+    pass: ComputePass,
+    flags: u64,
+) -> u64 needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue4_submit_compute_pass(
+        q.handle, ctx.handle, pass.ops, pass.inline_bytes, flags, 0, 0, 0, 0, mut gpu_ns
+    )
+    if rc != 0 {
+        fail last_error("Metal 4 compute pass submission failed")
+    }
+    gpu_ns[0]
+}
+
+/// Submits `pass` asynchronously on an `MTL4CommandQueue` reusing `ctx`, scheduling `signal_event`
+/// to be signaled with `signal_value` after the commit completes on the GPU.
+pub fn CommandQueue4.submit_compute_pass_async(
+    q: CommandQueue4,
+    mut ctx: ComputeContext4,
+    pass: ComputePass,
+    flags: u64,
+    signal_event: SharedEvent,
+    signal_value: u64,
+) needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue4_submit_compute_pass(
+        q.handle,
+        ctx.handle,
+        pass.ops,
+        pass.inline_bytes,
+        flags | COMPUTE_FLAG_ASYNC,
+        0,
+        0,
+        signal_event.handle,
+        signal_value,
+        mut gpu_ns,
+    )
+    if rc != 0 {
+        fail last_error("async Metal 4 compute pass submission failed")
+    }
+}
+
+/// Submits `pass` asynchronously on an `MTL4CommandQueue` reusing `ctx`, waiting on `wait_event`
+/// reaching `wait_value` before committing and signaling `signal_event` with `signal_value` after.
+pub fn CommandQueue4.submit_compute_pass_async_after(
+    q: CommandQueue4,
+    mut ctx: ComputeContext4,
+    pass: ComputePass,
+    flags: u64,
+    wait_event: SharedEvent,
+    wait_value: u64,
+    signal_event: SharedEvent,
+    signal_value: u64,
+) needs { MetalSys } fails { MetalError } {
+    let gpu_ns: [u64; 1] = [0]
+    let rc = MetalSys.queue4_submit_compute_pass(
+        q.handle,
+        ctx.handle,
+        pass.ops,
+        pass.inline_bytes,
+        flags | COMPUTE_FLAG_ASYNC,
+        wait_event.handle,
+        wait_value,
+        signal_event.handle,
+        signal_value,
+        mut gpu_ns,
+    )
+    if rc != 0 {
+        fail last_error("async Metal 4 compute pass submission failed")
+    }
+}

@@ -1,0 +1,82 @@
+namespace shaders.lit_mesh
+
+const LINEAR_SAMPLER: Sampler = Sampler.new(
+    coord: .Normalized,
+    address: .ClampToEdge,
+    filter: .Linear,
+)
+
+@repr(C)
+pub struct FrameUniforms {
+    pub view_proj: Mat4x4<f32>
+    pub model: Mat4x4<f32>
+    pub light_dir: Vec3<f32>
+    pub camera_pos: Vec3<f32>
+    pub light_color: Vec3<f32>
+    pub roughness: f32
+}
+
+pub struct VertexIn {
+    @attribute(0) pub position: Vec3<f32>
+    @attribute(1) pub normal: Vec3<f32>
+    @attribute(2) pub uv: Vec2<f32>
+}
+
+pub struct VertexOut {
+    @position @invariant pub clip_pos: Vec4<f32>
+    pub world_pos: Vec3<f32>
+    pub world_normal: Vec3<f32>
+    pub uv: Vec2<f32>
+    @flat pub instance_id: u32
+}
+
+pub struct FragOut {
+    @color(0) pub color: Vec4<f32>
+    @color(1) pub normal_encoded: Vec4<f32>
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: Vec3<f32>) -> Vec3<f32> {
+    let one_minus = saturate(1.0 - cos_theta)
+    f0 + (Vec3<f32>(1.0) - f0) * pow(one_minus, 5.0)
+}
+
+@vertex
+pub fn mesh_vertex(
+    @stage_in v: VertexIn,
+    @buffer(1) frame: Constant<FrameUniforms>,
+    @instance_id iid: u32,
+) -> VertexOut {
+    let world = frame.model * Vec4<f32>(v.position, 1.0)
+    let n4 = frame.model * Vec4<f32>(v.normal, 0.0)
+    VertexOut {
+        clip_pos: frame.view_proj * world
+        world_pos: world.xyz
+        world_normal: normalize(n4.xyz)
+        uv: v.uv
+        instance_id: iid
+    }
+}
+
+@fragment
+pub fn mesh_fragment(
+    @stage_in input: VertexOut,
+    @buffer(0) frame: Constant<FrameUniforms>,
+    @texture(0) albedo_tex: Texture2d<f32>,
+) -> FragOut {
+    let albedo = albedo_tex.sample(LINEAR_SAMPLER, input.uv).rgb
+    let n = normalize(input.world_normal)
+    let l = normalize(frame.light_dir)
+    let v = normalize(frame.camera_pos - input.world_pos)
+    let h = normalize(l + v)
+
+    let ndotl = max(dot(n, l), 0.0)
+    let ndoth = max(dot(n, h), 0.0)
+    let shininess = mix(128.0, 8.0, saturate(frame.roughness))
+    let spec = pow(ndoth, shininess) * fresnel_schlick(max(dot(h, v), 0.0), Vec3<f32>(0.04))
+    let lit = albedo * (Vec3<f32>(0.08) + frame.light_color * ndotl) + spec * frame.light_color
+
+    FragOut {
+        color: Vec4<f32>(lit, 1.0)
+        normal_encoded: Vec4<f32>(n * 0.5 + 0.5, 1.0)
+    }
+}

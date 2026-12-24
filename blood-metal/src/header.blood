@@ -1,0 +1,1759 @@
+namespace blood_metal
+
+priv fn c_scalar_type(s: Scalar) -> str {
+    match s {
+        .Bool => "bool"
+        .I8 => "int8_t"
+        .U8 => "uint8_t"
+        .I16 => "int16_t"
+        .U16 => "uint16_t"
+        .I32 => "int32_t"
+        .U32 => "uint32_t"
+        .I64 => "int64_t"
+        .U64 => "uint64_t"
+        .F16 => "_Float16"
+        .Bf16 => "uint16_t"
+        .F32 => "float"
+    }
+}
+
+priv fn c_simd_elem(s: Scalar) -> Option<str> {
+    match s {
+        .I8 => .Some("char")
+        .U8 => .Some("uchar")
+        .I16 => .Some("short")
+        .U16 => .Some("ushort")
+        .I32 => .Some("int")
+        .U32 => .Some("uint")
+        .I64 => .Some("long")
+        .U64 => .Some("ulong")
+        .F16 => .Some("half")
+        .Bf16 => .Some("ushort")
+        .F32 => .Some("float")
+        .Bool => .None
+    }
+}
+
+priv fn hdr_is_tagged_enum(cm: CheckedModule, name: str) -> bool {
+    for ei in 0..cm.enum_infos.len() {
+        if cm.enum_infos[ei].name == name { break cm.enum_infos[ei].is_tagged }
+    } else {
+        false
+    }
+}
+
+priv fn c_is_plain_type(cm: CheckedModule, ty: TyId, structs_ok: Set<u64>, unions_ok: Set<u64>) -> bool {
+    match cm.ts.nodes[ty.idx] {
+        .Scalar(_) | .SizeT | .PtrDiffT | .FunctionHandle | .IntersectionFnHandle { .. } => true
+        .Enum { name, .. } => !hdr_is_tagged_enum(cm, name)
+        .Vec { elem, len } => {
+            if (elem is .I64 | .U64) && len > 8 { false } else { c_simd_elem(elem).is_some() }
+        }
+        .PackedVec { elem, .. } => c_simd_elem(elem).is_some()
+        .Mat { elem, .. } => elem is .F32 | .F16
+        .Atomic(s) => s is .I32 | .U32 | .F32 | .I64 | .U64
+        .Uniform(elem) => c_is_plain_type(cm, elem, structs_ok, unions_ok)
+        .Array { elem, .. } | .MetalArray { elem, .. } => c_is_plain_type(cm, elem, structs_ok, unions_ok)
+        .Struct { decl_idx, type_args, .. } => type_args.len() == 0 && structs_ok.contains(decl_idx)
+        .Union { decl_idx, .. } => unions_ok.contains(decl_idx)
+        _ => false
+    }
+}
+
+priv fn c_format_base_type(ts: TypeStore, ty: TyId) -> str {
+    match ts.nodes[ty.idx] {
+        .Scalar(s) => c_scalar_type(s)
+        .SizeT => "size_t"
+        .PtrDiffT => "ptrdiff_t"
+        .FunctionHandle | .IntersectionFnHandle { .. } => "uint64_t"
+        .Vec { elem, len } => "simd_${c_simd_elem(elem) ?? "uint"}$len"
+        .PackedVec { elem, .. } => c_scalar_type(elem)
+        .Mat { elem, cols, rows } => "simd_${c_simd_elem(elem) ?? "float"}${cols}x${rows}"
+        .Atomic(s) => c_scalar_type(s)
+        .Uniform(elem) => c_format_base_type(ts, elem)
+        .Enum { name, .. } => escape_msl_ident(name)
+        .Struct { name, .. } => escape_msl_ident(name)
+        .Union { name, .. } => escape_msl_ident(name)
+        _ => "uint8_t"
+    }
+}
+
+priv fn c_format_field_decl(ts: TypeStore, ty: TyId, name: str) -> str {
+    let dims: Vec<u64> = []
+    let cur = ty
+    while true {
+        match ts.nodes[cur.idx] {
+            .Array { elem, len } | .MetalArray { elem, len } => {
+                dims.push(len)
+                cur = elem
+            }
+            .PackedVec { len, .. } => {
+                dims.push(len.to_u64())
+                break
+            }
+            _ => break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(c_format_base_type(ts, cur))
+    out.push_byte(' ')
+    out.push_str(name)
+    for d in dims {
+        out.push_byte('[')
+        out.push_u64(d)
+        out.push_byte(']')
+    }
+    bytes_into_text(move out)
+}
+
+priv fn c_emit_union(mut b: std.bytes.Bytes, cm: CheckedModule, ui: u64) {
+    let ud = cm.ast.unions[ui].clone()
+    let ul = cm.ts.unions[ui].clone()
+    let uname = escape_msl_ident(ud.name)
+    let explicit_align = cm.union_aligns[ui]
+    b.push_str("typedef union ")
+    if explicit_align > 1 {
+        b.push_str("BM_STRUCT_ALIGN(")
+        b.push_u64(explicit_align)
+        b.push_str(") ")
+    }
+    b.push_str(uname)
+    b.push_str(" {\n")
+    for fi in 0..ud.fields.len() {
+        let fd = ud.fields[fi].clone()
+        let fty = cm.union_field_tys[ui][fi]
+        b.push_str("    ")
+        b.push_str(c_format_field_decl(cm.ts, fty, escape_msl_ident(fd.name)))
+        b.push_str(";\n")
+    }
+    b.push_str("} ")
+    b.push_str(uname)
+    b.push_str(";\n")
+    if ul.size > 0 {
+        b.push_str("BM_STATIC_ASSERT(sizeof(")
+        b.push_str(uname)
+        b.push_str(") == ")
+        b.push_u64(ul.size)
+        b.push_str(", \"size mismatch for union ")
+        b.push_str(uname)
+        b.push_str("\");\n")
+    }
+    b.push_byte('\n')
+}
+
+priv fn c_emit_struct(mut b: std.bytes.Bytes, cm: CheckedModule, si: u64) {
+    let sd = cm.ast.structs[si].clone()
+    let sl = cm.ts.structs[si].clone()
+    let sname = escape_msl_ident(sd.name)
+    let has_bitfield = for fi in 0..sd.fields.len() {
+        if cm.field_bits[si][fi].is_some() { break true }
+    } else {
+        false
+    }
+    let explicit_align = cm.struct_aligns[si]
+    b.push_str("typedef struct ")
+    if explicit_align > 1 {
+        b.push_str("BM_STRUCT_ALIGN(")
+        b.push_u64(explicit_align)
+        b.push_str(") ")
+    }
+    b.push_str(sname)
+    b.push_str(" {\n")
+    for fi in 0..sd.fields.len() {
+        let fd = sd.fields[fi].clone()
+        let fty = cm.struct_field_tys[si][fi]
+        let fa = cm.field_aligns[si][fi]
+        let f_align: u64 = if fi < sl.fields.len() { sl.fields[fi].align } else { 1 }
+        let nat_fa: u64 = if f_align > 16 { f_align } else { 1 }
+        let eff_fa = if fa > nat_fa { fa } else { nat_fa }
+        let fname = escape_msl_ident(fd.name)
+        b.push_str("    ")
+        if eff_fa > 1 && cm.field_bits[si][fi].is_none() {
+            b.push_str("BM_ALIGNAS(")
+            b.push_u64(eff_fa)
+            b.push_str(") ")
+        }
+        b.push_str(c_format_field_decl(cm.ts, fty, fname))
+        if cm.field_bits[si][fi] is .Some(bw) {
+            b.push_str(" : ")
+            b.push_u64(bw)
+        }
+        b.push_str(";\n")
+    }
+    b.push_str("} ")
+    b.push_str(sname)
+    b.push_str(";\n")
+    if !has_bitfield && sl.size > 0 {
+        b.push_str("BM_STATIC_ASSERT(sizeof(")
+        b.push_str(sname)
+        b.push_str(") == ")
+        b.push_u64(sl.size)
+        b.push_str(", \"size mismatch for ")
+        b.push_str(sname)
+        b.push_str("\");\n")
+        for fi in 0..sl.fields.len() {
+            let f = sl.fields[fi].clone()
+            let fname = escape_msl_ident(f.name)
+            b.push_str("BM_STATIC_ASSERT(offsetof(")
+            b.push_str(sname)
+            b.push_str(", ")
+            b.push_str(fname)
+            b.push_str(") == ")
+            b.push_u64(f.offset)
+            b.push_str(", \"offset mismatch for ")
+            b.push_str(sname)
+            b.push_str(".")
+            b.push_str(fname)
+            b.push_str("\");\n")
+        }
+    }
+    b.push_byte('\n')
+}
+
+priv fn c_union_plain(cm: CheckedModule, ui: u64, structs_ok: Set<u64>, unions_ok: Set<u64>) -> bool {
+    if cm.ast.unions[ui].fields.len() == 0 || cm.ts.unions[ui].align == 0 { return false }
+    for fi in 0..cm.union_field_tys[ui].len() {
+        if !c_is_plain_type(cm, cm.union_field_tys[ui][fi], structs_ok, unions_ok) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn c_struct_plain(cm: CheckedModule, si: u64, structs_ok: Set<u64>, unions_ok: Set<u64>) -> bool {
+    if cm.ast.structs[si].type_params.len() > 0 || cm.ast.structs[si].is_specialization { return false }
+    let sl = cm.ts.structs[si].clone()
+    if sl.is_arg_buffer || sl.align == 0 || sl.fields.len() == 0 { return false }
+    for fi in 0..cm.struct_field_tys[si].len() {
+        if !c_is_plain_type(cm, cm.struct_field_tys[si][fi], structs_ok, unions_ok) {
+            return false
+        }
+    }
+    true
+}
+
+/// Emits a C11 / C++17 host ABI header with Apple `<simd/simd.h>` types and `static_assert` layout checks.
+pub fn emit_c_header(cm: CheckedModule) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#pragma once\n")
+    b.push_str("// Generated by blood-metal host ABI header (MSL ")
+    b.push_str(cm.options.version.std_flag())
+    b.push_str(")\n")
+    b.push_str("#include <stdint.h>\n")
+    b.push_str("#include <stddef.h>\n")
+    b.push_str("#include <stdbool.h>\n")
+    b.push_str("#include <simd/simd.h>\n\n")
+    b.push_str("#ifdef __cplusplus\n")
+    b.push_str("#define BM_STATIC_ASSERT(cond, msg) static_assert(cond, msg)\n")
+    b.push_str("#define BM_ALIGNAS(n) alignas(n)\n")
+    b.push_str("#define BM_STRUCT_ALIGN(n) alignas(n)\n")
+    b.push_str("#else\n")
+    b.push_str("#define BM_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)\n")
+    b.push_str("#define BM_ALIGNAS(n) _Alignas(n)\n")
+    b.push_str("#define BM_STRUCT_ALIGN(n) __attribute__((aligned(n)))\n")
+    b.push_str("#endif\n\n")
+
+    for ei in 0..cm.enum_infos.len() {
+        let ed = cm.enum_infos[ei].clone()
+        if ed.is_tagged {
+            b.push_str("// skipped tagged enum ")
+            b.push_str(ed.name)
+            b.push_str(" (lowered to tagged union struct in MSL)\n")
+            continue
+        }
+        let ename = escape_msl_ident(ed.name)
+        let under = c_scalar_type(ed.underlying)
+        b.push_str("#ifdef __cplusplus\n")
+        b.push_str("enum class ")
+        b.push_str(ename)
+        b.push_str(" : ")
+        b.push_str(under)
+        b.push_str(" {\n")
+        for v in ed.variants {
+            b.push_str("    ")
+            b.push_str(escape_msl_ident(v.0))
+            b.push_str(" = ")
+            b.push_i64(v.1)
+            b.push_str(",\n")
+        }
+        b.push_str("};\n#else\ntypedef ")
+        b.push_str(under)
+        b.push_str(" ")
+        b.push_str(ename)
+        b.push_str(";\n")
+        for v in ed.variants {
+            b.push_str("#define ")
+            b.push_str(ename)
+            b.push_byte('_')
+            b.push_str(escape_msl_ident(v.0))
+            b.push_str(" ((")
+            b.push_str(under)
+            b.push_str(")")
+            b.push_i64(v.1)
+            b.push_str(")\n")
+        }
+        b.push_str("#endif\n\n")
+    }
+
+    let nu = cm.ast.unions.len()
+    let structs_ok: Set<u64> = Set.new()
+    let unions_ok: Set<u64> = Set.new()
+    for ui in 0..nu {
+        if c_union_plain(cm, ui, structs_ok, unions_ok) {
+            c_emit_union(mut b, cm, ui)
+            let _ = unions_ok.insert(ui)
+        }
+    }
+    for si in cm.struct_order {
+        for ui in 0..nu {
+            if !unions_ok.contains(ui) && c_union_plain(cm, ui, structs_ok, unions_ok) {
+                c_emit_union(mut b, cm, ui)
+                let _ = unions_ok.insert(ui)
+            }
+        }
+        if c_struct_plain(cm, si, structs_ok, unions_ok) {
+            c_emit_struct(mut b, cm, si)
+            let _ = structs_ok.insert(si)
+        } else {
+            b.push_str("// skipped non-host-plain struct ")
+            b.push_str(cm.ast.structs[si].name)
+            b.push_byte('\n')
+        }
+    }
+    for ui in 0..nu {
+        if !unions_ok.contains(ui) {
+            if c_union_plain(cm, ui, structs_ok, unions_ok) {
+                c_emit_union(mut b, cm, ui)
+                let _ = unions_ok.insert(ui)
+            } else {
+                b.push_str("// skipped non-host-plain union ")
+                b.push_str(cm.ast.unions[ui].name)
+                b.push_byte('\n')
+            }
+        }
+    }
+
+    b.to_str() ?? ""
+}
+
+priv fn b_scalar_type(s: Scalar) -> Option<str> {
+    match s {
+        .Bool => .Some("bool")
+        .I8 => .Some("i8")
+        .U8 => .Some("u8")
+        .I16 => .Some("i16")
+        .U16 => .Some("u16")
+        .I32 => .Some("i32")
+        .U32 => .Some("u32")
+        .I64 => .Some("i64")
+        .U64 => .Some("u64")
+        .F32 => .Some("f32")
+        .F16 | .Bf16 => .Some("u16")
+    }
+}
+
+priv fn b_simd_type(elem: Scalar, len: u8) -> Option<str> {
+    if elem is .Bool { return .None }
+    let es = b_scalar_type(elem)?
+    if len == 2 {
+        .Some("simd<$es, 2>")
+    } else if len == 3 || len == 4 {
+        .Some("simd<$es, 4>")
+    } else {
+        .None
+    }
+}
+
+priv fn b_type_no_eq(cm: CheckedModule, ty: TyId) -> bool {
+    match cm.ts.nodes[ty.idx] {
+        .Scalar(.F32) | .Atomic(.F32) | .PackedVec { elem: .F32, .. } | .Mat { .. } => true
+        .Vec { elem, len } => b_simd_type(elem, len).is_some() || (elem is .F32)
+        .Uniform(e) | .Array { elem: e, .. } | .MetalArray { elem: e, .. } => b_type_no_eq(cm, e)
+        .Struct { decl_idx, .. } => {
+            for fty in cm.struct_field_tys[decl_idx] {
+                if b_type_no_eq(cm, fty) { break true }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn b_natural_align(cm: CheckedModule, ty: TyId, struct_align_map: Map<u64, u64>) -> u64 {
+    match cm.ts.nodes[ty.idx] {
+        .Scalar(s) | .Atomic(s) | .Enum { underlying: s, .. } => scalar_size(s)
+        .SizeT | .PtrDiffT | .FunctionHandle | .IntersectionFnHandle { .. } => 8
+        .Vec { elem, len } => {
+            let es = scalar_size(elem)
+            if b_simd_type(elem, len).is_some() {
+                let lanes: u64 = if len == 2 { 2 } else { 4 }
+                es * lanes
+            } else {
+                es
+            }
+        }
+        .PackedVec { elem, .. } => scalar_size(elem)
+        .Pixel { .. } => 1
+        .Mat { elem, rows, .. } => {
+            let es = scalar_size(elem)
+            if b_simd_type(elem, rows).is_some() {
+                let lanes: u64 = if rows == 2 { 2 } else { 4 }
+                es * lanes
+            } else {
+                es
+            }
+        }
+        .Uniform(elem) | .Array { elem, .. } | .MetalArray { elem, .. } => b_natural_align(cm, elem, struct_align_map)
+        .Struct { decl_idx, .. } => struct_align_map.lookup(decl_idx) ?? 1
+        _ => 1
+    }
+}
+
+priv fn b_format_type(cm: CheckedModule, ty: TyId, structs_ok: Set<u64>) -> Option<str> {
+    match cm.ts.nodes[ty.idx] {
+        .Scalar(s) => b_scalar_type(s)
+        .SizeT | .FunctionHandle | .IntersectionFnHandle { .. } => .Some("u64")
+        .PtrDiffT => .Some("i64")
+        .Atomic(s) => b_scalar_type(s)
+        .Uniform(elem) => b_format_type(cm, elem, structs_ok)
+        .Vec { elem, len } => {
+            if b_simd_type(elem, len) is .Some(st) {
+                .Some(st)
+            } else {
+                let es = b_scalar_type(elem)?
+                let lanes: u64 = if len == 2 { 2 } else if len <= 4 { 4 } else { len.to_u64() }
+                .Some("[$es; $lanes]")
+            }
+        }
+        .PackedVec { elem, len } => {
+            let es = b_scalar_type(elem)?
+            .Some("[$es; $len]")
+        }
+        .Pixel { bytes, .. } => .Some("[u8; $bytes]")
+        .Mat { elem, cols, rows } => {
+            let col_ty = if b_simd_type(elem, rows) is .Some(st) {
+                st
+            } else {
+                let es = b_scalar_type(elem)?
+                let lanes: u64 = if rows == 2 { 2 } else { 4 }
+                "[$es; $lanes]"
+            }
+            .Some("[$col_ty; $cols]")
+        }
+        .Array { elem, len } | .MetalArray { elem, len } => {
+            let inner = b_format_type(cm, elem, structs_ok)?
+            .Some("[$inner; $len]")
+        }
+        .Enum { name, underlying } => {
+            if hdr_is_tagged_enum(cm, name) { .None } else { b_scalar_type(underlying) }
+        }
+        .Struct { name, decl_idx, type_args } => {
+            if type_args.len() == 0 && structs_ok.contains(decl_idx) {
+                .Some(b_ident(name))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn b_ident(s: str) -> str {
+    if s == "type" || s == "in" || s == "match" || s == "loop" || s == "fn" || s == "let"
+        || s == "mut" || s == "pub" || s == "priv" || s == "move" || s == "return" || s == "if"
+        || s == "else" || s == "for" || s == "while" || s == "break" || s == "continue"
+        || s == "is" || s == "struct" || s == "enum" || s == "const" || s == "true" || s == "false"
+        || s == "self" || s == "Self" || s == "trait" || s == "impl" || s == "where"
+        || s == "extern" || s == "static" || s == "linear" || s == "view" || s == "try"
+        || s == "catch" || s == "fail" || s == "fails" || s == "needs" || s == "layer"
+        || s == "provide" || s == "service" || s == "namespace" || s == "test" || s == "defer"
+        || s == "errdefer" || s == "fork" || s == "region" || s == "recur" || s == "dyn"
+    {
+        "r#$s"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn b_upper_ident(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_us = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32)
+            prev_us = false
+        } else if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            if c >= 'A' && c <= 'Z' && i > 0 && !prev_us {
+                let p = s.byte(i - 1)
+                if p >= 'a' && p <= 'z' { out.push_byte('_') }
+            }
+            out.push_byte(c)
+            prev_us = false
+        } else if !prev_us && i > 0 {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    let res = bytes_into_text(move out)
+    if res.is_empty() { "ITEM" } else { res }
+}
+
+priv fn b_emit_const_u64(mut b: std.bytes.Bytes, mut seen: Set<str>, name: str, val: u64, comment: str) {
+    if !seen.insert(name.clone()) { return }
+    b.push_str("pub const ")
+    b.push_str(name)
+    b.push_str(": u64 = ")
+    b.push_u64(val)
+    if comment.len() > 0 {
+        b.push_str(" // ")
+        b.push_str(comment)
+    }
+    b.push_byte('\n')
+}
+
+priv fn b_emit_const_bool(mut b: std.bytes.Bytes, mut seen: Set<str>, name: str, val: bool) {
+    if !seen.insert(name.clone()) { return }
+    b.push_str("pub const ")
+    b.push_str(name)
+    b.push_str(": bool = ")
+    b.push_str(if val { "true\n" } else { "false\n" })
+}
+
+priv fn b_emit_const_str(mut b: std.bytes.Bytes, mut seen: Set<str>, name: str, val: str) {
+    if !seen.insert(name.clone()) { return }
+    b.push_str("pub const ")
+    b.push_str(name)
+    b.push_str(": str = \"")
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '$' {
+            b.push_byte('$')
+            b.push_byte('$')
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c < 32 {
+            b.push_str("\\u{")
+            b.push_byte(diag_hex_digit(c / 16))
+            b.push_byte(diag_hex_digit(c % 16))
+            b.push_byte('}')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_str("\"\n")
+}
+
+priv struct EmittedStruct {
+    name: str
+    upper: str
+    check_align: bool
+}
+
+priv fn b_3_lane_comment(cm: CheckedModule, ty: TyId) -> str {
+    if cm.ts.nodes[ty.idx] is .Vec { elem, len: 3 } {
+        if elem is .Bool {
+            " // 3-lane vector padded to 4 lanes (MSL Table 2.3)"
+        } else {
+            " // 3-lane vector padded to simd<T, 4> (MSL Table 2.3)"
+        }
+    } else {
+        ""
+    }
+}
+
+/// Emits a pure-Blood host ABI module: `Metal.framework` 27.3 target/capability constants,
+/// `@repr(C)` structs with explicit MSL padding, enums, function constants, entry-point binding
+/// slots, `MTL4ArgumentTableDescriptor` counts, tensor metadata, compute scheduling hints,
+/// and full raster pipeline constants (no Swift bridge required).
+pub fn emit_blood_header(cm: CheckedModule) -> str {
+    let b = std.bytes.Bytes.new()
+    let seen: Set<str> = Set.new()
+    let lv = mtl_language_version(cm.options.version)
+    let req_fam = if !(cm.options.gpu_family is .Any) { cm.options.gpu_family } else { cm.min_gpu_family }
+    let rcaps = module_raster_caps(cm)
+    let has_chip = !(cm.options.chip is .Any)
+    let empty_applied: Vec<str> = []
+    let reports: Vec<KernelMemReport> = if has_chip {
+        analyze_module_memory(cm, empty_applied)
+    } else {
+        []
+    }
+
+    b.push_str("// Generated by blood-metal Blood-native host ABI header (MSL ")
+    b.push_str(cm.options.version.std_flag())
+    b.push_str(", Metal.framework 27.3)\n")
+    if cm.ast.namespace_parts.len() > 0 {
+        b.push_str("namespace ")
+        b.push_str(std.text.join(cm.ast.namespace_parts, "."))
+        b.push_str("\n\n")
+    } else {
+        b.push_byte('\n')
+    }
+
+    b_emit_const_u64(mut b, mut seen, "MTL_LANGUAGE_VERSION_RAW", lv.1, lv.0)
+    b_emit_const_u64(mut b, mut seen, "DEPLOYMENT_OS_VERSION_CODE", cm.options.deployment_os_version.to_u64(), format_deployment_os_version(cm.options.deployment_os_version))
+    b_emit_const_u64(mut b, mut seen, "REQUIRED_GPU_FAMILY_RAW", req_fam.raw_value() ?? 0, req_fam.mtl_enum_name())
+    b_emit_const_u64(mut b, mut seen, "MIN_REQUIRED_GPU_FAMILY_RAW", cm.min_gpu_family.raw_value() ?? 0, cm.min_gpu_family.mtl_enum_name())
+    b_emit_const_bool(mut b, mut seen, "NEEDS_BARYCENTRICS", rcaps.needs_barycentrics)
+    b_emit_const_bool(mut b, mut seen, "NEEDS_RASTER_ORDER_GROUPS", rcaps.needs_rog)
+    b_emit_const_bool(mut b, mut seen, "NEEDS_PULL_MODEL_INTERPOLATION", rcaps.needs_pull_model)
+    b_emit_const_bool(mut b, mut seen, "NEEDS_VRR", rcaps.needs_vrr)
+    if has_chip {
+        let spec = effective_chip_spec(cm.options)
+        b_emit_const_str(mut b, mut seen, "TARGET_CHIP_ID", spec.id)
+        b_emit_const_u64(mut b, mut seen, "TARGET_CHIP_GPU_CORES", spec.gpu_cores.to_u64(), spec.name)
+        b_emit_const_u64(mut b, mut seen, "TARGET_CHIP_DRAM_BW_GBPS", spec.dram_bw_quoted_gbps, "")
+        b_emit_const_u64(mut b, mut seen, "TARGET_CHIP_SLC_BYTES", spec.slc_bytes, "")
+        b_emit_const_bool(mut b, mut seen, "TARGET_CHIP_HAS_NATIVE_FP8", spec.has_native_fp8)
+        b_emit_const_u64(mut b, mut seen, "TARGET_CHIP_TILE_MEM_MAX_BYTES", spec.tile_mem_max_bytes, "")
+        b_emit_const_bool(mut b, mut seen, "TARGET_CHIP_HAS_HW_RAYTRACING", spec.has_hw_raytracing)
+    }
+    b.push_byte('\n')
+
+    for ei in 0..cm.enum_infos.len() {
+        let ed = cm.enum_infos[ei].clone()
+        if ed.is_tagged {
+            b.push_str("// skipped tagged enum ")
+            b.push_str(ed.name)
+            b.push_str(" (lowered to tagged union struct in MSL)\n")
+            continue
+        }
+        let under = b_scalar_type(ed.underlying) ?? "u32"
+        b.push_str("// enum ")
+        b.push_str(ed.name)
+        b.push_str(" (underlying ")
+        b.push_str(under)
+        b.push_str(")\n")
+        for v in ed.variants {
+            let ec_base = "${ed.name}_${v.0}"
+            let ec_name = ec_base.clone()
+            let ec_idx: u64 = 2
+            while !seen.insert(ec_name.clone()) {
+                ec_name = "${ec_base}_$ec_idx"
+                ec_idx += 1
+            }
+            b.push_str("pub const ")
+            b.push_str(ec_name)
+            b.push_str(": ")
+            b.push_str(under)
+            b.push_str(" = ")
+            b.push_i64(v.1)
+            b.push_byte('\n')
+        }
+        b.push_byte('\n')
+    }
+
+    let structs_ok: Set<u64> = Set.new()
+    let struct_align_map: Map<u64, u64> = Map.new()
+    let emitted_structs: Vec<EmittedStruct> = []
+    for si in cm.struct_order {
+        let sd = cm.ast.structs[si].clone()
+        let sl = cm.ts.structs[si].clone()
+        if sd.type_params.len() > 0 || sd.is_specialization || sl.is_arg_buffer || sl.align == 0 || sl.fields.len() == 0 {
+            b.push_str("// skipped struct ")
+            b.push_str(sd.name)
+            b.push_str(" (template, argument buffer, or empty)\n")
+            continue
+        }
+        let field_tys: Vec<str> = []
+        let ok = for fi in 0..sd.fields.len() {
+            if cm.field_bits[si][fi].is_some() {
+                break false
+            }
+            if b_format_type(cm, cm.struct_field_tys[si][fi], structs_ok) is .Some(bt) {
+                field_tys.push(bt)
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if !ok {
+            b.push_str("// skipped struct ")
+            b.push_str(sd.name)
+            b.push_str(" (contains bitfield, union, or opaque type)\n")
+            continue
+        }
+        let no_eq = for fi in 0..sd.fields.len() {
+            if b_type_no_eq(cm, cm.struct_field_tys[si][fi]) { break true }
+        } else { false }
+        let nat_align: u64 = 1
+        let has_field_overalign = false
+        for fi in 0..sd.fields.len() {
+            let fa = b_natural_align(cm, cm.struct_field_tys[si][fi], struct_align_map)
+            if fa > nat_align { nat_align = fa }
+            if cm.field_aligns[si][fi] > fa { has_field_overalign = true }
+        }
+        let check_align = nat_align == sl.align && sl.align <= 16 && !has_field_overalign
+        let sident = b_ident(sd.name)
+        b.push_str("/// MSL size=")
+        b.push_u64(sl.size)
+        b.push_str(", align=")
+        b.push_u64(sl.align)
+        b.push_byte('\n')
+        b.push_str(if no_eq { "@repr(C)\n@derive(Copy)\npub struct " } else { "@repr(C)\n@derive(Copy, Eq)\npub struct " })
+        b.push_str(sident)
+        b.push_str(" {\n")
+        let used_fields: Set<str> = Set.new()
+        for f in sl.fields {
+            let _ = used_fields.insert(f.name.clone())
+            let _ = used_fields.insert(b_ident(f.name))
+        }
+        let cursor: u64 = 0
+        let pad_idx: u64 = 0
+        for fi in 0..sl.fields.len() {
+            let f = sl.fields[fi].clone()
+            if f.offset > cursor {
+                let gap = f.offset - cursor
+                while used_fields.contains("_pad$pad_idx") {
+                    pad_idx += 1
+                }
+                let pad_name = "_pad$pad_idx"
+                let _ = used_fields.insert(pad_name.clone())
+                b.push_str("    pub ")
+                b.push_str(pad_name)
+                b.push_str(": [u8; ")
+                b.push_u64(gap)
+                b.push_str("]\n")
+                pad_idx += 1
+            }
+            b.push_str("    pub ")
+            b.push_str(b_ident(f.name))
+            b.push_str(": ")
+            b.push_str(field_tys[fi])
+            b.push_str(b_3_lane_comment(cm, cm.struct_field_tys[si][fi]))
+            b.push_byte('\n')
+            cursor = f.offset + f.size
+        }
+        if sl.size > cursor {
+            let gap = sl.size - cursor
+            let end_name: str = "_pad_end"
+            let end_idx: u64 = 1
+            while used_fields.contains(end_name) {
+                end_name = "_pad_end_$end_idx"
+                end_idx += 1
+            }
+            b.push_str("    pub ")
+            b.push_str(end_name)
+            b.push_str(": [u8; ")
+            b.push_u64(gap)
+            b.push_str("]\n")
+        }
+        b.push_str("}\n")
+        let su_base = b_upper_ident(sd.name)
+        let su = su_base.clone()
+        let su_idx: u64 = 2
+        while seen.contains("${su}_MSL_SIZE") || seen.contains("${su}_MSL_ALIGN") {
+            su = "${su_base}_$su_idx"
+            su_idx += 1
+        }
+        b_emit_const_u64(mut b, mut seen, "${su}_MSL_SIZE", sl.size, "")
+        b_emit_const_u64(mut b, mut seen, "${su}_MSL_ALIGN", sl.align, "")
+        b.push_byte('\n')
+        struct_align_map.insert(si, nat_align)
+        emitted_structs.push(EmittedStruct { name: sident, upper: su, check_align })
+        let _ = structs_ok.insert(si)
+    }
+
+    for ui in 0..cm.ts.unions.len() {
+        let ul = cm.ts.unions[ui].clone()
+        b.push_str("// skipped union ")
+        b.push_str(ul.name)
+        b.push_str(" (size=")
+        b.push_u64(ul.size)
+        b.push_str(", align=")
+        b.push_u64(ul.align)
+        b.push_str("): represent on host as [u8; ")
+        b.push_u64(ul.size)
+        b.push_str("]\n")
+    }
+
+    // Function constants
+    for info in cm.const_infos {
+        if info.kind is .FnConst { index } {
+            let dt = mtl_data_type(cm.ts, info.ty)
+            let cu = b_upper_ident(info.name)
+            b_emit_const_u64(mut b, mut seen, "FC_${cu}_INDEX", index, dt.0)
+            b_emit_const_u64(mut b, mut seen, "FC_${cu}_DATA_TYPE_RAW", dt.1, dt.0)
+        }
+    }
+
+    // Entry-point metadata, binding slots, tensor specs, compute scheduling & raster descriptors
+    let chip = effective_chip_spec(cm.options)
+    let seen_fns: Set<str> = Set.new()
+    for fi in 0..cm.fn_infos.len() {
+        let info = cm.fn_infos[fi].clone()
+        if !stage_is_qualified(info.stage) { continue }
+        let fu_base = b_upper_ident(info.api_name)
+        let fu = fu_base.clone()
+        let fu_idx: u64 = 2
+        while seen_fns.contains(fu) || seen.contains("FN_${fu}_NAME") {
+            fu = "${fu_base}_$fu_idx"
+            fu_idx += 1
+        }
+        let _ = seen_fns.insert(fu.clone())
+        let pref = "FN_$fu"
+        b.push_str("\n// entry: ")
+        b.push_str(info.api_name.replace("\n", " ").replace("\r", " "))
+        b.push_str(" (@")
+        b.push_str(stage_name(info.stage))
+        b.push_str(")\n")
+        b_emit_const_str(mut b, mut seen, "${pref}_NAME", info.api_name)
+        if mtl_function_type(info.stage) is .Some(mft) {
+            b_emit_const_u64(mut b, mut seen, "${pref}_TYPE_RAW", mft.1, mft.0)
+        }
+        let max_buf: u64 = 0
+        let max_tex: u64 = 0
+        let max_smp: u64 = 0
+        for p in info.params {
+            if p.binding is .Resource { kind, index, index_expr: .None, .. } {
+                let pu = b_upper_ident(p.name)
+                let mbt = mtl_binding_type(cm.ts, p.ty, kind)
+                b_emit_const_u64(mut b, mut seen, "${pref}_BIND_$pu", index, mbt.0)
+                match kind {
+                    .Buffer => if index + 1 > max_buf { max_buf = index + 1 }
+                    .Texture => if index + 1 > max_tex { max_tex = index + 1 }
+                    .Sampler => if index + 1 > max_smp { max_smp = index + 1 }
+                    .Threadgroup => ()
+                }
+            }
+            if cm.ts.get(p.ty) is .Tensor { elem_msl, has_scales, .. } {
+                let pu = b_upper_ident(p.name)
+                if mtl_tensor_data_type(elem_msl) is .Some(tdi) {
+                    let base_min_in: u64 = if tdi.is_format_type { 32 } else { 1 }
+                    let min_in: u64 = if has_scales && base_min_in < 32 { 32 } else { base_min_in }
+                    let min_st: u64 = if tdi.is_format_type { 128 } else { if tdi.bits >= 8 { tdi.bits / 8 } else { 1 } }
+                    b_emit_const_u64(mut b, mut seen, "${pref}_TENSOR_${pu}_DTYPE_RAW", tdi.raw_value, tdi.objc_name)
+                    b_emit_const_u64(mut b, mut seen, "${pref}_TENSOR_${pu}_MIN_INNER_DIM", min_in, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_TENSOR_${pu}_MIN_STRIDE_ALIGN", min_st, "")
+                    if has_scales {
+                        b_emit_const_bool(mut b, mut seen, "${pref}_TENSOR_${pu}_HAS_SCALES", true)
+                        b_emit_const_u64(mut b, mut seen, "${pref}_TENSOR_${pu}_SCALE_BLOCK_0", 32, "")
+                    }
+                }
+                b_emit_const_str(mut b, mut seen, "${pref}_TENSOR_${pu}_QUANT", infer_tensor_quant_id(elem_msl, has_scales))
+            }
+        }
+        b_emit_const_u64(mut b, mut seen, "${pref}_MAX_BUFFER_BIND_COUNT", max_buf, "")
+        b_emit_const_u64(mut b, mut seen, "${pref}_MAX_TEXTURE_BIND_COUNT", max_tex, "")
+        b_emit_const_u64(mut b, mut seen, "${pref}_MAX_SAMPLER_BIND_COUNT", max_smp, "")
+        if info.static_tg_mem_bytes > 0 {
+            b_emit_const_u64(mut b, mut seen, "${pref}_STATIC_TG_MEM_BYTES", info.static_tg_mem_bytes, "")
+        }
+        if info.max_threads_per_tg is .Some(mt) {
+            b_emit_const_u64(mut b, mut seen, "${pref}_MAX_THREADS_PER_TG", mt, "")
+        }
+        if info.persistent {
+            b_emit_const_bool(mut b, mut seen, "${pref}_PERSISTENT", true)
+        }
+        if info.forward_progress_usage.is_some() {
+            let mfp = mtl_forward_progress_usage(info.forward_progress_usage)
+            b_emit_const_u64(mut b, mut seen, "${pref}_FORWARD_PROGRESS_RAW", mfp.1, mfp.0)
+        }
+        if info.contention_relief.is_some() {
+            let mcr = mtl_contention_relief(info.contention_relief)
+            b_emit_const_u64(mut b, mut seen, "${pref}_CONTENTION_RELIEF_RAW", mcr.1, mcr.0)
+        }
+        match info.stage {
+            .Vertex => {
+                let vs = fn_vertex_raster_summary(cm, info)
+                b_emit_const_bool(mut b, mut seen, "${pref}_RASTERIZATION_ENABLED", vs.rasterization_enabled)
+                b_emit_const_u64(mut b, mut seen, "${pref}_PATCH_TYPE_RAW", vs.patch_type_raw, vs.patch_type_name)
+                if vs.patch_control_point_count > 0 {
+                    b_emit_const_u64(mut b, mut seen, "${pref}_PATCH_CONTROL_POINTS", vs.patch_control_point_count, "")
+                }
+                if vs.attrs.len() > 0 {
+                    b_emit_const_u64(mut b, mut seen, "${pref}_VERTEX_STRIDE", vs.vertex_stride, "")
+                    for a in vs.attrs {
+                        let au = b_upper_ident(a.name)
+                        b_emit_const_u64(mut b, mut seen, "${pref}_ATTR_${au}_INDEX", a.index, a.mtl_vertex_format)
+                        b_emit_const_u64(mut b, mut seen, "${pref}_ATTR_${au}_OFFSET", a.offset, "")
+                        b_emit_const_u64(mut b, mut seen, "${pref}_ATTR_${au}_FORMAT_RAW", a.mtl_vertex_format_raw, a.mtl_vertex_format)
+                    }
+                }
+            }
+            .Object => {
+                let play = fn_payload_layout(cm, info)
+                b_emit_const_u64(mut b, mut seen, "${pref}_PAYLOAD_MEMORY_LENGTH", play.size, "")
+                if info.max_tg_per_mesh is .Some(mg) {
+                    b_emit_const_u64(mut b, mut seen, "${pref}_MAX_TG_PER_MESH_GRID", mg, "")
+                }
+            }
+            .Mesh => {
+                let play = fn_payload_layout(cm, info)
+                b_emit_const_u64(mut b, mut seen, "${pref}_PAYLOAD_MEMORY_LENGTH", play.size, "")
+                if fn_find_mesh_info(cm, info) is .Some(mi) {
+                    let tc = mtl_primitive_topology_class(mi.topology)
+                    b_emit_const_u64(mut b, mut seen, "${pref}_TOPOLOGY_CLASS_RAW", tc.1, tc.0)
+                    b_emit_const_u64(mut b, mut seen, "${pref}_MAX_VERTICES", mi.max_vertices, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_MAX_PRIMITIVES", mi.max_primitives, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_MAX_INDICES", mi.max_indices, "")
+                }
+            }
+            .Fragment => {
+                let fs = fn_frag_raster_summary(cm, info)
+                b_emit_const_bool(mut b, mut seen, "${pref}_EARLY_FRAGMENT_TESTS", fs.early_fragment_tests)
+                b_emit_const_bool(mut b, mut seen, "${pref}_WRITES_DEPTH", fs.depth_output.is_some())
+                b_emit_const_bool(mut b, mut seen, "${pref}_WRITES_STENCIL", fs.writes_stencil)
+                b_emit_const_bool(mut b, mut seen, "${pref}_WRITES_SAMPLE_MASK", fs.writes_sample_mask)
+                b_emit_const_bool(mut b, mut seen, "${pref}_USES_DUAL_SOURCE_BLENDING", fs.uses_dual_source_blending)
+                b_emit_const_bool(mut b, mut seen, "${pref}_USES_DISCARD", fs.uses_discard)
+                for co in fs.color_outputs {
+                    let cu = b_upper_ident(co.name)
+                    let note = if co.blend_index > 0 { "@index(${co.blend_index})" } else { "" }
+                    b_emit_const_u64(mut b, mut seen, "${pref}_COLOR_$cu", co.index, note)
+                }
+            }
+            .Kernel => {
+                if fn_find_imageblock_info(cm, info) is .Some(ib) {
+                    b_emit_const_bool(mut b, mut seen, "${pref}_IS_TILE_SHADER", true)
+                    b_emit_const_bool(mut b, mut seen, "${pref}_IMAGEBLOCK_EXPLICIT", ib.explicit_layout)
+                    b_emit_const_u64(mut b, mut seen, "${pref}_IMAGEBLOCK_SIZE", ib.size, ib.struct_name)
+                }
+            }
+            _ => ()
+        }
+        if analyze_fn_render(cm, fi, chip) is .Some(rr) {
+            if info.stage is .Fragment {
+                b_emit_const_bool(mut b, mut seen, "${pref}_BREAKS_HSR", rr.breaks_hsr)
+                b_emit_const_bool(mut b, mut seen, "${pref}_PER_SAMPLE_SHADING", rr.per_sample_shading)
+            }
+            if info.stage is .Vertex | .Mesh | .Fragment {
+                b_emit_const_u64(mut b, mut seen, "${pref}_VARYING_BYTES", rr.varying_bytes, "")
+            }
+            if (info.stage is .Fragment) || fn_is_tile_shader(cm, info) {
+                b_emit_const_u64(mut b, mut seen, "${pref}_EST_TILE_BPS", rr.est_tile_bytes_per_sample, "")
+                b_emit_const_bool(mut b, mut seen, "${pref}_MSAA4X_FITS_32KB", rr.msaa4x_fits_32kb)
+            }
+        }
+        if has_chip {
+            for r in reports {
+                if r.api_name == info.api_name {
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_TG_1D", r.recommended_tg_1d, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_TG_2D_X", r.recommended_tg_2d_x, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_TG_2D_Y", r.recommended_tg_2d_y, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_TILE_M", r.recommended_tile_m, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_TILE_N", r.recommended_tile_n, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_TILE_K", r.recommended_tile_k, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_OPT_VEC_WIDTH", r.recommended_vec_width, "")
+                    b_emit_const_u64(mut b, mut seen, "${pref}_EST_OCCUPANCY_PCT", r.est_occupancy_pct, "")
+                    break
+                }
+            }
+        }
+    }
+
+    if emitted_structs.len() > 0 {
+        b.push_str("\n/// Verifies that every emitted `@repr(C)` struct matches its MSL size and alignment.\n")
+        b.push_str("pub fn verify_layouts() -> bool {\n")
+        for es in emitted_structs {
+            b.push_str("    if std.mem.size_of<")
+            b.push_str(es.name)
+            b.push_str(">() != ")
+            b.push_str(es.upper)
+            b.push_str("_MSL_SIZE")
+            if es.check_align {
+                b.push_str(" || std.mem.align_of<")
+                b.push_str(es.name)
+                b.push_str(">() != ")
+                b.push_str(es.upper)
+                b.push_str("_MSL_ALIGN { return false }\n")
+            } else {
+                b.push_str(" { return false } // align_of skipped (explicit or non-native MSL alignment)\n")
+            }
+        }
+        b.push_str("    true\n")
+        b.push_str("}\n")
+    }
+
+    b.to_str() ?? ""
+}
+
+priv fn hdr_find(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn hdr_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(s.find_from(needle, from)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn hdr_brace_delta(line: str) -> (i64, bool) {
+    let delta: i64 = 0
+    let saw_open = false
+    let in_str = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if in_str {
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+        } else if c == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            break
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' {
+            delta += 1
+            saw_open = true
+        } else if c == '}' {
+            delta -= 1
+        }
+        i += 1
+    }
+    (delta, saw_open)
+}
+
+priv fn hdr_strip_line_comment(line: str) -> str {
+    let in_str = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if in_str {
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+        } else if c == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let v: view str = line[0..i]
+            return v.trim()
+        } else if c == '"' {
+            in_str = true
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+priv fn hdr_ident_after(line: str, prefix_len: u64) -> str {
+    let i = prefix_len
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    let start = i
+    while i < n {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' || c == ':' || c == '{' || c == '<' || c == ';' {
+            break
+        }
+        i += 1
+    }
+    if i <= start { return "" }
+    let v: view str = line[start..i]
+    v.to_owned()
+}
+
+priv fn hdr_find_block_end(lines: [str], start: u64) -> u64 {
+    let depth: i64 = 0
+    let opened = false
+    let m = start
+    while m < lines.len() {
+        let info = hdr_brace_delta(lines[m])
+        depth += info.0
+        if info.1 { opened = true }
+        if opened && depth <= 0 { return m + 1 }
+        m += 1
+    }
+    lines.len()
+}
+
+priv fn hdr_extract_size_of_name(line: str) -> str {
+    let needle = "std.mem.size_of<"
+    if hdr_find(line, needle) is .Some(pos) {
+        let start = pos + needle.len()
+        if hdr_find_from(line, ">()", start) is .Some(end) {
+            if end > start {
+                let v: view str = line[start..end]
+                return v.to_owned()
+            }
+        }
+    }
+    ""
+}
+
+priv fn hdr_c_find_endif(lines: [str], start: u64) -> u64 {
+    let depth: i64 = 0
+    let m = start
+    while m < lines.len() {
+        let lt = lines[m].trim()
+        if lt.starts_with("#if") {
+            depth += 1
+        } else if lt.starts_with("#endif") {
+            depth -= 1
+            if depth <= 0 { return m + 1 }
+        }
+        m += 1
+    }
+    lines.len()
+}
+
+priv fn hdr_c_is_bm_macro(name: str) -> bool {
+    name == "BM_STATIC_ASSERT" || name == "BM_ALIGNAS" || name == "BM_STRUCT_ALIGN"
+}
+
+priv fn hdr_c_is_bm_define(lt: str) -> bool {
+    if !lt.starts_with("#define ") && !lt.starts_with("#define\t") {
+        return false
+    }
+    let i: u64 = 8
+    let n = lt.len()
+    while i < n && (lt.byte(i) == ' ' || lt.byte(i) == '\t') {
+        i += 1
+    }
+    let start = i
+    while i < n && is_ident_cont(lt.byte(i)) {
+        i += 1
+    }
+    if i <= start { return false }
+    let name: view str = lt[start..i]
+    hdr_c_is_bm_macro(name.to_owned())
+}
+
+priv fn hdr_c_is_bm_prologue(lines: [str], start: u64, end: u64) -> bool {
+    let saw_bm = false
+    for m in start..end {
+        let lt = hdr_strip_line_comment(lines[m])
+        if lt.is_empty() { continue }
+        if lt.starts_with("#if") || lt.starts_with("#elif") || lt.starts_with("#else") || lt.starts_with("#endif") {
+            continue
+        }
+        if hdr_c_is_bm_define(lt) {
+            saw_bm = true
+        } else {
+            return false
+        }
+    }
+    saw_bm
+}
+
+priv fn hdr_normalize_ws(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_str = false
+    let pending_space = false
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if in_str {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                out.push_byte(s.byte(i + 1))
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+        } else if c == '"' {
+            if pending_space && out.len() > 0 { out.push_byte(' ') }
+            pending_space = false
+            in_str = true
+            out.push_byte(c)
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            pending_space = true
+        } else {
+            if pending_space && out.len() > 0 { out.push_byte(' ') }
+            pending_space = false
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    bytes_into_text(move out)
+}
+
+priv fn hdr_normalize_lines(lines: [str], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for m in start..end {
+        let part = hdr_normalize_ws(hdr_strip_line_comment(lines[m]))
+        if !part.is_empty() {
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_str(part)
+        }
+    }
+    bytes_into_text(move out)
+}
+
+priv fn hdr_const_rhs(line: str) -> str {
+    let clean = hdr_strip_line_comment(line)
+    if hdr_find(clean, "=") is .Some(pos) {
+        let v: view str = clean[(pos + 1)..]
+        v.trim()
+    } else {
+        ""
+    }
+}
+
+priv fn hdr_line_comment_text(line: str) -> str {
+    let in_str = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if in_str {
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == '"' { in_str = false }
+        } else if c == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let v: view str = line[(i + 2)..]
+            return v.trim()
+        } else if c == '"' {
+            in_str = true
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn hdr_parse_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn hdr_c_find_typedef_end(lines: [str], start: u64) -> u64 {
+    let depth: i64 = 0
+    let m = start
+    while m < lines.len() {
+        let info = hdr_brace_delta(lines[m])
+        depth += info.0
+        if depth <= 0 {
+            let clean = hdr_strip_line_comment(lines[m])
+            if clean.ends_with(";") { return m + 1 }
+        }
+        m += 1
+    }
+    lines.len()
+}
+
+priv fn hdr_c_typedef_name(line: str) -> str {
+    let clean = hdr_strip_line_comment(line)
+    let i = clean.len()
+    while i > 0 && clean.byte(i - 1) != ';' {
+        i -= 1
+    }
+    if i == 0 { return "" }
+    i -= 1
+    while i > 0 && (clean.byte(i - 1) == ' ' || clean.byte(i - 1) == '\t') {
+        i -= 1
+    }
+    while i > 0 && clean.byte(i - 1) == ']' {
+        i -= 1
+        while i > 0 && clean.byte(i - 1) != '[' {
+            i -= 1
+        }
+        if i > 0 { i -= 1 }
+        while i > 0 && (clean.byte(i - 1) == ' ' || clean.byte(i - 1) == '\t') {
+            i -= 1
+        }
+    }
+    let end = i
+    while i > 0 && is_ident_cont(clean.byte(i - 1)) {
+        i -= 1
+    }
+    if i >= end { return "" }
+    let v: view str = clean[i..end]
+    v.to_owned()
+}
+
+/// Merges multiple emitted Blood-native host ABI headers (`(source_file, header_text)` pairs),
+/// keeping the first `namespace`, deduplicating constants and `@repr(C)` structs, and combining
+/// all `verify_layouts()` checks into a single function at the end.
+pub fn emit_merged_blood_header(entries: [(str, str)]) -> str {
+    let body = std.bytes.Bytes.new()
+    let first_ns: str = ""
+    let seen_const_bodies: Map<str, str> = Map.new()
+    let seen_struct_bodies: Map<str, str> = Map.new()
+    let seen_enum_comments: Set<str> = Set.new()
+    let seen_checks: Set<str> = Set.new()
+    let verify_checks: Vec<str> = []
+    let saw_req_gpu = false
+    let req_gpu_raw: u64 = 0
+    let req_gpu_comment: str = ""
+    let saw_min_gpu = false
+    let min_gpu_raw: u64 = 0
+    let min_gpu_comment: str = ""
+    let saw_bary = false
+    let needs_bary = false
+    let saw_rog = false
+    let needs_rog = false
+    let saw_pull = false
+    let needs_pull = false
+    let saw_vrr = false
+    let needs_vrr = false
+    let last_blank = false
+
+    for entry in entries {
+        if entry.1.trim().is_empty() { continue }
+        if body.len() > 0 && !last_blank {
+            body.push_byte('\n')
+        }
+        body.push_str("// === source: ")
+        body.push_str(entry.0)
+        body.push_str(" ===\n")
+        let at_section_start = true
+        last_blank = false
+
+        let lines = entry.1.split("\n")
+        let li: u64 = 0
+        while li < lines.len() {
+            let t = lines[li].trim()
+            if t.is_empty() {
+                if !at_section_start && !last_blank {
+                    body.push_byte('\n')
+                    last_blank = true
+                }
+                li += 1
+                continue
+            }
+            if t.starts_with("// Generated by blood-metal") {
+                li += 1
+                continue
+            }
+            if t.starts_with("namespace ") {
+                if first_ns.is_empty() {
+                    first_ns = t
+                }
+                li += 1
+                continue
+            }
+            if t.starts_with("pub fn verify_layouts(") {
+                let end = hdr_find_block_end(lines, li)
+                if end > li + 1 {
+                    for m in (li + 1)..(end - 1) {
+                        let mt = lines[m].trim()
+                        if mt.starts_with("if ") {
+                            let sname = hdr_extract_size_of_name(mt)
+                            let key = if sname.is_empty() { mt.clone() } else { sname }
+                            if seen_checks.insert(move key) {
+                                verify_checks.push(move mt)
+                            }
+                        }
+                    }
+                }
+                li = end
+                continue
+            }
+            if t.starts_with("///") || t.starts_with("@") || t.starts_with("pub struct ") {
+                let j = li
+                while j < lines.len() && lines[j].trim().starts_with("///") {
+                    j += 1
+                }
+                if j > li && j < lines.len() && lines[j].trim().starts_with("pub fn verify_layouts(") {
+                    li = j
+                    continue
+                }
+                let k = j
+                while k < lines.len() && lines[k].trim().starts_with("@") {
+                    k += 1
+                }
+                if k < lines.len() && lines[k].trim().starts_with("pub struct ") {
+                    let sline = lines[k].trim()
+                    let sname = hdr_ident_after(sline, 11)
+                    let end = hdr_find_block_end(lines, k)
+                    if sname.is_empty() {
+                        for m in li..end {
+                            body.push_str(lines[m])
+                            body.push_byte('\n')
+                        }
+                        at_section_start = false
+                        last_blank = false
+                    } else {
+                        let norm = hdr_normalize_lines(lines, li, end)
+                        if seen_struct_bodies.lookup(sname) is .Some(prev) {
+                            if prev != norm {
+                                body.push_str("// WARNING: conflicting definition of ")
+                                body.push_str(sname)
+                                body.push_str(" across merged headers (kept first)\n")
+                                at_section_start = false
+                                last_blank = false
+                            }
+                        } else {
+                            seen_struct_bodies.insert(move sname, move norm)
+                            for m in li..end {
+                                body.push_str(lines[m])
+                                body.push_byte('\n')
+                            }
+                            at_section_start = false
+                            last_blank = false
+                        }
+                    }
+                    li = end
+                    continue
+                }
+                body.push_str(lines[li])
+                body.push_byte('\n')
+                at_section_start = false
+                last_blank = false
+                li += 1
+                continue
+            }
+            if t.starts_with("pub const ") {
+                let cname = hdr_ident_after(t, 10)
+                if cname == "NEEDS_BARYCENTRICS" || cname == "NEEDS_RASTER_ORDER_GROUPS"
+                    || cname == "NEEDS_PULL_MODEL_INTERPOLATION" || cname == "NEEDS_VRR"
+                {
+                    let rhs = hdr_const_rhs(lines[li])
+                    if rhs == "true" || rhs == "false" {
+                        let flag = rhs == "true"
+                        if cname == "NEEDS_BARYCENTRICS" {
+                            saw_bary = true
+                            if flag { needs_bary = true }
+                        } else if cname == "NEEDS_RASTER_ORDER_GROUPS" {
+                            saw_rog = true
+                            if flag { needs_rog = true }
+                        } else if cname == "NEEDS_PULL_MODEL_INTERPOLATION" {
+                            saw_pull = true
+                            if flag { needs_pull = true }
+                        } else {
+                            saw_vrr = true
+                            if flag { needs_vrr = true }
+                        }
+                        li += 1
+                        continue
+                    }
+                } else if cname == "REQUIRED_GPU_FAMILY_RAW" || cname == "MIN_REQUIRED_GPU_FAMILY_RAW" {
+                    let rhs = hdr_const_rhs(lines[li])
+                    if hdr_parse_u64(rhs) is .Some(val) {
+                        if cname == "REQUIRED_GPU_FAMILY_RAW" {
+                            if !saw_req_gpu || val > req_gpu_raw {
+                                req_gpu_raw = val
+                                req_gpu_comment = hdr_line_comment_text(lines[li])
+                            }
+                            saw_req_gpu = true
+                        } else {
+                            if !saw_min_gpu || val > min_gpu_raw {
+                                min_gpu_raw = val
+                                min_gpu_comment = hdr_line_comment_text(lines[li])
+                            }
+                            saw_min_gpu = true
+                        }
+                        li += 1
+                        continue
+                    }
+                }
+                if cname.is_empty() {
+                    body.push_str(lines[li])
+                    body.push_byte('\n')
+                    at_section_start = false
+                    last_blank = false
+                } else {
+                    let norm = hdr_normalize_ws(hdr_strip_line_comment(lines[li]))
+                    if seen_const_bodies.lookup(cname) is .Some(prev) {
+                        if prev != norm {
+                            body.push_str("// WARNING: conflicting definition of ")
+                            body.push_str(cname)
+                            body.push_str(" across merged headers (kept first)\n")
+                            at_section_start = false
+                            last_blank = false
+                        }
+                    } else {
+                        seen_const_bodies.insert(move cname, move norm)
+                        body.push_str(lines[li])
+                        body.push_byte('\n')
+                        at_section_start = false
+                        last_blank = false
+                    }
+                }
+                li += 1
+                continue
+            }
+            if t.starts_with("// enum ") {
+                if seen_enum_comments.insert(move t) {
+                    body.push_str(lines[li])
+                    body.push_byte('\n')
+                    at_section_start = false
+                    last_blank = false
+                }
+                li += 1
+                continue
+            }
+            body.push_str(lines[li])
+            body.push_byte('\n')
+            at_section_start = false
+            last_blank = false
+            li += 1
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("// Generated by blood-metal (merged multi-module Blood host ABI header)\n\n")
+    if !first_ns.is_empty() {
+        out.push_str(first_ns)
+        out.push_str("\n\n")
+    }
+    let any_cap = saw_req_gpu || saw_min_gpu || saw_bary || saw_rog || saw_pull || saw_vrr
+    if saw_req_gpu {
+        out.push_str("pub const REQUIRED_GPU_FAMILY_RAW: u64 = ")
+        out.push_u64(req_gpu_raw)
+        if !req_gpu_comment.is_empty() {
+            out.push_str(" // ")
+            out.push_str(req_gpu_comment)
+        }
+        out.push_byte('\n')
+    }
+    if saw_min_gpu {
+        out.push_str("pub const MIN_REQUIRED_GPU_FAMILY_RAW: u64 = ")
+        out.push_u64(min_gpu_raw)
+        if !min_gpu_comment.is_empty() {
+            out.push_str(" // ")
+            out.push_str(min_gpu_comment)
+        }
+        out.push_byte('\n')
+    }
+    if saw_bary {
+        out.push_str(if needs_bary { "pub const NEEDS_BARYCENTRICS: bool = true\n" } else { "pub const NEEDS_BARYCENTRICS: bool = false\n" })
+    }
+    if saw_rog {
+        out.push_str(if needs_rog { "pub const NEEDS_RASTER_ORDER_GROUPS: bool = true\n" } else { "pub const NEEDS_RASTER_ORDER_GROUPS: bool = false\n" })
+    }
+    if saw_pull {
+        out.push_str(if needs_pull { "pub const NEEDS_PULL_MODEL_INTERPOLATION: bool = true\n" } else { "pub const NEEDS_PULL_MODEL_INTERPOLATION: bool = false\n" })
+    }
+    if saw_vrr {
+        out.push_str(if needs_vrr { "pub const NEEDS_VRR: bool = true\n" } else { "pub const NEEDS_VRR: bool = false\n" })
+    }
+    if any_cap {
+        out.push_byte('\n')
+    }
+    let body_text = bytes_into_text(move body)
+    out.push_str(body_text)
+    if verify_checks.len() > 0 {
+        if !last_blank && body_text.len() > 0 {
+            out.push_byte('\n')
+        }
+        out.push_str("/// Verifies that every emitted `@repr(C)` struct matches its MSL size and alignment.\n")
+        out.push_str("pub fn verify_layouts() -> bool {\n")
+        for vc in verify_checks {
+            out.push_str("    ")
+            out.push_str(vc)
+            out.push_byte('\n')
+        }
+        out.push_str("    true\n")
+        out.push_str("}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Merges multiple emitted C/C++ host ABI headers (`(source_file, header_text)` pairs),
+/// emitting one guarded prologue and deduplicating `typedef` and `enum class` blocks.
+pub fn emit_merged_c_header(entries: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#pragma once\n")
+    out.push_str("// Generated by blood-metal (merged multi-module C/C++ host ABI header)\n")
+    out.push_str("#include <stdint.h>\n")
+    out.push_str("#include <stddef.h>\n")
+    out.push_str("#include <stdbool.h>\n")
+    out.push_str("#include <simd/simd.h>\n\n")
+    out.push_str("#ifndef BM_STATIC_ASSERT\n")
+    out.push_str("#ifdef __cplusplus\n")
+    out.push_str("#define BM_STATIC_ASSERT(cond, msg) static_assert(cond, msg)\n")
+    out.push_str("#define BM_ALIGNAS(n) alignas(n)\n")
+    out.push_str("#define BM_STRUCT_ALIGN(n) alignas(n)\n")
+    out.push_str("#else\n")
+    out.push_str("#define BM_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)\n")
+    out.push_str("#define BM_ALIGNAS(n) _Alignas(n)\n")
+    out.push_str("#define BM_STRUCT_ALIGN(n) __attribute__((aligned(n)))\n")
+    out.push_str("#endif\n")
+    out.push_str("#endif\n")
+
+    let seen_includes: Set<str> = Set.new()
+    let _ = seen_includes.insert("#include <stdint.h>")
+    let _ = seen_includes.insert("#include <stddef.h>")
+    let _ = seen_includes.insert("#include <stdbool.h>")
+    let _ = seen_includes.insert("#include <simd/simd.h>")
+    let seen_typedef_bodies: Map<str, str> = Map.new()
+    let seen_enum_bodies: Map<str, str> = Map.new()
+    let seen_asserts: Set<str> = Set.new()
+    let last_blank = false
+
+    for entry in entries {
+        if entry.1.trim().is_empty() { continue }
+        if !last_blank {
+            out.push_byte('\n')
+        }
+        out.push_str("// === source: ")
+        out.push_str(entry.0)
+        out.push_str(" ===\n")
+        let at_section_start = true
+        last_blank = false
+
+        let lines = entry.1.split("\n")
+        let li: u64 = 0
+        while li < lines.len() {
+            let t = lines[li].trim()
+            if t.is_empty() {
+                if !at_section_start && !last_blank {
+                    out.push_byte('\n')
+                    last_blank = true
+                }
+                li += 1
+                continue
+            }
+            if t.starts_with("#pragma once") || t.starts_with("// Generated by blood-metal") {
+                li += 1
+                continue
+            }
+            if t.starts_with("#include ") {
+                if seen_includes.insert(move t) {
+                    out.push_str(lines[li])
+                    out.push_byte('\n')
+                    at_section_start = false
+                    last_blank = false
+                }
+                li += 1
+                continue
+            }
+            if hdr_c_is_bm_define(t) {
+                li += 1
+                continue
+            }
+            if t.starts_with("#ifndef ") && hdr_c_is_bm_macro(hdr_ident_after(hdr_strip_line_comment(t), 8)) {
+                let end = hdr_c_find_endif(lines, li)
+                if hdr_c_is_bm_prologue(lines, li, end) {
+                    li = end
+                    continue
+                }
+                for m in li..end {
+                    out.push_str(lines[m])
+                    out.push_byte('\n')
+                }
+                at_section_start = false
+                last_blank = false
+                li = end
+                continue
+            }
+            if t.starts_with("#ifdef __cplusplus") {
+                let end = hdr_c_find_endif(lines, li)
+                if hdr_c_is_bm_prologue(lines, li, end) {
+                    li = end
+                    continue
+                }
+                if li + 1 < end {
+                    let first_inner = lines[li + 1].trim()
+                    if first_inner.starts_with("enum class ") {
+                        let ename = hdr_ident_after(first_inner, 11)
+                        if !ename.is_empty() {
+                            let norm = hdr_normalize_lines(lines, li, end)
+                            if seen_enum_bodies.lookup(ename) is .Some(prev) {
+                                if prev != norm {
+                                    out.push_str("#error \"conflicting definition of ")
+                                    out.push_str(ename)
+                                    out.push_str(" across merged headers\"\n")
+                                    at_section_start = false
+                                    last_blank = false
+                                }
+                                li = end
+                                continue
+                            } else if seen_typedef_bodies.contains(ename) {
+                                out.push_str("#error \"conflicting definition of ")
+                                out.push_str(ename)
+                                out.push_str(" across merged headers\"\n")
+                                at_section_start = false
+                                last_blank = false
+                                li = end
+                                continue
+                            }
+                            seen_enum_bodies.insert(move ename, move norm)
+                        }
+                    }
+                }
+                for m in li..end {
+                    out.push_str(lines[m])
+                    out.push_byte('\n')
+                }
+                at_section_start = false
+                last_blank = false
+                li = end
+                continue
+            }
+            if t.starts_with("typedef ") {
+                let end = hdr_c_find_typedef_end(lines, li)
+                let tname = if end > 0 { hdr_c_typedef_name(lines[end - 1]) } else { "" }
+                if tname.is_empty() {
+                    for m in li..end {
+                        out.push_str(lines[m])
+                        out.push_byte('\n')
+                    }
+                    at_section_start = false
+                    last_blank = false
+                    li = end
+                } else {
+                    let norm = hdr_normalize_lines(lines, li, end)
+                    if seen_typedef_bodies.lookup(tname) is .Some(prev) {
+                        if prev != norm {
+                            out.push_str("#error \"conflicting definition of ")
+                            out.push_str(tname)
+                            out.push_str(" across merged headers\"\n")
+                            at_section_start = false
+                            last_blank = false
+                            li = end
+                        } else {
+                            let sz_pat = "sizeof($tname)"
+                            let off_pat = "offsetof($tname,"
+                            let next = end
+                            while next < lines.len() {
+                                let nt = lines[next].trim()
+                                if nt.starts_with("BM_STATIC_ASSERT(") && (nt.contains(sz_pat) || nt.contains(off_pat)) {
+                                    next += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            li = next
+                        }
+                    } else if seen_enum_bodies.contains(tname) {
+                        out.push_str("#error \"conflicting definition of ")
+                        out.push_str(tname)
+                        out.push_str(" across merged headers\"\n")
+                        at_section_start = false
+                        last_blank = false
+                        li = end
+                    } else {
+                        seen_typedef_bodies.insert(move tname, move norm)
+                        for m in li..end {
+                            out.push_str(lines[m])
+                            out.push_byte('\n')
+                        }
+                        at_section_start = false
+                        last_blank = false
+                        li = end
+                    }
+                }
+                continue
+            }
+            if t.starts_with("BM_STATIC_ASSERT(") {
+                if seen_asserts.insert(move t) {
+                    out.push_str(lines[li])
+                    out.push_byte('\n')
+                    at_section_start = false
+                    last_blank = false
+                }
+                li += 1
+                continue
+            }
+            out.push_str(lines[li])
+            out.push_byte('\n')
+            at_section_start = false
+            last_blank = false
+            li += 1
+        }
+    }
+
+    out.to_str() ?? ""
+}

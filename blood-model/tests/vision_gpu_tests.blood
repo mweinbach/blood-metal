@@ -1,0 +1,1068 @@
+namespace blood_model
+
+// Comprehensive live Metal GPU (M3 Ultra, MTL_DEBUG_LAYER=1) vs CPU FP64 parity,
+// forward+backward `grad`, PyTorch 2.8.0 golden-vector, realistic 160x192 / 30720
+// scaling, and `GpuTrainer` convergence tests for vision/signal/order-stat ops.
+
+priv fn vg_chip() -> blood_metal.ChipSpec {
+    blood_metal.ChipModel.M3Ultra.spec()
+}
+
+priv fn s1(a: u64) -> blood_metal_graph.Shape { blood_metal_graph.Shape.d1(a) }
+priv fn s3(a: u64, b: u64, c: u64) -> blood_metal_graph.Shape { blood_metal_graph.Shape.d3(a, b, c) }
+priv fn s4(a: u64, b: u64, c: u64, d: u64) -> blood_metal_graph.Shape { blood_metal_graph.Shape.d4(a, b, c, d) }
+
+priv fn vg_abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+priv fn vg_pos_inf() -> f64 { blood_metal_graph.f64_from_bits(0x7FF0_0000_0000_0000) }
+priv fn vg_neg_inf() -> f64 { blood_metal_graph.f64_from_bits(0xFFF0_0000_0000_0000) }
+priv fn vg_nan() -> f64 { blood_metal_graph.f64_from_bits(0x7FF8_0000_0000_0000) }
+priv fn vg_neg_zero() -> f64 { blood_metal_graph.f64_from_bits(0x8000_0000_0000_0000) }
+
+priv fn vg_dyadic(n: u64, a: u64, b: u64, m: u64, offset: i64, scale: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = ((i * a + b) % m).to_i64() - offset
+        out.push(r.to_f64() * scale)
+    }
+    out
+}
+
+priv fn vg_dyadic_f32(n: u64, a: u64, b: u64, m: u64, offset: i64, scale: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = ((i * a + b) % m).to_i64() - offset
+        out.push((r.to_f64() * scale).to_f32())
+    }
+    out
+}
+
+priv fn vg_dot_loss(mut g: blood_metal_graph.Graph, x: blood_metal_graph.NodeId) -> (blood_metal_graph.NodeId, blood_metal_graph.NodeId) {
+    let dt = g.dtype_of(x)
+    let w = g.input("_dy", dt, g.shape_of(x))
+    let cur = g.mul(x, w)
+    while g.shape_of(cur).rank() > 0 {
+        cur = g.reduce(.Sum, cur, -1, false)
+    }
+    (cur, w)
+}
+
+priv fn vg_mean_all(mut g: blood_metal_graph.Graph, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    let cur = x
+    while g.shape_of(cur).rank() > 0 {
+        cur = g.reduce(.Mean, cur, -1, false)
+    }
+    cur
+}
+
+priv fn vg_assert_vec_close(label: str, actual: [f64], expected: [f64], tol: f64) needs { std.sys.Stdio } {
+    if actual.len() != expected.len() {
+        std.sys.Stdio.eprintln("FAIL [$label] len mismatch: ${actual.len()} vs ${expected.len()}")
+        assert false
+        return
+    }
+    let max_d: f64 = 0.0
+    let max_i: u64 = 0
+    for i in 0..actual.len() {
+        let d = vg_abs(actual[i] - expected[i])
+        if d > max_d || actual[i] != actual[i] {
+            max_d = d
+            max_i = i
+        }
+    }
+    if max_d > tol {
+        std.sys.Stdio.eprintln("FAIL [$label] max_diff=$max_d > tol=$tol at [$max_i]: actual=${actual[max_i]} expected=${expected[max_i]}")
+        assert false
+    }
+}
+
+priv fn vg_compile(label: str, g: blood_metal_graph.Graph, mode: blood_metal_graph.CompileMode, opt: blood_metal_graph.OptConfig) -> blood_metal_graph.CompiledPlan needs { std.sys.Stdio } fails { ModelError } {
+    let opts = blood_metal_graph.CompileOptions {
+        mode
+        opt: opt.clone()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+    let plan = try { blood_metal_graph.compile_graph(g, vg_chip(), opts)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [$label] compile_graph: [${e.kind}] ${e.message}")
+            fail wrap_graph_err(label, e)
+        }
+    }
+    plan
+}
+
+priv fn vg_assert_env(
+    label: str,
+    g: blood_metal_graph.Graph,
+    env: blood_metal_graph.EvalEnv,
+    preset: blood_metal_graph.GatePreset,
+    mode: blood_metal_graph.CompileMode,
+) -> u64 needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let plan = vg_compile(label, g, mode, blood_metal_graph.OptConfig.o0())?
+    let res = try { verify_gpu_vs_cpu(plan, env, preset, true)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [$label] verify_gpu_vs_cpu: ${e.message}")
+            fail e
+        }
+    }
+    let (ok, metrics, gpu_ns) = res
+    if !ok {
+        std.sys.Stdio.eprintln("FAIL [$label] GPU vs CPU mismatch:")
+        for i in 0..metrics.len() {
+            std.sys.Stdio.eprintln("  out[$i]: ${blood_metal_graph.format_diff_metrics(metrics[i])}")
+        }
+        assert false
+    }
+    gpu_ns
+}
+
+// Compile `g` with `OptConfig.o0()`, upload `env`, run GPU, and return decoded `f64` outputs + `gpu_ns`.
+priv fn vg_run_gpu(
+    label: str,
+    g: blood_metal_graph.Graph,
+    env: blood_metal_graph.EvalEnv,
+    opt: blood_metal_graph.OptConfig,
+) -> (Vec<Vec<f64>>, u64) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let plan = vg_compile(label, g, .InferencePrefill, opt)?
+    let session = GpuSession.new(plan, true)?
+    defer { GpuSession.release(move session) }
+    // Upload by matching original NodeId (valid for o0) or input index
+    let tkeys = env.tensors.keys_view()
+    for i in 0..tkeys.len() {
+        let nidx = tkeys[i]
+        if nidx.to_u64() >= session.plan.graph.nodes.len() { continue }
+        let nid = blood_metal_graph.NodeId.new(nidx)
+        let dt = session.plan.graph.dtype_of(nid)
+        if env.tensors.get_view(nidx) is .Some(vals) {
+            let fv: Vec<f32> = Vec.with_capacity(vals.len())
+            for j in 0..vals.len() { fv.push(vals[j].to_f32()) }
+            if dt is .F32 {
+                session.write_node_f32(nid, fv)?
+            } else if dt.is_float() {
+                let bytes = try { blood_metal_graph.encode_f32_to_bytes(fv, dt)? } catch {
+                    e => fail wrap_graph_err("encode", e)
+                }
+                session.write_node_bytes(nid, bytes)?
+            }
+        }
+    }
+    let ns = session.run()?
+    let outs: Vec<Vec<f64>> = []
+    for oi in 0..session.plan.graph.outputs.len() {
+        let oid = session.plan.graph.outputs[oi]
+        outs.push(ex_read_node_f64(session, oid)?)
+    }
+    (outs, ns)
+}
+
+priv fn vg_attach_grads(
+    g: blood_metal_graph.Graph,
+    fwd_outs: [blood_metal_graph.NodeId],
+    loss: blood_metal_graph.NodeId,
+    wrt: [blood_metal_graph.NodeId],
+) -> blood_metal_graph.Graph fails { ModelError } {
+    let dg = try { blood_metal_graph.grad(g, loss, wrt, blood_metal_graph.DiffConfig.default())? } catch {
+        e => fail wrap_graph_err("grad", e)
+    }
+    let bg = dg.graph.clone()
+    bg.outputs = []
+    for i in 0..fwd_outs.len() { bg.mark_output(fwd_outs[i]) }
+    for i in 0..wrt.len() {
+        if dg.grad_of(wrt[i]) is .Some(gid) {
+            bg.mark_output(gid)
+        }
+    }
+    bg
+}
+
+// ---------------------------------------------------------------------------
+// 1. GPU Unary Log2, Log10, IsFinite (live NaN/Inf check vs MathMode.Fast!)
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_unary_log2_log10_isfinite" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // IsFinite with normal, 0.0, -0.0, +Inf, -Inf, NaN under BOTH o0 AND default_infer (with Where consumer too)
+        let gf = blood_metal_graph.Graph.new("isfinite")
+        let xf = gf.input("x", .F32, blood_metal_graph.Shape.d1(9))
+        let yf = gf.is_finite(xf)
+        let zf = gf.where_op(yf, xf, gf.const_f32(0.0))
+        gf.mark_outputs([yf, zf])
+        let ef = blood_metal_graph.EvalEnv.new()
+        ef.set_tensor(xf, [1.0, -2.5, 1.0e20, 1.0e-20, 0.0, vg_neg_zero(), vg_pos_inf(), vg_neg_inf(), vg_nan()])
+        let _ = vg_assert_env("isfinite_o0", gf, ef, .F32, .InferencePrefill)?
+
+        // Also explicitly check with OptConfig.default_infer() so fusion/fast-math cannot fold IsFinite to true
+        let plan_opt = vg_compile("isfinite_opt", gf, .InferencePrefill, blood_metal_graph.OptConfig.default_infer())?
+        let sess = GpuSession.new(plan_opt, true)?
+        defer { GpuSession.release(move sess) }
+        sess.write_input_f32(0, [
+            1.0, -2.5, 1.0e20, 1.0e-20, 0.0,
+            blood_metal_graph.f32_from_bits(0x8000_0000),
+            blood_metal_graph.f32_from_bits(0x7F80_0000),
+            blood_metal_graph.f32_from_bits(0xFF80_0000),
+            blood_metal_graph.f32_from_bits(0x7FC0_0000),
+        ])?
+        let _ = sess.run()?
+        let got_b = ex_read_node_f64(sess, sess.plan.graph.outputs[0])?
+        vg_assert_vec_close("isfinite_opt_bool", got_b, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 0.0)
+
+        // Standalone IsFinite (single Bool output, fused default_infer)
+        let gf2 = blood_metal_graph.Graph.new("isfinite_solo")
+        let xf2 = gf2.input("x", .F32, blood_metal_graph.Shape.d1(6))
+        let yf2 = gf2.is_finite(xf2)
+        gf2.mark_output(yf2)
+        let plan2 = vg_compile("isfinite_solo", gf2, .InferencePrefill, blood_metal_graph.OptConfig.default_infer())?
+        let sess2 = GpuSession.new(plan2, true)?
+        defer { GpuSession.release(move sess2) }
+        sess2.write_input_f32(0, [
+            3.25, 0.0,
+            blood_metal_graph.f32_from_bits(0x8000_0000),
+            blood_metal_graph.f32_from_bits(0x7F80_0000),
+            blood_metal_graph.f32_from_bits(0xFF80_0000),
+            blood_metal_graph.f32_from_bits(0x7FC0_0000),
+        ])?
+        let _ = sess2.run()?
+        vg_assert_vec_close("isfinite_solo_bool", ex_read_node_f64(sess2, sess2.plan.graph.outputs[0])?, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 0.0)
+
+        // Log2 & Log10 fwd + bwd
+        let g = blood_metal_graph.Graph.new("log2_log10")
+        let x = g.input("x", .F32, blood_metal_graph.Shape.d1(8))
+        let y = g.add(g.log2(x), g.log10(x))
+        let (loss, dy) = vg_dot_loss(mut g, y)
+        let bg = vg_attach_grads(g, [y], loss, [x])?
+        let env = blood_metal_graph.EvalEnv.new()
+        env.set_tensor(x, [0.125, 0.5, 1.0, 2.0, 3.5, 10.0, 100.0, 0.0625])
+        env.set_tensor(dy, [0.5, -1.0, 0.25, 1.5, -0.75, 2.0, -0.5, 0.125])
+        let _ = vg_assert_env("log2_log10_fb", bg, env, .F32, .TrainStep)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. GPU Binary Atan2
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_binary_atan2" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let g = blood_metal_graph.Graph.new("atan2")
+        let y = g.input("y", .F32, blood_metal_graph.Shape.d1(11))
+        let x = g.input("x", .F32, blood_metal_graph.Shape.d1(11))
+        let o = g.atan2(y, x)
+        let (loss, w) = vg_dot_loss(mut g, o)
+        let bg = vg_attach_grads(g, [o], loss, [y, x])?
+        let env = blood_metal_graph.EvalEnv.new()
+        env.set_tensor(y, [1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.75, -1.25])
+        env.set_tensor(x, [1.0, -1.0, -1.0, 1.0, 1.0, 0.0, -1.0, 0.0, 0.0, -0.5, 0.25])
+        env.set_tensor(w, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0])
+        let _ = vg_assert_env("atan2_fb", bg, env, .F32, .TrainStep)?
+
+        // Verify exact 0.0 gradient at (0, 0) on GPU and also fused `default_infer` atan2(0, 0) == 0.0
+        let (outs, _) = vg_run_gpu("atan2_zgrad", bg, env, blood_metal_graph.OptConfig.o0())?
+        assert outs[0][8] == 0.0
+        assert outs[1][8] == 0.0
+        assert outs[2][8] == 0.0
+        let g_fused = blood_metal_graph.Graph.new("atan2_fused")
+        let fy = g_fused.input("y", .F32, s1(3))
+        let fx = g_fused.input("x", .F32, s1(3))
+        let fo = g_fused.add(g_fused.atan2(fy, fx), g_fused.const_f32(1.0))
+        g_fused.mark_output(fo)
+        let pf = vg_compile("atan2_fused", g_fused, .InferencePrefill, blood_metal_graph.OptConfig.default_infer())?
+        let sf = GpuSession.new(pf, true)?
+        defer { GpuSession.release(move sf) }
+        sf.write_input_f32(0, [0.0, 1.0, -1.0])?
+        sf.write_input_f32(1, [0.0, 1.0, -1.0])?
+        let _ = sf.run()?
+        let fov = ex_read_node_f64(sf, sf.plan.graph.outputs[0])?
+        assert fov[0] == 1.0
+
+        // Broadcast [2, 3] x [3]
+        let gb = blood_metal_graph.Graph.new("atan2_bcast")
+        let by = gb.input("y", .F32, blood_metal_graph.Shape.d2(2, 3))
+        let bx = gb.input("x", .F32, blood_metal_graph.Shape.d1(3))
+        let bo = gb.atan2(by, bx)
+        let (bl, bw) = vg_dot_loss(mut gb, bo)
+        let bgb = vg_attach_grads(gb, [bo], bl, [by, bx])?
+        let eb = blood_metal_graph.EvalEnv.new()
+        eb.set_tensor(by, [0.5, -0.75, 1.25, -0.5, 0.9, -1.1])
+        eb.set_tensor(bx, [0.8, -0.6, 0.3])
+        eb.set_tensor(bw, [1.0, -0.5, 0.75, 0.25, -1.25, 0.5])
+        let _ = vg_assert_env("atan2_bcast_fb", bgb, eb, .F32, .TrainStep)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. GPU Pad & PadBackward + 4. Slice & SliceBackward
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_pad_and_slice_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // Reflect 4D asymmetric
+        let gr = blood_metal_graph.Graph.new("pad_ref")
+        let xr = gr.input("x", .F32, blood_metal_graph.Shape.d4(1, 2, 3, 4))
+        let yr = gr.pad_with_mode(xr, .Reflect, [0, 0, 2, 1], [0, 0, 1, 3], 0)
+        let (lr, wr) = vg_dot_loss(mut gr, yr)
+        let bgr = vg_attach_grads(gr, [yr], lr, [xr])?
+        let er = blood_metal_graph.EvalEnv.new()
+        er.set_tensor(xr, vg_dyadic(24, 5, 1, 19, 9, 0.25))
+        er.set_tensor(wr, vg_dyadic(96, 7, 3, 17, 8, 0.25))
+        let _ = vg_assert_env("pad_ref_4d_fb", bgr, er, .F32, .TrainStep)?
+
+        // Replicate incl. in_dim == 1
+        let gp = blood_metal_graph.Graph.new("pad_rep")
+        let xp = gp.input("x", .F32, blood_metal_graph.Shape.d4(1, 1, 1, 3))
+        let yp = gp.pad_with_mode(xp, .Replicate, [0, 0, 1, 2], [0, 0, 2, 1], 0)
+        let (lp, wp) = vg_dot_loss(mut gp, yp)
+        let bgp = vg_attach_grads(gp, [yp], lp, [xp])?
+        let ep = blood_metal_graph.EvalEnv.new()
+        ep.set_tensor(xp, vg_dyadic(3, 3, 2, 17, 8, 0.25))
+        ep.set_tensor(wp, vg_dyadic(24, 11, 5, 19, 9, 0.25))
+        let _ = vg_assert_env("pad_rep_1_fb", bgp, ep, .F32, .TrainStep)?
+
+        // Constant pad
+        let gc = blood_metal_graph.Graph.new("pad_const")
+        let xc = gc.input("x", .F32, blood_metal_graph.Shape.d2(2, 3))
+        let yc = gc.pad(xc, [1, 2], [0, 1], blood_metal_graph.encode_scalar_bits(-1.5, .F32))
+        let (lc, wc) = vg_dot_loss(mut gc, yc)
+        let bgc = vg_attach_grads(gc, [yc], lc, [xc])?
+        let ec = blood_metal_graph.EvalEnv.new()
+        ec.set_tensor(xc, vg_dyadic(6, 5, 1, 13, 6, 0.25))
+        ec.set_tensor(wc, vg_dyadic(18, 7, 2, 17, 8, 0.25))
+        let _ = vg_assert_env("pad_const_fb", bgc, ec, .F32, .TrainStep)?
+
+        // Slice step == 1, step == 2 (0::2, 1::2), multi-axis step == 3, 4
+        let gs1 = blood_metal_graph.Graph.new("slice_s1")
+        let xs1 = gs1.input("x", .F32, blood_metal_graph.Shape.d2(4, 5))
+        let ys1 = gs1.slice(xs1, [1, 2], [3, 5], [1, 1])
+        let (ls1, ws1) = vg_dot_loss(mut gs1, ys1)
+        let bgs1 = vg_attach_grads(gs1, [ys1], ls1, [xs1])?
+        let es1 = blood_metal_graph.EvalEnv.new()
+        es1.set_tensor(xs1, vg_dyadic(20, 5, 1, 19, 9, 0.25))
+        es1.set_tensor(ws1, vg_dyadic(6, 3, 1, 13, 6, 0.25))
+        let _ = vg_assert_env("slice_s1_fb", bgs1, es1, .F32, .TrainStep)?
+
+        for st in 0..2 {
+            let gs2 = blood_metal_graph.Graph.new("slice_s2")
+            let xs2 = gs2.input("x", .F32, blood_metal_graph.Shape.d1(12))
+            let ys2 = gs2.slice(xs2, [st], [12], [2])
+            let (ls2, ws2) = vg_dot_loss(mut gs2, ys2)
+            let bgs2 = vg_attach_grads(gs2, [ys2], ls2, [xs2])?
+            let es2 = blood_metal_graph.EvalEnv.new()
+            es2.set_tensor(xs2, vg_dyadic(12, 5, 1, 19, 9, 0.25))
+            es2.set_tensor(ws2, [1.5, -2.0, 3.25, -4.5, 5.0, -6.25])
+            let _ = vg_assert_env("slice_s2_${st}_fb", bgs2, es2, .F32, .TrainStep)?
+        }
+
+        let gsm = blood_metal_graph.Graph.new("slice_s34")
+        let xsm = gsm.input("x", .F32, blood_metal_graph.Shape.d2(10, 11))
+        let ysm = gsm.slice(xsm, [1, 2], [10, 11], [3, 4])
+        let (lsm, wsm) = vg_dot_loss(mut gsm, ysm)
+        let bgsm = vg_attach_grads(gsm, [ysm], lsm, [xsm])?
+        let esm = blood_metal_graph.EvalEnv.new()
+        esm.set_tensor(xsm, vg_dyadic(110, 7, 3, 23, 11, 0.25))
+        esm.set_tensor(wsm, [1.5, -2.5, 3.5, 4.5, -5.5, 6.5, 7.5, -8.5, 9.5])
+        let _ = vg_assert_env("slice_s34_fb", bgsm, esm, .F32, .TrainStep)?
+        let (outs_m, _) = vg_run_gpu("slice_s34_zeros", bgsm, esm, blood_metal_graph.OptConfig.o0())?
+        for r in 0..10 {
+            for c in 0..11 {
+                let hit = r >= 1 && ((r - 1) % 3) == 0 && c >= 2 && ((c - 2) % 4) == 0
+                if !hit { assert outs_m[1][r * 11 + c] == 0.0 }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. GPU Conv2d & Conv2dBackward (dense, dw3, dw9, grouped, dilated, F16, 160x192)
+// ---------------------------------------------------------------------------
+
+priv fn vg_conv_fb(
+    label: str,
+    dt: blood_metal_graph.DType,
+    preset: blood_metal_graph.GatePreset,
+    x_sh: blood_metal_graph.Shape,
+    w_sh: blood_metal_graph.Shape,
+    sh: u32, sw: u32, ph: u32, pw: u32, dh: u32, dw: u32,
+    groups: u32, has_bias: bool, seed: u64,
+) -> (Vec<Vec<f64>>, u64) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let g = blood_metal_graph.Graph.new(label)
+    let x = g.input("x", dt, x_sh)
+    let w = g.param("w", dt, w_sh, true)
+    let env = blood_metal_graph.EvalEnv.new()
+    env.set_tensor(x, vg_dyadic(x_sh.numel(), 5 + seed, 1 + seed, 19, 9, 0.125))
+    env.set_tensor(w, vg_dyadic(w_sh.numel(), 7 + seed, 3 + seed, 17, 8, 0.125))
+    let wrt: Vec<blood_metal_graph.NodeId> = [x, w]
+    let b_opt: Option<blood_metal_graph.NodeId> = if has_bias {
+        let b = g.param("b", dt, blood_metal_graph.Shape.d1(w_sh.dims[0]), true)
+        env.set_tensor(b, vg_dyadic(w_sh.dims[0], 3 + seed, 2 + seed, 13, 6, 0.125))
+        wrt.push(b)
+        .Some(b)
+    } else { .None }
+    let y = g.conv2d(x, w, b_opt, blood_metal_graph.Conv2dAttr {
+        stride_h: sh, stride_w: sw, pad_h: ph, pad_w: pw, dilation_h: dh, dilation_w: dw, groups, has_bias
+    })
+    let (loss, dy_in) = vg_dot_loss(mut g, y)
+    env.set_tensor(dy_in, vg_dyadic(g.shape_of(y).numel(), 11 + seed, 4 + seed, 19, 9, 0.125))
+    let bg = vg_attach_grads(g, [y], loss, wrt)?
+    let ns = vg_assert_env(label, bg, env, preset, .TrainStep)?
+    let (outs, _) = vg_run_gpu(label, bg, env, blood_metal_graph.OptConfig.o0())?
+    (outs, ns)
+}
+
+test "gpu_vision_conv2d_all_variants_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let (o_std, _) = vg_conv_fb("c2d_std_s1", .F32, .F32, s4(1, 2, 4, 4), s4(3, 2, 3, 3), 1, 1, 1, 1, 1, 1, 1, true, 1)?
+        vg_assert_vec_close("gpu_pt_std_s1_y", o_std[0], [-0.484375, 1.796875, -2.921875, 2.640625, -0.875, -2.640625, 1.734375, -2.171875, -0.28125, -0.875, -2.140625, -0.515625, -1.8125, 1.40625, -1.625, -0.265625, 0.078125, -1.3125, 4.09375, -1.703125, -1.296875, 1.6875, -2.390625, 2.0, -0.875, -0.375, 0.0, -1.5625, 1.09375, -2.03125, 0.015625, 0.109375, 1.703125, 0.625, -2.4375, 4.046875, 2.53125, -2.484375, 3.578125, -0.734375, -0.9375, 0.390625, 0.8125, 0.578125, -1.046875, 2.234375, -0.734375, 0.484375], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_std_s1_dx", o_std[1], [0.53125, 0.9375, -0.265625, 1.3125, 0.015625, 0.75, -0.828125, -0.46875, -0.859375, -0.21875, -0.90625, 0.796875, 0.15625, -0.484375, -1.1875, -0.15625, 0.15625, 0.0, -0.765625, 1.125, -0.859375, 0.0625, 0.40625, -1.796875, 0.015625, 1.734375, -0.890625, 2.421875, 0.53125, -0.5625, 1.03125, -1.1875], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_std_s1_dw", o_std[2], [-0.203125, -0.234375, 0.046875, -0.75, 3.984375, -0.78125, 0.125, -0.0625, -0.171875, 1.859375, -0.09375, -1.953125, -1.3125, 1.4375, 0.265625, 2.5625, 0.28125, -1.796875, 0.328125, -1.765625, 2.5625, 0.5, 1.609375, -1.140625, -1.5, 0.578125, 2.265625, 1.78125, -2.140625, -0.046875, -0.875, 4.015625, -0.90625, 0.03125, 0.109375, -0.265625, 0.265625, -0.921875, 0.03125, 0.5625, -0.171875, -0.90625, -1.34375, 0.03125, -0.34375, 1.40625, -2.109375, 2.15625, -1.03125, 1.546875, -1.484375, -0.125, -0.953125, 2.15625], 1.0e-4)
+
+        let _ = vg_conv_fb("c2d_std_s2", .F32, .F32, s4(1, 2, 5, 5), s4(2, 2, 3, 3), 2, 2, 1, 1, 1, 1, 1, true, 2)?
+
+        let (o_dw3, _) = vg_conv_fb("c2d_dw3", .F32, .F32, s4(1, 3, 4, 4), s4(3, 1, 3, 3), 1, 1, 1, 1, 1, 1, 3, true, 3)?
+        vg_assert_vec_close("gpu_pt_dw3_y", o_dw3[0], [-0.25, 1.234375, -0.578125, 1.171875, 0.921875, -0.5625, -2.09375, -0.828125, 0.9375, -1.046875, 1.28125, -1.265625, -0.453125, -0.375, -0.71875, 1.5, -0.078125, 0.0625, 0.125, 1.78125, -1.140625, 3.5, -0.859375, 0.84375, -0.453125, 0.90625, 2.484375, -0.890625, 2.375, 0.09375, 0.4375, 0.609375, -0.703125, -0.453125, 0.9375, -0.9375, 2.09375, -0.53125, -2.03125, -0.109375, -1.296875, 1.1875, -1.203125, 0.796875, -1.265625, -1.1875, -1.296875, 1.25], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_dw3_dx", o_dw3[1], [0.40625, -2.234375, 1.171875, 0.015625, -0.421875, -1.28125, 2.125, -0.90625, -1.1875, 1.0625, 2.390625, -0.953125, -2.140625, 1.40625, 0.90625, -0.796875, 1.390625, -2.234375, 0.296875, 0.71875, 0.453125, -1.625, 0.46875, 0.53125, 0.609375, -1.5625, 0.53125, 0.546875, -0.046875, -0.265625, 0.4375, 0.28125, 0.328125, -0.21875, -1.078125, 0.25, -0.8125, -0.40625, -0.953125, 0.875, -0.859375, -0.515625, -1.0625, 0.953125, -0.984375, 0.46875, 0.15625, 0.71875], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_dw3_dw", o_dw3[2], [-0.84375, -2.171875, 0.875, -1.765625, 0.8125, -0.25, -1.28125, 0.625, 0.90625, 1.03125, -1.75, 0.671875, -0.15625, -0.109375, 1.359375, -1.1875, 0.453125, 0.703125, -0.671875, -1.84375, -0.4375, -0.546875, -0.234375, -0.21875, -0.8125, 0.359375, 0.78125], 1.0e-4)
+
+        // Larger spatial dw3 and dw9 to exercise multi-tile dw_fast TG cache!
+        let _ = vg_conv_fb("c2d_dw3_tile", .F32, .F32, s4(1, 8, 35, 37), s4(8, 1, 3, 3), 1, 1, 1, 1, 1, 1, 8, true, 11)?
+        let (o_dw9, _) = vg_conv_fb("c2d_dw9", .F32, .F32, s4(1, 2, 5, 5), s4(2, 1, 9, 9), 1, 1, 4, 4, 1, 1, 2, true, 4)?
+        vg_assert_vec_close("gpu_pt_dw9_y", o_dw9[0], [-0.703125, 1.40625, 0.328125, 0.3125, 1.359375, 1.015625, 0.734375, -3.53125, 3.359375, -1.703125, 1.40625, 0.328125, 0.3125, 1.359375, -1.84375, 0.734375, -3.53125, 3.359375, -1.703125, -0.65625, 0.328125, 0.3125, 1.359375, -1.84375, 1.0625, -1.0, 1.28125, -0.421875, -0.265625, 0.953125, -1.71875, -0.234375, -2.734375, -0.1875, -0.5625, 1.28125, -0.421875, -0.265625, 0.953125, -0.75, -0.234375, -2.734375, -0.1875, -0.5625, -3.0625, -0.421875, -0.265625, 0.953125, -0.75, -0.59375], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_dw9_dx", o_dw9[1], [2.375, -2.09375, 0.078125, -3.0625, -0.625, -2.25, -1.40625, 1.03125, -1.84375, 1.921875, -2.09375, 0.078125, -3.0625, -0.625, 3.40625, -1.40625, 1.03125, -1.84375, 1.921875, 2.234375, 0.078125, -3.0625, -0.625, 3.40625, -2.390625, -0.625, -2.921875, 1.6875, -0.609375, -2.90625, -1.109375, 0.578125, 0.671875, -1.09375, 0.59375, -2.921875, 1.6875, -0.609375, -2.90625, 0.109375, 0.578125, 0.671875, -1.09375, 0.59375, -1.171875, 1.6875, -0.609375, -2.90625, 0.109375, -0.328125], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_dw9_dw", o_dw9[2], [0.125, -0.28125, -0.0625, 0.75, -0.546875, 0.5, -0.734375, 0.53125, 0.46875, -0.03125, 0.046875, -0.125, -0.015625, 0.015625, 0.015625, 0.21875, 0.984375, 0.296875, 0.234375, -0.28125, -1.34375, 1.40625, 1.046875, -1.3125, 0.21875, -0.203125, -0.40625, 0.140625, -0.75, -1.3125, 1.890625, 0.125, -0.96875, -0.703125, -0.140625, -0.046875, -0.203125, -0.546875, 0.0, -0.5, 1.953125, -2.671875, 1.9375, -0.09375, -0.296875, -0.125, -0.453125, -1.703125, 2.234375, 0.84375, 0.609375, 1.203125, -0.515625, -0.265625, -0.3125, -0.578125, 2.078125, 1.625, -1.140625, 0.015625, -1.375, -0.46875, -0.140625, 0.015625, 0.34375, 1.21875, -1.875, 0.796875, -1.921875, 1.0, 0.125, -0.03125, 0.15625, 0.3125, -1.046875, 0.5, -0.71875, 0.890625, -0.015625, -0.140625, -0.046875, 0.765625, 0.109375, 0.671875, -0.25, -0.015625, 0.09375, -1.1875, -0.5625, -1.265625, 0.65625, -0.953125, 0.15625, -1.125, 2.265625, 0.6875, 1.390625, -0.015625, 0.984375, -0.21875, -0.890625, -0.328125, -0.40625, 2.640625, -2.234375, 2.125, -2.59375, 2.109375, 0.328125, -0.96875, 0.140625, -0.625, 0.765625, -0.8125, -0.4375, -1.546875, -0.453125, 0.03125, -0.078125, 0.40625, 0.4375, 2.234375, -3.21875, 0.5625, -3.78125, 1.421875, -0.234375, 0.21875, 0.640625, 1.5, 0.890625, 0.46875, -0.015625, 0.15625, 0.515625, -0.171875, 0.59375, 0.421875, 1.0, -0.734375, 0.578125, -1.25, 1.0, 0.296875, 0.109375, 0.234375, 0.015625, -0.3125, -0.21875, -0.65625, -0.796875, -0.28125, 0.65625, -0.09375, 0.40625, -0.015625, 0.09375, -1.375, 0.1875, -1.359375, 0.84375, 0.0], 1.0e-4)
+        let _ = vg_conv_fb("c2d_dw9_tile", .F32, .F32, s4(1, 4, 24, 28), s4(4, 1, 9, 9), 1, 1, 4, 4, 1, 1, 4, true, 12)?
+
+        let _ = vg_conv_fb("c2d_g2c_c", .F32, .F32, s4(1, 4, 4, 4), s4(2, 2, 3, 3), 1, 1, 1, 1, 1, 1, 2, true, 5)?
+        let _ = vg_conv_fb("c2d_gc_2c", .F32, .F32, s4(1, 2, 4, 4), s4(4, 1, 3, 3), 1, 1, 1, 1, 1, 1, 2, true, 6)?
+        let _ = vg_conv_fb("c2d_dil22", .F32, .F32, s4(1, 2, 5, 5), s4(2, 2, 2, 2), 1, 1, 1, 1, 2, 2, 1, true, 7)?
+        let (o_dil, _) = vg_conv_fb("c2d_dil23_dw", .F32, .F32, s4(1, 2, 5, 6), s4(2, 1, 2, 2), 1, 1, 1, 1, 2, 3, 2, false, 8)?
+        vg_assert_vec_close("gpu_pt_dil23_dw_y", o_dil[0], [-0.421875, -0.171875, 0.203125, 0.28125, -0.046875, 0.484375, -0.28125, -0.28125, 0.90625, -0.03125, 0.421875, -0.28125, -0.28125, 0.609375, 0.03125, 0.0625, -0.28125, -0.28125, -0.28125, 0.09375, -0.09375, 0.390625, 0.015625, -0.359375, 0.328125, 0.0, -1.4375, 1.40625, 0.09375, -0.75, 0.40625, 0.578125, 0.984375, 0.796875, 0.125, 0.375, 0.640625, -3.109375, 0.859375, 0.21875, 0.34375, 0.703125, -3.046875, 0.921875, 0.3125, -0.4375, 0.453125, 1.578125, -0.859375, 0.15625], 1.0e-4)
+        vg_assert_vec_close("gpu_pt_dil23_dw_dx", o_dil[1], [0.140625, 0.140625, 0.1875, 0.1875, 0.046875, 0.046875, 0.09375, 0.09375, 0.0, 0.0, -0.09375, -0.09375, 0.09375, 0.09375, 0.0, 0.0, -0.09375, -0.09375, 0.09375, 0.09375, 0.0, 0.0, -0.09375, -0.09375, -0.046875, -0.046875, -0.1875, -0.1875, -0.140625, -0.140625, -0.234375, -0.234375, -0.5625, -0.5625, -0.328125, -0.328125, 0.140625, 0.140625, 0.09375, 0.09375, -0.046875, -0.046875, 0.140625, 0.140625, 0.09375, 0.09375, -0.046875, -0.046875, 0.140625, 0.140625, 0.09375, 0.09375, -0.046875, -0.046875, 0.375, 0.375, 0.65625, 0.65625, 0.28125, 0.28125], 1.0e-4)
+        let _ = vg_conv_fb("c2d_dil23_dns", .F32, .F32, s4(1, 2, 5, 6), s4(2, 2, 2, 2), 1, 1, 1, 1, 2, 3, 1, true, 10)?
+        let _ = vg_conv_fb("c2d_nobias", .F32, .F32, s4(1, 2, 4, 4), s4(2, 2, 3, 3), 1, 1, 0, 0, 1, 1, 1, false, 9)?
+
+        // F16 forward + backward (staging)
+        let _ = vg_conv_fb("c2d_std_f16", .F16, .F16, s4(1, 2, 4, 4), s4(3, 2, 3, 3), 1, 1, 1, 1, 1, 1, 1, true, 1)?
+        let _ = vg_conv_fb("c2d_dw3_f16", .F16, .F16, s4(1, 4, 6, 6), s4(4, 1, 3, 3), 1, 1, 1, 1, 1, 1, 4, true, 3)?
+
+        // Realistic 160x192 depthwise 3x3 forward + backward (and 9x9 forward) vs CPU FP64
+        let gbig = blood_metal_graph.Graph.new("c2d_160x192")
+        let xb = gbig.input("x", .F32, s4(1, 4, 160, 192))
+        let wb = gbig.param("w", .F32, s4(4, 1, 3, 3), true)
+        let yb = gbig.conv2d(xb, wb, .None, blood_metal_graph.Conv2dAttr { pad_h: 1, pad_w: 1, groups: 4, has_bias: false })
+        let (lb, dyb) = vg_dot_loss(mut gbig, yb)
+        let bgb = vg_attach_grads(gbig, [yb], lb, [xb, wb])?
+        let eb = blood_metal_graph.EvalEnv.new()
+        eb.set_tensor(xb, vg_dyadic(4 * 160 * 192, 5, 1, 19, 9, 0.0625))
+        eb.set_tensor(wb, vg_dyadic(36, 7, 3, 17, 8, 0.125))
+        eb.set_tensor(dyb, vg_dyadic(4 * 160 * 192, 3, 2, 13, 6, 0.0625))
+        let _ = vg_assert_env("c2d_dw3_160x192_fb", bgb, eb, .F32, .TrainStep)?
+
+        let gbig9 = blood_metal_graph.Graph.new("c2d_dw9_160x192")
+        let xb9 = gbig9.input("x", .F32, s4(1, 2, 160, 192))
+        let wb9 = gbig9.param("w", .F32, s4(2, 1, 9, 9), false)
+        let yb9 = gbig9.conv2d(xb9, wb9, .None, blood_metal_graph.Conv2dAttr { pad_h: 4, pad_w: 4, groups: 2, has_bias: false })
+        gbig9.mark_output(yb9)
+        let eb9 = blood_metal_graph.EvalEnv.new()
+        eb9.set_tensor(xb9, vg_dyadic(2 * 160 * 192, 5, 1, 19, 9, 0.0625))
+        eb9.set_tensor(wb9, vg_dyadic(162, 7, 3, 17, 8, 0.125))
+        let _ = vg_assert_env("c2d_dw9_160x192_fwd", gbig9, eb9, .F32, .InferencePrefill)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. GPU Pool2d & Pool2dBackward
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_pool2d_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // AvgPool2d all 4 combos of count_include_pad x ceil_mode on 4x4 k3 s2 p1 and 5x5 k2 s2 p1
+        let avg_dims: Vec<(u64, u32)> = [(4, 3), (5, 2), (5, 3)]
+        for di in 0..avg_dims.len() {
+            let (sz, k) = avg_dims[di]
+            for cipi in 0..2 {
+                for cmi in 0..2 {
+                    let g = blood_metal_graph.Graph.new("avgp")
+                    let x = g.input("x", .F32, s4(1, 2, sz, sz))
+                    let y = g.pool2d(x, blood_metal_graph.Pool2dAttr {
+                        kind: .Avg, kernel_h: k, kernel_w: k, stride_h: 2, stride_w: 2, pad_h: 1, pad_w: 1,
+                        ceil_mode: cmi == 1, count_include_pad: cipi == 1
+                    })
+                    let (loss, dy) = vg_dot_loss(mut g, y)
+                    let bg = vg_attach_grads(g, [y], loss, [x])?
+                    let env = blood_metal_graph.EvalEnv.new()
+                    env.set_tensor(x, vg_dyadic(2 * sz * sz, 5, 2, 23, 11, 0.25))
+                    env.set_tensor(dy, vg_dyadic(g.shape_of(y).numel(), 7, 1, 17, 8, 0.25))
+                    let _ = vg_assert_env("avgp_${sz}_k${k}_${cipi}_${cmi}", bg, env, .F32, .TrainStep)?
+                }
+            }
+        }
+
+        // MaxPool2d: ceil_mode=false/true, trim edges, ties, negative, -Inf (incl. all-(-Inf) tile!)
+        let max_cases: Vec<(u64, u32, u32, bool)> = [
+            (4, 2, 2, true), (4, 2, 2, false),
+            (5, 2, 2, true), (5, 3, 2, true),
+            (5, 3, 2, false), (5, 3, 3, true), (6, 3, 2, true),
+        ]
+        for ci in 0..max_cases.len() {
+            let (sz, k, st, cm) = max_cases[ci]
+            let g = blood_metal_graph.Graph.new("maxp")
+            let x = g.input("x", .F32, s4(1, 2, sz, sz))
+            let y = g.pool2d(x, blood_metal_graph.Pool2dAttr {
+                kind: .Max, kernel_h: k, kernel_w: k, stride_h: st, stride_w: st, pad_h: 1, pad_w: 1, ceil_mode: cm
+            })
+            let idx = g.tuple_get(y, 1)
+            let (loss, dy) = vg_dot_loss(mut g, y)
+            let bg = vg_attach_grads(g, [y, idx], loss, [x])?
+            let env = blood_metal_graph.EvalEnv.new()
+            env.set_tensor(x, vg_dyadic(2 * sz * sz, 5, 1, 29, 25, 0.25))
+            env.set_tensor(dy, vg_dyadic(g.shape_of(y).numel(), 7, 3, 19, 9, 0.25))
+            let _ = vg_assert_env("maxp_${sz}_k${k}_s${st}_${ci}", bg, env, .F32, .TrainStep)?
+        }
+
+        // Tie-breaking + all-(-Inf) tile on live GPU
+        let gt = blood_metal_graph.Graph.new("maxp_tie")
+        let xt = gt.input("x", .F32, s4(1, 1, 4, 4))
+        let yt = gt.max_pool2d(xt, 2, 2, 2, 2, 0, 0)
+        let it = gt.tuple_get(yt, 1)
+        let (lt, wt) = vg_dot_loss(mut gt, yt)
+        let bgt = vg_attach_grads(gt, [yt, it], lt, [xt])?
+        let ni = vg_neg_inf()
+        let et = blood_metal_graph.EvalEnv.new()
+        et.set_tensor(xt, [-5.0, -2.0, -2.0, -3.0, -2.0, -4.0, -2.0, -1.0, ni, ni, ni, ni, ni, -9.0, ni, ni])
+        et.set_tensor(wt, [1.5, -2.0, 3.0, 4.0])
+        let _ = vg_assert_env("maxp_tie_fb", bgt, et, .F32, .TrainStep)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. GPU Resize2d & Resize2dBackward
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_resize2d_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let modes: Vec<blood_metal_graph.InterpMode> = [.Nearest, .Bilinear, .Bicubic]
+        let dims: Vec<(u64, u64, u64, u64)> = [(3, 4, 7, 9), (7, 9, 3, 4), (1, 1, 4, 4)]
+        for di in 0..dims.len() {
+            let (ih, iw, oh, ow) = dims[di]
+            for mi in 0..modes.len() {
+                for aci in 0..2 {
+                    let g = blood_metal_graph.Graph.new("rsz")
+                    let x = g.input("x", .F32, s4(1, 2, ih, iw))
+                    let y = g.resize2d(x, blood_metal_graph.Resize2dAttr {
+                        mode: modes[mi], out_h: oh.to_u32(), out_w: ow.to_u32(), align_corners: aci == 1
+                    })
+                    let (loss, dy) = vg_dot_loss(mut g, y)
+                    let bg = vg_attach_grads(g, [y], loss, [x])?
+                    let env = blood_metal_graph.EvalEnv.new()
+                    env.set_tensor(x, vg_dyadic(2 * ih * iw, 5, 3, 23, 11, 0.25))
+                    env.set_tensor(dy, vg_dyadic(2 * oh * ow, 7, 1, 19, 9, 0.25))
+                    let _ = vg_assert_env("rsz_${di}_${mi}_${aci}", bg, env, .F32, .TrainStep)?
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. GPU GridSample2d & GridSample2dBackward (3 x 3 x 2 + 1x1)
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_grid_sample2d_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let modes: Vec<blood_metal_graph.InterpMode> = [.Nearest, .Bilinear, .Bicubic]
+        let pads: Vec<blood_metal_graph.GridPaddingMode> = [.Zeros, .Border, .Reflection]
+        let grid_v: Vec<f64> = [-1.70000004768372, 1.39999997615814, -1.0, -1.0, 1.0, 1.0, -0.375, 0.625, 0.125, -0.875, 1.25, -1.25]
+        for mi in 0..modes.len() {
+            for pi in 0..pads.len() {
+                for aci in 0..2 {
+                    let g = blood_metal_graph.Graph.new("gs")
+                    let x = g.input("x", .F32, s4(1, 1, 3, 4))
+                    let grid = g.input("grid", .F32, s4(1, 2, 3, 2))
+                    let y = g.grid_sample2d(x, grid, blood_metal_graph.GridSample2dAttr {
+                        mode: modes[mi], padding: pads[pi], align_corners: aci == 1
+                    })
+                    let (loss, dy) = vg_dot_loss(mut g, y)
+                    let bg = vg_attach_grads(g, [y], loss, [x, grid])?
+                    let env = blood_metal_graph.EvalEnv.new()
+                    env.set_tensor(x, vg_dyadic(12, 5, 2, 23, 11, 0.25))
+                    env.set_tensor(grid, grid_v)
+                    env.set_tensor(dy, vg_dyadic(6, 7, 3, 19, 9, 0.25))
+                    let _ = vg_assert_env("gs_${mi}_${pi}_${aci}", bg, env, .F32, .TrainStep)?
+
+                    // 1x1 edge case
+                    let g1 = blood_metal_graph.Graph.new("gs1")
+                    let x1 = g1.input("x", .F32, s4(1, 1, 1, 1))
+                    let gr1 = g1.input("grid", .F32, s4(1, 1, 3, 2))
+                    let y1 = g1.grid_sample2d(x1, gr1, blood_metal_graph.GridSample2dAttr {
+                        mode: modes[mi], padding: pads[pi], align_corners: aci == 1
+                    })
+                    let (l1, dy1) = vg_dot_loss(mut g1, y1)
+                    let bg1 = vg_attach_grads(g1, [y1], l1, [x1, gr1])?
+                    let e1 = blood_metal_graph.EvalEnv.new()
+                    e1.set_tensor(x1, [1.75])
+                    e1.set_tensor(gr1, [0.0, 0.0, -1.5, 1.5, 1.0, -1.0])
+                    e1.set_tensor(dy1, [0.5, -1.0, 2.0])
+                    let _ = vg_assert_env("gs1_${mi}_${pi}_${aci}", bg1, e1, .F32, .TrainStep)?
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. GPU Rfft2 & Irfft2 (smooth, prime, 160x192, 1D/W=1/W=2, non-Hermitian bwd)
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_rfft2_irfft2_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let norms: Vec<blood_metal_graph.FftNorm> = [.Backward, .Forward, .Ortho]
+        let sizes: Vec<(u64, u64)> = [(15, 12), (16, 20), (5, 7), (7, 11), (4, 8), (1, 9), (6, 1), (6, 2)]
+        for si in 0..sizes.len() {
+            let (h, w) = sizes[si]
+            for ni in 0..norms.len() {
+                let g = blood_metal_graph.Graph.new("fft_rt")
+                let x = g.input("x", .F32, s3(2, h, w))
+                let z = g.rfft2(x, norms[ni])
+                let xr = g.irfft2(z, norms[ni], w.to_u32())
+                g.mark_outputs([z, xr])
+                let env = blood_metal_graph.EvalEnv.new()
+                env.set_tensor(x, vg_dyadic(2 * h * w, 5 + si, 1 + ni, 23, 11, 0.25))
+                let _ = vg_assert_env("fft_${h}x${w}_${ni}", g, env, .F32, .InferencePrefill)?
+            }
+        }
+
+        // Realistic 160x192 (Stockham TG FFT!) round-trip + Rfft2/Irfft2 vs CPU FP64
+        let gbig = blood_metal_graph.Graph.new("fft_160x192")
+        let xbig = gbig.input("x", .F32, s3(1, 160, 192))
+        let zbig = gbig.rfft2(xbig, .Ortho)
+        let rbig = gbig.irfft2(zbig, .Ortho, 192)
+        gbig.mark_outputs([zbig, rbig])
+        let ebig = blood_metal_graph.EvalEnv.new()
+        let xbv = vg_dyadic(160 * 192, 5, 1, 23, 11, 0.125)
+        ebig.set_tensor(xbig, xbv)
+        // Use F16 gate only? No, F32 Stockham should pass F32 gate (or check max_abs <= 1e-3 if sum of 30720 floats; use .F32 first!)
+        let _ = vg_assert_env("fft_160x192_ortho", gbig, ebig, .F32, .InferencePrefill)?
+
+        // Rfft2 magnitude loss backward on GPU (smooth + prime)
+        let bwd_sizes: Vec<(u64, u64)> = [(4, 6), (5, 7), (15, 12)]
+        for bi in 0..bwd_sizes.len() {
+            let (h, w) = bwd_sizes[bi]
+            let g = blood_metal_graph.Graph.new("rfft_mag")
+            let x = g.input("x", .F32, s3(1, h, w))
+            let z = g.rfft2(x, .Ortho)
+            let mag = g.sqrt(g.add(g.reduce(.Sum, g.square(z), -1, false), g.const_f32(1.0e-6)))
+            let loss = vg_mean_all(mut g, mag)
+            let bg = vg_attach_grads(g, [z], loss, [x])?
+            let env = blood_metal_graph.EvalEnv.new()
+            env.set_tensor(x, vg_dyadic(h * w, 5, 1, 23, 11, 0.25))
+            let _ = vg_assert_env("rfft_mag_${h}x${w}", bg, env, .F32, .TrainStep)?
+        }
+
+        // Irfft2 backward on arbitrary non-Hermitian Z (even & odd W, all 3 norms)
+        let ih_sizes: Vec<(u64, u64)> = [(4, 6), (3, 5), (7, 11), (1, 6), (4, 1), (4, 2)]
+        for ii in 0..ih_sizes.len() {
+            let (h, w) = ih_sizes[ii]
+            let ws = w / 2 + 1
+            for ni in 0..norms.len() {
+                let g = blood_metal_graph.Graph.new("irfft_nh")
+                let z = g.input("z", .F32, s4(1, h, ws, 2))
+                let y = g.irfft2(z, norms[ni], w.to_u32())
+                let (loss, dy) = vg_dot_loss(mut g, y)
+                let bg = vg_attach_grads(g, [y], loss, [z])?
+                let re = vg_dyadic(h * ws, 5, 1, 23, 11, 0.25)
+                let im = vg_dyadic(h * ws, 7, 4, 19, 9, 0.25)
+                let zv: Vec<f64> = Vec.with_capacity(h * ws * 2)
+                for u in 0..h {
+                    for v in 0..ws {
+                        let iv = im[u * ws + v]
+                        if v == 0 { iv += 0.375 }
+                        if (w % 2) == 0 && v == w / 2 { iv -= 0.625 }
+                        zv.push(re[u * ws + v])
+                        zv.push(iv)
+                    }
+                }
+                let env = blood_metal_graph.EvalEnv.new()
+                env.set_tensor(z, zv)
+                env.set_tensor(dy, vg_dyadic(h * w, 11, 2, 17, 8, 0.25))
+                let _ = vg_assert_env("irfft_nh_${h}x${w}_${ni}", bg, env, .F32, .TrainStep)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. GPU OrderStat, median, quantile (incl. N = 30720 = 160*192 radix-select!)
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_order_stat_median_quantile" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // Odd/even, duplicates, -0.0/+0.0, NaN last
+        let g = blood_metal_graph.Graph.new("os_edge")
+        let x = g.input("x", .F32, blood_metal_graph.Shape.d1(6))
+        let m = g.median(x, 0, false)
+        let mi = g.tuple_get(m, 1)
+        let k0 = g.order_stat(x, 0, 0, false)
+        let k0i = g.tuple_get(k0, 1)
+        let k5 = g.order_stat(x, 0, 5, false)
+        let k5i = g.tuple_get(k5, 1)
+        g.mark_outputs([k0, k0i, m, mi, k5, k5i])
+        let env = blood_metal_graph.EvalEnv.new()
+        env.set_tensor(x, [5.0, vg_neg_zero(), vg_nan(), 0.0, -2.0, 5.0])
+        let (outs, _) = vg_run_gpu("os_edge", g, env, blood_metal_graph.OptConfig.o0())?
+        assert outs[0][0] == -2.0 && outs[1][0] == 4.0
+        assert outs[2][0] == 0.0 && outs[3][0] == 1.0
+        assert outs[4][0] != outs[4][0] && outs[5][0] == 2.0
+
+        // Non-last axis + keep_dim + backward
+        let ga = blood_metal_graph.Graph.new("os_axis1")
+        let xa = ga.input("x", .F32, blood_metal_graph.Shape.d3(2, 5, 3))
+        let ya = ga.order_stat(xa, 1, 2, true)
+        let (la, wa) = vg_dot_loss(mut ga, ya)
+        let bga = vg_attach_grads(ga, [ya, ga.tuple_get(ya, 1)], la, [xa])?
+        let xav: Vec<f64> = []
+        for i in 0..30 { xav.push(((i * 11 + 3) % 30).to_f64() * 0.5 - 7.0) }
+        let ea = blood_metal_graph.EvalEnv.new()
+        ea.set_tensor(xa, xav)
+        ea.set_tensor(wa, [1.0, -2.0, 0.5, 3.0, -1.5, 2.5])
+        let _ = vg_assert_env("os_axis1_fb", bga, ea, .F32, .TrainStep)?
+
+        // Quantiles on GPU
+        let gq = blood_metal_graph.Graph.new("quant")
+        let xq = gq.input("x", .F32, blood_metal_graph.Shape.d2(2, 6))
+        gq.mark_outputs([
+            gq.quantile(xq, 0.0, -1, false),
+            gq.quantile(xq, 0.25, -1, false),
+            gq.quantile(xq, 0.5, -1, false),
+            gq.quantile(xq, 0.75, -1, false),
+            gq.quantile(xq, 0.95, -1, false),
+            gq.quantile(xq, 1.0, -1, false),
+        ])
+        let eq = blood_metal_graph.EvalEnv.new()
+        eq.set_tensor(xq, [3.5, -1.0, 2.0, 0.0, 7.25, -4.5, 10.0, 1.0, 4.0, 4.0, 2.0, 9.0])
+        let _ = vg_assert_env("quantiles", gq, eq, .F32, .InferencePrefill)?
+
+        // Large axis N = 30720 = 160 * 192 (4-pass radix-select!) with ties & duplicates & negatives
+        let gl = blood_metal_graph.Graph.new("os_30720")
+        let xl = gl.input("x", .F32, blood_metal_graph.Shape.d2(2, 30720))
+        let ml = gl.median(xl, -1, false)
+        let mli = gl.tuple_get(ml, 1)
+        let ql = gl.quantile(xl, 0.95, -1, false)
+        gl.mark_outputs([ml, mli, ql])
+        let el = blood_metal_graph.EvalEnv.new()
+        el.set_tensor(xl, vg_dyadic(2 * 30720, 97, 13, 4093, 2046, 0.0625))
+        let _ = vg_assert_env("os_30720_radix", gl, el, .F32, .InferencePrefill)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. GPU Flip, 12. CumSum (incl. len=600 multi-tile!), 13. Unfold2d & Fold2d
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_flip_cumsum_unfold_fold_fb" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // Flip 4D fwd + bwd
+        let gf = blood_metal_graph.Graph.new("flip")
+        let xf = gf.input("x", .F32, blood_metal_graph.Shape.d4(1, 2, 3, 4))
+        let yf = gf.flip(xf, [1, 3])
+        let (lf, wf) = vg_dot_loss(mut gf, yf)
+        let bgf = vg_attach_grads(gf, [yf], lf, [xf])?
+        let ef = blood_metal_graph.EvalEnv.new()
+        ef.set_tensor(xf, vg_dyadic(24, 5, 1, 23, 11, 0.5))
+        ef.set_tensor(wf, vg_dyadic(24, 7, 2, 19, 9, 0.25))
+        let _ = vg_assert_env("flip_4d_fb", bgf, ef, .F32, .TrainStep)?
+
+        // CumSum all 4 combos, non-last axis + large axis_len = 600 (> 256 multi-tile carry!)
+        for ei in 0..2 {
+            for ri in 0..2 {
+                let g3 = blood_metal_graph.Graph.new("cs3")
+                let x3 = g3.input("x", .F32, blood_metal_graph.Shape.d3(2, 5, 3))
+                let y3 = g3.cumsum(x3, 1, ei == 1, ri == 1)
+                let (l3, w3) = vg_dot_loss(mut g3, y3)
+                let bg3 = vg_attach_grads(g3, [y3], l3, [x3])?
+                let e3 = blood_metal_graph.EvalEnv.new()
+                e3.set_tensor(x3, vg_dyadic(30, 5, 1, 19, 9, 0.25))
+                e3.set_tensor(w3, vg_dyadic(30, 7, 3, 17, 8, 0.25))
+                let _ = vg_assert_env("cs_3d_${ei}_${ri}_fb", bg3, e3, .F32, .TrainStep)?
+
+                let g6 = blood_metal_graph.Graph.new("cs600")
+                let x6 = g6.input("x", .F32, blood_metal_graph.Shape.d2(3, 600))
+                let y6 = g6.cumsum(x6, -1, ei == 1, ri == 1)
+                let (l6, w6) = vg_dot_loss(mut g6, y6)
+                let bg6 = vg_attach_grads(g6, [y6], l6, [x6])?
+                let e6 = blood_metal_graph.EvalEnv.new()
+                e6.set_tensor(x6, vg_dyadic(1800, 5, 1, 19, 9, 0.125))
+                e6.set_tensor(w6, vg_dyadic(1800, 7, 2, 17, 8, 0.125))
+                let _ = vg_assert_env("cs_600_${ei}_${ri}_fb", bg6, e6, .F32, .TrainStep)?
+            }
+        }
+
+        // Unfold2d & Fold2d with stride, pad, dilation
+        let attr = blood_metal_graph.Patch2dAttr {
+            kernel_h: 2, kernel_w: 3, stride_h: 1, stride_w: 2, pad_h: 1, pad_w: 1, dilation_h: 2, dilation_w: 1
+        }
+        let gu = blood_metal_graph.Graph.new("unfold")
+        let xu = gu.input("x", .F32, blood_metal_graph.Shape.d4(1, 2, 5, 6))
+        let yu = gu.unfold2d(xu, attr)
+        let (lu, wu) = vg_dot_loss(mut gu, yu)
+        let bgu = vg_attach_grads(gu, [yu], lu, [xu])?
+        let eu = blood_metal_graph.EvalEnv.new()
+        eu.set_tensor(xu, vg_dyadic(60, 5, 1, 19, 9, 0.25))
+        eu.set_tensor(wu, vg_dyadic(180, 7, 2, 17, 8, 0.25))
+        let _ = vg_assert_env("unfold_fb", bgu, eu, .F32, .TrainStep)?
+
+        let gfd = blood_metal_graph.Graph.new("fold")
+        let xfd = gfd.input("x", .F32, blood_metal_graph.Shape.d3(1, 12, 15))
+        let yfd = gfd.fold2d(xfd, 5, 6, attr)
+        let (lfd, wfd) = vg_dot_loss(mut gfd, yfd)
+        let bgfd = vg_attach_grads(gfd, [yfd], lfd, [xfd])?
+        let efd = blood_metal_graph.EvalEnv.new()
+        efd.set_tensor(xfd, vg_dyadic(180, 3, 5, 19, 9, 0.25))
+        efd.set_tensor(wfd, vg_dyadic(60, 11, 1, 17, 8, 0.25))
+        let _ = vg_assert_env("fold_fb", bgfd, efd, .F32, .TrainStep)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. GPU compile_train_step_grouped + GpuTrainer mini vision CNN convergence
+// ---------------------------------------------------------------------------
+
+test "gpu_vision_grouped_step_and_trainer_convergence" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        // 14a. compile_train_step_grouped on live GPU with frozen param, override, and aux_outputs
+        let gg = blood_metal_graph.Graph.new("grp_gpu")
+        let xg = gg.input("x", .F32, blood_metal_graph.Shape.d1(4))
+        let wf = gg.param("w_frozen", .F32, blood_metal_graph.Shape.d1(4), false)
+        let wa = gg.param("w_fast", .F32, blood_metal_graph.Shape.d1(4), true)
+        let wb = gg.param("w_slow", .F32, blood_metal_graph.Shape.d1(4), true)
+        let hf = gg.mul(xg, wf)
+        let h2 = gg.add(gg.add(hf, wa), wb)
+        let lg = gg.reduce(.Sum, gg.square(h2), 0, false)
+        let tcfg_g = blood_metal_graph.TrainConfig {
+            optimizer: .SgdW { lr: 0.1, momentum: 0.0, weight_decay: 0.0, nesterov: false }
+            step: 1
+            enable_remat: false
+            write_back_outputs: true
+        }
+        let ov: Map<str, (f32, f32)> = Map.new()
+        ov.insert("w_fast", (0.5, 0.2))
+        let (tp, plan) = blood_metal_graph.compile_train_step_grouped(
+            gg, lg, [hf, h2], vg_chip(), tcfg_g, ov,
+            blood_metal_graph.CompileOptions { mode: .TrainStep, opt: blood_metal_graph.OptConfig.o0(), compile_msl: true, arena_alignment: 256, run_layer3_verify: true }
+        )?
+        assert tp.aux_outputs.len() == 2
+        let eg = blood_metal_graph.EvalEnv.new()
+        eg.set_tensor(xg, [1.0, 2.0, -1.0, 0.5])
+        eg.set_tensor(wf, [2.0, 0.5, 3.0, 4.0])
+        eg.set_tensor(wa, [1.0, 1.0, 1.0, 1.0])
+        eg.set_tensor(wb, [1.0, 1.0, 1.0, 1.0])
+        let (ok_g, _, _) = verify_gpu_vs_cpu(plan, eg, .F32, true)?
+        assert ok_g
+
+        // 14b. Mini Conv2d -> GELU -> AvgPool2d -> Resize2d -> Conv2d -> Rfft2 + L1 loss GpuTrainer (10 steps)
+        let g = blood_metal_graph.Graph.new("mini_vision_cnn")
+        let x = g.input("x", .F32, s4(1, 2, 16, 16))
+        let tgt = g.input("tgt", .F32, s4(1, 2, 16, 16))
+        let w1 = g.param("c1.weight", .F32, s4(4, 2, 3, 3), true)
+        let b1 = g.param("c1.bias", .F32, s1(4), true)
+        let w2 = g.param("c2.weight", .F32, s4(2, 4, 3, 3), true)
+        let b2 = g.param("c2.bias", .F32, s1(2), true)
+        let h1 = g.gelu(g.conv2d(x, w1, .Some(b1), blood_metal_graph.Conv2dAttr { pad_h: 1, pad_w: 1 }))
+        let hp = g.avg_pool2d(h1, 2, 2, 2, 2, 0, 0)
+        let hu = g.resize2d(hp, blood_metal_graph.Resize2dAttr { mode: .Bilinear, out_h: 16, out_w: 16, align_corners: false })
+        let pred = g.conv2d(hu, w2, .Some(b2), blood_metal_graph.Conv2dAttr { pad_h: 1, pad_w: 1 })
+        let diff = g.sub(pred, tgt)
+        let l1 = vg_mean_all(mut g, g.unary(.Abs, diff))
+        let spec = g.rfft2(diff, .Ortho)
+        let spec_mag = g.sqrt(g.add(g.reduce(.Sum, g.square(spec), -1, false), g.const_f32(1.0e-6)))
+        let spec_loss = vg_mean_all(mut g, spec_mag)
+        let loss = g.add(l1, spec_loss)
+        g.mark_output(loss)
+
+        let init: Map<str, Vec<f32>> = Map.new()
+        init.insert("c1.weight", vg_dyadic_f32(72, 5, 1, 19, 9, 0.05))
+        init.insert("c1.bias", vg_dyadic_f32(4, 3, 1, 7, 3, 0.01))
+        init.insert("c2.weight", vg_dyadic_f32(72, 7, 2, 17, 8, 0.05))
+        init.insert("c2.bias", vg_dyadic_f32(2, 1, 0, 5, 2, 0.01))
+
+        let tcfg = blood_metal_graph.TrainConfig {
+            optimizer: .AdamW { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+            step: 1
+            grad_clip_norm: 0.0
+            grad_scale: 1.0
+            enable_remat: false
+            write_back_outputs: true
+        }
+        let tr = GpuTrainer.new(g, loss, tcfg, blood_metal_graph.OptConfig.o0(), vg_chip(), init)?
+        defer { GpuTrainer.release(move tr) }
+
+        let xv = vg_dyadic_f32(2 * 16 * 16, 5, 1, 23, 11, 0.25)
+        let tv: Vec<f32> = Vec.with_capacity(2 * 16 * 16)
+        for ch in 0..2 {
+            for r in 0..16 {
+                for c in 0..16 {
+                    let sign: f64 = if ch == 0 { 1.0 } else { -1.0 }
+                    tv.push((sign * (0.25 + 0.02 * r.to_f64() - 0.015 * c.to_f64())).to_f32())
+                }
+            }
+        }
+        let empty_i: Map<u64, Vec<i32>> = Map.new()
+        let first_loss: f32 = 0.0
+        let last_loss: f32 = 0.0
+        for step in 0..10 {
+            let m = tr.step([xv.clone(), tv.clone()], empty_i)?
+            assert std.f32.is_finite(m.loss)
+            if step == 0 { first_loss = m.loss }
+            last_loss = m.loss
+        }
+        if !(last_loss < first_loss * 0.5) {
+            std.sys.Stdio.eprintln("FAIL [mini_vision_cnn] loss did not decrease cleanly: first=$first_loss last=$last_loss")
+            assert false
+        }
+    }
+}
+
+test "gpu_vision_review_regressions" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let pinf = vg_pos_inf()
+        let ninf = vg_neg_inf()
+        let nan = vg_nan()
+        let nz = vg_neg_zero()
+        let pi: f64 = 3.141592653589793
+        let hpi: f64 = 1.5707963267948966
+        let qpi: f64 = 0.7853981633974483
+        let tqpi: f64 = 2.356194490192345
+
+        // 1. GridSample2d align_corners=true size=1 ±Inf/NaN + size=4 ±Inf/1e20/NaN CPU/GPU parity across all modes & paddings
+        let modes: Vec<blood_metal_graph.InterpMode> = [.Nearest, .Bilinear, .Bicubic]
+        let pads: Vec<blood_metal_graph.GridPaddingMode> = [.Zeros, .Border, .Reflection]
+        for mi in 0..3 {
+            for pi_i in 0..3 {
+                let g1 = blood_metal_graph.Graph.new("gs1_inf")
+                let x1 = g1.input("x", .F32, s4(1, 1, 1, 1))
+                let gr1 = g1.input("g", .F32, s4(1, 1, 3, 2))
+                let y1 = g1.grid_sample2d(x1, gr1, blood_metal_graph.GridSample2dAttr {
+                    mode: modes[mi], padding: pads[pi_i], align_corners: true
+                })
+                let (l1, w1) = vg_dot_loss(mut g1, y1)
+                let bg1 = vg_attach_grads(g1, [y1], l1, [x1, gr1])?
+                let e1 = blood_metal_graph.EvalEnv.new()
+                e1.set_tensor(x1, [2.5])
+                e1.set_tensor(gr1, [pinf, ninf, ninf, 0.0, nan, 0.0])
+                e1.set_tensor(w1, [1.5, -2.0, 3.0])
+                let _ = vg_assert_env("gs1_inf_${mi}_${pi_i}", bg1, e1, .F32, .TrainStep)?
+
+                let g4 = blood_metal_graph.Graph.new("gs4_inf")
+                let x4 = g4.input("x", .F32, s4(1, 1, 4, 4))
+                let gr4 = g4.input("g", .F32, s4(1, 1, 5, 2))
+                let y4 = g4.grid_sample2d(x4, gr4, blood_metal_graph.GridSample2dAttr {
+                    mode: modes[mi], padding: pads[pi_i], align_corners: false
+                })
+                let (l4, w4) = vg_dot_loss(mut g4, y4)
+                let bg4 = vg_attach_grads(g4, [y4], l4, [x4, gr4])?
+                let e4 = blood_metal_graph.EvalEnv.new()
+                e4.set_tensor(x4, vg_dyadic(16, 3, 1, 17, 5, 0.25))
+                e4.set_tensor(gr4, [pinf, 0.0, ninf, 0.25, 1.0e20, -1.0e20, nan, 0.0, 0.0, pinf])
+                e4.set_tensor(w4, [1.0, -0.5, 2.0, 4.0, -1.5])
+                let _ = vg_assert_env("gs4_inf_${mi}_${pi_i}", bg4, e4, .F32, .TrainStep)?
+            }
+        }
+
+        // 2. MaxPool2d all-pad window sentinel (-1, dx == 0) & NaN propagation on live GPU
+        let gp = blood_metal_graph.Graph.new("gpu_maxp_allpad")
+        let px = gp.input("x", .F32, s4(1, 1, 1, 1))
+        let py = gp.pool2d(px, blood_metal_graph.Pool2dAttr {
+            kind: .Max, kernel_h: 1, kernel_w: 1, stride_h: 1, stride_w: 1, pad_h: 1, pad_w: 1, ceil_mode: false
+        })
+        let idx = gp.tuple_get(py, 1)
+        let (pl, pw) = vg_dot_loss(mut gp, py)
+        let bgp = vg_attach_grads(gp, [py, idx], pl, [px])?
+        let ep = blood_metal_graph.EvalEnv.new()
+        ep.set_tensor(px, [7.0])
+        ep.set_tensor(pw, [2.0, 3.0, 5.0, 7.0, 0.0, 11.0, 13.0, 17.0, 19.0])
+        let _ = vg_assert_env("gpu_maxp_allpad", bgp, ep, .F32, .TrainStep)?
+
+        let gpn = blood_metal_graph.Graph.new("gpu_maxp_nan")
+        let pnx = gpn.input("x", .F32, s4(1, 1, 2, 2))
+        let pny = gpn.max_pool2d(pnx, 2, 2, 2, 2, 0, 0)
+        let pni = gpn.tuple_get(pny, 1)
+        gpn.mark_outputs([pny, pni])
+        let epn = blood_metal_graph.EvalEnv.new()
+        epn.set_tensor(pnx, [10.0, nan, 99.0, nan])
+        let (rpn, _) = vg_run_gpu("gpu_maxp_nan", gpn, epn, blood_metal_graph.OptConfig.o0())?
+        assert rpn[0][0] != rpn[0][0]
+        assert rpn[1][0] == 1.0
+
+        // 3. Atan2 ±0 / ±Inf / NaN parity on GPU (both standalone and fused `default_infer`)
+        let ay_vals: Vec<f64> = [0.0, nz, 0.0, nz, 0.0, nz, 0.0, nz, 2.0, -2.0, pinf, ninf, pinf, ninf, pinf, ninf, 2.0, -2.0, 2.0, -2.0, nan, 1.0]
+        let ax_vals: Vec<f64> = [0.0, 0.0, nz, nz, 2.0, 2.0, -2.0, -2.0, 0.0, nz, pinf, pinf, ninf, ninf, 2.0, -2.0, pinf, pinf, ninf, ninf, 1.0, nan]
+        let ae_vals: Vec<f64> = [0.0, nz, pi, -pi, 0.0, nz, pi, -pi, hpi, -hpi, qpi, -qpi, tqpi, -tqpi, hpi, -hpi, 0.0, nz, pi, -pi, nan, nan]
+        let ga = blood_metal_graph.Graph.new("gpu_atan2_special")
+        let ay = ga.input("y", .F32, s1(ay_vals.len()))
+        let ax = ga.input("x", .F32, s1(ax_vals.len()))
+        let ao = ga.atan2(ay, ax)
+        ga.mark_output(ao)
+        let ea = blood_metal_graph.EvalEnv.new()
+        ea.set_tensor(ay, ay_vals.clone())
+        ea.set_tensor(ax, ax_vals.clone())
+        let (rao, _) = vg_run_gpu("gpu_atan2_special", ga, ea, blood_metal_graph.OptConfig.o0())?
+        for i in 0..ae_vals.len() {
+            let act = rao[0][i]
+            let exp = ae_vals[i]
+            if exp != exp {
+                assert act != act
+            } else if exp == 0.0 {
+                assert blood_metal_graph.f64_to_bits(act) == blood_metal_graph.f64_to_bits(exp)
+            } else {
+                assert vg_abs(act - exp) < 1.0e-5
+            }
+        }
+        // Broadcast path as well ([22] vs [22] fused with default_infer)
+        let gaf = blood_metal_graph.Graph.new("gpu_atan2_special_fused")
+        let fy = gaf.input("y", .F32, s1(4))
+        let fx = gaf.input("x", .F32, s1(4))
+        gaf.mark_output(gaf.atan2(fy, fx))
+        let paf = vg_compile("gpu_atan2_fused", gaf, .InferencePrefill, blood_metal_graph.OptConfig.default_infer())?
+        let saf = GpuSession.new(paf, true)?
+        defer { GpuSession.release(move saf) }
+        saf.write_input_f32(0, [pinf.to_f32(), ninf.to_f32(), 0.0, nz.to_f32()])?
+        saf.write_input_f32(1, [ninf.to_f32(), pinf.to_f32(), nz.to_f32(), 0.0])?
+        let _ = saf.run()?
+        let fav = ex_read_node_f64(saf, saf.plan.graph.outputs[0])?
+        assert vg_abs(fav[0] - tqpi) < 1.0e-5
+        assert vg_abs(fav[1] - (-qpi)) < 1.0e-5
+        assert vg_abs(fav[2] - pi) < 1.0e-5
+        assert blood_metal_graph.f64_to_bits(fav[3]) == blood_metal_graph.f64_to_bits(nz)
+
+        // 4. compile_train_step_grouped with duplicate aux_outputs & repeated loss on GPU
+        let gg = blood_metal_graph.Graph.new("gpu_grp_dup")
+        let gx = gg.input("x", .F32, s1(2))
+        let gw = gg.param("w", .F32, s1(2), true)
+        let gh = gg.mul(gx, gw)
+        let gl = gg.reduce(.Sum, gg.square(gh), 0, false)
+        let tcfg = blood_metal_graph.TrainConfig {
+            optimizer: .SgdW { lr: 0.1, momentum: 0.0, weight_decay: 0.0, nesterov: false }
+            step: 1
+            enable_remat: false
+            write_back_outputs: true
+        }
+        let empty_ov: Map<str, (f32, f32)> = Map.new()
+        let (tp, plan) = blood_metal_graph.compile_train_step_grouped(
+            gg, gl, [gh, gh, gl], vg_chip(), tcfg, empty_ov,
+            blood_metal_graph.CompileOptions { mode: .TrainStep, opt: blood_metal_graph.OptConfig.o0(), compile_msl: true, arena_alignment: 256, run_layer3_verify: true }
+        )?
+        assert tp.graph.outputs.len() == 5
+        let eg = blood_metal_graph.EvalEnv.new()
+        eg.set_tensor(gx, [1.0, -2.0])
+        eg.set_tensor(gw, [3.0, 0.5])
+        let (ok_g, _, _) = verify_gpu_vs_cpu(plan, eg, .F32, true)?
+        assert ok_g
+
+        // 5. Graph.quantile q = NaN on GPU
+        let gq = blood_metal_graph.Graph.new("gpu_q_nan")
+        let qx = gq.input("x", .F32, blood_metal_graph.Shape.d2(2, 4))
+        gq.mark_output(gq.quantile(qx, nan, -1, false))
+        let eq = blood_metal_graph.EvalEnv.new()
+        eq.set_tensor(qx, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+        let (rq, _) = vg_run_gpu("gpu_q_nan", gq, eq, blood_metal_graph.OptConfig.o0())?
+        assert rq[0].len() == 2 && rq[0][0] != rq[0][0] && rq[0][1] != rq[0][1]
+    }
+}

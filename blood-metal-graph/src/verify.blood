@@ -1,0 +1,5118 @@
+namespace blood_metal_graph
+
+// Verified 30-bit safe primes p = 2q + 1 with p % 8 == 7 (so p % 4 == 3,
+// q is prime, and (a % p) * (b % p) fits in u64 without overflow).
+// `pit_equiv_check` samples a fresh random order-q generator per trial and prime.
+
+/// First safe prime modulus for dual-prime polynomial identity testing (PIT).
+pub const PIT_P1: u64 = 1073740439
+/// Sophie Germain subgroup order `(PIT_P1 - 1) / 2`.
+pub const PIT_Q1: u64 = 536870219
+/// Reference order-`PIT_Q1` quadratic-residue element modulo `PIT_P1` (not used directly by PIT).
+pub const PIT_G1: u64 = 2
+
+/// Second safe prime modulus for dual-prime polynomial identity testing (PIT).
+pub const PIT_P2: u64 = 1073740127
+/// Sophie Germain subgroup order `(PIT_P2 - 1) / 2`.
+pub const PIT_Q2: u64 = 536870063
+/// Reference order-`PIT_Q2` quadratic-residue element modulo `PIT_P2` (not used directly by PIT).
+pub const PIT_G2: u64 = 2
+
+priv const VR_NEG_INF_BITS: u64 = 0xFFF0_0000_0000_0000
+priv const VR_POS_INF_BITS: u64 = 0x7FF0_0000_0000_0000
+priv const VR_NAN_BITS: u64 = 0x7FF8_0000_0000_0000
+priv const VR_LN2: f64 = 0.69314718055994530942
+priv const VR_LN10: f64 = 2.30258509299404568402
+priv const VR_TWO_PI: f64 = 6.28318530717958647692
+priv const VR_INV_SQRT2: f64 = 0.70710678118654752440
+priv const VR_INV_SQRT_2PI: f64 = 0.39894228040143267794
+priv const VR_SQRT_2_OVER_PI: f64 = 0.79788456080286535588
+priv const VR_GELU_C: f64 = 0.044715
+
+priv fn vr_neg_inf() -> f64 { f64_from_bits(VR_NEG_INF_BITS) }
+priv fn vr_pos_inf() -> f64 { f64_from_bits(VR_POS_INF_BITS) }
+priv fn vr_nan() -> f64 { f64_from_bits(VR_NAN_BITS) }
+
+priv fn vr_is_nan(x: f64) -> bool {
+    (f64_to_bits(x) & 0x7FFF_FFFF_FFFF_FFFF) > VR_POS_INF_BITS
+}
+
+priv fn vr_is_neg_inf(x: f64) -> bool {
+    f64_to_bits(x) == VR_NEG_INF_BITS
+}
+
+priv fn vr_is_pos_inf(x: f64) -> bool {
+    f64_to_bits(x) == VR_POS_INF_BITS
+}
+
+priv fn vr_abs(x: f64) -> f64 {
+    f64_from_bits(f64_to_bits(x) & 0x7FFF_FFFF_FFFF_FFFF)
+}
+
+priv fn vr_max(a: f64, b: f64) -> f64 {
+    if vr_is_nan(a) { return a }
+    if vr_is_nan(b) { return b }
+    if a >= b { a } else { b }
+}
+
+priv fn vr_min(a: f64, b: f64) -> f64 {
+    if vr_is_nan(a) { return a }
+    if vr_is_nan(b) { return b }
+    if a <= b { a } else { b }
+}
+
+priv fn vr_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if vr_is_nan(x) { return x }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn vr_log10(x: f64) -> f64 {
+    std.f64.ln(x) / VR_LN10
+}
+
+priv fn vr_fmod(a: f64, b: f64) -> f64 {
+    if b == 0.0 { return vr_nan() }
+    a - std.f64.trunc(a / b) * b
+}
+
+priv fn vr_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + std.f64.exp(-x))
+    } else {
+        let e = std.f64.exp(x)
+        e / (1.0 + e)
+    }
+}
+
+priv fn vr_silu(x: f64) -> f64 {
+    x * vr_sigmoid(x)
+}
+
+priv fn vr_silu_grad(x: f64) -> f64 {
+    let s = vr_sigmoid(x)
+    s * (1.0 + x * (1.0 - s))
+}
+
+priv fn vr_gelu(x: f64) -> f64 {
+    0.5 * x * (1.0 + std.f64.erf(x * VR_INV_SQRT2))
+}
+
+priv fn vr_gelu_grad(x: f64) -> f64 {
+    let cdf = 0.5 * (1.0 + std.f64.erf(x * VR_INV_SQRT2))
+    let pdf = VR_INV_SQRT_2PI * std.f64.exp(-0.5 * x * x)
+    cdf + x * pdf
+}
+
+priv fn vr_gelu_tanh(x: f64) -> f64 {
+    let inner = VR_SQRT_2_OVER_PI * (x + VR_GELU_C * x * x * x)
+    0.5 * x * (1.0 + std.f64.tanh(inner))
+}
+
+priv fn vr_gelu_tanh_grad(x: f64) -> f64 {
+    let x2 = x * x
+    let inner = VR_SQRT_2_OVER_PI * (x + VR_GELU_C * x2 * x)
+    let th = std.f64.tanh(inner)
+    let sech2 = 1.0 - th * th
+    let dinner = VR_SQRT_2_OVER_PI * (1.0 + 3.0 * VR_GELU_C * x2)
+    0.5 * ((1.0 + th) + x * sech2 * dinner)
+}
+
+priv fn vr_softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + std.f64.ln(1.0 + std.f64.exp(-x))
+    } else {
+        std.f64.ln(1.0 + std.f64.exp(x))
+    }
+}
+
+priv fn vr_log_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        -std.f64.ln(1.0 + std.f64.exp(-x))
+    } else {
+        x - std.f64.ln(1.0 + std.f64.exp(x))
+    }
+}
+
+priv fn vr_zeros(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0.0) }
+    out
+}
+
+priv fn vr_fill_vec(n: u64, val: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(val) }
+    out
+}
+
+priv fn vr_copy_f64(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn vr_f32_to_fp8_e5m2_byte(x: f32) -> u8 {
+    let bits = f32_to_bits(x)
+    let sign: u8 = if (bits & 0x8000_0000) != 0 { 0x80 } else { 0 }
+    let exp = (bits >> 23) & 0xFF
+    let mant = bits & 0x007F_FFFF
+    if exp == 0xFF {
+        if mant == 0 { return sign | 0x7C }
+        let qm = ((mant >> 21) | 0x02).to_u8() & 0x03
+        return sign | 0x7C | qm
+    }
+    if exp == 0 {
+        return sign
+    }
+    let unbiased: i32 = exp.to_i32() - 127
+    if unbiased > 15 {
+        return sign | 0x7C
+    }
+    if unbiased >= -14 {
+        let e5 = (unbiased + 15).to_u32()
+        let m2 = mant >> 21
+        let rem = mant & 0x001F_FFFF
+        let round_up = rem > 0x0010_0000 || (rem == 0x0010_0000 && (m2 & 1) == 1)
+        let rm = m2 + (if round_up { 1 } else { 0 })
+        if rm == 4 {
+            let ne = e5 + 1
+            if ne >= 31 { return sign | 0x7C }
+            return sign | (ne << 2).to_u8()
+        }
+        return sign | ((e5 << 2) | rm).to_u8()
+    }
+    if unbiased < -17 {
+        return sign
+    }
+    // Subnormal E5M2 path: unbiased in [-17, -15] -> shift in [22, 24].
+    let sig: u32 = mant | 0x0080_0000
+    let shift: u32 = (-14 - unbiased).to_u32() + 21
+    let m2 = sig >> shift
+    let half_bit: u32 = 1u32 << (shift - 1)
+    let rem_mask: u32 = (1u32 << shift) - 1
+    let rem = sig & rem_mask
+    let round_up = rem > half_bit || (rem == half_bit && (m2 & 1) == 1)
+    let rm = m2 + (if round_up { 1 } else { 0 })
+    sign | rm.to_u8()
+}
+
+/// Decodes a raw `u64` scalar bit pattern of `dtype` into `f64`.
+pub fn decode_scalar_bits(bits: u64, dtype: DType) -> f64 {
+    match dtype {
+        .F32 => f32_from_bits(bits.to_u32()).to_f64()
+        .F16 => f16_bits_to_f32(bits.to_u16()).to_f64()
+        .BF16 => bf16_bits_to_f32(bits.to_u16()).to_f64()
+        .F8E4M3 => fp8_e4m3_decode(bits.to_u8()).to_f64()
+        .F8E5M2 => fp8_e5m2_decode(bits.to_u8()).to_f64()
+        .F8UE8M0 => fp8_ue8m0_decode(bits.to_u8()).to_f64()
+        .F4E2M1 => fp4_e2m1_decode(bits.to_u8() & 0x0F).to_f64()
+        .I8 => bits.to_i8().to_f64()
+        .U8 => bits.to_u8().to_f64()
+        .I16 => bits.to_i16().to_f64()
+        .U16 => bits.to_u16().to_f64()
+        .I32 => bits.to_i32().to_f64()
+        .U32 => bits.to_u32().to_f64()
+        .I64 => bits.to_i64().to_f64()
+        .U64 => bits.to_f64()
+        .I4 => {
+            let n = bits.to_u8() & 0x0F
+            if n >= 8 { (n.to_i32() - 16).to_f64() } else { n.to_f64() }
+        }
+        .U4 => (bits.to_u8() & 0x0F).to_f64()
+        .Bool => if bits != 0 { 1.0 } else { 0.0 }
+        _ => f32_from_bits(bits.to_u32()).to_f64()
+    }
+}
+
+/// Encodes an `f64` scalar into the raw `u64` bit pattern expected by `ConstScalar`/`Fill` for `dtype`.
+pub fn encode_scalar_bits(val: f64, dtype: DType) -> u64 {
+    match dtype {
+        .F32 => f32_to_bits(val.to_f32()).to_u64()
+        .F16 => f32_to_f16_bits(val.to_f32()).to_u64()
+        .BF16 => f32_to_bf16_bits(val.to_f32()).to_u64()
+        .F8E4M3 => fp8_e4m3_encode(val.to_f32()).to_u64()
+        .F8E5M2 => vr_f32_to_fp8_e5m2_byte(val.to_f32()).to_u64()
+        .F8UE8M0 => fp8_ue8m0_encode(val.to_f32()).to_u64()
+        .F4E2M1 => fp4_e2m1_encode(val.to_f32()).to_u64()
+        .I8 => val.to_i8().to_u8().to_u64()
+        .U8 => val.to_u8().to_u64()
+        .I16 => val.to_i16().to_u16().to_u64()
+        .U16 => val.to_u16().to_u64()
+        .I32 => val.to_i32().to_u32().to_u64()
+        .U32 => val.to_u32().to_u64()
+        .I64 => val.to_i64().to_u64()
+        .U64 => val.to_u64()
+        .I4 => (vr_clamp(std.f64.trunc(val), -8.0, 7.0).to_i8().to_u8() & 0x0F).to_u64()
+        .U4 => (vr_clamp(std.f64.trunc(val), 0.0, 15.0).to_u8() & 0x0F).to_u64()
+        .Bool => if val != 0.0 { 1 } else { 0 }
+        _ => f32_to_bits(val.to_f32()).to_u64()
+    }
+}
+
+priv fn vr_cast_f64(x: f64, to: DType) -> f64 {
+    match to {
+        .F32 => x.to_f32().to_f64()
+        .F16 => f16_bits_to_f32(f32_to_f16_bits(x.to_f32())).to_f64()
+        .BF16 => bf16_bits_to_f32(f32_to_bf16_bits(x.to_f32())).to_f64()
+        .F8E4M3 => fp8_e4m3_decode(fp8_e4m3_encode(x.to_f32())).to_f64()
+        .F8E5M2 => fp8_e5m2_decode(vr_f32_to_fp8_e5m2_byte(x.to_f32())).to_f64()
+        .F8UE8M0 => fp8_ue8m0_decode(fp8_ue8m0_encode(x.to_f32())).to_f64()
+        .F4E2M1 => fp4_e2m1_decode(fp4_e2m1_encode(x.to_f32())).to_f64()
+        .I8 => x.to_i8().to_f64()
+        .U8 => x.to_u8().to_f64()
+        .I16 => x.to_i16().to_f64()
+        .U16 => x.to_u16().to_f64()
+        .I32 => x.to_i32().to_f64()
+        .U32 => x.to_u32().to_f64()
+        .I64 => x.to_i64().to_f64()
+        .U64 => x.to_u64().to_f64()
+        .I4 => vr_clamp(std.f64.trunc(x), -8.0, 7.0)
+        .U4 => vr_clamp(std.f64.trunc(x), 0.0, 15.0)
+        .Bool => if x != 0.0 { 1.0 } else { 0.0 }
+        _ => x.to_f32().to_f64()
+    }
+}
+
+// ============================================================================
+// CPU FP64 Reference Interpreter
+// ============================================================================
+
+/// Encodes `(id, slot)` into a unique `u64` key for auxiliary output tensors (`slot >= 1`).
+pub fn aux_key(id: NodeId, slot: u8) -> u64 {
+    (id.to_u64() << 8) | slot.to_u64()
+}
+
+/// Input tensor and initial state bindings for `eval_graph_cpu_f64`.
+pub struct EvalEnv {
+    pub tensors: Map<u32, Vec<f64>>
+    pub states: Map<u32, Vec<f64>>
+}
+
+/// Creates an empty `EvalEnv`.
+pub fn EvalEnv.new() -> EvalEnv {
+    EvalEnv { tensors: Map.new(), states: Map.new() }
+}
+
+/// Binds an `Input` or `Param` node `id` to a copy of `vals`.
+pub fn EvalEnv.set_tensor(mut env: EvalEnv, id: NodeId, vals: [f64]) {
+    let v = vr_copy_f64(vals)
+    env.tensors.insert(id.idx, move v)
+}
+
+/// Binds an `Input` or `Param` node `id` to `vals` widened from `f32` to `f64`.
+pub fn EvalEnv.set_tensor_f32(mut env: EvalEnv, id: NodeId, vals: [f32]) {
+    let v: Vec<f64> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() { v.push(vals[i].to_f64()) }
+    env.tensors.insert(id.idx, move v)
+}
+
+/// Decodes raw tensor `bytes` of `dtype` using `decode_tensor_to_f32` and binds `id`.
+pub fn EvalEnv.set_tensor_bytes(mut env: EvalEnv, id: NodeId, bytes: [u8], dtype: DType, numel: u64) fails { GraphError } {
+    let decoded = decode_tensor_to_f32(bytes, dtype, numel)?
+    env.set_tensor_f32(id, decoded)
+}
+
+/// Binds an `Input` or `Param` node `id` to `vals` converted from `i32` to `f64`.
+pub fn EvalEnv.set_tensor_i32(mut env: EvalEnv, id: NodeId, vals: [i32]) {
+    let v: Vec<f64> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() { v.push(vals[i].to_f64()) }
+    env.tensors.insert(id.idx, move v)
+}
+
+/// Binds initial values for persistent state `slot`.
+pub fn EvalEnv.set_state(mut env: EvalEnv, slot: u32, vals: [f64]) {
+    let v = vr_copy_f64(vals)
+    env.states.insert(slot, move v)
+}
+
+/// Result of executing a `Graph` on the CPU FP64 reference interpreter.
+pub struct EvalResult {
+    pub outputs: Vec<Vec<f64>>
+    pub all_tensors: Map<u32, Vec<f64>>
+    pub aux_tensors: Map<u64, Vec<f64>>
+    pub updated_states: Map<u32, Vec<f64>>
+}
+
+/// Returns a borrowed view of node `id`'s primary evaluated tensor, if present.
+pub fn EvalResult.get(res: EvalResult, id: NodeId) -> Option<view Vec<f64>> from { res } {
+    res.all_tensors.get_view(id.idx)
+}
+
+/// Returns an owned copy of node `id`'s primary evaluated tensor, failing if absent.
+pub fn EvalResult.get_cloned(res: EvalResult, id: NodeId) -> Vec<f64> fails { GraphError } {
+    if res.all_tensors.get_view(id.idx) is .Some(v) {
+        let out: Vec<f64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(v[i]) }
+        return out
+    }
+    fail graph_err("missing_tensor", "no evaluated tensor for node %${id.idx}")
+}
+
+/// Returns an owned copy of node `id`'s output `slot` (`0` = primary, `>= 1` = aux).
+pub fn EvalResult.get_slot_cloned(res: EvalResult, id: NodeId, slot: u8) -> Vec<f64> fails { GraphError } {
+    if slot == 0 {
+        return res.get_cloned(id)?
+    }
+    let key = aux_key(id, slot)
+    if res.aux_tensors.get_view(key) is .Some(v) {
+        let out: Vec<f64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(v[i]) }
+        return out
+    }
+    fail graph_err("missing_aux", "no aux slot $slot for node %${id.idx}")
+}
+
+priv fn vr_get_u32_vec(m: Map<u32, Vec<f64>>, key: u32, what: str) -> Vec<f64> fails { GraphError } {
+    if m.get_view(key) is .Some(v) {
+        let out: Vec<f64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(v[i]) }
+        return out
+    }
+    fail graph_err("missing_tensor", "missing $what ($key)")
+}
+
+priv fn vr_get_u64_vec(m: Map<u64, Vec<f64>>, key: u64, what: str) -> Vec<f64> fails { GraphError } {
+    if m.get_view(key) is .Some(v) {
+        let out: Vec<f64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(v[i]) }
+        return out
+    }
+    fail graph_err("missing_aux", "missing $what ($key)")
+}
+
+priv fn vr_get_node(all: Map<u32, Vec<f64>>, id: NodeId) -> Vec<f64> fails { GraphError } {
+    vr_get_u32_vec(all, id.idx, "tensor for node %${id.idx}")?
+}
+
+priv fn vr_broadcast_strides(src: Shape, out_rank: u64) -> Vec<u64> {
+    let raw = src.is_contiguous_strides()
+    let sr = src.rank()
+    let pad = out_rank - sr
+    let out: Vec<u64> = Vec.with_capacity(out_rank)
+    for i in 0..out_rank {
+        if i < pad {
+            out.push(0)
+        } else {
+            let si = i - pad
+            if src.dims[si] == 1 { out.push(0) } else { out.push(raw[si]) }
+        }
+    }
+    out
+}
+
+priv fn vr_bcast_index(flat: u64, out_strides: [u64], src_bstrides: [u64]) -> u64 {
+    let rem = flat
+    let idx: u64 = 0
+    for d in 0..out_strides.len() {
+        let st = out_strides[d]
+        let coord = if st > 0 { rem / st } else { 0 }
+        if st > 0 { rem -= coord * st }
+        idx += coord * src_bstrides[d]
+    }
+    idx
+}
+
+priv fn vr_broadcast_to(x: [f64], sx: Shape, target: Shape) -> Vec<f64> fails { GraphError } {
+    let check = sx.broadcast_with(target)?
+    if check != target {
+        fail graph_err("broadcast", "cannot broadcast ${sx.format()} to ${target.format()}")
+    }
+    let n = target.numel()
+    let out_st = target.is_contiguous_strides()
+    let xb = vr_broadcast_strides(sx, target.rank())
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(x[vr_bcast_index(i, out_st, xb)])
+    }
+    out
+}
+
+priv fn vr_eval_unary(u: UnaryOp, x: f64) -> f64 {
+    match u {
+        .Neg => -x
+        .Abs => vr_abs(x)
+        .Exp => std.f64.exp(x)
+        .Exp2 => std.f64.exp2(x)
+        .Ln => std.f64.ln(x)
+        .Sqrt => std.f64.sqrt(x)
+        .Rsqrt => 1.0 / std.f64.sqrt(x)
+        .Recip => 1.0 / x
+        .Square => x * x
+        .Sin => std.f64.sin(x)
+        .Cos => std.f64.cos(x)
+        .Tanh => std.f64.tanh(x)
+        .Sigmoid => vr_sigmoid(x)
+        .SiLU => vr_silu(x)
+        .GeLU => vr_gelu(x)
+        .GeLUTanh => vr_gelu_tanh(x)
+        .ReLU => if vr_is_nan(x) { x } else if x > 0.0 { x } else { 0.0 }
+        .Softplus => vr_softplus(x)
+        .Floor => std.f64.floor(x)
+        .Ceil => std.f64.ceil(x)
+        .Round => std.f64.round(x)
+        .Sign => if vr_is_nan(x) { x } else if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+        .Erf => std.f64.erf(x)
+        .LogSigmoid => vr_log_sigmoid(x)
+        .LogicalNot => if x == 0.0 { 1.0 } else { 0.0 }
+        .Log2 => std.f64.ln(x) / VR_LN2
+        .Log10 => vr_log10(x)
+        .IsFinite => if std.f64.is_finite(x) { 1.0 } else { 0.0 }
+    }
+}
+
+priv fn vr_eval_binary_scalar(op: BinaryOp, a: f64, b: f64) -> f64 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => a / b
+        .Max => vr_max(a, b)
+        .Min => vr_min(a, b)
+        .Pow => std.f64.pow(a, b)
+        .Mod => vr_fmod(a, b)
+        .Eq => if a == b { 1.0 } else { 0.0 }
+        .Ne => if a != b { 1.0 } else { 0.0 }
+        .Lt => if a < b { 1.0 } else { 0.0 }
+        .Le => if a <= b { 1.0 } else { 0.0 }
+        .Gt => if a > b { 1.0 } else { 0.0 }
+        .Ge => if a >= b { 1.0 } else { 0.0 }
+        .LogicalAnd => if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 }
+        .LogicalOr => if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 }
+        .Atan2 => vv_atan2(a, b)
+    }
+}
+
+priv fn vr_binary(op: BinaryOp, a: [f64], sa: Shape, b: [f64], sb: Shape) -> Vec<f64> fails { GraphError } {
+    if sa == sb && a.len() == b.len() {
+        let out: Vec<f64> = Vec.with_capacity(a.len())
+        for i in 0..a.len() { out.push(vr_eval_binary_scalar(op, a[i], b[i])) }
+        return out
+    }
+    let out_sh = sa.broadcast_with(sb)?
+    let n = out_sh.numel()
+    let out_st = out_sh.is_contiguous_strides()
+    let ab = vr_broadcast_strides(sa, out_sh.rank())
+    let bb = vr_broadcast_strides(sb, out_sh.rank())
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ia = vr_bcast_index(i, out_st, ab)
+        let ib = vr_bcast_index(i, out_st, bb)
+        out.push(vr_eval_binary_scalar(op, a[ia], b[ib]))
+    }
+    out
+}
+
+priv fn vr_where(c: [f64], sc: Shape, a: [f64], sa: Shape, b: [f64], sb: Shape) -> Vec<f64> fails { GraphError } {
+    let s1 = sa.broadcast_with(sb)?
+    let out_sh = sc.broadcast_with(s1)?
+    let n = out_sh.numel()
+    let out_st = out_sh.is_contiguous_strides()
+    let cb = vr_broadcast_strides(sc, out_sh.rank())
+    let ab = vr_broadcast_strides(sa, out_sh.rank())
+    let bb = vr_broadcast_strides(sb, out_sh.rank())
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let cv = c[vr_bcast_index(i, out_st, cb)]
+        if cv != 0.0 {
+            out.push(a[vr_bcast_index(i, out_st, ab)])
+        } else {
+            out.push(b[vr_bcast_index(i, out_st, bb)])
+        }
+    }
+    out
+}
+
+priv fn vr_axis_extents(sh: Shape, ax: u64) -> (u64, u64, u64) {
+    let outer: u64 = 1
+    for i in 0..ax { outer *= sh.dims[i] }
+    let axis_len = sh.dims[ax]
+    let inner: u64 = 1
+    for i in (ax + 1)..sh.rank() { inner *= sh.dims[i] }
+    (outer, axis_len, inner)
+}
+
+priv fn vr_softmax(x: [f64], sx: Shape, axis: i32) -> Vec<f64> fails { GraphError } {
+    let ax = normalize_axis(axis, sx.rank())?
+    let (outer, len, inner) = vr_axis_extents(sx, ax)
+    let out = vr_zeros(x.len())
+    if len == 0 { return out }
+    for o in 0..outer {
+        let base_o = o * len * inner
+        for inn in 0..inner {
+            let m = vr_neg_inf()
+            let has_nan = false
+            for j in 0..len {
+                let v = x[base_o + j * inner + inn]
+                if vr_is_nan(v) { has_nan = true }
+                if v > m { m = v }
+            }
+            if has_nan {
+                for j in 0..len { out[base_o + j * inner + inn] = vr_nan() }
+            } else if vr_is_neg_inf(m) {
+                for j in 0..len { out[base_o + j * inner + inn] = 0.0 }
+            } else if vr_is_pos_inf(m) {
+                let cnt: f64 = 0.0
+                for j in 0..len {
+                    if vr_is_pos_inf(x[base_o + j * inner + inn]) { cnt += 1.0 }
+                }
+                let val = 1.0 / cnt
+                for j in 0..len {
+                    let idx = base_o + j * inner + inn
+                    out[idx] = if vr_is_pos_inf(x[idx]) { val } else { 0.0 }
+                }
+            } else {
+                let sum: f64 = 0.0
+                for j in 0..len {
+                    let idx = base_o + j * inner + inn
+                    let e = std.f64.exp(x[idx] - m)
+                    out[idx] = e
+                    sum += e
+                }
+                if sum == 0.0 {
+                    for j in 0..len { out[base_o + j * inner + inn] = 0.0 }
+                } else {
+                    for j in 0..len {
+                        let idx = base_o + j * inner + inn
+                        out[idx] = out[idx] / sum
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vr_softmax_backward(dy: [f64], y: [f64], sh: Shape, axis: i32) -> Vec<f64> fails { GraphError } {
+    let ax = normalize_axis(axis, sh.rank())?
+    let (outer, len, inner) = vr_axis_extents(sh, ax)
+    let out = vr_zeros(y.len())
+    for o in 0..outer {
+        let base_o = o * len * inner
+        for inn in 0..inner {
+            let dot: f64 = 0.0
+            for j in 0..len {
+                let idx = base_o + j * inner + inn
+                dot += dy[idx] * y[idx]
+            }
+            for j in 0..len {
+                let idx = base_o + j * inner + inn
+                out[idx] = y[idx] * (dy[idx] - dot)
+            }
+        }
+    }
+    out
+}
+
+priv fn vr_reduce(kind: ReduceOp, x: [f64], sx: Shape, axis: i32) -> Vec<f64> fails { GraphError } {
+    let ax = normalize_axis(axis, sx.rank())?
+    let (outer, len, inner) = vr_axis_extents(sx, ax)
+    let out: Vec<f64> = Vec.with_capacity(outer * inner)
+    for o in 0..outer {
+        let base_o = o * len * inner
+        for inn in 0..inner {
+            let res: f64 = match kind {
+                .Sum => {
+                    let acc: f64 = 0.0
+                    for j in 0..len { acc += x[base_o + j * inner + inn] }
+                    acc
+                }
+                .Mean => {
+                    if len == 0 {
+                        vr_nan()
+                    } else {
+                        let acc: f64 = 0.0
+                        for j in 0..len { acc += x[base_o + j * inner + inn] }
+                        acc / len.to_f64()
+                    }
+                }
+                .Prod => {
+                    let acc: f64 = 1.0
+                    for j in 0..len { acc *= x[base_o + j * inner + inn] }
+                    acc
+                }
+                .Max => {
+                    if len == 0 {
+                        vr_neg_inf()
+                    } else {
+                        let best = x[base_o + inn]
+                        for j in 1..len {
+                            best = vr_max(best, x[base_o + j * inner + inn])
+                        }
+                        best
+                    }
+                }
+                .Min => {
+                    if len == 0 {
+                        vr_pos_inf()
+                    } else {
+                        let best = x[base_o + inn]
+                        for j in 1..len {
+                            best = vr_min(best, x[base_o + j * inner + inn])
+                        }
+                        best
+                    }
+                }
+                .ArgMax => {
+                    if len == 0 {
+                        0.0
+                    } else {
+                        let best = x[base_o + inn]
+                        let best_i: u64 = 0
+                        for j in 1..len {
+                            let v = x[base_o + j * inner + inn]
+                            if v > best {
+                                best = v
+                                best_i = j
+                            }
+                        }
+                        best_i.to_f64()
+                    }
+                }
+                .ArgMin => {
+                    if len == 0 {
+                        0.0
+                    } else {
+                        let best = x[base_o + inn]
+                        let best_i: u64 = 0
+                        for j in 1..len {
+                            let v = x[base_o + j * inner + inn]
+                            if v < best {
+                                best = v
+                                best_i = j
+                            }
+                        }
+                        best_i.to_f64()
+                    }
+                }
+                .LogSumExp => {
+                    if len == 0 {
+                        vr_neg_inf()
+                    } else {
+                        let m = vr_neg_inf()
+                        let has_nan = false
+                        for j in 0..len {
+                            let v = x[base_o + j * inner + inn]
+                            if vr_is_nan(v) { has_nan = true }
+                            if v > m { m = v }
+                        }
+                        if has_nan {
+                            vr_nan()
+                        } else if vr_is_neg_inf(m) {
+                            vr_neg_inf()
+                        } else if vr_is_pos_inf(m) {
+                            vr_pos_inf()
+                        } else {
+                            let s: f64 = 0.0
+                            for j in 0..len { s += std.f64.exp(x[base_o + j * inner + inn] - m) }
+                            m + std.f64.ln(s)
+                        }
+                    }
+                }
+                .Any => {
+                    let hit = false
+                    for j in 0..len {
+                        if x[base_o + j * inner + inn] != 0.0 {
+                            hit = true
+                            break
+                        }
+                    }
+                    if hit { 1.0 } else { 0.0 }
+                }
+                .All => {
+                    let ok = true
+                    for j in 0..len {
+                        if x[base_o + j * inner + inn] == 0.0 {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok { 1.0 } else { 0.0 }
+                }
+            }
+            out.push(res)
+        }
+    }
+    out
+}
+
+priv fn vr_topk_better(v: f64, i: u64, best_v: f64, best_i: u64, largest: bool) -> bool {
+    if largest {
+        if v > best_v { return true }
+        if v == best_v && i < best_i { return true }
+    } else {
+        if v < best_v { return true }
+        if v == best_v && i < best_i { return true }
+    }
+    false
+}
+
+priv fn vr_select_topk_1d(vals: [f64], k: u64, largest: bool) -> (Vec<f64>, Vec<u64>) {
+    let n = vals.len()
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { used.push(false) }
+    let out_v: Vec<f64> = Vec.with_capacity(k)
+    let out_i: Vec<u64> = Vec.with_capacity(k)
+    for _ in 0..k {
+        let found = false
+        let best_v: f64 = 0.0
+        let best_i: u64 = 0
+        for i in 0..n {
+            if used[i] { continue }
+            let v = vals[i]
+            if !found || vr_topk_better(v, i, best_v, best_i, largest) {
+                found = true
+                best_v = v
+                best_i = i
+            }
+        }
+        if found {
+            used[best_i] = true
+            out_v.push(best_v)
+            out_i.push(best_i)
+        } else {
+            out_v.push(0.0)
+            out_i.push(0)
+        }
+    }
+    (out_v, out_i)
+}
+
+priv fn vr_topk(x: [f64], sx: Shape, k_u32: u32, axis: i32, largest: bool) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    let ax = normalize_axis(axis, sx.rank())?
+    let k = k_u32.to_u64()
+    let (outer, len, inner) = vr_axis_extents(sx, ax)
+    if k > len {
+        fail graph_err("topk", "TopK k=$k exceeds axis length $len")
+    }
+    let out_n = outer * k * inner
+    let vals = vr_zeros(out_n)
+    let idxs = vr_zeros(out_n)
+    let lane = vr_zeros(len)
+    for o in 0..outer {
+        let in_o = o * len * inner
+        let out_o = o * k * inner
+        for inn in 0..inner {
+            for j in 0..len { lane[j] = x[in_o + j * inner + inn] }
+            let (tv, ti) = vr_select_topk_1d(lane, k, largest)
+            for j in 0..k {
+                let dst = out_o + j * inner + inn
+                vals[dst] = tv[j]
+                idxs[dst] = ti[j].to_f64()
+            }
+        }
+    }
+    (vals, idxs)
+}
+
+priv fn vr_transpose(x: [f64], sx: Shape, out_sh: Shape, perm: [u32]) -> Vec<f64> fails { GraphError } {
+    let r = sx.rank()
+    if perm.len() != r {
+        fail graph_err("transpose", "perm len ${perm.len()} != rank $r")
+    }
+    let in_st = sx.is_contiguous_strides()
+    let out_st = out_sh.is_contiguous_strides()
+    let n = out_sh.numel()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for flat in 0..n {
+        let rem = flat
+        let src_i: u64 = 0
+        for d in 0..r {
+            let st = out_st[d]
+            let coord = if st > 0 { rem / st } else { 0 }
+            if st > 0 { rem -= coord * st }
+            let p = perm[d].to_u64()
+            src_i += coord * in_st[p]
+        }
+        out.push(x[src_i])
+    }
+    out
+}
+
+priv fn vr_slice(x: [f64], sx: Shape, out_sh: Shape, starts: [u64], steps: [u64]) -> Vec<f64> {
+    let r = sx.rank()
+    let in_st = sx.is_contiguous_strides()
+    let out_st = out_sh.is_contiguous_strides()
+    let n = out_sh.numel()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for flat in 0..n {
+        let rem = flat
+        let src_i: u64 = 0
+        for d in 0..r {
+            let st = out_st[d]
+            let coord = if st > 0 { rem / st } else { 0 }
+            if st > 0 { rem -= coord * st }
+            let sb = if d < starts.len() { starts[d] } else { 0 }
+            let sp = if d < steps.len() && steps[d] > 0 { steps[d] } else { 1 }
+            src_i += (sb + coord * sp) * in_st[d]
+        }
+        out.push(x[src_i])
+    }
+    out
+}
+
+priv fn vr_pad(x: [f64], sx: Shape, out_sh: Shape, before: [u64], pad_val: f64) -> Vec<f64> {
+    let r = sx.rank()
+    let in_st = sx.is_contiguous_strides()
+    let out_st = out_sh.is_contiguous_strides()
+    let n = out_sh.numel()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for flat in 0..n {
+        let rem = flat
+        let src_i: u64 = 0
+        let inside = true
+        for d in 0..r {
+            let st = out_st[d]
+            let coord = if st > 0 { rem / st } else { 0 }
+            if st > 0 { rem -= coord * st }
+            let bf = if d < before.len() { before[d] } else { 0 }
+            if coord < bf || coord >= bf + sx.dims[d] {
+                inside = false
+            } else {
+                src_i += (coord - bf) * in_st[d]
+            }
+        }
+        out.push(if inside { x[src_i] } else { pad_val })
+    }
+    out
+}
+
+priv fn vr_concat(parts: Vec<Vec<f64>>, shapes: Vec<Shape>, out_sh: Shape, axis: u32) -> Vec<f64> fails { GraphError } {
+    let ax = axis.to_u64()
+    if parts.is_empty() { return [] }
+    if ax >= out_sh.rank() {
+        fail graph_err("concat", "concat axis $ax out of range for rank ${out_sh.rank()}")
+    }
+    let (outer, total_len, inner) = vr_axis_extents(out_sh, ax)
+    let out = vr_zeros(outer * total_len * inner)
+    let off: u64 = 0
+    for p in 0..parts.len() {
+        let plen = shapes[p].dims[ax]
+        for o in 0..outer {
+            let src_o = o * plen * inner
+            let dst_o = (o * total_len + off) * inner
+            for k in 0..(plen * inner) {
+                out[dst_o + k] = parts[p][src_o + k]
+            }
+        }
+        off += plen
+    }
+    out
+}
+
+priv fn vr_dequant_weight(
+    w: [f64],
+    sw: Shape,
+    quant: QuantSpec,
+    scales: [f64],
+    has_qbias: bool,
+    qbias: [f64],
+) -> Vec<f64> fails { GraphError } {
+    let n = w.len()
+    if n == 0 { return [] }
+    if quant is .Gguf { .. } {
+        return vr_copy_f64(w)
+    }
+    if scales.is_empty() {
+        fail graph_err("dequant", "empty scale tensor for quantized weight of $n elems")
+    }
+    let r = sw.rank()
+    let cols = if r >= 1 { sw.dims[r - 1] } else { 1 }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    match quant {
+        .Nvfp4 { block, global_scale_bits } => {
+            let blk = if block > 0 { block.to_u64() } else { 16 }
+            let sc_cols = if cols == 0 { 0 } else { ((cols - 1) / blk) + 1 }
+            let gs = if global_scale_bits != 0 { f32_from_bits(global_scale_bits).to_f64() } else { 1.0 }
+            for i in 0..n {
+                let row = if cols > 0 { i / cols } else { 0 }
+                let col = if cols > 0 { i - row * cols } else { 0 }
+                let si = row * sc_cols + (col / blk)
+                if si >= scales.len() {
+                    fail graph_err("dequant", "scale tensor too short: index $si >= len ${scales.len()}")
+                }
+                out.push(w[i] * scales[si] * gs)
+            }
+        }
+        .Mxfp4 { block } | .Mxfp8E4m3 { block } | .Mxfp8E5m2 { block } => {
+            let blk = if block > 0 { block.to_u64() } else { 32 }
+            let sc_cols = if cols == 0 { 0 } else { ((cols - 1) / blk) + 1 }
+            for i in 0..n {
+                let row = if cols > 0 { i / cols } else { 0 }
+                let col = if cols > 0 { i - row * cols } else { 0 }
+                let si = row * sc_cols + (col / blk)
+                if si >= scales.len() {
+                    fail graph_err("dequant", "scale tensor too short: index $si >= len ${scales.len()}")
+                }
+                out.push(w[i] * scales[si])
+            }
+        }
+        .Int4Sym { group_size } | .Int8Sym { group_size } => {
+            let gs = if group_size > 0 { group_size.to_u64() } else { 32 }
+            let sc_cols = if cols == 0 { 0 } else { ((cols - 1) / gs) + 1 }
+            for i in 0..n {
+                let row = if cols > 0 { i / cols } else { 0 }
+                let col = if cols > 0 { i - row * cols } else { 0 }
+                let si = row * sc_cols + (col / gs)
+                if si >= scales.len() {
+                    fail graph_err("dequant", "scale tensor too short: index $si >= len ${scales.len()}")
+                }
+                out.push(w[i] * scales[si])
+            }
+        }
+        .MlxAffine { group_size, has_bias, .. } => {
+            if has_bias != has_qbias {
+                fail graph_err("dequant", "MlxAffine has_bias=$has_bias does not match qbias presence=$has_qbias")
+            }
+            let gs = if group_size > 0 { group_size.to_u64() } else { 64 }
+            let sc_cols = if cols == 0 { 0 } else { ((cols - 1) / gs) + 1 }
+            let use_qb = has_bias
+            for i in 0..n {
+                let row = if cols > 0 { i / cols } else { 0 }
+                let col = if cols > 0 { i - row * cols } else { 0 }
+                let si = row * sc_cols + (col / gs)
+                if si >= scales.len() {
+                    fail graph_err("dequant", "scale tensor too short: index $si >= len ${scales.len()}")
+                }
+                let qb = if use_qb {
+                    if si >= qbias.len() {
+                        fail graph_err("dequant", "qbias tensor too short: index $si >= len ${qbias.len()}")
+                    }
+                    qbias[si]
+                } else {
+                    0.0
+                }
+                out.push(w[i] * scales[si] + qb)
+            }
+        }
+        .Fp8Block2D { block_r, block_c } => {
+            let br = if block_r > 0 { block_r.to_u64() } else { 128 }
+            let bc = if block_c > 0 { block_c.to_u64() } else { 128 }
+            let rows = if r >= 2 { sw.dims[r - 2] } else { 1 }
+            let sc_cols = if cols == 0 { 1 } else { ((cols - 1) / bc) + 1 }
+            let sc_rows = if rows == 0 { 1 } else { ((rows - 1) / br) + 1 }
+            let mat_elems = rows * cols
+            let sc_mat = sc_rows * sc_cols
+            for i in 0..n {
+                let bi = if mat_elems > 0 { i / mat_elems } else { 0 }
+                let rem = if mat_elems > 0 { i - bi * mat_elems } else { 0 }
+                let rr = if cols > 0 { rem / cols } else { 0 }
+                let cc = if cols > 0 { rem - rr * cols } else { 0 }
+                let si = bi * sc_mat + (rr / br) * sc_cols + (cc / bc)
+                if si >= scales.len() {
+                    fail graph_err("dequant", "scale tensor too short: index $si >= len ${scales.len()}")
+                }
+                out.push(w[i] * scales[si])
+            }
+        }
+        _ => {
+            let blk = if n >= scales.len() { n / scales.len() } else { 1 }
+            for i in 0..n {
+                let si = i / blk
+                if si >= scales.len() {
+                    fail graph_err("dequant", "scale tensor too short: index $si >= len ${scales.len()}")
+                }
+                out.push(w[i] * scales[si])
+            }
+        }
+    }
+    out
+}
+
+priv fn vr_matmul_nd(
+    a: [f64],
+    sa: Shape,
+    b: [f64],
+    sb: Shape,
+    trans_a: bool,
+    trans_b: bool,
+) -> (Vec<f64>, Shape) fails { GraphError } {
+    let ra = sa.rank()
+    let rb = sb.rank()
+    if ra == 1 && rb == 1 {
+        if sa.dims[0] != sb.dims[0] {
+            fail graph_err("matmul", "1D dot mismatch: ${sa.dims[0]} vs ${sb.dims[0]}")
+        }
+        let acc: f64 = 0.0
+        for k in 0..sa.dims[0] { acc += a[k] * b[k] }
+        return ([acc], Shape.d1(1))
+    }
+    let a_sh = if ra == 1 { Shape.d2(1, sa.dims[0]) } else { sa.clone() }
+    let b_sh = if rb == 1 { Shape.d2(sb.dims[0], 1) } else { sb.clone() }
+    let ta = if ra == 1 { false } else { trans_a }
+    let tb = if rb == 1 { false } else { trans_b }
+    let ra2 = a_sh.rank()
+    let rb2 = b_sh.rank()
+    let a_r = a_sh.dims[ra2 - 2]
+    let a_c = a_sh.dims[ra2 - 1]
+    let b_r = b_sh.dims[rb2 - 2]
+    let b_c = b_sh.dims[rb2 - 1]
+    let m = if ta { a_c } else { a_r }
+    let ka = if ta { a_r } else { a_c }
+    let kb = if tb { b_c } else { b_r }
+    let n = if tb { b_r } else { b_c }
+    if ka != kb {
+        fail graph_err("matmul", "inner dim mismatch: ${a_sh.format()} (ta=$ta) vs ${b_sh.format()} (tb=$tb)")
+    }
+    let ba_dims: Vec<u64> = []
+    for i in 0..(ra2 - 2) { ba_dims.push(a_sh.dims[i]) }
+    let bb_dims: Vec<u64> = []
+    for i in 0..(rb2 - 2) { bb_dims.push(b_sh.dims[i]) }
+    let ba_sh = Shape { dims: ba_dims }
+    let bb_sh = Shape { dims: bb_dims }
+    let bo_sh = ba_sh.broadcast_with(bb_sh)?
+    let batch_total = bo_sh.numel()
+    let bo_st = bo_sh.is_contiguous_strides()
+    let ba_bs = vr_broadcast_strides(ba_sh, bo_sh.rank())
+    let bb_bs = vr_broadcast_strides(bb_sh, bo_sh.rank())
+    let a_mat = a_r * a_c
+    let b_mat = b_r * b_c
+    let out = vr_zeros(batch_total * m * n)
+    for bi in 0..batch_total {
+        let a_off = vr_bcast_index(bi, bo_st, ba_bs) * a_mat
+        let b_off = vr_bcast_index(bi, bo_st, bb_bs) * b_mat
+        let o_off = bi * m * n
+        for i in 0..m {
+            for j in 0..n {
+                let acc: f64 = 0.0
+                for k in 0..ka {
+                    let ai = if ta { a_off + k * a_c + i } else { a_off + i * a_c + k }
+                    let bi2 = if tb { b_off + j * b_c + k } else { b_off + k * b_c + j }
+                    acc += a[ai] * b[bi2]
+                }
+                out[o_off + i * n + j] = acc
+            }
+        }
+    }
+    let out_dims: Vec<u64> = bo_sh.dims.clone()
+    if ra == 1 && rb >= 2 {
+        out_dims.push(n)
+    } else if ra >= 2 && rb == 1 {
+        out_dims.push(m)
+    } else {
+        out_dims.push(m)
+        out_dims.push(n)
+    }
+    (out, Shape { dims: out_dims })
+}
+
+priv fn vr_grouped_matmul(
+    x: [f64],
+    sx: Shape,
+    w: [f64],
+    sw: Shape,
+    offsets: [f64],
+    trans_b: bool,
+    num_experts: u32,
+) -> Vec<f64> fails { GraphError } {
+    let tokens = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let k_in = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let e_cnt = num_experts.to_u64()
+    if offsets.len() < e_cnt + 1 {
+        fail graph_err("grouped_matmul", "offsets len ${offsets.len()} < num_experts + 1")
+    }
+    let w_r = if sw.rank() >= 3 { sw.dims[1] } else { sw.dims[0] }
+    let w_c = if sw.rank() >= 3 { sw.dims[2] } else { sw.dims[1] }
+    let n_out = if trans_b { w_r } else { w_c }
+    let k_w = if trans_b { w_c } else { w_r }
+    if k_in != k_w {
+        fail graph_err("grouped_matmul", "k mismatch: x has $k_in, w has $k_w")
+    }
+    let out = vr_zeros(tokens * n_out)
+    let w_stride = w_r * w_c
+    for e in 0..=e_cnt {
+        let ov = offsets[e]
+        if !std.f64.is_finite(ov) || ov < 0.0 || ov > tokens.to_f64() {
+            fail graph_err("grouped_matmul", "invalid offset $ov at index $e (tokens=$tokens)")
+        }
+        if e > 0 && ov < offsets[e - 1] {
+            fail graph_err("grouped_matmul", "non-monotonic offsets at index $e")
+        }
+    }
+    for e in 0..e_cnt {
+        let st = offsets[e].to_u64()
+        let en = offsets[e + 1].to_u64()
+        if en > tokens || st > en {
+            fail graph_err("grouped_matmul", "offset range [$st, $en) invalid for tokens $tokens")
+        }
+        let w_off = e * w_stride
+        let t = st
+        while t < en {
+            for j in 0..n_out {
+                let acc: f64 = 0.0
+                for k in 0..k_in {
+                    let wi = if trans_b { w_off + j * w_c + k } else { w_off + k * w_c + j }
+                    acc += x[t * k_in + k] * w[wi]
+                }
+                out[t * n_out + j] = acc
+            }
+            t += 1
+        }
+    }
+    out
+}
+
+priv fn vr_checked_index(v: f64, limit: u64, what: str) -> u64 fails { GraphError } {
+    if !std.f64.is_finite(v) {
+        fail graph_err(what, "$what index is non-finite")
+    }
+    if v < 0.0 || v >= limit.to_f64() {
+        fail graph_err(what, "$what index $v out of range 0..$limit")
+    }
+    v.to_u64()
+}
+
+priv fn vr_embedding(weight: [f64], sw: Shape, indices: [f64]) -> Vec<f64> fails { GraphError } {
+    if sw.rank() < 2 {
+        fail graph_err("embedding", "embedding weight rank must be >= 2")
+    }
+    let v = sw.dims[0]
+    let d = sw.dims[1]
+    let out: Vec<f64> = Vec.with_capacity(indices.len() * d)
+    for i in 0..indices.len() {
+        let idx = vr_checked_index(indices[i], v, "embedding")?
+        let base = idx * d
+        for j in 0..d { out.push(weight[base + j]) }
+    }
+    out
+}
+
+priv fn vr_gather(src: [f64], ss: Shape, indices: [f64], si: Shape, axis: u32) -> Vec<f64> fails { GraphError } {
+    let ax = axis.to_u64()
+    if ax >= ss.rank() {
+        fail graph_err("gather", "gather axis $ax out of range for rank ${ss.rank()}")
+    }
+    let (outer, dim, inner) = vr_axis_extents(ss, ax)
+    let idx_n = si.numel()
+    let out = vr_zeros(outer * idx_n * inner)
+    for o in 0..outer {
+        for ii in 0..idx_n {
+            let idx = vr_checked_index(indices[ii], dim, "gather")?
+            let src_off = (o * dim + idx) * inner
+            let dst_off = (o * idx_n + ii) * inner
+            for k in 0..inner { out[dst_off + k] = src[src_off + k] }
+        }
+    }
+    out
+}
+
+priv fn vr_scatter_add(
+    dst: [f64],
+    sd: Shape,
+    indices: [f64],
+    si: Shape,
+    src: [f64],
+    ss: Shape,
+    axis: u32,
+) -> Vec<f64> fails { GraphError } {
+    let ax = axis.to_u64()
+    if ax >= sd.rank() {
+        fail graph_err("scatter_add", "scatter_add axis $ax out of range for rank ${sd.rank()}")
+    }
+    let out = vr_copy_f64(dst)
+    let (outer, dim, inner) = vr_axis_extents(sd, ax)
+    let idx_n = si.numel()
+    if outer * idx_n * inner == ss.numel() {
+        // Inverse of `Gather { axis }`: src has shape dst[..ax] + indices.shape + dst[ax+1..].
+        for o in 0..outer {
+            for ii in 0..idx_n {
+                let idx = vr_checked_index(indices[ii], dim, "scatter_add")?
+                let src_off = (o * idx_n + ii) * inner
+                let dst_off = (o * dim + idx) * inner
+                for k in 0..inner { out[dst_off + k] += src[src_off + k] }
+            }
+        }
+        return out
+    }
+    // Same-rank elementwise PyTorch `scatter_add_`.
+    if ss == si && ss.rank() == sd.rank() {
+        let s_st = ss.is_contiguous_strides()
+        let d_st = sd.is_contiguous_strides()
+        for flat in 0..ss.numel() {
+            let rem = flat
+            let dst_i: u64 = 0
+            for d in 0..ss.rank() {
+                let st = s_st[d]
+                let coord = if st > 0 { rem / st } else { 0 }
+                if st > 0 { rem -= coord * st }
+                if d == ax {
+                    let idx = vr_checked_index(indices[flat], dim, "scatter_add")?
+                    dst_i += idx * d_st[d]
+                } else {
+                    dst_i += coord * d_st[d]
+                }
+            }
+            out[dst_i] += src[flat]
+        }
+        return out
+    }
+    fail graph_err("scatter_add", "incompatible shapes dst=${sd.format()} indices=${si.format()} src=${ss.format()} axis=$ax")
+}
+
+priv fn vr_kv_cache_update(
+    cache: [f64],
+    sc: Shape,
+    new_kv: [f64],
+    sn: Shape,
+    positions: [f64],
+    sp: Shape,
+    axis: u32,
+) -> Vec<f64> fails { GraphError } {
+    let ax = axis.to_u64()
+    if ax >= sc.rank() || sc.rank() != sn.rank() {
+        fail graph_err("kv_cache", "invalid kv_cache_update axis $ax for ${sc.format()} / ${sn.format()}")
+    }
+    let out = vr_copy_f64(cache)
+    let (outer, cap, inner) = vr_axis_extents(sc, ax)
+    let t_len = sn.dims[ax]
+    if cap == 0 { return out }
+    let batch = if sc.rank() >= 1 && ax > 0 { sc.dims[0] } else { 1 }
+    let outer_per_b = if batch > 0 { outer / batch } else { 1 }
+    for o in 0..outer {
+        let b = if outer_per_b > 0 { o / outer_per_b } else { 0 }
+        for t in 0..t_len {
+            let p_raw: f64 = if sp.rank() == 2 && sp.dims[0] > 1 {
+                positions[b * sp.dims[1] + t]
+            } else if t < positions.len() {
+                positions[t]
+            } else if positions.len() > 0 {
+                positions[0] + t.to_f64()
+            } else {
+                t.to_f64()
+            }
+            if !std.f64.is_finite(p_raw) || p_raw < 0.0 {
+                fail graph_err("kv_cache", "invalid position $p_raw")
+            }
+            let dst_t = p_raw.to_u64() % cap
+            let src_off = (o * t_len + t) * inner
+            let dst_off = (o * cap + dst_t) * inner
+            for k in 0..inner { out[dst_off + k] = new_kv[src_off + k] }
+        }
+    }
+    out
+}
+
+priv fn vr_rmsnorm(x: [f64], sx: Shape, has_w: bool, w: [f64], attr: NormAttr) -> Vec<f64> {
+    let d = sx.last()
+    if d == 0 { return [] }
+    let rows = x.len() / d
+    let eps = attr.eps().to_f64()
+    let out = vr_zeros(x.len())
+    for r in 0..rows {
+        let base = r * d
+        let ss: f64 = 0.0
+        for j in 0..d {
+            let v = x[base + j]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f64.sqrt(ss / d.to_f64() + eps)
+        for j in 0..d {
+            let sc: f64 = match attr.kind {
+                .RmsUnit => 1.0
+                .RmsW => if has_w && j < w.len() { w[j] } else { 1.0 }
+                .RmsOnePlusW => if has_w && j < w.len() { 1.0 + w[j] } else { 1.0 }
+            }
+            out[base + j] = x[base + j] * inv * sc
+        }
+    }
+    out
+}
+
+priv fn vr_rmsnorm_backward(
+    dy: [f64],
+    x: [f64],
+    sx: Shape,
+    has_w: bool,
+    w: [f64],
+    attr: NormAttr,
+) -> (Vec<f64>, Vec<f64>) {
+    let d = sx.last()
+    if d == 0 { return ([], []) }
+    let rows = x.len() / d
+    let eps = attr.eps().to_f64()
+    let dx = vr_zeros(x.len())
+    let dw = vr_zeros(d)
+    for r in 0..rows {
+        let base = r * d
+        let ss: f64 = 0.0
+        for j in 0..d {
+            let v = x[base + j]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f64.sqrt(ss / d.to_f64() + eps)
+        let dot: f64 = 0.0
+        for j in 0..d {
+            let xh = x[base + j] * inv
+            let sc: f64 = match attr.kind {
+                .RmsUnit => 1.0
+                .RmsW => if has_w && j < w.len() { w[j] } else { 1.0 }
+                .RmsOnePlusW => if has_w && j < w.len() { 1.0 + w[j] } else { 1.0 }
+            }
+            let dxh = dy[base + j] * sc
+            dot += dxh * xh
+            if has_w { dw[j] += dy[base + j] * xh }
+        }
+        let mean_dot = dot / d.to_f64()
+        for j in 0..d {
+            let xh = x[base + j] * inv
+            let sc: f64 = match attr.kind {
+                .RmsUnit => 1.0
+                .RmsW => if has_w && j < w.len() { w[j] } else { 1.0 }
+                .RmsOnePlusW => if has_w && j < w.len() { 1.0 + w[j] } else { 1.0 }
+            }
+            let dxh = dy[base + j] * sc
+            dx[base + j] = inv * (dxh - xh * mean_dot)
+        }
+    }
+    (dx, dw)
+}
+
+priv fn vr_layernorm(
+    x: [f64],
+    sx: Shape,
+    has_w: bool,
+    w: [f64],
+    has_b: bool,
+    b: [f64],
+    eps_bits: u32,
+) -> Vec<f64> {
+    let d = sx.last()
+    if d == 0 { return [] }
+    let rows = x.len() / d
+    let eps = f32_from_bits(eps_bits).to_f64()
+    let out = vr_zeros(x.len())
+    for r in 0..rows {
+        let base = r * d
+        let mean: f64 = 0.0
+        for j in 0..d { mean += x[base + j] }
+        mean = mean / d.to_f64()
+        let var: f64 = 0.0
+        for j in 0..d {
+            let diff = x[base + j] - mean
+            var += diff * diff
+        }
+        let inv = 1.0 / std.f64.sqrt(var / d.to_f64() + eps)
+        for j in 0..d {
+            let xh = (x[base + j] - mean) * inv
+            let sc = if has_w && j < w.len() { w[j] } else { 1.0 }
+            let bi = if has_b && j < b.len() { b[j] } else { 0.0 }
+            out[base + j] = xh * sc + bi
+        }
+    }
+    out
+}
+
+priv fn vr_layernorm_backward(
+    dy: [f64],
+    x: [f64],
+    sx: Shape,
+    has_w: bool,
+    w: [f64],
+    eps_bits: u32,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let d = sx.last()
+    if d == 0 { return ([], [], []) }
+    let rows = x.len() / d
+    let eps = f32_from_bits(eps_bits).to_f64()
+    let dx = vr_zeros(x.len())
+    let dw = vr_zeros(d)
+    let db = vr_zeros(d)
+    for r in 0..rows {
+        let base = r * d
+        let mean: f64 = 0.0
+        for j in 0..d { mean += x[base + j] }
+        mean = mean / d.to_f64()
+        let var: f64 = 0.0
+        for j in 0..d {
+            let diff = x[base + j] - mean
+            var += diff * diff
+        }
+        let inv = 1.0 / std.f64.sqrt(var / d.to_f64() + eps)
+        let s1: f64 = 0.0
+        let s2: f64 = 0.0
+        for j in 0..d {
+            let xh = (x[base + j] - mean) * inv
+            let sc = if has_w && j < w.len() { w[j] } else { 1.0 }
+            let dxh = dy[base + j] * sc
+            s1 += dxh
+            s2 += dxh * xh
+            if has_w { dw[j] += dy[base + j] * xh }
+            db[j] += dy[base + j]
+        }
+        let m1 = s1 / d.to_f64()
+        let m2 = s2 / d.to_f64()
+        for j in 0..d {
+            let xh = (x[base + j] - mean) * inv
+            let sc = if has_w && j < w.len() { w[j] } else { 1.0 }
+            let dxh = dy[base + j] * sc
+            dx[base + j] = inv * (dxh - m1 - xh * m2)
+        }
+    }
+    (dx, dw, db)
+}
+
+priv fn vr_l2norm(x: [f64], sx: Shape, eps_bits: u32) -> Vec<f64> {
+    let d = sx.last()
+    if d == 0 { return [] }
+    let rows = x.len() / d
+    let eps = f32_from_bits(eps_bits).to_f64()
+    let out = vr_zeros(x.len())
+    for r in 0..rows {
+        let base = r * d
+        let ss: f64 = 0.0
+        for j in 0..d {
+            let v = x[base + j]
+            ss += v * v
+        }
+        let inv = 1.0 / std.f64.sqrt(ss + eps)
+        for j in 0..d { out[base + j] = x[base + j] * inv }
+    }
+    out
+}
+
+priv fn vr_rope(x: [f64], sx: Shape, positions: [f64], sp: Shape, attr: RopeAttr, inverse: bool) -> Vec<f64> {
+    let out = vr_copy_f64(x)
+    if attr.kind is .None || sx.rank() == 0 { return out }
+    let d = sx.last()
+    let rdim_raw = if attr.rotary_dim == 0 || attr.rotary_dim.to_u64() > d { d } else { attr.rotary_dim.to_u64() }
+    let rdim = rdim_raw - (rdim_raw & 1)
+    if rdim == 0 { return out }
+    let half = rdim / 2
+    let theta = attr.theta().to_f64()
+    let yarn_scale: f64 = if attr.kind is .Yarn {
+        let ys = attr.yarn_scale().to_f64()
+        if ys != 0.0 { ys } else { 1.0 }
+    } else {
+        1.0
+    }
+    let inter = attr.interleaved || (attr.kind is .Interleaved)
+    let r = sx.rank()
+    let t_len = if r >= 2 { sx.dims[r - 2] } else { 1 }
+    let outer = if t_len * d > 0 { x.len() / (t_len * d) } else { 0 }
+    let batch = if r >= 3 { sx.dims[0] } else { 1 }
+    let heads = if batch > 0 { outer / batch } else { 1 }
+    let offset = attr.offset_pos.to_f64()
+
+    for o in 0..outer {
+        let b = if heads > 0 { o / heads } else { 0 }
+        for t in 0..t_len {
+            let p_raw: f64 = if sp.rank() == 2 && sp.dims[0] > 1 {
+                positions[b * sp.dims[1] + t]
+            } else if t < positions.len() {
+                positions[t]
+            } else if positions.len() > 0 {
+                positions[0] + t.to_f64()
+            } else {
+                t.to_f64()
+            }
+            let pos = (p_raw + offset) / yarn_scale
+            let base = (o * t_len + t) * d
+            for i in 0..half {
+                let freq = 1.0 / std.f64.pow(theta, (2 * i).to_f64() / rdim.to_f64())
+                let ang = pos * freq
+                let c = std.f64.cos(ang)
+                let s = if inverse { -std.f64.sin(ang) } else { std.f64.sin(ang) }
+                let i0 = if inter { base + 2 * i } else { base + i }
+                let i1 = if inter { base + 2 * i + 1 } else { base + i + half }
+                let x0 = x[i0]
+                let x1 = x[i1]
+                out[i0] = x0 * c - x1 * s
+                out[i1] = x0 * s + x1 * c
+            }
+        }
+    }
+    out
+}
+
+priv fn vr_sdpa_mask_val(
+    attr: SdpaAttr,
+    b: u64,
+    hq: u64,
+    hkv: u64,
+    qi: u64,
+    ki: u64,
+    tq: u64,
+    tk: u64,
+    has_mask: bool,
+    mask: [f64],
+    sm: Shape,
+    mask_dt: DType,
+    has_sparse: bool,
+    sparse: [f64],
+    ss: Shape,
+) -> (bool, f64) {
+    let eff_tk = if attr.valid_kv_len > 0 && attr.valid_kv_len.to_u64() < tk {
+        attr.valid_kv_len.to_u64()
+    } else {
+        tk
+    }
+    if ki >= eff_tk { return (false, 0.0) }
+    let q_abs = if eff_tk >= tq { (eff_tk - tq) + qi } else { qi }
+    let mask_is_u64 = mask_dt is .U64 | .I64
+    let mask_is_u32 = mask_dt is .U32 | .I32
+    let mask_is_bits = mask_is_u64 || mask_is_u32
+    let mask_is_bool = mask_dt is .Bool
+    let consumed_tree_bits = false
+
+    let allowed = match attr.mask_kind {
+        .None => true
+        .Causal => ki <= q_abs
+        .SlidingWindow => {
+            if ki > q_abs {
+                false
+            } else if attr.window == 0 {
+                true
+            } else {
+                q_abs < ki + attr.window.to_u64()
+            }
+        }
+        .Chunked => {
+            let cs = if attr.chunk_size > 0 { attr.chunk_size.to_u64() } else { 1 }
+            ki <= q_abs && (ki / cs) == (q_abs / cs)
+        }
+        .TreeBitmask => {
+            if attr.window > 0 && (ki > q_abs || q_abs >= ki + attr.window.to_u64()) {
+                false
+            } else if has_mask && !mask.is_empty() && mask_is_bits {
+                consumed_tree_bits = true
+                let bpw: u64 = if mask_is_u64 { 64 } else { 32 }
+                let word_stride = sm.last()
+                let wi = ki / bpw
+                let bit = ki - wi * bpw
+                if wi >= word_stride {
+                    false
+                } else {
+                    let mi: u64 = if sm.rank() == 4 {
+                        let bi = if sm.dims[0] == 1 { 0 } else { b }
+                        let hi = if sm.dims[1] == 1 { 0 } else { hq }
+                        let qii = if sm.dims[2] == 1 { 0 } else { qi }
+                        ((bi * sm.dims[1] + hi) * sm.dims[2] + qii) * word_stride + wi
+                    } else if sm.rank() == 3 {
+                        let bi = if sm.dims[0] == 1 { 0 } else { b }
+                        let qii = if sm.dims[1] == 1 { 0 } else { qi }
+                        (bi * sm.dims[1] + qii) * word_stride + wi
+                    } else if sm.rank() == 2 {
+                        let qii = if sm.dims[0] == 1 { 0 } else { qi }
+                        qii * word_stride + wi
+                    } else {
+                        qi
+                    }
+                    if mi >= mask.len() {
+                        false
+                    } else {
+                        let mv = mask[mi]
+                        let bits: u64 = if mask_is_u32 && mv < 0.0 {
+                            mv.to_i32().to_u32().to_u64()
+                        } else if mv < 0.0 {
+                            mv.to_i64().to_u64()
+                        } else {
+                            mv.to_u64()
+                        }
+                        ((bits >> bit) & 1) != 0
+                    }
+                }
+            } else if has_mask {
+                true
+            } else {
+                ki <= q_abs
+            }
+        }
+        .SparseIndices => {
+            if !has_sparse || sparse.is_empty() {
+                ki <= q_abs
+            } else {
+                let sp_k = ss.last()
+                let row_off: u64 = if ss.rank() == 4 {
+                    let bi = if ss.dims[0] == 1 { 0 } else { b }
+                    let hi = if ss.dims[1] == 1 { 0 } else if ss.dims[1] == attr.num_kv_heads.to_u64() { hkv } else { hq }
+                    let qii = if ss.dims[2] == 1 { 0 } else { qi }
+                    ((bi * ss.dims[1] + hi) * ss.dims[2] + qii) * sp_k
+                } else if ss.rank() == 3 {
+                    let bi = if ss.dims[0] == 1 { 0 } else { b }
+                    let qii = if ss.dims[1] == 1 { 0 } else { qi }
+                    (bi * ss.dims[1] + qii) * sp_k
+                } else {
+                    qi * sp_k
+                }
+                let hit = false
+                for j in 0..sp_k {
+                    if row_off + j < sparse.len() && sparse[row_off + j].to_i64() == ki.to_i64() {
+                        hit = true
+                        break
+                    }
+                }
+                hit
+            }
+        }
+    }
+    if !allowed { return (false, 0.0) }
+    if has_mask && !consumed_tree_bits {
+        let mb = vr_broadcast_strides(sm, 4)
+        let m_idx = b * mb[0] + hq * mb[1] + qi * mb[2] + ki * mb[3]
+        if m_idx < mask.len() {
+            let mv = mask[m_idx]
+            if mask_is_bool || mask_is_bits {
+                if mv == 0.0 { return (false, 0.0) }
+                return (true, 0.0)
+            }
+            if vr_is_neg_inf(mv) { return (false, 0.0) }
+            return (true, mv)
+        }
+    }
+    (true, 0.0)
+}
+
+priv fn vr_sdpa_scale_for_q(attr: SdpaAttr, qi: u64, tq: u64, tk: u64, dqk: u64) -> f64 {
+    let base = if attr.scale_bits == 0 {
+        1.0 / std.f64.sqrt(dqk.to_f64())
+    } else {
+        attr.scale().to_f64()
+    }
+    let beta = attr.pos_temp_beta().to_f64()
+    if beta != 0.0 {
+        let q_abs = if tk >= tq { (tk - tq) + qi } else { qi }
+        return base * (1.0 + beta * std.f64.ln(1.0 + q_abs.to_f64()))
+    }
+    base
+}
+
+priv fn vr_sdpa(
+    q: [f64],
+    sq: Shape,
+    k: [f64],
+    sk: Shape,
+    v: [f64],
+    sv: Shape,
+    has_mask: bool,
+    mask: [f64],
+    sm: Shape,
+    mask_dt: DType,
+    has_sinks: bool,
+    sinks: [f64],
+    has_sparse: bool,
+    sparse: [f64],
+    ss: Shape,
+    has_gate: bool,
+    gate: [f64],
+    attr: SdpaAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sq.rank() != 4 || sk.rank() != 4 || sv.rank() != 4 {
+        fail graph_err("sdpa", "SDPA expects 4D Q/K/V, got ${sq.format()} / ${sk.format()} / ${sv.format()}")
+    }
+    let b_cnt = sq.dims[0]
+    let hq_cnt = sq.dims[1]
+    let tq = sq.dims[2]
+    let dqk = sq.dims[3]
+    let hkv_cnt = sk.dims[1]
+    let tk = sk.dims[2]
+    let dv = sv.dims[3]
+    if hkv_cnt == 0 || (hq_cnt % hkv_cnt) != 0 {
+        fail graph_err("sdpa", "invalid GQA head counts $hq_cnt / $hkv_cnt")
+    }
+    let group = hq_cnt / hkv_cnt
+    let eff_tk = if attr.valid_kv_len > 0 && attr.valid_kv_len.to_u64() < tk { attr.valid_kv_len.to_u64() } else { tk }
+    let softcap = attr.softcap().to_f64()
+    let out = vr_zeros(b_cnt * hq_cnt * tq * dv)
+    let lse = vr_fill_vec(b_cnt * hq_cnt * tq, vr_neg_inf())
+    let scores = vr_zeros(tk)
+
+    for b in 0..b_cnt {
+        for hq in 0..hq_cnt {
+            let hkv = hq / group
+            for qi in 0..tq {
+                let sc_eff = vr_sdpa_scale_for_q(attr, qi, tq, eff_tk, dqk)
+                let q_off = ((b * hq_cnt + hq) * tq + qi) * dqk
+                let max_s = vr_neg_inf()
+                for ki in 0..tk {
+                    let (ok, mval) = vr_sdpa_mask_val(
+                        attr, b, hq, hkv, qi, ki, tq, tk,
+                        has_mask, mask, sm, mask_dt,
+                        has_sparse, sparse, ss,
+                    )
+                    if !ok {
+                        scores[ki] = vr_neg_inf()
+                    } else {
+                        let k_off = ((b * hkv_cnt + hkv) * tk + ki) * dqk
+                        let dot: f64 = 0.0
+                        for d in 0..dqk { dot += q[q_off + d] * k[k_off + d] }
+                        let raw_s = dot * sc_eff
+                        let capped = if softcap > 0.0 { softcap * std.f64.tanh(raw_s / softcap) } else { raw_s }
+                        let s = capped + mval
+                        scores[ki] = s
+                        if s > max_s { max_s = s }
+                    }
+                }
+                let sink_s = vr_neg_inf()
+                if has_sinks && !sinks.is_empty() {
+                    sink_s = if hq < sinks.len() { sinks[hq] } else { sinks[0] }
+                    if sink_s > max_s { max_s = sink_s }
+                }
+                let lse_idx = (b * hq_cnt + hq) * tq + qi
+                let o_off = lse_idx * dv
+                if vr_is_neg_inf(max_s) {
+                    lse[lse_idx] = vr_neg_inf()
+                    for d in 0..dv { out[o_off + d] = 0.0 }
+                } else {
+                    let denom: f64 = 0.0
+                    for ki in 0..tk {
+                        let s = scores[ki]
+                        if !vr_is_neg_inf(s) {
+                            let e = std.f64.exp(s - max_s)
+                            scores[ki] = e
+                            denom += e
+                        } else {
+                            scores[ki] = 0.0
+                        }
+                    }
+                    if has_sinks && !sinks.is_empty() && !vr_is_neg_inf(sink_s) {
+                        denom += std.f64.exp(sink_s - max_s)
+                    }
+                    lse[lse_idx] = max_s + std.f64.ln(denom)
+                    if denom > 0.0 {
+                        for ki in 0..tk {
+                            let p = scores[ki] / denom
+                            if p != 0.0 {
+                                let v_off = ((b * hkv_cnt + hkv) * tk + ki) * dv
+                                for d in 0..dv { out[o_off + d] += p * v[v_off + d] }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if attr.is_gated_out && has_gate && gate.len() == out.len() {
+        for i in 0..out.len() { out[i] = out[i] * vr_sigmoid(gate[i]) }
+    }
+    (out, lse)
+}
+
+priv fn vr_sdpa_backward(
+    d_out: [f64],
+    q: [f64],
+    sq: Shape,
+    k: [f64],
+    sk: Shape,
+    v: [f64],
+    sv: Shape,
+    o: [f64],
+    lse: [f64],
+    has_mask: bool,
+    mask: [f64],
+    sm: Shape,
+    mask_dt: DType,
+    has_sinks: bool,
+    sinks: [f64],
+    has_sparse: bool,
+    sparse: [f64],
+    ss: Shape,
+    attr: SdpaAttr,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sq.rank() != 4 || sk.rank() != 4 || sv.rank() != 4 {
+        fail graph_err("sdpa_bwd", "SdpaBackward expects 4D Q/K/V")
+    }
+    let b_cnt = sq.dims[0]
+    let hq_cnt = sq.dims[1]
+    let tq = sq.dims[2]
+    let dqk = sq.dims[3]
+    let hkv_cnt = sk.dims[1]
+    let tk = sk.dims[2]
+    let dv = sv.dims[3]
+    let group = hq_cnt / hkv_cnt
+    let eff_tk = if attr.valid_kv_len > 0 && attr.valid_kv_len.to_u64() < tk { attr.valid_kv_len.to_u64() } else { tk }
+    let softcap = attr.softcap().to_f64()
+    let dq = vr_zeros(q.len())
+    let dk = vr_zeros(k.len())
+    let dv_out = vr_zeros(v.len())
+    let dsinks = vr_zeros(if has_sinks { sinks.len() } else { 0 })
+
+    for b in 0..b_cnt {
+        for hq in 0..hq_cnt {
+            let hkv = hq / group
+            for qi in 0..tq {
+                let lse_idx = (b * hq_cnt + hq) * tq + qi
+                let lse_i = lse[lse_idx]
+                if vr_is_neg_inf(lse_i) { continue }
+                let sc_eff = vr_sdpa_scale_for_q(attr, qi, tq, eff_tk, dqk)
+                let q_off = lse_idx * dqk
+                let o_off = lse_idx * dv
+                let d_scalar: f64 = 0.0
+                for d in 0..dv { d_scalar += d_out[o_off + d] * o[o_off + d] }
+                for ki in 0..tk {
+                    let (ok, mval) = vr_sdpa_mask_val(
+                        attr, b, hq, hkv, qi, ki, tq, tk,
+                        has_mask, mask, sm, mask_dt,
+                        has_sparse, sparse, ss,
+                    )
+                    if !ok { continue }
+                    let k_off = ((b * hkv_cnt + hkv) * tk + ki) * dqk
+                    let v_off = ((b * hkv_cnt + hkv) * tk + ki) * dv
+                    let dot: f64 = 0.0
+                    for d in 0..dqk { dot += q[q_off + d] * k[k_off + d] }
+                    let s_raw = dot * sc_eff
+                    let capped = if softcap > 0.0 {
+                        softcap * std.f64.tanh(s_raw / softcap)
+                    } else {
+                        s_raw
+                    }
+                    let s = capped + mval
+                    let p = std.f64.exp(s - lse_i)
+                    let dp: f64 = 0.0
+                    for d in 0..dv {
+                        dv_out[v_off + d] += p * d_out[o_off + d]
+                        dp += d_out[o_off + d] * v[v_off + d]
+                    }
+                    let ds = p * (dp - d_scalar)
+                    if softcap > 0.0 {
+                        let th = std.f64.tanh(s_raw / softcap)
+                        ds = ds * (1.0 - th * th)
+                    }
+                    let ds_sc = ds * sc_eff
+                    for d in 0..dqk {
+                        dq[q_off + d] += ds_sc * k[k_off + d]
+                        dk[k_off + d] += ds_sc * q[q_off + d]
+                    }
+                }
+                if has_sinks && !sinks.is_empty() {
+                    let si = if hq < sinks.len() { hq } else { 0 }
+                    let sink_s = sinks[si]
+                    if !vr_is_neg_inf(sink_s) {
+                        let p_sink = std.f64.exp(sink_s - lse_i)
+                        dsinks[si] += -p_sink * d_scalar
+                    }
+                }
+            }
+        }
+    }
+    (dq, dk, dv_out, dsinks)
+}
+
+priv fn vr_mla_attend(
+    q_nope: [f64],
+    sq: Shape,
+    q_pe: [f64],
+    kv_lat: [f64],
+    sl: Shape,
+    k_pe: [f64],
+    skp: Shape,
+    w_uk_uv: [f64],
+    attr: MlaAttr,
+) -> Vec<f64> fails { GraphError } {
+    let b_cnt = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+    let nh = attr.num_heads.to_u64()
+    if skp.rank() != 3 && skp.rank() != 4 {
+        fail graph_err("mla_attend", "MLAAttend expects 3D or 4D k_pe, got rank ${skp.rank()}")
+    }
+    if skp.rank() == 4 && skp.dims[1] != 1 && skp.dims[1] != nh {
+        fail graph_err("mla_attend", "MLAAttend k_pe heads (${skp.dims[1]}) must be 1 or num_heads ($nh)")
+    }
+    let tq = if sq.rank() >= 3 { sq.dims[2] } else { 1 }
+    let tk = if sl.rank() >= 2 { sl.dims[1] } else { 1 }
+    let eff_tk: u64 = if attr.valid_kv_len > 0 && attr.valid_kv_len.to_u64() < tk {
+        attr.valid_kv_len.to_u64()
+    } else {
+        tk
+    }
+    let d_c = attr.d_c.to_u64()
+    let d_r = attr.d_r.to_u64()
+    let d_nope = attr.d_nope.to_u64()
+    let d_v = attr.d_v.to_u64()
+    let scale: f64 = if attr.scale_bits == 0 {
+        let dk_tot = d_nope + d_r
+        if dk_tot > 0 { 1.0 / std.f64.sqrt(dk_tot.to_f64()) } else { 1.0 }
+    } else {
+        attr.scale().to_f64()
+    }
+    let out = vr_zeros(b_cnt * nh * tq * d_v)
+    let kn_buf = vr_zeros(tk * d_nope)
+    let v_buf = vr_zeros(tk * d_v)
+    let scores = vr_zeros(tk)
+    let head_rows = d_nope + d_v
+
+    for b in 0..b_cnt {
+        for h in 0..nh {
+            let w_head = h * head_rows * d_c
+            for ki in 0..tk {
+                let lat_off = (b * tk + ki) * d_c
+                for r in 0..d_nope {
+                    let acc: f64 = 0.0
+                    let w_off = w_head + r * d_c
+                    for c in 0..d_c { acc += kv_lat[lat_off + c] * w_uk_uv[w_off + c] }
+                    kn_buf[ki * d_nope + r] = acc
+                }
+                for r in 0..d_v {
+                    let acc: f64 = 0.0
+                    let w_off = w_head + (d_nope + r) * d_c
+                    for c in 0..d_c { acc += kv_lat[lat_off + c] * w_uk_uv[w_off + c] }
+                    v_buf[ki * d_v + r] = acc
+                }
+            }
+            for qi in 0..tq {
+                let q_abs = if eff_tk >= tq { (eff_tk - tq) + qi } else { qi }
+                let qn_off = ((b * nh + h) * tq + qi) * d_nope
+                let qp_off = ((b * nh + h) * tq + qi) * d_r
+                let max_s = vr_neg_inf()
+                for ki in 0..tk {
+                    if ki >= eff_tk || ki > q_abs {
+                        scores[ki] = vr_neg_inf()
+                    } else {
+                        let dot: f64 = 0.0
+                        for d in 0..d_nope { dot += q_nope[qn_off + d] * kn_buf[ki * d_nope + d] }
+                        let kp_off: u64 = if skp.rank() == 4 {
+                            ((b * skp.dims[1] + (if skp.dims[1] == 1 { 0 } else { h })) * tk + ki) * d_r
+                        } else {
+                            (b * tk + ki) * d_r
+                        }
+                        for d in 0..d_r { dot += q_pe[qp_off + d] * k_pe[kp_off + d] }
+                        let s = dot * scale
+                        scores[ki] = s
+                        if s > max_s { max_s = s }
+                    }
+                }
+                if vr_is_neg_inf(max_s) { continue }
+                let denom: f64 = 0.0
+                for ki in 0..tk {
+                    if !vr_is_neg_inf(scores[ki]) {
+                        let e = std.f64.exp(scores[ki] - max_s)
+                        scores[ki] = e
+                        denom += e
+                    } else {
+                        scores[ki] = 0.0
+                    }
+                }
+                if denom > 0.0 {
+                    let o_off = ((b * nh + h) * tq + qi) * d_v
+                    for ki in 0..tk {
+                        let p = scores[ki] / denom
+                        if p != 0.0 {
+                            for d in 0..d_v { out[o_off + d] += p * v_buf[ki * d_v + d] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn vr_pool1d(x: [f64], sx: Shape, out_sh: Shape, kernel: u32, stride: u32, is_max: bool) -> Vec<f64> {
+    let ks = kernel.to_u64()
+    let st = if stride > 0 { stride.to_u64() } else { 1 }
+    let in_l = sx.last()
+    let out_l = out_sh.last()
+    let outer = if in_l > 0 { x.len() / in_l } else { 0 }
+    let out = vr_zeros(outer * out_l)
+    for o in 0..outer {
+        let in_o = o * in_l
+        let out_o = o * out_l
+        for j in 0..out_l {
+            let start = j * st
+            if is_max {
+                let best = vr_neg_inf()
+                for k in 0..ks {
+                    if start + k < in_l {
+                        let v = x[in_o + start + k]
+                        if v > best { best = v }
+                    }
+                }
+                out[out_o + j] = best
+            } else {
+                let acc: f64 = 0.0
+                let cnt: u64 = 0
+                for k in 0..ks {
+                    if start + k < in_l {
+                        acc += x[in_o + start + k]
+                        cnt += 1
+                    }
+                }
+                out[out_o + j] = if cnt > 0 { acc / cnt.to_f64() } else { 0.0 }
+            }
+        }
+    }
+    out
+}
+
+priv fn vr_sparse_indexer(
+    q: [f64],
+    sq: Shape,
+    k: [f64],
+    sk: Shape,
+    has_w: bool,
+    w: [f64],
+    top_k: u32,
+) -> Vec<f64> {
+    // Supports q: [B, H, Tq, D] and k: [B, Tk, D] or [B, H, Tk, D].
+    let b_cnt = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+    let h_cnt = if sq.rank() >= 4 { sq.dims[1] } else { 1 }
+    let tq = if sq.rank() >= 4 { sq.dims[2] } else if sq.rank() >= 2 { sq.dims[sq.rank() - 2] } else { 1 }
+    let d = sq.last()
+    let tk = if sk.rank() >= 2 { sk.dims[sk.rank() - 2] } else { 1 }
+    let kk = top_k.to_u64()
+    let out = vr_zeros(b_cnt * tq * kk)
+    let lane = vr_zeros(tk)
+    for b in 0..b_cnt {
+        for qi in 0..tq {
+            for ki in 0..tk {
+                let acc: f64 = 0.0
+                for h in 0..h_cnt {
+                    let q_off = ((b * h_cnt + h) * tq + qi) * d
+                    let k_off: u64 = if sk.rank() == 4 {
+                        let hk = if sk.dims[1] == 1 { 0 } else { h }
+                        ((b * sk.dims[1] + hk) * tk + ki) * d
+                    } else {
+                        (b * tk + ki) * d
+                    }
+                    let dot: f64 = 0.0
+                    for j in 0..d { dot += q[q_off + j] * k[k_off + j] }
+                    let r = if dot > 0.0 { dot } else { 0.0 }
+                    let wi = (b * tq + qi) * h_cnt + h
+                    let wh = if has_w && wi < w.len() { w[wi] } else { 1.0 }
+                    acc += wh * r
+                }
+                lane[ki] = acc
+            }
+            let (_, ti) = vr_select_topk_1d(lane, kk, true)
+            let o_off = (b * tq + qi) * kk
+            for j in 0..kk { out[o_off + j] = ti[j].to_f64() }
+        }
+    }
+    out
+}
+
+priv fn vr_causal_conv1d(
+    x: [f64],
+    sx: Shape,
+    w: [f64],
+    sw: Shape,
+    has_bias: bool,
+    bias: [f64],
+    has_state: bool,
+    state: [f64],
+    attr: Conv1dAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sx.rank() != 3 {
+        fail graph_err("conv1d", "CausalConv1d expects 3D [B, C, T], got ${sx.format()}")
+    }
+    let b_cnt = sx.dims[0]
+    let c_in = sx.dims[1]
+    let t_len = sx.dims[2]
+    let ks = attr.kernel_size.to_u64()
+    if ks == 0 {
+        fail graph_err("conv1d", "CausalConv1d kernel_size must be >= 1")
+    }
+    let c_out = if sw.rank() >= 1 { sw.dims[0] } else { c_in }
+    let groups = if attr.groups > 0 { attr.groups.to_u64() } else { c_in }
+    let cin_per_g = if groups > 0 { c_in / groups } else { 1 }
+    let cout_per_g = if groups > 0 { c_out / groups } else { 1 }
+    let out = vr_zeros(b_cnt * c_out * t_len)
+    let st_len = ks - 1
+    let new_state = vr_zeros(if has_state { b_cnt * c_in * st_len } else { 0 })
+
+    for b in 0..b_cnt {
+        for co in 0..c_out {
+            let g_idx = if cout_per_g > 0 { co / cout_per_g } else { 0 }
+            let ci_base = g_idx * cin_per_g
+            let bi = if has_bias && co < bias.len() { bias[co] } else { 0.0 }
+            for t in 0..t_len {
+                let acc = bi
+                for ic in 0..cin_per_g {
+                    let ci = ci_base + ic
+                    let w_off = (co * cin_per_g + ic) * ks
+                    for k in 0..ks {
+                        let lag = (ks - 1 - k).to_i64()
+                        let src_t = t.to_i64() - lag
+                        let xv: f64 = if src_t >= 0 {
+                            x[(b * c_in + ci) * t_len + src_t.to_u64()]
+                        } else if has_state && st_len > 0 {
+                            let si = st_len.to_i64() + src_t
+                            if si >= 0 {
+                                state[(b * c_in + ci) * st_len + si.to_u64()]
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                        acc += xv * w[w_off + k]
+                    }
+                }
+                out[(b * c_out + co) * t_len + t] = if attr.use_silu { vr_silu(acc) } else { acc }
+            }
+        }
+        if has_state && st_len > 0 {
+            for ci in 0..c_in {
+                for j in 0..st_len {
+                    // Position in concat(state[st_len], x[t_len]) at index (t_len + j).
+                    let src_t = t_len.to_i64() - (st_len - j).to_i64()
+                    let v: f64 = if src_t >= 0 {
+                        x[(b * c_in + ci) * t_len + src_t.to_u64()]
+                    } else {
+                        let si = st_len.to_i64() + src_t
+                        if si >= 0 { state[(b * c_in + ci) * st_len + si.to_u64()] } else { 0.0 }
+                    }
+                    new_state[(b * c_in + ci) * st_len + j] = v
+                }
+            }
+        }
+    }
+    (out, new_state)
+}
+
+priv fn vr_causal_conv1d_backward(
+    d_out: [f64],
+    x: [f64],
+    sx: Shape,
+    w: [f64],
+    sw: Shape,
+    has_bias: bool,
+    bias: [f64],
+    has_state: bool,
+    state: [f64],
+    has_dstate: bool,
+    dstate_out: [f64],
+    attr: Conv1dAttr,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sx.rank() != 3 {
+        fail graph_err("conv1d_bwd", "CausalConv1dBackward expects 3D [B, C, T]")
+    }
+    let b_cnt = sx.dims[0]
+    let c_in = sx.dims[1]
+    let t_len = sx.dims[2]
+    let ks = attr.kernel_size.to_u64()
+    let c_out = if sw.rank() >= 1 { sw.dims[0] } else { c_in }
+    let groups = if attr.groups > 0 { attr.groups.to_u64() } else { c_in }
+    let cin_per_g = if groups > 0 { c_in / groups } else { 1 }
+    let cout_per_g = if groups > 0 { c_out / groups } else { 1 }
+    let st_len = if ks > 0 { ks - 1 } else { 0 }
+
+    let dx = vr_zeros(x.len())
+    let dw = vr_zeros(w.len())
+    let db = vr_zeros(c_out)
+    let dstate_in = vr_zeros(if has_state { state.len() } else { 0 })
+
+    for b in 0..b_cnt {
+        for co in 0..c_out {
+            let g_idx = if cout_per_g > 0 { co / cout_per_g } else { 0 }
+            let ci_base = g_idx * cin_per_g
+            let bi = if has_bias && co < bias.len() { bias[co] } else { 0.0 }
+            for t in 0..t_len {
+                let dy = d_out[(b * c_out + co) * t_len + t]
+                let dpre = if attr.use_silu {
+                    let pre = bi
+                    for ic in 0..cin_per_g {
+                        let ci = ci_base + ic
+                        let w_off = (co * cin_per_g + ic) * ks
+                        for k in 0..ks {
+                            let src_t = t.to_i64() - (ks - 1 - k).to_i64()
+                            let xv: f64 = if src_t >= 0 {
+                                x[(b * c_in + ci) * t_len + src_t.to_u64()]
+                            } else if has_state && st_len > 0 {
+                                let si = st_len.to_i64() + src_t
+                                if si >= 0 { state[(b * c_in + ci) * st_len + si.to_u64()] } else { 0.0 }
+                            } else {
+                                0.0
+                            }
+                            pre += xv * w[w_off + k]
+                        }
+                    }
+                    dy * vr_silu_grad(pre)
+                } else {
+                    dy
+                }
+                if has_bias { db[co] += dpre }
+                for ic in 0..cin_per_g {
+                    let ci = ci_base + ic
+                    let w_off = (co * cin_per_g + ic) * ks
+                    for k in 0..ks {
+                        let src_t = t.to_i64() - (ks - 1 - k).to_i64()
+                        let wi = w_off + k
+                        if src_t >= 0 {
+                            let xi = (b * c_in + ci) * t_len + src_t.to_u64()
+                            dx[xi] += dpre * w[wi]
+                            dw[wi] += dpre * x[xi]
+                        } else if has_state && st_len > 0 {
+                            let si = st_len.to_i64() + src_t
+                            if si >= 0 {
+                                let sti = (b * c_in + ci) * st_len + si.to_u64()
+                                dstate_in[sti] += dpre * w[wi]
+                                dw[wi] += dpre * state[sti]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if has_state && has_dstate && st_len > 0 {
+            for ci in 0..c_in {
+                for j in 0..st_len {
+                    let ds = dstate_out[(b * c_in + ci) * st_len + j]
+                    let src_t = t_len.to_i64() - (st_len - j).to_i64()
+                    if src_t >= 0 {
+                        dx[(b * c_in + ci) * t_len + src_t.to_u64()] += ds
+                    } else {
+                        let si = st_len.to_i64() + src_t
+                        if si >= 0 {
+                            dstate_in[(b * c_in + ci) * st_len + si.to_u64()] += ds
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (dx, dw, db, dstate_in)
+}
+
+priv fn vr_bht_index(sh: Shape, b: u64, h: u64, t: u64, layout_bht: bool) -> u64 {
+    let r = sh.rank()
+    if r == 3 || r == 4 {
+        let bi = if sh.dims[0] == 1 { 0 } else { b }
+        let (d1, d2): (u64, u64) = if layout_bht {
+            (if sh.dims[1] == 1 { 0 } else { h }, if sh.dims[2] == 1 { 0 } else { t })
+        } else {
+            (if sh.dims[1] == 1 { 0 } else { t }, if sh.dims[2] == 1 { 0 } else { h })
+        }
+        return (bi * sh.dims[1] + d1) * sh.dims[2] + d2
+    }
+    if r == 1 {
+        return if sh.dims[0] == 1 { 0 } else { h % sh.dims[0] }
+    }
+    0
+}
+
+priv fn vr_recurrence_ssd(
+    x: [f64],
+    sx: Shape,
+    dt_a: [f64],
+    sa: Shape,
+    b_mat: [f64],
+    sb: Shape,
+    c_mat: [f64],
+    has_state: bool,
+    state_in: [f64],
+    attr: RecurrenceAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sx.rank() != 4 {
+        fail graph_err("ssd", "RecurrenceSSD expects 4D x [B, Hv, T, Dv], got ${sx.format()}")
+    }
+    let b_cnt = sx.dims[0]
+    let hv_cnt = sx.dims[1]
+    let t_len = sx.dims[2]
+    let dv = sx.dims[3]
+    let hk_cnt = if sb.rank() >= 2 { sb.dims[1] } else { hv_cnt }
+    let dk = if sb.rank() >= 4 { sb.dims[3] } else { attr.head_dim_k.to_u64() }
+    if hk_cnt == 0 || hv_cnt < hk_cnt || (hv_cnt % hk_cnt) != 0 {
+        fail graph_err("recurrence", "invalid head ratio hv=$hv_cnt hk=$hk_cnt")
+    }
+    let group = hv_cnt / hk_cnt
+    let out = vr_zeros(b_cnt * hv_cnt * t_len * dv)
+    let st_out = vr_zeros(b_cnt * hv_cnt * dk * dv)
+
+    for b in 0..b_cnt {
+        for hv in 0..hv_cnt {
+            let hk = hv / group
+            let st_off = (b * hv_cnt + hv) * dk * dv
+            if has_state {
+                for j in 0..(dk * dv) { st_out[st_off + j] = state_in[st_off + j] }
+            }
+            for t in 0..t_len {
+                let l_t = dt_a[vr_bht_index(sa, b, hv, t, attr.layout_bht)]
+                let a_t = std.f64.exp(l_t)
+                let x_off = ((b * hv_cnt + hv) * t_len + t) * dv
+                let bc_off = ((b * hk_cnt + hk) * t_len + t) * dk
+                for i in 0..dk {
+                    let bv = b_mat[bc_off + i]
+                    let row = st_off + i * dv
+                    for j in 0..dv {
+                        st_out[row + j] = a_t * st_out[row + j] + bv * x[x_off + j]
+                    }
+                }
+                for j in 0..dv {
+                    let acc: f64 = 0.0
+                    for i in 0..dk {
+                        acc += st_out[st_off + i * dv + j] * c_mat[bc_off + i]
+                    }
+                    out[x_off + j] = acc
+                }
+            }
+        }
+    }
+    (out, st_out)
+}
+
+priv fn vr_recurrence_ssd_backward(
+    d_out: [f64],
+    x: [f64],
+    sx: Shape,
+    dt_a: [f64],
+    sa: Shape,
+    b_mat: [f64],
+    sb: Shape,
+    c_mat: [f64],
+    has_state: bool,
+    state_in: [f64],
+    has_dstate: bool,
+    dstate_out: [f64],
+    attr: RecurrenceAttr,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sx.rank() != 4 {
+        fail graph_err("ssd_bwd", "RecurrenceSsdBackward expects 4D x")
+    }
+    let b_cnt = sx.dims[0]
+    let hv_cnt = sx.dims[1]
+    let t_len = sx.dims[2]
+    let dv = sx.dims[3]
+    let hk_cnt = if sb.rank() >= 2 { sb.dims[1] } else { hv_cnt }
+    let dk = if sb.rank() >= 4 { sb.dims[3] } else { attr.head_dim_k.to_u64() }
+    if hk_cnt == 0 || hv_cnt < hk_cnt || (hv_cnt % hk_cnt) != 0 {
+        fail graph_err("recurrence", "invalid head ratio hv=$hv_cnt hk=$hk_cnt")
+    }
+    let group = hv_cnt / hk_cnt
+    let mat_n = dk * dv
+
+    let dx = vr_zeros(x.len())
+    let da = vr_zeros(dt_a.len())
+    let db = vr_zeros(b_mat.len())
+    let dc = vr_zeros(c_mat.len())
+    let dst_init = vr_zeros(b_cnt * hv_cnt * mat_n)
+    let hist = vr_zeros((t_len + 1) * mat_n)
+    let ds = vr_zeros(mat_n)
+    let ds_prev = vr_zeros(mat_n)
+
+    for b in 0..b_cnt {
+        for hv in 0..hv_cnt {
+            let hk = hv / group
+            let st_off = (b * hv_cnt + hv) * mat_n
+            for j in 0..mat_n {
+                hist[j] = if has_state { state_in[st_off + j] } else { 0.0 }
+            }
+            for t in 0..t_len {
+                let l_t = dt_a[vr_bht_index(sa, b, hv, t, attr.layout_bht)]
+                let a_t = std.f64.exp(l_t)
+                let x_off = ((b * hv_cnt + hv) * t_len + t) * dv
+                let bc_off = ((b * hk_cnt + hk) * t_len + t) * dk
+                let p_off = t * mat_n
+                let n_off = (t + 1) * mat_n
+                for i in 0..dk {
+                    let bv = b_mat[bc_off + i]
+                    for j in 0..dv {
+                        hist[n_off + i * dv + j] = a_t * hist[p_off + i * dv + j] + bv * x[x_off + j]
+                    }
+                }
+            }
+            for j in 0..mat_n {
+                ds[j] = if has_dstate { dstate_out[st_off + j] } else { 0.0 }
+            }
+            let t = t_len
+            while t > 0 {
+                t -= 1
+                let ai = vr_bht_index(sa, b, hv, t, attr.layout_bht)
+                let a_t = std.f64.exp(dt_a[ai])
+                let x_off = ((b * hv_cnt + hv) * t_len + t) * dv
+                let bc_off = ((b * hk_cnt + hk) * t_len + t) * dk
+                let p_off = t * mat_n
+                let c_off = (t + 1) * mat_n
+                let da_acc: f64 = 0.0
+                for i in 0..dk {
+                    let cv = c_mat[bc_off + i]
+                    let bv = b_mat[bc_off + i]
+                    let dc_acc: f64 = 0.0
+                    let db_acc: f64 = 0.0
+                    for j in 0..dv {
+                        let s_cur = hist[c_off + i * dv + j]
+                        let s_prv = hist[p_off + i * dv + j]
+                        let dy = d_out[x_off + j]
+                        dc_acc += s_cur * dy
+                        let dstot = ds[i * dv + j] + cv * dy
+                        db_acc += dstot * x[x_off + j]
+                        dx[x_off + j] += dstot * bv
+                        da_acc += dstot * s_prv
+                        ds_prev[i * dv + j] = dstot * a_t
+                    }
+                    dc[bc_off + i] += dc_acc
+                    db[bc_off + i] += db_acc
+                }
+                da[ai] += da_acc * a_t
+                for j in 0..mat_n { ds[j] = ds_prev[j] }
+            }
+            for j in 0..mat_n { dst_init[st_off + j] = ds[j] }
+        }
+    }
+    (dx, da, db, dc, dst_init)
+}
+
+priv const VR_GDN_L2_EPS: f64 = 1.0e-6
+
+priv fn vr_recurrence_delta(
+    q: [f64],
+    sq: Shape,
+    k: [f64],
+    v: [f64],
+    sv: Shape,
+    beta: [f64],
+    sbeta: Shape,
+    has_alpha: bool,
+    alpha: [f64],
+    salpha: Shape,
+    has_state: bool,
+    state_in: [f64],
+    attr: RecurrenceAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sq.rank() != 4 || sv.rank() != 4 {
+        fail graph_err("delta", "RecurrenceDelta expects 4D q/k/v, got ${sq.format()} / ${sv.format()}")
+    }
+    let b_cnt = sv.dims[0]
+    let hv_cnt = sv.dims[1]
+    let t_len = sv.dims[2]
+    let dv = sv.dims[3]
+    let hk_cnt = sq.dims[1]
+    let dk = sq.dims[3]
+    if hk_cnt == 0 || hv_cnt < hk_cnt || (hv_cnt % hk_cnt) != 0 {
+        fail graph_err("recurrence", "invalid head ratio hv=$hv_cnt hk=$hk_cnt")
+    }
+    let group = hv_cnt / hk_cnt
+    let mat_n = dk * dv
+    let out = vr_zeros(b_cnt * hv_cnt * t_len * dv)
+    let st_out = vr_zeros(b_cnt * hv_cnt * mat_n)
+    let qh = vr_zeros(dk)
+    let kh = vr_zeros(dk)
+    let delta = vr_zeros(dv)
+
+    for b in 0..b_cnt {
+        for hv in 0..hv_cnt {
+            let hk = hv / group
+            let st_off = (b * hv_cnt + hv) * mat_n
+            if has_state {
+                for j in 0..mat_n { st_out[st_off + j] = state_in[st_off + j] }
+            }
+            for t in 0..t_len {
+                let qk_off = ((b * hk_cnt + hk) * t_len + t) * dk
+                let v_off = ((b * hv_cnt + hv) * t_len + t) * dv
+                if attr.l2_norm_qk {
+                    let sqs: f64 = 0.0
+                    let sks: f64 = 0.0
+                    for i in 0..dk {
+                        let qv = q[qk_off + i]
+                        let kv = k[qk_off + i]
+                        sqs += qv * qv
+                        sks += kv * kv
+                    }
+                    let iq = 1.0 / std.f64.sqrt(sqs + VR_GDN_L2_EPS)
+                    let ik = 1.0 / std.f64.sqrt(sks + VR_GDN_L2_EPS)
+                    for i in 0..dk {
+                        qh[i] = q[qk_off + i] * iq
+                        kh[i] = k[qk_off + i] * ik
+                    }
+                } else {
+                    for i in 0..dk {
+                        qh[i] = q[qk_off + i]
+                        kh[i] = k[qk_off + i]
+                    }
+                }
+                let l_t: f64 = if has_alpha {
+                    alpha[vr_bht_index(salpha, b, hv, t, attr.layout_bht)]
+                } else {
+                    0.0
+                }
+                let a_t = std.f64.exp(l_t)
+                let b_t = beta[vr_bht_index(sbeta, b, hv, t, attr.layout_bht)]
+
+                for idx in 0..mat_n {
+                    st_out[st_off + idx] = a_t * st_out[st_off + idx]
+                }
+                for j in 0..dv {
+                    let pred: f64 = 0.0
+                    for i in 0..dk { pred += st_out[st_off + i * dv + j] * kh[i] }
+                    delta[j] = b_t * (v[v_off + j] - pred)
+                }
+                for i in 0..dk {
+                    let ki = kh[i]
+                    let row = st_off + i * dv
+                    for j in 0..dv {
+                        st_out[row + j] += ki * delta[j]
+                    }
+                }
+                for j in 0..dv {
+                    let acc: f64 = 0.0
+                    for i in 0..dk { acc += st_out[st_off + i * dv + j] * qh[i] }
+                    out[v_off + j] = acc
+                }
+            }
+        }
+    }
+    (out, st_out)
+}
+
+priv fn vr_recurrence_delta_backward(
+    d_out: [f64],
+    q: [f64],
+    sq: Shape,
+    k: [f64],
+    v: [f64],
+    sv: Shape,
+    beta: [f64],
+    sbeta: Shape,
+    has_alpha: bool,
+    alpha: [f64],
+    salpha: Shape,
+    has_state: bool,
+    state_in: [f64],
+    has_dstate: bool,
+    dstate_out: [f64],
+    attr: RecurrenceAttr,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sq.rank() != 4 || sv.rank() != 4 {
+        fail graph_err("delta_bwd", "RecurrenceDeltaBackward expects 4D q/k/v")
+    }
+    let b_cnt = sv.dims[0]
+    let hv_cnt = sv.dims[1]
+    let t_len = sv.dims[2]
+    let dv = sv.dims[3]
+    let hk_cnt = sq.dims[1]
+    let dk = sq.dims[3]
+    if hk_cnt == 0 || hv_cnt < hk_cnt || (hv_cnt % hk_cnt) != 0 {
+        fail graph_err("recurrence", "invalid head ratio hv=$hv_cnt hk=$hk_cnt")
+    }
+    let group = hv_cnt / hk_cnt
+    let mat_n = dk * dv
+
+    let dq = vr_zeros(q.len())
+    let dk_out = vr_zeros(k.len())
+    let dv_out = vr_zeros(v.len())
+    let dst_init = vr_zeros(b_cnt * hv_cnt * mat_n)
+    let dbeta = vr_zeros(beta.len())
+    let dalpha = vr_zeros(if has_alpha { alpha.len() } else { 0 })
+
+    let hist = vr_zeros((t_len + 1) * mat_n)
+    let qh_all = vr_zeros(t_len * dk)
+    let kh_all = vr_zeros(t_len * dk)
+    let iq_all = vr_zeros(t_len)
+    let ik_all = vr_zeros(t_len)
+    let err_all = vr_zeros(t_len * dv)
+    let ds = vr_zeros(mat_n)
+    let ds_tot = vr_zeros(mat_n)
+    let dqh = vr_zeros(dk)
+    let dkh = vr_zeros(dk)
+    let ddelta = vr_zeros(dv)
+
+    for b in 0..b_cnt {
+        for hv in 0..hv_cnt {
+            let hk = hv / group
+            let st_off = (b * hv_cnt + hv) * mat_n
+            for j in 0..mat_n {
+                hist[j] = if has_state { state_in[st_off + j] } else { 0.0 }
+            }
+            for t in 0..t_len {
+                let qk_off = ((b * hk_cnt + hk) * t_len + t) * dk
+                let v_off = ((b * hv_cnt + hv) * t_len + t) * dv
+                let t_dk = t * dk
+                if attr.l2_norm_qk {
+                    let sqs: f64 = 0.0
+                    let sks: f64 = 0.0
+                    for i in 0..dk {
+                        let qv = q[qk_off + i]
+                        let kv = k[qk_off + i]
+                        sqs += qv * qv
+                        sks += kv * kv
+                    }
+                    let iq = 1.0 / std.f64.sqrt(sqs + VR_GDN_L2_EPS)
+                    let ik = 1.0 / std.f64.sqrt(sks + VR_GDN_L2_EPS)
+                    iq_all[t] = iq
+                    ik_all[t] = ik
+                    for i in 0..dk {
+                        qh_all[t_dk + i] = q[qk_off + i] * iq
+                        kh_all[t_dk + i] = k[qk_off + i] * ik
+                    }
+                } else {
+                    iq_all[t] = 1.0
+                    ik_all[t] = 1.0
+                    for i in 0..dk {
+                        qh_all[t_dk + i] = q[qk_off + i]
+                        kh_all[t_dk + i] = k[qk_off + i]
+                    }
+                }
+                let l_t: f64 = if has_alpha {
+                    alpha[vr_bht_index(salpha, b, hv, t, attr.layout_bht)]
+                } else {
+                    0.0
+                }
+                let a_t = std.f64.exp(l_t)
+                let b_t = beta[vr_bht_index(sbeta, b, hv, t, attr.layout_bht)]
+                let p_off = t * mat_n
+                let n_off = (t + 1) * mat_n
+                for idx in 0..mat_n { hist[n_off + idx] = a_t * hist[p_off + idx] }
+                let e_off = t * dv
+                for j in 0..dv {
+                    let pred: f64 = 0.0
+                    for i in 0..dk { pred += hist[n_off + i * dv + j] * kh_all[t_dk + i] }
+                    err_all[e_off + j] = v[v_off + j] - pred
+                }
+                for i in 0..dk {
+                    let ki = kh_all[t_dk + i]
+                    for j in 0..dv {
+                        hist[n_off + i * dv + j] += ki * (b_t * err_all[e_off + j])
+                    }
+                }
+            }
+            for j in 0..mat_n {
+                ds[j] = if has_dstate { dstate_out[st_off + j] } else { 0.0 }
+            }
+            let t = t_len
+            while t > 0 {
+                t -= 1
+                let qk_off = ((b * hk_cnt + hk) * t_len + t) * dk
+                let v_off = ((b * hv_cnt + hv) * t_len + t) * dv
+                let t_dk = t * dk
+                let e_off = t * dv
+                let p_off = t * mat_n
+                let c_off = (t + 1) * mat_n
+                let bi = vr_bht_index(sbeta, b, hv, t, attr.layout_bht)
+                let b_t = beta[bi]
+                let a_t: f64 = if has_alpha {
+                    let ai = vr_bht_index(salpha, b, hv, t, attr.layout_bht)
+                    std.f64.exp(alpha[ai])
+                } else {
+                    1.0
+                }
+                for i in 0..dk {
+                    let qi = qh_all[t_dk + i]
+                    let q_acc: f64 = 0.0
+                    for j in 0..dv {
+                        let dy = d_out[v_off + j]
+                        q_acc += hist[c_off + i * dv + j] * dy
+                        ds_tot[i * dv + j] = ds[i * dv + j] + qi * dy
+                    }
+                    dqh[i] = q_acc
+                }
+                for j in 0..dv {
+                    let dd: f64 = 0.0
+                    for i in 0..dk { dd += ds_tot[i * dv + j] * kh_all[t_dk + i] }
+                    ddelta[j] = dd
+                    dbeta[bi] += dd * err_all[e_off + j]
+                    dv_out[v_off + j] += b_t * dd
+                }
+                let da_acc: f64 = 0.0
+                for i in 0..dk {
+                    let ki = kh_all[t_dk + i]
+                    let k_acc: f64 = 0.0
+                    for j in 0..dv {
+                        let err_j = err_all[e_off + j]
+                        let delta_j = b_t * err_j
+                        let derr_j = b_t * ddelta[j]
+                        let dpred_j = -derr_j
+                        let s_prv = hist[p_off + i * dv + j]
+                        let s_tilde = a_t * s_prv
+                        let dst = ds_tot[i * dv + j]
+                        k_acc += dst * delta_j + s_tilde * dpred_j
+                        let ds_t = dst + ki * dpred_j
+                        da_acc += ds_t * s_prv
+                        ds[i * dv + j] = a_t * ds_t
+                    }
+                    dkh[i] = k_acc
+                }
+                if has_alpha {
+                    let ai = vr_bht_index(salpha, b, hv, t, attr.layout_bht)
+                    dalpha[ai] += da_acc * a_t
+                }
+                if attr.l2_norm_qk {
+                    let iq = iq_all[t]
+                    let ik = ik_all[t]
+                    let qdot: f64 = 0.0
+                    let kdot: f64 = 0.0
+                    for i in 0..dk {
+                        qdot += dqh[i] * qh_all[t_dk + i]
+                        kdot += dkh[i] * kh_all[t_dk + i]
+                    }
+                    for i in 0..dk {
+                        dq[qk_off + i] += iq * (dqh[i] - qh_all[t_dk + i] * qdot)
+                        dk_out[qk_off + i] += ik * (dkh[i] - kh_all[t_dk + i] * kdot)
+                    }
+                } else {
+                    for i in 0..dk {
+                        dq[qk_off + i] += dqh[i]
+                        dk_out[qk_off + i] += dkh[i]
+                    }
+                }
+            }
+            for j in 0..mat_n { dst_init[st_off + j] = ds[j] }
+        }
+    }
+    (dq, dk_out, dv_out, dst_init, dbeta, dalpha)
+}
+
+priv fn vr_router_topk(
+    logits: [f64],
+    sl: Shape,
+    has_bias: bool,
+    bias: [f64],
+    attr: RouterAttr,
+) -> (Vec<f64>, Vec<f64>) fails { GraphError } {
+    let e_cnt = attr.num_experts.to_u64()
+    let k = attr.top_k.to_u64()
+    if e_cnt == 0 || k > e_cnt {
+        fail graph_err("router", "invalid RouterTopK E=$e_cnt top_k=$k")
+    }
+    let last = sl.last()
+    if last != e_cnt {
+        fail graph_err("router", "RouterTopK logits last dim $last != num_experts $e_cnt")
+    }
+    let rows = logits.len() / e_cnt
+    let out_w = vr_zeros(rows * k)
+    let out_i = vr_zeros(rows * k)
+    let scores = vr_zeros(e_cnt)
+    let sel = vr_zeros(e_cnt)
+    let rscale = attr.route_scale().to_f64()
+
+    for r in 0..rows {
+        let base = r * e_cnt
+        match attr.score_kind {
+            .Softmax => {
+                let m = vr_neg_inf()
+                for j in 0..e_cnt {
+                    if logits[base + j] > m { m = logits[base + j] }
+                }
+                let s: f64 = 0.0
+                for j in 0..e_cnt {
+                    let e = std.f64.exp(logits[base + j] - m)
+                    scores[j] = e
+                    s += e
+                }
+                if s > 0.0 {
+                    for j in 0..e_cnt { scores[j] = scores[j] / s }
+                }
+            }
+            .Sigmoid | .GroupLimitedSigmoid => {
+                for j in 0..e_cnt { scores[j] = vr_sigmoid(logits[base + j]) }
+            }
+        }
+        for j in 0..e_cnt {
+            sel[j] = scores[j] + (if has_bias && j < bias.len() { bias[j] } else { 0.0 })
+        }
+        let gkeep: Vec<bool> = []
+        let use_grp_keep = false
+        let grp_sz: u64 = 1
+        if attr.score_kind is .GroupLimitedSigmoid {
+            let ng = if attr.num_groups > 0 { attr.num_groups.to_u64() } else { 1 }
+            let tkg = if attr.topk_groups > 0 { attr.topk_groups.to_u64() } else { ng }
+            if ng > 1 && (e_cnt % ng) != 0 {
+                fail graph_err("router", "GroupLimitedSigmoid num_experts $e_cnt not divisible by num_groups $ng")
+            }
+            if ng > 1 && tkg < ng {
+                let gsz = e_cnt / ng
+                grp_sz = gsz
+                use_grp_keep = true
+                let gscores = vr_zeros(ng)
+                for g in 0..ng {
+                    let b1 = vr_neg_inf()
+                    let b2 = vr_neg_inf()
+                    for j in 0..gsz {
+                        let v = sel[g * gsz + j]
+                        if v >= b1 {
+                            b2 = b1
+                            b1 = v
+                        } else if v > b2 {
+                            b2 = v
+                        }
+                    }
+                    gscores[g] = if gsz >= 2 { b1 + b2 } else { b1 }
+                }
+                let (_, keep_g) = vr_select_topk_1d(gscores, tkg, true)
+                for _ in 0..ng { gkeep.push(false) }
+                for j in 0..keep_g.len() { gkeep[keep_g[j]] = true }
+                for g in 0..ng {
+                    if !gkeep[g] {
+                        for j in 0..gsz { sel[g * gsz + j] = vr_neg_inf() }
+                    }
+                }
+            }
+        }
+        let ti: Vec<u64> = if use_grp_keep {
+            let picked: Vec<bool> = Vec.with_capacity(e_cnt)
+            for _ in 0..e_cnt { picked.push(false) }
+            let chosen: Vec<u64> = Vec.with_capacity(k)
+            for _ in 0..k {
+                let have = false
+                let best_i: u64 = 0
+                let best_kept = false
+                let best_v = vr_neg_inf()
+                for j in 0..e_cnt {
+                    if picked[j] { continue }
+                    let jk = gkeep[j / grp_sz]
+                    let jv = sel[j]
+                    if !have || (jk && !best_kept) || (jk == best_kept && (jv > best_v || (jv == best_v && j < best_i))) {
+                        have = true
+                        best_i = j
+                        best_kept = jk
+                        best_v = jv
+                    }
+                }
+                picked[best_i] = true
+                chosen.push(best_i)
+            }
+            chosen
+        } else {
+            let (_, idxs) = vr_select_topk_1d(sel, k, true)
+            idxs
+        }
+        let wsum: f64 = 0.0
+        for j in 0..k {
+            let is_dropped = use_grp_keep && !gkeep[ti[j] / grp_sz]
+            let wj = if is_dropped { 0.0 } else { scores[ti[j]] }
+            out_w[r * k + j] = wj
+            out_i[r * k + j] = ti[j].to_f64()
+            wsum += wj
+        }
+        if attr.renorm && wsum > 0.0 {
+            for j in 0..k { out_w[r * k + j] = out_w[r * k + j] / wsum }
+        }
+        if rscale != 1.0 {
+            for j in 0..k { out_w[r * k + j] = out_w[r * k + j] * rscale }
+        }
+    }
+    (out_w, out_i)
+}
+
+priv fn vr_moe_dispatch(x: [f64], sx: Shape, indices: [f64], attr: MoeAttr) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { GraphError } {
+    if sx.rank() < 2 {
+        fail graph_err("moe_dispatch", "MoEDispatch expects 2D [N, D]")
+    }
+    let n = sx.dims[0]
+    let d = sx.dims[1]
+    let e_cnt = attr.num_experts.to_u64()
+    let k = attr.top_k.to_u64()
+    let nk = n * k
+    let counts: Vec<u64> = Vec.with_capacity(e_cnt)
+    for _ in 0..e_cnt { counts.push(0) }
+    for i in 0..nk {
+        let ei = indices[i].to_i64()
+        if ei < 0 || ei.to_u64() >= e_cnt {
+            fail graph_err("moe_dispatch", "expert index $ei out of range 0..$e_cnt")
+        }
+        counts[ei.to_u64()] += 1
+    }
+    let offsets = vr_zeros(e_cnt + 1)
+    let cursor: Vec<u64> = Vec.with_capacity(e_cnt)
+    let acc: u64 = 0
+    for e in 0..e_cnt {
+        offsets[e] = acc.to_f64()
+        cursor.push(acc)
+        acc += counts[e]
+    }
+    offsets[e_cnt] = acc.to_f64()
+    let permuted = vr_zeros(nk * d)
+    let gather_idx = vr_zeros(nk)
+    for tok in 0..n {
+        for slot in 0..k {
+            let flat = tok * k + slot
+            let e = indices[flat].to_u64()
+            let dst = cursor[e]
+            cursor[e] = dst + 1
+            gather_idx[flat] = dst.to_f64()
+            let src_o = tok * d
+            let dst_o = dst * d
+            for j in 0..d { permuted[dst_o + j] = x[src_o + j] }
+        }
+    }
+    (permuted, offsets, gather_idx)
+}
+
+priv fn vr_moe_combine(
+    expert_out: [f64],
+    se: Shape,
+    weights: [f64],
+    gather_idx: [f64],
+    out_sh: Shape,
+    attr: MoeAttr,
+) -> Vec<f64> fails { GraphError } {
+    let n = if out_sh.rank() >= 1 { out_sh.dims[0] } else { 1 }
+    let d = if se.rank() >= 2 { se.dims[1] } else { 1 }
+    let k = attr.top_k.to_u64()
+    let nk = n * k
+    let out = vr_zeros(n * d)
+    for tok in 0..n {
+        for slot in 0..k {
+            let flat = tok * k + slot
+            let src = gather_idx[flat].to_i64()
+            if src < 0 || src.to_u64() >= nk {
+                fail graph_err("moe_combine", "gather_idx $src out of range 0..$nk")
+            }
+            let w = weights[flat]
+            let src_o = src.to_u64() * d
+            let dst_o = tok * d
+            for j in 0..d { out[dst_o + j] += w * expert_out[src_o + j] }
+        }
+    }
+    out
+}
+
+priv fn vr_gated_glu(gate: [f64], up: [f64], attr: GluAttr) -> Vec<f64> {
+    let n = gate.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let alpha = attr.alpha().to_f64()
+    let limit = attr.limit().to_f64()
+    for i in 0..n {
+        let g = gate[i]
+        let u = up[i]
+        let y: f64 = match attr.kind {
+            .SwiGlu => vr_silu(g) * (if attr.plus_one { u + 1.0 } else { u })
+            .GeGlu => vr_gelu(g) * (if attr.plus_one { u + 1.0 } else { u })
+            .GeGluTanh => vr_gelu_tanh(g) * (if attr.plus_one { u + 1.0 } else { u })
+            .ReGlu => (if g > 0.0 { g } else { 0.0 }) * (if attr.plus_one { u + 1.0 } else { u })
+            .ClampedAlphaSwiGlu => {
+                let gc = if limit > 0.0 && g > limit { limit } else { g }
+                let uc = if limit > 0.0 { vr_clamp(u, -limit, limit) } else { u }
+                let u_term = if attr.plus_one { uc + 1.0 } else { uc }
+                gc * vr_sigmoid(alpha * gc) * u_term
+            }
+        }
+        out.push(y)
+    }
+    out
+}
+
+priv fn vr_gated_glu_backward(d_out: [f64], gate: [f64], up: [f64], attr: GluAttr) -> (Vec<f64>, Vec<f64>) {
+    let n = gate.len()
+    let dg: Vec<f64> = Vec.with_capacity(n)
+    let du: Vec<f64> = Vec.with_capacity(n)
+    let alpha = attr.alpha().to_f64()
+    let limit = attr.limit().to_f64()
+    for i in 0..n {
+        let dy = d_out[i]
+        let g = gate[i]
+        let u = up[i]
+        match attr.kind {
+            .SwiGlu => {
+                let ut = if attr.plus_one { u + 1.0 } else { u }
+                dg.push(dy * vr_silu_grad(g) * ut)
+                du.push(dy * vr_silu(g))
+            }
+            .GeGlu => {
+                let ut = if attr.plus_one { u + 1.0 } else { u }
+                dg.push(dy * vr_gelu_grad(g) * ut)
+                du.push(dy * vr_gelu(g))
+            }
+            .GeGluTanh => {
+                let ut = if attr.plus_one { u + 1.0 } else { u }
+                dg.push(dy * vr_gelu_tanh_grad(g) * ut)
+                du.push(dy * vr_gelu_tanh(g))
+            }
+            .ReGlu => {
+                let ut = if attr.plus_one { u + 1.0 } else { u }
+                let act = if g > 0.0 { g } else { 0.0 }
+                let dact = if g > 0.0 { 1.0 } else { 0.0 }
+                dg.push(dy * dact * ut)
+                du.push(dy * act)
+            }
+            .ClampedAlphaSwiGlu => {
+                let g_clamped = limit > 0.0 && g > limit
+                let gc = if g_clamped { limit } else { g }
+                let u_lo = limit > 0.0 && u < -limit
+                let u_hi = limit > 0.0 && u > limit
+                let uc = if limit > 0.0 { vr_clamp(u, -limit, limit) } else { u }
+                let ut = if attr.plus_one { uc + 1.0 } else { uc }
+                let sig = vr_sigmoid(alpha * gc)
+                let act = gc * sig
+                let dact = sig * (1.0 + alpha * gc * (1.0 - sig))
+                dg.push(if g_clamped { 0.0 } else { dy * dact * ut })
+                du.push(if u_lo || u_hi { 0.0 } else { dy * act })
+            }
+        }
+    }
+    (dg, du)
+}
+
+priv fn vr_ce_row_loss(logits: [f64], base: u64, v: u64, target: i64, ignore: i64, ls: f64) -> (bool, f64) fails { GraphError } {
+    if target == ignore { return (false, 0.0) }
+    if target < 0 || target.to_u64() >= v {
+        fail graph_err("cross_entropy", "target $target out of range 0..$v")
+    }
+    let m = vr_neg_inf()
+    for j in 0..v {
+        let val = logits[base + j]
+        if val > m { m = val }
+    }
+    let s: f64 = 0.0
+    let sum_shifted: f64 = 0.0
+    for j in 0..v {
+        let shifted = logits[base + j] - m
+        s += std.f64.exp(shifted)
+        sum_shifted += shifted
+    }
+    let ln_s = std.f64.ln(s)
+    let nll = ln_s - (logits[base + target.to_u64()] - m)
+    if ls > 0.0 {
+        let smooth = ln_s - (sum_shifted / v.to_f64())
+        return (true, (1.0 - ls) * nll + ls * smooth)
+    }
+    (true, nll)
+}
+
+priv fn vr_cross_entropy(logits: [f64], targets: [f64], attr: CrossEntropyAttr) -> Vec<f64> fails { GraphError } {
+    let n = targets.len()
+    if n == 0 { return [0.0] }
+    let v = logits.len() / n
+    let ignore = attr.ignore_index.to_i64()
+    let ls = attr.label_smoothing().to_f64()
+    let total: f64 = 0.0
+    let cnt: u64 = 0
+    for i in 0..n {
+        let (ok, val) = vr_ce_row_loss(logits, i * v, v, targets[i].to_i64(), ignore, ls)?
+        if ok {
+            total += val
+            cnt += 1
+        }
+    }
+    [if cnt > 0 { total / cnt.to_f64() } else { 0.0 }]
+}
+
+priv fn vr_chunked_cross_entropy(
+    hidden: [f64],
+    sh: Shape,
+    lm_w: [f64],
+    sw: Shape,
+    targets: [f64],
+    attr: CrossEntropyAttr,
+) -> Vec<f64> fails { GraphError } {
+    let n = targets.len()
+    if n == 0 { return [0.0] }
+    let d = sh.last()
+    let v = if sw.rank() >= 1 { sw.dims[0] } else { 1 }
+    let ignore = attr.ignore_index.to_i64()
+    let ls = attr.label_smoothing().to_f64()
+    let row = vr_zeros(v)
+    let total: f64 = 0.0
+    let cnt: u64 = 0
+    for i in 0..n {
+        let h_off = i * d
+        for j in 0..v {
+            let acc: f64 = 0.0
+            let w_off = j * d
+            for k in 0..d { acc += hidden[h_off + k] * lm_w[w_off + k] }
+            row[j] = acc
+        }
+        let (ok, val) = vr_ce_row_loss(row, 0, v, targets[i].to_i64(), ignore, ls)?
+        if ok {
+            total += val
+            cnt += 1
+        }
+    }
+    [if cnt > 0 { total / cnt.to_f64() } else { 0.0 }]
+}
+
+priv fn vr_cross_entropy_backward(
+    dloss: [f64],
+    logits: [f64],
+    targets: [f64],
+    attr: CrossEntropyAttr,
+) -> Vec<f64> fails { GraphError } {
+    let out = vr_zeros(logits.len())
+    let n = targets.len()
+    if n == 0 || dloss.is_empty() { return out }
+    let v = logits.len() / n
+    let ignore = attr.ignore_index.to_i64()
+    let ls = attr.label_smoothing().to_f64()
+    let cnt: u64 = 0
+    for i in 0..n {
+        if targets[i].to_i64() != ignore { cnt += 1 }
+    }
+    if cnt == 0 { return out }
+    let scale = dloss[0] / cnt.to_f64()
+    let smooth_share = ls / v.to_f64()
+    let one_m_ls = 1.0 - ls
+    for i in 0..n {
+        let t = targets[i].to_i64()
+        if t == ignore { continue }
+        if t < 0 || t.to_u64() >= v {
+            fail graph_err("cross_entropy_bwd", "target $t out of range 0..$v")
+        }
+        let base = i * v
+        let m = vr_neg_inf()
+        for j in 0..v {
+            if logits[base + j] > m { m = logits[base + j] }
+        }
+        let s: f64 = 0.0
+        for j in 0..v { s += std.f64.exp(logits[base + j] - m) }
+        for j in 0..v {
+            let p = std.f64.exp(logits[base + j] - m) / s
+            let tgt = if j == t.to_u64() { one_m_ls + smooth_share } else { smooth_share }
+            out[base + j] = scale * (p - tgt)
+        }
+    }
+    out
+}
+
+/// Evaluates `g` in topological order in exact CPU IEEE-754 `f64` arithmetic.
+pub fn eval_graph_cpu_f64(g: Graph, env: EvalEnv) -> EvalResult fails { GraphError } {
+    let order = toposort(g)?
+    let all: Map<u32, Vec<f64>> = Map.new()
+    let aux: Map<u64, Vec<f64>> = Map.new()
+    let updated_states: Map<u32, Vec<f64>> = Map.new()
+    let empty_f64: Vec<f64> = []
+
+    for oi in 0..order.len() {
+        let id = order[oi]
+        let idx = id.to_u64()
+        let nd = g.nodes[idx]
+        let out_sh = nd.meta.shape.clone()
+        let out_n = out_sh.numel()
+
+        let primary: Vec<f64> = match nd.op {
+            .Input => {
+                let v = vr_get_u32_vec(env.tensors, id.idx, "input '${nd.name}' (%${id.idx})")?
+                if v.len() != out_n {
+                    fail graph_err("shape", "input '${nd.name}' (%${id.idx}) len ${v.len()} != expected $out_n")
+                }
+                v
+            }
+            .Param => {
+                let v = vr_get_u32_vec(env.tensors, id.idx, "param '${nd.name}' (%${id.idx})")?
+                if v.len() != out_n {
+                    fail graph_err("shape", "param '${nd.name}' (%${id.idx}) len ${v.len()} != expected $out_n")
+                }
+                v
+            }
+            .StateRead { state_slot } => {
+                let v = if env.states.get_view(state_slot) is .Some(sv) {
+                    let cp: Vec<f64> = Vec.with_capacity(sv.len())
+                    for j in 0..sv.len() { cp.push(sv[j]) }
+                    cp
+                } else {
+                    vr_get_u32_vec(env.tensors, id.idx, "state slot $state_slot (%${id.idx})")?
+                }
+                if v.len() != out_n {
+                    fail graph_err("shape", "state slot $state_slot len ${v.len()} != expected $out_n")
+                }
+                v
+            }
+            .ConstScalar { value_bits, dtype } => [decode_scalar_bits(value_bits, dtype)]
+            .Fill { value_bits, dtype } => vr_fill_vec(out_n, decode_scalar_bits(value_bits, dtype))
+            .TupleGet { index } => {
+                let src = nd.inputs[0]
+                if index == 0 {
+                    vr_get_node(all, src)?
+                } else {
+                    vr_get_u64_vec(aux, aux_key(src, index), "aux slot $index of %${src.idx}")?
+                }
+            }
+            .Unary(u) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let res: Vec<f64> = Vec.with_capacity(x.len())
+                for j in 0..x.len() { res.push(vr_eval_unary(u, x[j])) }
+                res
+            }
+            .UnaryClamp { lo_bits, hi_bits } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let lo = f32_from_bits(lo_bits).to_f64()
+                let hi = f32_from_bits(hi_bits).to_f64()
+                let res: Vec<f64> = Vec.with_capacity(x.len())
+                for j in 0..x.len() { res.push(vr_clamp(x[j], lo, hi)) }
+                res
+            }
+            .UnaryScaleBias { scale_bits, bias_bits } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let sc = f32_from_bits(scale_bits).to_f64()
+                let bi = f32_from_bits(bias_bits).to_f64()
+                let res: Vec<f64> = Vec.with_capacity(x.len())
+                for j in 0..x.len() { res.push(x[j] * sc + bi) }
+                res
+            }
+            .Binary(bop) => {
+                let a = vr_get_node(all, nd.inputs[0])?
+                let b = vr_get_node(all, nd.inputs[1])?
+                vr_binary(bop, a, g.shape_of(nd.inputs[0]), b, g.shape_of(nd.inputs[1]))?
+            }
+            .Where => {
+                let c = vr_get_node(all, nd.inputs[0])?
+                let a = vr_get_node(all, nd.inputs[1])?
+                let b = vr_get_node(all, nd.inputs[2])?
+                vr_where(c, g.shape_of(nd.inputs[0]), a, g.shape_of(nd.inputs[1]), b, g.shape_of(nd.inputs[2]))?
+            }
+            .Cast { to } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let res: Vec<f64> = Vec.with_capacity(x.len())
+                for j in 0..x.len() { res.push(vr_cast_f64(x[j], to)) }
+                res
+            }
+            .Detach | .Copy | .RematBegin { .. } | .RematEnd { .. } => vr_get_node(all, nd.inputs[0])?
+            .StateWrite { state_slot } => {
+                let v = vr_get_node(all, nd.inputs[0])?
+                let cp = vr_copy_f64(v)
+                updated_states.insert(state_slot, move cp)
+                v
+            }
+            .Softmax { axis } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_softmax(x, g.shape_of(nd.inputs[0]), axis)?
+            }
+            .Reduce { kind, axis, .. } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_reduce(kind, x, g.shape_of(nd.inputs[0]), axis)?
+            }
+            .TopK { k, axis, largest } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let (vals, idxs) = vr_topk(x, g.shape_of(nd.inputs[0]), k, axis, largest)?
+                aux.insert(aux_key(id, 1), move idxs)
+                vals
+            }
+            .Reshape => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                if x.len() != out_n {
+                    fail graph_err("reshape", "Reshape %${id.idx} numel mismatch: ${x.len()} vs $out_n")
+                }
+                x
+            }
+            .Transpose { perm } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_transpose(x, g.shape_of(nd.inputs[0]), out_sh, perm)?
+            }
+            .Slice { starts, steps, .. } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_slice(x, g.shape_of(nd.inputs[0]), out_sh, starts, steps)
+            }
+            .Concat { axis } => {
+                let parts: Vec<Vec<f64>> = Vec.with_capacity(nd.inputs.len())
+                let shapes: Vec<Shape> = Vec.with_capacity(nd.inputs.len())
+                for j in 0..nd.inputs.len() {
+                    let pv = vr_get_node(all, nd.inputs[j])?
+                    parts.push(move pv)
+                    shapes.push(g.shape_of(nd.inputs[j]))
+                }
+                vr_concat(parts, shapes, out_sh, axis)?
+            }
+            .Pad { mode, before, after, value_bits } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let sx = g.shape_of(nd.inputs[0])
+                if mode is .Constant {
+                    let pv = decode_scalar_bits(value_bits, nd.meta.dtype)
+                    vr_pad(x, sx, out_sh, before, pv)
+                } else {
+                    vv_pad_mode(x, sx, out_sh, mode, before, after)?
+                }
+            }
+            .BroadcastTo => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_broadcast_to(x, g.shape_of(nd.inputs[0]), out_sh)?
+            }
+            .LinearQ(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let w_raw = vr_get_node(all, nd.inputs[1])?
+                let sx = g.shape_of(nd.inputs[0])
+                let sw = g.shape_of(nd.inputs[1])
+                let cur: u64 = 2
+                let scales = if attr.has_scales && cur < nd.inputs.len() {
+                    let v = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                    v
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let qbias = if attr.has_qbias && cur < nd.inputs.len() {
+                    let v = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                    v
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let w_eff = if !attr.quant.is_none() && !(attr.quant is .Gguf { .. }) {
+                    if !attr.has_scales || scales.is_empty() {
+                        fail graph_err("dequant", "LinearQ %${id.idx}: quantized weight requires scale tensor")
+                    }
+                    vr_dequant_weight(w_raw, sw, attr.quant, scales, attr.has_qbias, qbias)?
+                } else {
+                    w_raw
+                }
+                let (mm, mm_sh) = vr_matmul_nd(x, sx, w_eff, sw, attr.trans_a, attr.trans_b)?
+                if attr.has_bias && cur < nd.inputs.len() {
+                    let b_id = nd.inputs[cur]
+                    let bv = vr_get_node(all, b_id)?
+                    vr_binary(.Add, mm, mm_sh, bv, g.shape_of(b_id))?
+                } else {
+                    mm
+                }
+            }
+            .BatchMatMul { trans_a, trans_b } => {
+                let a = vr_get_node(all, nd.inputs[0])?
+                let b = vr_get_node(all, nd.inputs[1])?
+                let (mm, _) = vr_matmul_nd(a, g.shape_of(nd.inputs[0]), b, g.shape_of(nd.inputs[1]), trans_a, trans_b)?
+                mm
+            }
+            .GroupedMatMulQ { trans_b, quant, num_experts } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let w_raw = vr_get_node(all, nd.inputs[1])?
+                let offsets = vr_get_node(all, nd.inputs[2])?
+                let sw = g.shape_of(nd.inputs[1])
+                let w_eff = if !quant.is_none() && !(quant is .Gguf { .. }) {
+                    if nd.inputs.len() < 4 {
+                        fail graph_err("dequant", "GroupedMatMulQ %${id.idx}: quantized weight requires scale tensor")
+                    }
+                    let sc = vr_get_node(all, nd.inputs[3])?
+                    if nd.inputs.len() >= 5 {
+                        let qb = vr_get_node(all, nd.inputs[4])?
+                        vr_dequant_weight(w_raw, sw, quant, sc, true, qb)?
+                    } else {
+                        vr_dequant_weight(w_raw, sw, quant, sc, false, empty_f64)?
+                    }
+                } else {
+                    w_raw
+                }
+                vr_grouped_matmul(x, g.shape_of(nd.inputs[0]), w_eff, sw, offsets, trans_b, num_experts)?
+            }
+            .Embedding => {
+                let w = vr_get_node(all, nd.inputs[0])?
+                let idxs = vr_get_node(all, nd.inputs[1])?
+                vr_embedding(w, g.shape_of(nd.inputs[0]), idxs)?
+            }
+            .Gather { axis } => {
+                let src = vr_get_node(all, nd.inputs[0])?
+                let idxs = vr_get_node(all, nd.inputs[1])?
+                vr_gather(src, g.shape_of(nd.inputs[0]), idxs, g.shape_of(nd.inputs[1]), axis)?
+            }
+            .ScatterAdd { axis } => {
+                let dst = vr_get_node(all, nd.inputs[0])?
+                let idxs = vr_get_node(all, nd.inputs[1])?
+                let src = vr_get_node(all, nd.inputs[2])?
+                vr_scatter_add(dst, g.shape_of(nd.inputs[0]), idxs, g.shape_of(nd.inputs[1]), src, g.shape_of(nd.inputs[2]), axis)?
+            }
+            .KVCacheUpdate { axis } => {
+                let cache = vr_get_node(all, nd.inputs[0])?
+                let nkv = vr_get_node(all, nd.inputs[1])?
+                let pos = vr_get_node(all, nd.inputs[2])?
+                vr_kv_cache_update(cache, g.shape_of(nd.inputs[0]), nkv, g.shape_of(nd.inputs[1]), pos, g.shape_of(nd.inputs[2]), axis)?
+            }
+            .RMSNorm(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let has_w = !(attr.kind is .RmsUnit) && nd.inputs.len() >= 2
+                let w = if has_w { vr_get_node(all, nd.inputs[1])? } else { vr_copy_f64(empty_f64) }
+                vr_rmsnorm(x, g.shape_of(nd.inputs[0]), has_w, w, attr)
+            }
+            .RMSNormGated(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let gate = vr_get_node(all, nd.inputs[1])?
+                let has_w = !(attr.kind is .RmsUnit) && nd.inputs.len() >= 3
+                let w = if has_w { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                let normed = vr_rmsnorm(x, g.shape_of(nd.inputs[0]), has_w, w, attr)
+                let g_act: Vec<f64> = Vec.with_capacity(gate.len())
+                for j in 0..gate.len() {
+                    g_act.push(if attr.gate_silu { vr_silu(gate[j]) } else { gate[j] })
+                }
+                vr_binary(.Mul, normed, g.shape_of(nd.inputs[0]), g_act, g.shape_of(nd.inputs[1]))?
+            }
+            .ResidualRmsNorm(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let r = vr_get_node(all, nd.inputs[1])?
+                let res = vr_binary(.Add, x, g.shape_of(nd.inputs[0]), r, g.shape_of(nd.inputs[1]))?
+                let has_w = !(attr.kind is .RmsUnit) && nd.inputs.len() >= 3
+                let w = if has_w { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                let normed = vr_rmsnorm(res, out_sh, has_w, w, attr)
+                aux.insert(aux_key(id, 1), move res)
+                normed
+            }
+            .LayerNorm { eps_bits, has_bias } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let n_in = nd.inputs.len()
+                let has_w = n_in >= 3 || (n_in == 2 && !has_bias)
+                let w = if has_w { vr_get_node(all, nd.inputs[1])? } else { vr_copy_f64(empty_f64) }
+                let b = if has_bias && n_in >= 2 {
+                    vr_get_node(all, nd.inputs[if has_w { 2 } else { 1 }])?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                vr_layernorm(x, g.shape_of(nd.inputs[0]), has_w, w, has_bias, b, eps_bits)
+            }
+            .L2Norm { eps_bits } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_l2norm(x, g.shape_of(nd.inputs[0]), eps_bits)
+            }
+            .RoPE(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let pos = vr_get_node(all, nd.inputs[1])?
+                vr_rope(x, g.shape_of(nd.inputs[0]), pos, g.shape_of(nd.inputs[1]), attr, false)
+            }
+            .SDPA(attr) => {
+                let q = vr_get_node(all, nd.inputs[0])?
+                let k = vr_get_node(all, nd.inputs[1])?
+                let v = vr_get_node(all, nd.inputs[2])?
+                let cur: u64 = 3
+                let mask_dt: DType = .F32
+                let sm = Shape.scalar()
+                let mask = if attr.has_mask_tensor && cur < nd.inputs.len() {
+                    let mid = nd.inputs[cur]
+                    mask_dt = g.dtype_of(mid)
+                    sm = g.shape_of(mid)
+                    cur += 1
+                    vr_get_node(all, mid)?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let sinks = if attr.has_sinks && cur < nd.inputs.len() {
+                    let sid = nd.inputs[cur]
+                    cur += 1
+                    vr_get_node(all, sid)?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let ss = Shape.scalar()
+                let sparse = if attr.has_sparse_idx && cur < nd.inputs.len() {
+                    let spid = nd.inputs[cur]
+                    ss = g.shape_of(spid)
+                    cur += 1
+                    vr_get_node(all, spid)?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let has_gate = attr.is_gated_out && cur < nd.inputs.len()
+                let gate = if has_gate { vr_get_node(all, nd.inputs[cur])? } else { vr_copy_f64(empty_f64) }
+                let (o, lse) = vr_sdpa(
+                    q, g.shape_of(nd.inputs[0]),
+                    k, g.shape_of(nd.inputs[1]),
+                    v, g.shape_of(nd.inputs[2]),
+                    attr.has_mask_tensor, mask, sm, mask_dt,
+                    attr.has_sinks, sinks,
+                    attr.has_sparse_idx, sparse, ss,
+                    has_gate, gate, attr,
+                )?
+                if attr.return_lse {
+                    aux.insert(aux_key(id, 1), move lse)
+                }
+                o
+            }
+            .MLAAttend(attr) => {
+                let qn = vr_get_node(all, nd.inputs[0])?
+                let qp = vr_get_node(all, nd.inputs[1])?
+                let lat = vr_get_node(all, nd.inputs[2])?
+                let kp = vr_get_node(all, nd.inputs[3])?
+                let w = vr_get_node(all, nd.inputs[4])?
+                vr_mla_attend(qn, g.shape_of(nd.inputs[0]), qp, lat, g.shape_of(nd.inputs[2]), kp, g.shape_of(nd.inputs[3]), w, attr)?
+            }
+            .Pool1d { kernel, stride, is_max } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_pool1d(x, g.shape_of(nd.inputs[0]), out_sh, kernel, stride, is_max)
+            }
+            .SparseIndexer { top_k } => {
+                let q = vr_get_node(all, nd.inputs[0])?
+                let k = vr_get_node(all, nd.inputs[1])?
+                let has_w = nd.inputs.len() >= 3
+                let w = if has_w { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                vr_sparse_indexer(q, g.shape_of(nd.inputs[0]), k, g.shape_of(nd.inputs[1]), has_w, w, top_k)
+            }
+            .CausalConv1d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let w = vr_get_node(all, nd.inputs[1])?
+                let cur: u64 = 2
+                let bias = if attr.has_bias && cur < nd.inputs.len() {
+                    let bv = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                    bv
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let has_state = cur < nd.inputs.len()
+                let st = if has_state { vr_get_node(all, nd.inputs[cur])? } else { vr_copy_f64(empty_f64) }
+                let (o, new_st) = vr_causal_conv1d(x, g.shape_of(nd.inputs[0]), w, g.shape_of(nd.inputs[1]), attr.has_bias, bias, has_state, st, attr)?
+                if has_state {
+                    aux.insert(aux_key(id, 1), move new_st)
+                }
+                o
+            }
+            .RecurrenceSSD(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let dt_a = vr_get_node(all, nd.inputs[1])?
+                let bm = vr_get_node(all, nd.inputs[2])?
+                let cm = vr_get_node(all, nd.inputs[3])?
+                let has_st = attr.has_state
+                let st = vr_copy_f64(empty_f64)
+                if has_st {
+                    if nd.inputs.len() < 5 { fail graph_err("ssd", "RecurrenceSSD missing state input") }
+                    st = vr_get_node(all, nd.inputs[4])?
+                }
+                let (o, new_st) = vr_recurrence_ssd(
+                    x, g.shape_of(nd.inputs[0]), dt_a, g.shape_of(nd.inputs[1]),
+                    bm, g.shape_of(nd.inputs[2]), cm, has_st, st, attr,
+                )?
+                aux.insert(aux_key(id, 1), move new_st)
+                o
+            }
+            .RecurrenceDelta(attr) => {
+                let q = vr_get_node(all, nd.inputs[0])?
+                let k = vr_get_node(all, nd.inputs[1])?
+                let v = vr_get_node(all, nd.inputs[2])?
+                let beta = vr_get_node(all, nd.inputs[3])?
+                let sq = g.shape_of(nd.inputs[0])
+                let sv = g.shape_of(nd.inputs[2])
+                let cur: u64 = 4
+                let has_alpha = attr.has_alpha
+                let salpha = Shape.scalar()
+                let alpha = vr_copy_f64(empty_f64)
+                if has_alpha {
+                    if cur >= nd.inputs.len() { fail graph_err("delta", "RecurrenceDelta missing alpha input") }
+                    salpha = g.shape_of(nd.inputs[cur])
+                    alpha = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                }
+                let has_st = attr.has_state
+                let st = vr_copy_f64(empty_f64)
+                if has_st {
+                    if cur >= nd.inputs.len() { fail graph_err("delta", "RecurrenceDelta missing state input") }
+                    st = vr_get_node(all, nd.inputs[cur])?
+                }
+                let (o, new_st) = vr_recurrence_delta(
+                    q, sq, k, v, sv, beta, g.shape_of(nd.inputs[3]),
+                    has_alpha, alpha, salpha, has_st, st, attr,
+                )?
+                aux.insert(aux_key(id, 1), move new_st)
+                o
+            }
+            .RouterTopK(attr) => {
+                let logits = vr_get_node(all, nd.inputs[0])?
+                let has_b = attr.has_bias && nd.inputs.len() >= 2
+                let b = if has_b { vr_get_node(all, nd.inputs[1])? } else { vr_copy_f64(empty_f64) }
+                let (w, idxs) = vr_router_topk(logits, g.shape_of(nd.inputs[0]), has_b, b, attr)?
+                aux.insert(aux_key(id, 1), move idxs)
+                w
+            }
+            .MoEDispatch(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let idxs = vr_get_node(all, nd.inputs[1])?
+                let (perm, offs, gath) = vr_moe_dispatch(x, g.shape_of(nd.inputs[0]), idxs, attr)?
+                aux.insert(aux_key(id, 1), move offs)
+                aux.insert(aux_key(id, 2), move gath)
+                perm
+            }
+            .MoECombine(attr) => {
+                let eo = vr_get_node(all, nd.inputs[0])?
+                let w = vr_get_node(all, nd.inputs[1])?
+                let gath = vr_get_node(all, nd.inputs[2])?
+                vr_moe_combine(eo, g.shape_of(nd.inputs[0]), w, gath, out_sh, attr)?
+            }
+            .GatedGLU(attr) => {
+                let gate = vr_get_node(all, nd.inputs[0])?
+                let up = vr_get_node(all, nd.inputs[1])?
+                vr_gated_glu(gate, up, attr)
+            }
+            .CrossEntropy(attr) => {
+                let logits = vr_get_node(all, nd.inputs[0])?
+                let targets = vr_get_node(all, nd.inputs[1])?
+                vr_cross_entropy(logits, targets, attr)?
+            }
+            .ChunkedCrossEntropy(attr) => {
+                if nd.inputs.len() == 2 {
+                    let logits = vr_get_node(all, nd.inputs[0])?
+                    let targets = vr_get_node(all, nd.inputs[1])?
+                    vr_cross_entropy(logits, targets, attr)?
+                } else {
+                    let h = vr_get_node(all, nd.inputs[0])?
+                    let w = vr_get_node(all, nd.inputs[1])?
+                    let targets = vr_get_node(all, nd.inputs[2])?
+                    vr_chunked_cross_entropy(h, g.shape_of(nd.inputs[0]), w, g.shape_of(nd.inputs[1]), targets, attr)?
+                }
+            }
+            .AdamWStep(attr) => {
+                let p = vr_get_node(all, nd.inputs[0])?
+                let gr = vr_get_node(all, nd.inputs[1])?
+                let m = vr_get_node(all, nd.inputs[2])?
+                let v = vr_get_node(all, nd.inputs[3])?
+                let lr = attr.lr().to_f64()
+                let b1 = attr.beta1().to_f64()
+                let b2 = attr.beta2().to_f64()
+                let eps = attr.eps().to_f64()
+                let wd = attr.weight_decay().to_f64()
+                let gs = attr.grad_scale().to_f64()
+                let step = if attr.step > 0 { attr.step.to_f64() } else { 1.0 }
+                let bc1 = 1.0 - std.f64.pow(b1, step)
+                let bc2 = 1.0 - std.f64.pow(b2, step)
+                let p_new = vr_zeros(p.len())
+                let m_new = vr_zeros(p.len())
+                let v_new = vr_zeros(p.len())
+                for j in 0..p.len() {
+                    let pv = p[j]
+                    let gv = gr[j] * gs + (if !attr.decoupled && wd != 0.0 { wd * pv } else { 0.0 })
+                    let mn = b1 * m[j] + (1.0 - b1) * gv
+                    let vn = b2 * v[j] + (1.0 - b2) * gv * gv
+                    let mh = if bc1 != 0.0 { mn / bc1 } else { mn }
+                    let vh = if bc2 != 0.0 { vn / bc2 } else { vn }
+                    let p_dec = if attr.decoupled && wd != 0.0 { pv * (1.0 - lr * wd) } else { pv }
+                    p_new[j] = p_dec - lr * mh / (std.f64.sqrt(vh) + eps)
+                    m_new[j] = mn
+                    v_new[j] = vn
+                }
+                aux.insert(aux_key(id, 1), move m_new)
+                aux.insert(aux_key(id, 2), move v_new)
+                p_new
+            }
+            .SgdWStep(attr) => {
+                let p = vr_get_node(all, nd.inputs[0])?
+                let gr = vr_get_node(all, nd.inputs[1])?
+                let has_mom = nd.inputs.len() >= 3
+                let vel = if has_mom { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                let lr = attr.lr().to_f64()
+                let mom = attr.momentum().to_f64()
+                let wd = attr.weight_decay().to_f64()
+                let p_new = vr_zeros(p.len())
+                if has_mom {
+                    let v_new = vr_zeros(p.len())
+                    for j in 0..p.len() {
+                        let pv = p[j] * (1.0 - lr * wd)
+                        let gv = gr[j]
+                        let vn = mom * vel[j] + gv
+                        let upd = if attr.nesterov { gv + mom * vn } else { vn }
+                        p_new[j] = pv - lr * upd
+                        v_new[j] = vn
+                    }
+                    aux.insert(aux_key(id, 1), move v_new)
+                } else {
+                    for j in 0..p.len() {
+                        let pv = p[j] * (1.0 - lr * wd)
+                        p_new[j] = pv - lr * gr[j]
+                    }
+                }
+                p_new
+            }
+            .GradAccum => {
+                let a = vr_get_node(all, nd.inputs[0])?
+                let b = vr_get_node(all, nd.inputs[1])?
+                vr_binary(.Add, a, g.shape_of(nd.inputs[0]), b, g.shape_of(nd.inputs[1]))?
+            }
+            .SampleSpec { .. } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vr_reduce(.ArgMax, x, g.shape_of(nd.inputs[0]), -1)?
+            }
+            .Conv2d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let w = vr_get_node(all, nd.inputs[1])?
+                let has_b = attr.has_bias && nd.inputs.len() >= 3
+                let b = if has_b { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                vv_conv2d(x, g.shape_of(nd.inputs[0]), w, g.shape_of(nd.inputs[1]), has_b, b, out_sh, attr)?
+            }
+            .Pool2d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let (vals, idxs) = vv_pool2d(x, g.shape_of(nd.inputs[0]), out_sh, attr)?
+                if attr.kind is .Max {
+                    aux.insert(aux_key(id, 1), move idxs)
+                }
+                vals
+            }
+            .Resize2d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_resize2d(x, g.shape_of(nd.inputs[0]), out_sh, attr)?
+            }
+            .GridSample2d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let grid = vr_get_node(all, nd.inputs[1])?
+                vv_grid_sample2d(x, g.shape_of(nd.inputs[0]), grid, g.shape_of(nd.inputs[1]), out_sh, attr)?
+            }
+            .Rfft2 { norm } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_rfft2(x, g.shape_of(nd.inputs[0]), norm)?
+            }
+            .Irfft2 { norm, out_w } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_irfft2(x, g.shape_of(nd.inputs[0]), norm, out_w)?
+            }
+            .OrderStat { axis, k, .. } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                let (vals, idxs) = vv_order_stat(x, g.shape_of(nd.inputs[0]), axis, k)?
+                aux.insert(aux_key(id, 1), move idxs)
+                vals
+            }
+            .Flip { axes } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_flip(x, g.shape_of(nd.inputs[0]), axes)?
+            }
+            .CumSum { axis, exclusive, reverse } => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_cumsum(x, g.shape_of(nd.inputs[0]), axis, exclusive, reverse)?
+            }
+            .Unfold2d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_unfold2d(x, g.shape_of(nd.inputs[0]), out_sh, attr)?
+            }
+            .Fold2d(attr) => {
+                let x = vr_get_node(all, nd.inputs[0])?
+                vv_fold2d(x, g.shape_of(nd.inputs[0]), out_sh, attr)?
+            }
+            .PadBackward { mode, before, after } => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                vv_pad_backward(dy, g.shape_of(nd.inputs[0]), out_sh, mode, before, after)?
+            }
+            .SliceBackward { starts, steps } => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                vv_slice_backward(dy, g.shape_of(nd.inputs[0]), out_sh, starts, steps)?
+            }
+            .Conv2dBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let x = vr_get_node(all, nd.inputs[1])?
+                let w = vr_get_node(all, nd.inputs[2])?
+                let (dx, dw_o, db_o) = vv_conv2d_backward(
+                    dy, g.shape_of(nd.inputs[0]),
+                    x, g.shape_of(nd.inputs[1]),
+                    w, g.shape_of(nd.inputs[2]),
+                    attr,
+                )?
+                aux.insert(aux_key(id, 1), move dw_o)
+                if attr.has_bias {
+                    aux.insert(aux_key(id, 2), move db_o)
+                }
+                dx
+            }
+            .Pool2dBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let has_idx = (attr.kind is .Max) && nd.inputs.len() >= 2
+                let idxs = if has_idx { vr_get_node(all, nd.inputs[1])? } else { vr_copy_f64(empty_f64) }
+                vv_pool2d_backward(dy, g.shape_of(nd.inputs[0]), has_idx, idxs, out_sh, attr)?
+            }
+            .Resize2dBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                vv_resize2d_backward(dy, g.shape_of(nd.inputs[0]), out_sh, attr)?
+            }
+            .GridSample2dBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let x = vr_get_node(all, nd.inputs[1])?
+                let grid = vr_get_node(all, nd.inputs[2])?
+                let (dx, dgrid) = vv_grid_sample2d_backward(
+                    dy, g.shape_of(nd.inputs[0]),
+                    x, g.shape_of(nd.inputs[1]),
+                    grid, g.shape_of(nd.inputs[2]),
+                    attr,
+                )?
+                aux.insert(aux_key(id, 1), move dgrid)
+                dx
+            }
+            // Backward macro-ops
+            .CrossEntropyBackward(attr) => {
+                let dloss = vr_get_node(all, nd.inputs[0])?
+                let logits = vr_get_node(all, nd.inputs[1])?
+                let targets = vr_get_node(all, nd.inputs[2])?
+                vr_cross_entropy_backward(dloss, logits, targets, attr)?
+            }
+            .RmsNormBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let x = vr_get_node(all, nd.inputs[1])?
+                let has_w = !(attr.kind is .RmsUnit) && nd.inputs.len() >= 3
+                let w = if has_w { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                let (dx, dw) = vr_rmsnorm_backward(dy, x, g.shape_of(nd.inputs[1]), has_w, w, attr)
+                aux.insert(aux_key(id, 1), move dw)
+                dx
+            }
+            .LayerNormBackward { eps_bits } => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let x = vr_get_node(all, nd.inputs[1])?
+                let has_w = nd.inputs.len() >= 3
+                let w = if has_w { vr_get_node(all, nd.inputs[2])? } else { vr_copy_f64(empty_f64) }
+                let (dx, dw, db) = vr_layernorm_backward(dy, x, g.shape_of(nd.inputs[1]), has_w, w, eps_bits)
+                aux.insert(aux_key(id, 1), move dw)
+                aux.insert(aux_key(id, 2), move db)
+                dx
+            }
+            .RopeBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let pos = vr_get_node(all, nd.inputs[1])?
+                vr_rope(dy, g.shape_of(nd.inputs[0]), pos, g.shape_of(nd.inputs[1]), attr, true)
+            }
+            .GatedGluBackward(attr) => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let gate = vr_get_node(all, nd.inputs[1])?
+                let up = vr_get_node(all, nd.inputs[2])?
+                let (dg, du) = vr_gated_glu_backward(dy, gate, up, attr)
+                aux.insert(aux_key(id, 1), move du)
+                dg
+            }
+            .SoftmaxBackward { axis } => {
+                let dy = vr_get_node(all, nd.inputs[0])?
+                let y = vr_get_node(all, nd.inputs[1])?
+                vr_softmax_backward(dy, y, g.shape_of(nd.inputs[1]), axis)?
+            }
+            .SdpaBackward(attr) => {
+                let d_out = vr_get_node(all, nd.inputs[0])?
+                let q = vr_get_node(all, nd.inputs[1])?
+                let k = vr_get_node(all, nd.inputs[2])?
+                let v = vr_get_node(all, nd.inputs[3])?
+                let o = vr_get_node(all, nd.inputs[4])?
+                let lse = vr_get_node(all, nd.inputs[5])?
+                let cur: u64 = 6
+                let mask_dt: DType = .F32
+                let sm = Shape.scalar()
+                let mask = if attr.has_mask_tensor && cur < nd.inputs.len() {
+                    let mid = nd.inputs[cur]
+                    mask_dt = g.dtype_of(mid)
+                    sm = g.shape_of(mid)
+                    cur += 1
+                    vr_get_node(all, mid)?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let sinks = if attr.has_sinks && cur < nd.inputs.len() {
+                    let sid = nd.inputs[cur]
+                    cur += 1
+                    vr_get_node(all, sid)?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let ss = Shape.scalar()
+                let sparse = if attr.has_sparse_idx && cur < nd.inputs.len() {
+                    let spid = nd.inputs[cur]
+                    ss = g.shape_of(spid)
+                    cur += 1
+                    vr_get_node(all, spid)?
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                if attr.is_gated_out && cur < nd.inputs.len() {
+                    fail graph_err("unsupported_grad", "SdpaBackward with fused trailing gate tensor is not supported")
+                }
+                let (dq, dk, dv, dsinks) = vr_sdpa_backward(
+                    d_out,
+                    q, g.shape_of(nd.inputs[1]),
+                    k, g.shape_of(nd.inputs[2]),
+                    v, g.shape_of(nd.inputs[3]),
+                    o, lse,
+                    attr.has_mask_tensor, mask, sm, mask_dt,
+                    attr.has_sinks, sinks,
+                    attr.has_sparse_idx, sparse, ss,
+                    attr,
+                )?
+                aux.insert(aux_key(id, 1), move dk)
+                aux.insert(aux_key(id, 2), move dv)
+                if attr.has_sinks {
+                    aux.insert(aux_key(id, 3), move dsinks)
+                }
+                dq
+            }
+            .CausalConv1dBackward(attr) => {
+                let d_out = vr_get_node(all, nd.inputs[0])?
+                let x = vr_get_node(all, nd.inputs[1])?
+                let w = vr_get_node(all, nd.inputs[2])?
+                let cur: u64 = 3
+                let bias = if attr.has_bias && cur < nd.inputs.len() {
+                    let bv = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                    bv
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let has_st = cur < nd.inputs.len()
+                let st = if has_st {
+                    let sv = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                    sv
+                } else {
+                    vr_copy_f64(empty_f64)
+                }
+                let has_dst = cur < nd.inputs.len()
+                let dst = if has_dst { vr_get_node(all, nd.inputs[cur])? } else { vr_copy_f64(empty_f64) }
+                let (dx, dw, db, dst_in) = vr_causal_conv1d_backward(
+                    d_out, x, g.shape_of(nd.inputs[1]), w, g.shape_of(nd.inputs[2]),
+                    attr.has_bias, bias, has_st, st, has_dst, dst, attr,
+                )?
+                aux.insert(aux_key(id, 1), move dw)
+                aux.insert(aux_key(id, 2), move db)
+                if has_st {
+                    aux.insert(aux_key(id, 3), move dst_in)
+                }
+                dx
+            }
+            .RecurrenceSsdBackward(attr) => {
+                let d_out = vr_get_node(all, nd.inputs[0])?
+                let x = vr_get_node(all, nd.inputs[1])?
+                let dt_a = vr_get_node(all, nd.inputs[2])?
+                let bm = vr_get_node(all, nd.inputs[3])?
+                let cm = vr_get_node(all, nd.inputs[4])?
+                let cur: u64 = 5
+                let has_st = attr.has_state
+                let st = vr_copy_f64(empty_f64)
+                if has_st {
+                    if cur >= nd.inputs.len() { fail graph_err("ssd_bwd", "RecurrenceSsdBackward missing state_in input") }
+                    st = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                }
+                let has_dst = cur < nd.inputs.len()
+                let dst = if has_dst { vr_get_node(all, nd.inputs[cur])? } else { vr_copy_f64(empty_f64) }
+                let (dx, da, db, dc, dst_in) = vr_recurrence_ssd_backward(
+                    d_out, x, g.shape_of(nd.inputs[1]), dt_a, g.shape_of(nd.inputs[2]),
+                    bm, g.shape_of(nd.inputs[3]), cm, has_st, st, has_dst, dst, attr,
+                )?
+                aux.insert(aux_key(id, 1), move da)
+                aux.insert(aux_key(id, 2), move db)
+                aux.insert(aux_key(id, 3), move dc)
+                aux.insert(aux_key(id, 4), move dst_in)
+                dx
+            }
+            .RecurrenceDeltaBackward(attr) => {
+                let d_out = vr_get_node(all, nd.inputs[0])?
+                let q = vr_get_node(all, nd.inputs[1])?
+                let k = vr_get_node(all, nd.inputs[2])?
+                let v = vr_get_node(all, nd.inputs[3])?
+                let beta = vr_get_node(all, nd.inputs[4])?
+                let sq = g.shape_of(nd.inputs[1])
+                let sv = g.shape_of(nd.inputs[3])
+                let cur: u64 = 5
+                let has_alpha = attr.has_alpha
+                let salpha = Shape.scalar()
+                let alpha = vr_copy_f64(empty_f64)
+                if has_alpha {
+                    if cur >= nd.inputs.len() { fail graph_err("delta_bwd", "RecurrenceDeltaBackward missing alpha input") }
+                    salpha = g.shape_of(nd.inputs[cur])
+                    alpha = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                }
+                let has_st = attr.has_state
+                let st = vr_copy_f64(empty_f64)
+                if has_st {
+                    if cur >= nd.inputs.len() { fail graph_err("delta_bwd", "RecurrenceDeltaBackward missing state_in input") }
+                    st = vr_get_node(all, nd.inputs[cur])?
+                    cur += 1
+                }
+                let has_dst = cur < nd.inputs.len()
+                let dst = if has_dst { vr_get_node(all, nd.inputs[cur])? } else { vr_copy_f64(empty_f64) }
+                let (dq, dk_o, dv_o, dst_in, dbeta, dalpha) = vr_recurrence_delta_backward(
+                    d_out, q, sq, k, v, sv, beta, g.shape_of(nd.inputs[4]),
+                    has_alpha, alpha, salpha, has_st, st, has_dst, dst, attr,
+                )?
+                aux.insert(aux_key(id, 1), move dk_o)
+                aux.insert(aux_key(id, 2), move dv_o)
+                aux.insert(aux_key(id, 3), move dst_in)
+                aux.insert(aux_key(id, 4), move dbeta)
+                if has_alpha {
+                    aux.insert(aux_key(id, 5), move dalpha)
+                }
+                dq
+            }
+        }
+        all.insert(id.idx, move primary)
+    }
+
+    let outputs: Vec<Vec<f64>> = Vec.with_capacity(g.outputs.len())
+    for i in 0..g.outputs.len() {
+        let ov = vr_get_node(all, g.outputs[i])?
+        outputs.push(move ov)
+    }
+    EvalResult {
+        outputs
+        all_tensors: all
+        aux_tensors: aux
+        updated_states
+    }
+}
+
+// ============================================================================
+// Layer 4 Differential Verifier
+// ============================================================================
+
+/// Numerical tolerance preset for Layer 4 differential verification.
+@derive(Copy, Eq, Hash, Show)
+pub enum GatePreset {
+    F32
+    F16
+    BF16
+    Quant4_8
+    Loose
+}
+
+/// Summary error metrics produced by `compare_tensors` and `compare_f32_to_f64`.
+@derive(Show)
+pub struct DiffMetrics {
+    pub count: u64
+    pub max_abs: f64
+    pub max_rel: f64
+    pub rmse: f64
+    pub cosine_sim: f64
+    pub snr_db: f64
+    pub top1_agree: bool
+    pub kl_div: f64
+    pub nan_inf_count: u64
+    pub rtol_violations: u64
+}
+
+priv fn vr_gate_thresholds(preset: GatePreset) -> (f64, f64, f64, f64) {
+    // Returns (rtol, atol, min_cos, min_snr_db).
+    match preset {
+        .F32 => (1.0e-4, 1.0e-5, 0.99999, 60.0)
+        .F16 => (2.0e-2, 2.0e-3, 0.999, 25.0)
+        .BF16 => (5.0e-2, 1.0e-2, 0.995, 18.0)
+        .Quant4_8 => (2.0e-1, 5.0e-2, 0.97, 10.0)
+        .Loose => (1.0e-1, 1.0e-2, 0.99, 15.0)
+    }
+}
+
+priv fn vr_kl_softmax(expected: [f64], actual: [f64]) -> f64 {
+    let n = expected.len()
+    if n == 0 { return 0.0 }
+    let me = vr_neg_inf()
+    let ma = vr_neg_inf()
+    for i in 0..n {
+        if expected[i] > me { me = expected[i] }
+        if actual[i] > ma { ma = actual[i] }
+    }
+    if !std.f64.is_finite(me) || !std.f64.is_finite(ma) { return 0.0 }
+    let se: f64 = 0.0
+    let sa: f64 = 0.0
+    for i in 0..n {
+        se += std.f64.exp(expected[i] - me)
+        sa += std.f64.exp(actual[i] - ma)
+    }
+    if se <= 0.0 || sa <= 0.0 { return 0.0 }
+    let lse_e = me + std.f64.ln(se)
+    let lse_a = ma + std.f64.ln(sa)
+    let kl: f64 = 0.0
+    for i in 0..n {
+        let lp = expected[i] - lse_e
+        let lq = actual[i] - lse_a
+        let p = std.f64.exp(lp)
+        if p > 0.0 {
+            kl += p * (lp - lq)
+        }
+    }
+    if kl < 0.0 { 0.0 } else { kl }
+}
+
+/// Compares `actual` against FP64 reference `expected` using `preset`.
+/// Returns `(passed, metrics)`.
+pub fn compare_tensors(actual: [f64], expected: [f64], preset: GatePreset) -> (bool, DiffMetrics) {
+    let na = actual.len()
+    let ne = expected.len()
+    if na != ne {
+        let bad = DiffMetrics {
+            count: na
+            max_abs: vr_pos_inf()
+            max_rel: vr_pos_inf()
+            rmse: vr_pos_inf()
+            cosine_sim: 0.0
+            snr_db: -999.0
+            top1_agree: false
+            kl_div: vr_pos_inf()
+            nan_inf_count: 0
+            rtol_violations: if na > ne { na - ne } else { ne - na }
+        }
+        return (false, bad)
+    }
+    if na == 0 {
+        let ok = DiffMetrics {
+            count: 0
+            max_abs: 0.0
+            max_rel: 0.0
+            rmse: 0.0
+            cosine_sim: 1.0
+            snr_db: 999.0
+            top1_agree: true
+            kl_div: 0.0
+            nan_inf_count: 0
+            rtol_violations: 0
+        }
+        return (true, ok)
+    }
+    let (rtol, atol, min_cos, min_snr) = vr_gate_thresholds(preset)
+    let max_abs: f64 = 0.0
+    let max_rel: f64 = 0.0
+    let err_sq: f64 = 0.0
+    let act_sq: f64 = 0.0
+    let exp_sq: f64 = 0.0
+    let dot: f64 = 0.0
+    let nan_inf: u64 = 0
+    let viol: u64 = 0
+    let best_a = vr_neg_inf()
+    let best_e = vr_neg_inf()
+    let top_a: u64 = 0
+    let top_e: u64 = 0
+    let all_finite = true
+
+    for i in 0..na {
+        let a = actual[i]
+        let e = expected[i]
+        if a > best_a {
+            best_a = a
+            top_a = i
+        }
+        if e > best_e {
+            best_e = e
+            top_e = i
+        }
+        if !std.f64.is_finite(a) || !std.f64.is_finite(e) {
+            all_finite = false
+            let same_inf = (vr_is_pos_inf(a) && vr_is_pos_inf(e)) || (vr_is_neg_inf(a) && vr_is_neg_inf(e))
+            if !same_inf || vr_is_nan(a) || vr_is_nan(e) {
+                nan_inf += 1
+                viol += 1
+            }
+            continue
+        }
+        let diff = vr_abs(a - e)
+        let ae = vr_abs(e)
+        if diff > max_abs { max_abs = diff }
+        let rel = diff / (if ae > 1.0e-12 { ae } else { 1.0 })
+        if rel > max_rel { max_rel = rel }
+        if diff > atol + rtol * ae { viol += 1 }
+        err_sq += diff * diff
+        act_sq += a * a
+        exp_sq += e * e
+        dot += a * e
+    }
+
+    let nf = na.to_f64()
+    let rmse = std.f64.sqrt(err_sq / nf)
+    let exp_rms = std.f64.sqrt(exp_sq / nf)
+    let cosine_sim: f64 = if exp_sq == 0.0 && act_sq == 0.0 {
+        1.0
+    } else if exp_sq == 0.0 || act_sq == 0.0 {
+        0.0
+    } else {
+        dot / (std.f64.sqrt(act_sq) * std.f64.sqrt(exp_sq))
+    }
+    let snr_db: f64 = if err_sq == 0.0 {
+        999.0
+    } else if exp_sq == 0.0 {
+        -999.0
+    } else {
+        10.0 * vr_log10(exp_sq / err_sq)
+    }
+    let kl_div = if all_finite { vr_kl_softmax(expected, actual) } else { 0.0 }
+    let top1_agree = top_a == top_e
+
+    let passed = if nan_inf > 0 || viol > 0 {
+        false
+    } else if exp_rms > atol * 10.0 {
+        cosine_sim >= min_cos && snr_db >= min_snr
+    } else {
+        true
+    }
+    let metrics = DiffMetrics {
+        count: na
+        max_abs
+        max_rel
+        rmse
+        cosine_sim
+        snr_db
+        top1_agree
+        kl_div
+        nan_inf_count: nan_inf
+        rtol_violations: viol
+    }
+    (passed, metrics)
+}
+
+/// Widens `actual` (`[f32]`) to `f64` and compares against `expected` under `preset`.
+pub fn compare_f32_to_f64(actual: [f32], expected: [f64], preset: GatePreset) -> (bool, DiffMetrics) {
+    let widened: Vec<f64> = Vec.with_capacity(actual.len())
+    for i in 0..actual.len() { widened.push(actual[i].to_f64()) }
+    compare_tensors(widened, expected, preset)
+}
+
+/// Formats `DiffMetrics` as a compact single-line summary string.
+pub fn format_diff_metrics(m: DiffMetrics) -> str {
+    "n=${m.count} max_abs=${m.max_abs} max_rel=${m.max_rel} rmse=${m.rmse} cos=${m.cosine_sim} snr_db=${m.snr_db} top1=${m.top1_agree} kl=${m.kl_div} nan_inf=${m.nan_inf_count} viol=${m.rtol_violations}"
+}
+
+// ============================================================================
+// Deterministic PRNG & Adversarial Input Generator
+// ============================================================================
+
+/// Deterministic SplitMix64 pseudo-random number generator.
+@derive(Copy, Eq, Hash, Show)
+pub struct Rng {
+    pub state: u64
+}
+
+/// Creates a new `Rng` seeded with `seed`.
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+/// Advances `rng` and returns the next pseudo-random `u64`.
+@overflow(wrap)
+pub fn Rng.next_u64(mut rng: Rng) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15
+    let z = rng.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Returns a pseudo-random `f64` uniformly distributed in `[0.0, 1.0)`.
+pub fn Rng.next_f64(mut rng: Rng) -> f64 {
+    let u = rng.next_u64() >> 11
+    u.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// Returns a standard normal `N(0, 1)` `f64` via the Box-Muller transform.
+pub fn Rng.next_normal(mut rng: Rng) -> f64 {
+    let u1 = rng.next_f64()
+    let u2 = rng.next_f64()
+    let safe_u1 = if u1 < 1.0e-300 { 1.0e-300 } else { u1 }
+    std.f64.sqrt(-2.0 * std.f64.ln(safe_u1)) * std.f64.cos(VR_TWO_PI * u2)
+}
+
+/// Distribution or numerical stress pattern for `gen_adversarial`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AdvKind {
+    Normal
+    Uniform
+    SmallStep
+    Fp16Overflow
+    Fp16Max
+    Subnormals
+    ExactTies
+    E2m1Midpoints
+    AllNegInf
+}
+
+/// Generates `n` deterministic `f64` values matching adversarial pattern `kind`.
+pub fn gen_adversarial(kind: AdvKind, n: u64, seed: u64) -> Vec<f64> {
+    let rng = Rng.new(seed)
+    let out: Vec<f64> = Vec.with_capacity(n)
+    match kind {
+        .Normal => {
+            for _ in 0..n { out.push(rng.next_normal()) }
+        }
+        .Uniform => {
+            for _ in 0..n { out.push(rng.next_f64() * 2.0 - 1.0) }
+        }
+        .SmallStep => {
+            for i in 0..n { out.push((i.to_f64() - (n.to_f64() * 0.5)) * 1.0e-4) }
+        }
+        .Fp16Overflow => {
+            for _ in 0..n {
+                let s = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 }
+                out.push(s * (70000.0 + rng.next_f64() * 30000.0))
+            }
+        }
+        .Fp16Max => {
+            for _ in 0..n {
+                let s = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 }
+                out.push(s * (60000.0 + rng.next_f64() * 5504.0))
+            }
+        }
+        .Subnormals => {
+            for i in 0..n {
+                let bits: u16 = ((i % 1023) + 1).to_u16()
+                let s = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 }
+                out.push(s * f16_bits_to_f32(bits).to_f64())
+            }
+        }
+        .ExactTies => {
+            let bucket_cnt: u64 = if n >= 4 { 4 } else if n > 0 { n } else { 1 }
+            for i in 0..n {
+                out.push((i % bucket_cnt).to_f64() - 1.0)
+            }
+        }
+        .E2m1Midpoints => {
+            for i in 0..n {
+                let mag: f64 = match i % 7 {
+                    0 => 0.25
+                    1 => 0.75
+                    2 => 1.25
+                    3 => 1.75
+                    4 => 2.5
+                    5 => 3.5
+                    _ => 5.0
+                }
+                let s = if (i / 7) % 2 == 0 { 1.0 } else { -1.0 }
+                out.push(s * mag)
+            }
+        }
+        .AllNegInf => {
+            for _ in 0..n { out.push(vr_neg_inf()) }
+        }
+    }
+    out
+}
+
+/// Returns standard SIMD/tile-boundary edge-case dimensions for stress tests.
+pub fn prime_boundary_shapes() -> Vec<u64> {
+    [1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 129, 257]
+}
+
+// ============================================================================
+// Layer 2 Dual-Prime Polynomial Identity Testing (LAX Fragment)
+// ============================================================================
+
+/// Outcome of `pit_equiv_check`.
+@derive(Eq, Show)
+pub struct PitResult {
+    pub equivalent: bool
+    pub trials: u32
+    pub supported: bool
+    pub reason: str
+}
+
+priv fn vr_mod_add(a: u64, b: u64, p: u64) -> u64 {
+    (a % p + b % p) % p
+}
+
+priv fn vr_mod_sub(a: u64, b: u64, p: u64) -> u64 {
+    (a % p + p - (b % p)) % p
+}
+
+priv fn vr_mod_mul(a: u64, b: u64, p: u64) -> u64 {
+    ((a % p) * (b % p)) % p
+}
+
+priv fn vr_mod_pow(base: u64, exp: u64, p: u64) -> u64 {
+    let res: u64 = 1
+    let b = base % p
+    let e = exp
+    while e > 0 {
+        if (e & 1) == 1 { res = (res * b) % p }
+        b = (b * b) % p
+        e >>= 1
+    }
+    res
+}
+
+priv fn vr_mod_inv(a: u64, p: u64) -> Option<u64> {
+    let r = a % p
+    if r == 0 { return .None }
+    .Some(vr_mod_pow(r, p - 2, p))
+}
+
+priv fn vr_f32_to_fp(x: f32, p: u64) -> Option<u64> {
+    if std.f32.is_nan(x) || std.f32.is_infinite(x) { return .None }
+    let bits = f32_to_bits(x)
+    let neg = (bits & 0x8000_0000) != 0
+    let exp = (bits >> 23) & 0xFF
+    let mant = bits & 0x007F_FFFF
+    if exp == 0 && mant == 0 { return .Some(0) }
+    let sig: u64 = if exp == 0 { mant.to_u64() } else { (mant | 0x0080_0000).to_u64() }
+    let e2: i32 = if exp == 0 { -149 } else { exp.to_i32() - 150 }
+    let mag: u64 = if e2 >= 0 {
+        vr_mod_mul(sig, vr_mod_pow(2, e2.to_u64(), p), p)
+    } else {
+        let denom = vr_mod_pow(2, (-e2).to_u64(), p)
+        let .Some(inv) = vr_mod_inv(denom, p) else { return .None }
+        vr_mod_mul(sig, inv, p)
+    }
+    if neg && mag != 0 { .Some(p - mag) } else { .Some(mag) }
+}
+
+priv fn vr_i64_to_fp(v: i64, p: u64) -> Option<u64> {
+    if v == (-9223372036854775807 - 1) { return .None }
+    if v < 0 {
+        let r = (-v).to_u64() % p
+        .Some(if r == 0 { 0 } else { p - r })
+    } else {
+        .Some(v.to_u64() % p)
+    }
+}
+
+priv fn vr_bits_to_fp(bits: u64, dt: DType, p: u64) -> Option<u64> {
+    match dt {
+        .F32 => vr_f32_to_fp(f32_from_bits(bits.to_u32()), p)
+        .F16 => vr_f32_to_fp(f16_bits_to_f32(bits.to_u16()), p)
+        .BF16 => vr_f32_to_fp(bf16_bits_to_f32(bits.to_u16()), p)
+        .I8 => vr_i64_to_fp(bits.to_i8().to_i64(), p)
+        .I16 => vr_i64_to_fp(bits.to_i16().to_i64(), p)
+        .I32 => vr_i64_to_fp(bits.to_i32().to_i64(), p)
+        .I64 => vr_i64_to_fp(bits.to_i64(), p)
+        .U8 => .Some(bits.to_u8().to_u64() % p)
+        .U16 => .Some(bits.to_u16().to_u64() % p)
+        .U32 => .Some(bits.to_u32().to_u64() % p)
+        .U64 => .Some(bits % p)
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn vr_mix64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn vr_pit_uf(seed: u64, tag: u64, x: u64, p: u64) -> u64 {
+    1 + (vr_mix64(seed ^ tag ^ vr_mix64(x)) % (p - 1))
+}
+
+priv fn vr_pit_reachable(g: Graph, root: NodeId) -> (Vec<NodeId>, bool, str, bool, bool) {
+    // Returns (topo_reachable, supported, reason, uses_exp, uses_sqrt).
+    let n = g.nodes.len()
+    if root.is_none() || root.to_u64() >= n {
+        return ([], false, "root node out of range", false, false)
+    }
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { keep.push(false) }
+    let stack: Vec<NodeId> = [root]
+    keep[root.to_u64()] = true
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        let ins = g.nodes[cur.to_u64()].inputs
+        for j in 0..ins.len() {
+            let u = ins[j]
+            if u.is_none() || u.to_u64() >= n {
+                return ([], false, "invalid input edge", false, false)
+            }
+            if !keep[u.to_u64()] {
+                keep[u.to_u64()] = true
+                stack.push(u)
+            }
+        }
+    }
+    let full = try { toposort(g)? } catch {
+        GraphError { .. } => return ([], false, "graph contains a cycle", false, false)
+    }
+    let out: Vec<NodeId> = []
+    let uses_exp = false
+    let uses_sqrt = false
+    for i in 0..full.len() {
+        let id = full[i]
+        if !keep[id.to_u64()] { continue }
+        let nd = g.nodes[id.to_u64()]
+        match nd.op {
+            .Input | .Param | .StateRead { .. } | .ConstScalar { .. } | .Fill { .. }
+                | .Reshape | .Transpose { .. } | .BroadcastTo | .Copy | .Detach
+                | .RematBegin { .. } | .RematEnd { .. } | .UnaryScaleBias { .. }
+                | .BatchMatMul { .. } | .Slice { .. } | .Concat { .. } => ()
+            .Pad { mode, .. } => {
+                if !(mode is .Constant) {
+                    return ([], false, "unsupported op: Pad (non-constant)", false, false)
+                }
+            }
+            .TupleGet { index } => {
+                if index != 0 {
+                    return ([], false, "unsupported op: TupleGet slot $index", false, false)
+                }
+            }
+            .LinearQ(attr) => {
+                if !(attr.quant is .None) || attr.has_scales || attr.has_qbias {
+                    return ([], false, "unsupported op: quantized LinearQ", false, false)
+                }
+            }
+            .Unary(u) => {
+                match u {
+                    .Neg | .Recip | .Square | .Ln
+                        | .SiLU | .Sigmoid | .GeLU | .GeLUTanh | .Tanh | .ReLU => ()
+                    .Sqrt | .Rsqrt => { uses_sqrt = true }
+                    .Exp => { uses_exp = true }
+                    _ => return ([], false, "unsupported op: Unary.${unary_op_name(u)}", false, false)
+                }
+            }
+            .Binary(b) => {
+                match b {
+                    .Add | .Sub | .Mul | .Div => ()
+                    _ => return ([], false, "unsupported op: Binary.${binary_op_name(b)}", false, false)
+                }
+            }
+            .Reduce { kind, .. } => {
+                if !(kind is .Sum | .Mean) {
+                    return ([], false, "unsupported op: Reduce.${reduce_op_name(kind)}", false, false)
+                }
+            }
+            _ => return ([], false, "unsupported op: ${op_name(nd.op)}", false, false)
+        }
+        out.push(id)
+    }
+    (out, true, "", uses_exp, uses_sqrt)
+}
+
+priv fn vr_pit_source_key(g: Graph, id: NodeId) -> str {
+    let nd = g.nodes[id.to_u64()]
+    match nd.op {
+        .Input => {
+            if !nd.name.is_empty() { return "in:${nd.name}" }
+            for i in 0..g.inputs.len() {
+                if g.inputs[i] == id { return "in_pos:$i" }
+            }
+            "in_id:${id.idx}"
+        }
+        .Param => {
+            if !nd.name.is_empty() { return "p:${nd.name}" }
+            for i in 0..g.params.len() {
+                if g.params[i] == id { return "p_pos:$i" }
+            }
+            "p_id:${id.idx}"
+        }
+        .StateRead { state_slot } => "st:$state_slot"
+        _ => "x:${id.idx}"
+    }
+}
+
+priv fn vr_pit_get(m: Map<u32, Vec<u64>>, id: NodeId) -> Vec<u64> {
+    if m.get_view(id.idx) is .Some(v) {
+        let out: Vec<u64> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(v[i]) }
+        return out
+    }
+    []
+}
+
+priv fn vr_pit_sample_gen(p: u64, mut rng: Rng) -> u64 {
+    let span = p - 3
+    while true {
+        let r = 2 + (rng.next_u64() % span)
+        let g = vr_mod_mul(r, r, p)
+        if g > 1 && g < p - 1 { return g }
+    }
+    2
+}
+
+priv fn vr_pit_exp_arg_order(g: Graph, order: [NodeId]) -> (Vec<NodeId>, bool, str) {
+    // Collect backward slice of every `.Exp` argument; require purely rational field ops
+    // so the dual-modulus `Z_q` evaluator is exact without mixing `F_p` transcendentals.
+    let n = g.nodes.len()
+    let in_exp: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { in_exp.push(false) }
+    let stack: Vec<NodeId> = []
+    for i in 0..order.len() {
+        let nd = g.nodes[order[i].to_u64()]
+        if nd.op is .Unary(.Exp) && nd.inputs.len() == 1 {
+            let u = nd.inputs[0]
+            if !in_exp[u.to_u64()] {
+                in_exp[u.to_u64()] = true
+                stack.push(u)
+            }
+        }
+    }
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        let ins = g.nodes[cur.to_u64()].inputs
+        for j in 0..ins.len() {
+            let u = ins[j]
+            if !in_exp[u.to_u64()] {
+                in_exp[u.to_u64()] = true
+                stack.push(u)
+            }
+        }
+    }
+    let out: Vec<NodeId> = []
+    for i in 0..order.len() {
+        let id = order[i]
+        if !in_exp[id.to_u64()] { continue }
+        match g.nodes[id.to_u64()].op {
+            .Unary(u) => {
+                if !(u is .Neg | .Recip | .Square) {
+                    return ([], false, "unsupported non-rational op Unary.${unary_op_name(u)} inside exp argument")
+                }
+            }
+            _ => ()
+        }
+        out.push(id)
+    }
+    (out, true, "")
+}
+
+priv fn vr_pit_eval_map(
+    g: Graph,
+    order: [NodeId],
+    samples: Map<str, Vec<u64>>,
+    p: u64,
+    q: u64,
+    gen: u64,
+    uf_seed: u64,
+    allow_trans: bool,
+    exp_vals_q: Map<u32, Vec<u64>>,
+) -> Option<Map<u32, Vec<u64>>> {
+    // Returns .None if this trial hit division by zero or a non-quadratic-residue sqrt.
+    let vals: Map<u32, Vec<u64>> = Map.new()
+    let sqrt_exp = (p + 1) / 4
+
+    for oi in 0..order.len() {
+        let id = order[oi]
+        let nd = g.nodes[id.to_u64()]
+        let out_sh = nd.meta.shape.clone()
+        let out_n = out_sh.numel()
+        let res: Vec<u64> = match nd.op {
+            .Input | .Param | .StateRead { .. } => {
+                let key = vr_pit_source_key(g, id)
+                let .Some(sv) = samples.get_view(key) else { return .None }
+                let cp: Vec<u64> = Vec.with_capacity(sv.len())
+                for j in 0..sv.len() { cp.push(sv[j] % p) }
+                cp
+            }
+            .ConstScalar { value_bits, dtype } => {
+                let .Some(c) = vr_bits_to_fp(value_bits, dtype, p) else { return .None }
+                [c]
+            }
+            .Fill { value_bits, dtype } => {
+                let .Some(c) = vr_bits_to_fp(value_bits, dtype, p) else { return .None }
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for _ in 0..out_n { out.push(c) }
+                out
+            }
+            .Reshape | .Copy | .Detach | .RematBegin { .. } | .RematEnd { .. } | .TupleGet { .. } => {
+                vr_pit_get(vals, nd.inputs[0])
+            }
+            .BroadcastTo => {
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let out_st = out_sh.is_contiguous_strides()
+                let xb = vr_broadcast_strides(g.shape_of(nd.inputs[0]), out_sh.rank())
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for i in 0..out_n { out.push(x[vr_bcast_index(i, out_st, xb)]) }
+                out
+            }
+            .Transpose { perm } => {
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let in_st = g.shape_of(nd.inputs[0]).is_contiguous_strides()
+                let out_st = out_sh.is_contiguous_strides()
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for flat in 0..out_n {
+                    let rem = flat
+                    let si: u64 = 0
+                    for d in 0..perm.len() {
+                        let st = out_st[d]
+                        let coord = if st > 0 { rem / st } else { 0 }
+                        if st > 0 { rem -= coord * st }
+                        si += coord * in_st[perm[d].to_u64()]
+                    }
+                    out.push(x[si])
+                }
+                out
+            }
+            .Slice { starts, steps, .. } => {
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let sx = g.shape_of(nd.inputs[0])
+                let in_st = sx.is_contiguous_strides()
+                let out_st = out_sh.is_contiguous_strides()
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for flat in 0..out_n {
+                    let rem = flat
+                    let si: u64 = 0
+                    for d in 0..sx.rank() {
+                        let st = out_st[d]
+                        let coord = if st > 0 { rem / st } else { 0 }
+                        if st > 0 { rem -= coord * st }
+                        let sb = if d < starts.len() { starts[d] } else { 0 }
+                        let sp = if d < steps.len() && steps[d] > 0 { steps[d] } else { 1 }
+                        si += (sb + coord * sp) * in_st[d]
+                    }
+                    out.push(x[si])
+                }
+                out
+            }
+            .Pad { mode, before, value_bits, .. } => {
+                if !(mode is .Constant) { return .None }
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let sx = g.shape_of(nd.inputs[0])
+                let .Some(pv) = vr_bits_to_fp(value_bits, nd.meta.dtype, p) else { return .None }
+                let in_st = sx.is_contiguous_strides()
+                let out_st = out_sh.is_contiguous_strides()
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for flat in 0..out_n {
+                    let rem = flat
+                    let si: u64 = 0
+                    let inside = true
+                    for d in 0..sx.rank() {
+                        let st = out_st[d]
+                        let coord = if st > 0 { rem / st } else { 0 }
+                        if st > 0 { rem -= coord * st }
+                        let bf = if d < before.len() { before[d] } else { 0 }
+                        if coord < bf || coord >= bf + sx.dims[d] { inside = false } else { si += (coord - bf) * in_st[d] }
+                    }
+                    out.push(if inside { x[si] } else { pv })
+                }
+                out
+            }
+            .Concat { axis } => {
+                let ax = axis.to_u64()
+                let (outer, total_len, inner) = vr_axis_extents(out_sh, ax)
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for _ in 0..out_n { out.push(0) }
+                let off: u64 = 0
+                for pi in 0..nd.inputs.len() {
+                    let pv = vr_pit_get(vals, nd.inputs[pi])
+                    let plen = g.shape_of(nd.inputs[pi]).dims[ax]
+                    for o in 0..outer {
+                        let so = o * plen * inner
+                        let do_off = (o * total_len + off) * inner
+                        for k in 0..(plen * inner) { out[do_off + k] = pv[so + k] }
+                    }
+                    off += plen
+                }
+                out
+            }
+            .UnaryScaleBias { scale_bits, bias_bits } => {
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let .Some(sc) = vr_f32_to_fp(f32_from_bits(scale_bits), p) else { return .None }
+                let .Some(bi) = vr_f32_to_fp(f32_from_bits(bias_bits), p) else { return .None }
+                let out: Vec<u64> = Vec.with_capacity(x.len())
+                for j in 0..x.len() { out.push(vr_mod_add(vr_mod_mul(x[j], sc, p), bi, p)) }
+                out
+            }
+            .Unary(u) => {
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let xq_vec: Vec<u64> = if u is .Exp {
+                    if !allow_trans { return .None }
+                    let .Some(ev) = exp_vals_q.get_view(nd.inputs[0].idx) else { return .None }
+                    let cp: Vec<u64> = Vec.with_capacity(ev.len())
+                    for j in 0..ev.len() { cp.push(ev[j]) }
+                    cp
+                } else {
+                    []
+                }
+                let out: Vec<u64> = Vec.with_capacity(x.len())
+                for j in 0..x.len() {
+                    let xv = x[j]
+                    let y: u64 = match u {
+                        .Neg => if xv == 0 { 0 } else { p - xv }
+                        .Recip => {
+                            let .Some(inv) = vr_mod_inv(xv, p) else { return .None }
+                            inv
+                        }
+                        .Square => vr_mod_mul(xv, xv, p)
+                        .Sqrt => {
+                            if !allow_trans { return .None }
+                            if xv == 0 {
+                                0
+                            } else if vr_mod_pow(xv, q, p) != 1 {
+                                return .None
+                            } else {
+                                vr_mod_pow(xv, sqrt_exp, p)
+                            }
+                        }
+                        .Rsqrt => {
+                            if !allow_trans { return .None }
+                            if xv == 0 || vr_mod_pow(xv, q, p) != 1 { return .None }
+                            let r = vr_mod_pow(xv, sqrt_exp, p)
+                            let .Some(inv) = vr_mod_inv(r, p) else { return .None }
+                            inv
+                        }
+                        .Exp => vr_mod_pow(gen, xq_vec[j], p)
+                        .Ln => {
+                            if !allow_trans || xv == 0 { return .None }
+                            if xv == 1 { 0 } else { vr_pit_uf(uf_seed, 0x1111, xv, p) }
+                        }
+                        .SiLU => {
+                            if !allow_trans { return .None }
+                            if xv == 0 { 0 } else { vr_pit_uf(uf_seed, 0x2222, xv, p) }
+                        }
+                        .Sigmoid => {
+                            if !allow_trans { return .None }
+                            vr_pit_uf(uf_seed, 0x3333, xv, p)
+                        }
+                        .GeLU => {
+                            if !allow_trans { return .None }
+                            if xv == 0 { 0 } else { vr_pit_uf(uf_seed, 0x4444, xv, p) }
+                        }
+                        .GeLUTanh => {
+                            if !allow_trans { return .None }
+                            if xv == 0 { 0 } else { vr_pit_uf(uf_seed, 0x5555, xv, p) }
+                        }
+                        .Tanh => {
+                            if !allow_trans { return .None }
+                            if xv == 0 { 0 } else { vr_pit_uf(uf_seed, 0x6666, xv, p) }
+                        }
+                        .ReLU => {
+                            if !allow_trans { return .None }
+                            if xv == 0 { 0 } else { vr_pit_uf(uf_seed, 0x7777, xv, p) }
+                        }
+                        _ => return .None
+                    }
+                    out.push(y)
+                }
+                out
+            }
+            .Binary(bop) => {
+                let a = vr_pit_get(vals, nd.inputs[0])
+                let b = vr_pit_get(vals, nd.inputs[1])
+                let sa = g.shape_of(nd.inputs[0])
+                let sb = g.shape_of(nd.inputs[1])
+                let out_st = out_sh.is_contiguous_strides()
+                let ab = vr_broadcast_strides(sa, out_sh.rank())
+                let bb = vr_broadcast_strides(sb, out_sh.rank())
+                let out: Vec<u64> = Vec.with_capacity(out_n)
+                for i in 0..out_n {
+                    let av = a[vr_bcast_index(i, out_st, ab)]
+                    let bv = b[vr_bcast_index(i, out_st, bb)]
+                    let y: u64 = match bop {
+                        .Add => vr_mod_add(av, bv, p)
+                        .Sub => vr_mod_sub(av, bv, p)
+                        .Mul => vr_mod_mul(av, bv, p)
+                        .Div => {
+                            let .Some(inv) = vr_mod_inv(bv, p) else { return .None }
+                            vr_mod_mul(av, inv, p)
+                        }
+                        _ => return .None
+                    }
+                    out.push(y)
+                }
+                out
+            }
+            .Reduce { kind, axis, .. } => {
+                let x = vr_pit_get(vals, nd.inputs[0])
+                let sx = g.shape_of(nd.inputs[0])
+                let ax = try { normalize_axis(axis, sx.rank())? } catch {
+                    GraphError { .. } => return .None
+                }
+                let (outer, len, inner) = vr_axis_extents(sx, ax)
+                let inv_len: u64 = if kind is .Mean {
+                    let .Some(iv) = vr_mod_inv(len % p, p) else { return .None }
+                    iv
+                } else {
+                    1
+                }
+                let out: Vec<u64> = Vec.with_capacity(outer * inner)
+                for o in 0..outer {
+                    let bo = o * len * inner
+                    for inn in 0..inner {
+                        let acc: u64 = 0
+                        for j in 0..len { acc = (acc + x[bo + j * inner + inn]) % p }
+                        if kind is .Mean { acc = (acc * inv_len) % p }
+                        out.push(acc)
+                    }
+                }
+                out
+            }
+            .LinearQ(attr) => {
+                let a = vr_pit_get(vals, nd.inputs[0])
+                let b = vr_pit_get(vals, nd.inputs[1])
+                let sa = g.shape_of(nd.inputs[0])
+                let sb = g.shape_of(nd.inputs[1])
+                let .Some((mm, mm_sh)) = vr_pit_matmul(a, sa, b, sb, attr.trans_a, attr.trans_b, p) else { return .None }
+                if attr.has_bias && nd.inputs.len() >= 3 {
+                    let bv = vr_pit_get(vals, nd.inputs[nd.inputs.len() - 1])
+                    let sbi = g.shape_of(nd.inputs[nd.inputs.len() - 1])
+                    let ost = mm_sh.is_contiguous_strides()
+                    let bbs = vr_broadcast_strides(sbi, mm_sh.rank())
+                    for i in 0..mm.len() {
+                        mm[i] = vr_mod_add(mm[i], bv[vr_bcast_index(i, ost, bbs)], p)
+                    }
+                }
+                mm
+            }
+            .BatchMatMul { trans_a, trans_b } => {
+                let a = vr_pit_get(vals, nd.inputs[0])
+                let b = vr_pit_get(vals, nd.inputs[1])
+                let .Some((mm, _)) = vr_pit_matmul(a, g.shape_of(nd.inputs[0]), b, g.shape_of(nd.inputs[1]), trans_a, trans_b, p) else { return .None }
+                mm
+            }
+            _ => return .None
+        }
+        vals.insert(id.idx, move res)
+    }
+    .Some(vals)
+}
+
+priv fn vr_pit_eval_once(
+    g: Graph,
+    order: [NodeId],
+    exp_order: [NodeId],
+    root: NodeId,
+    samples: Map<str, Vec<u64>>,
+    p: u64,
+    q: u64,
+    gen: u64,
+    uf_seed: u64,
+) -> Option<Vec<u64>> {
+    let empty_q: Map<u32, Vec<u64>> = Map.new()
+    let exp_q: Map<u32, Vec<u64>> = if !exp_order.is_empty() {
+        let .Some(mq) = vr_pit_eval_map(g, exp_order, samples, q, q, 1, uf_seed, false, empty_q) else {
+            return .None
+        }
+        mq
+    } else {
+        empty_q
+    }
+    let .Some(vals) = vr_pit_eval_map(g, order, samples, p, q, gen, uf_seed, true, exp_q) else {
+        return .None
+    }
+    .Some(vr_pit_get(vals, root))
+}
+
+priv fn vr_pit_matmul(
+    a: [u64],
+    sa: Shape,
+    b: [u64],
+    sb: Shape,
+    trans_a: bool,
+    trans_b: bool,
+    p: u64,
+) -> Option<(Vec<u64>, Shape)> {
+    let ra = sa.rank()
+    let rb = sb.rank()
+    if ra == 1 && rb == 1 {
+        let acc: u64 = 0
+        for k in 0..sa.dims[0] { acc = (acc + a[k] * b[k]) % p }
+        return .Some(([acc], Shape.d1(1)))
+    }
+    let a_sh = if ra == 1 { Shape.d2(1, sa.dims[0]) } else { sa.clone() }
+    let b_sh = if rb == 1 { Shape.d2(sb.dims[0], 1) } else { sb.clone() }
+    let ta = if ra == 1 { false } else { trans_a }
+    let tb = if rb == 1 { false } else { trans_b }
+    let ra2 = a_sh.rank()
+    let rb2 = b_sh.rank()
+    let a_r = a_sh.dims[ra2 - 2]
+    let a_c = a_sh.dims[ra2 - 1]
+    let b_r = b_sh.dims[rb2 - 2]
+    let b_c = b_sh.dims[rb2 - 1]
+    let m = if ta { a_c } else { a_r }
+    let ka = if ta { a_r } else { a_c }
+    let kb = if tb { b_c } else { b_r }
+    let n = if tb { b_r } else { b_c }
+    if ka != kb { return .None }
+    let ba_dims: Vec<u64> = []
+    for i in 0..(ra2 - 2) { ba_dims.push(a_sh.dims[i]) }
+    let bb_dims: Vec<u64> = []
+    for i in 0..(rb2 - 2) { bb_dims.push(b_sh.dims[i]) }
+    let ba_sh = Shape { dims: ba_dims }
+    let bb_sh = Shape { dims: bb_dims }
+    let bo_sh = try { ba_sh.broadcast_with(bb_sh)? } catch {
+        GraphError { .. } => return .None
+    }
+    let batch_total = bo_sh.numel()
+    let bo_st = bo_sh.is_contiguous_strides()
+    let ba_bs = vr_broadcast_strides(ba_sh, bo_sh.rank())
+    let bb_bs = vr_broadcast_strides(bb_sh, bo_sh.rank())
+    let a_mat = a_r * a_c
+    let b_mat = b_r * b_c
+    let out: Vec<u64> = Vec.with_capacity(batch_total * m * n)
+    for bi in 0..batch_total {
+        let a_off = vr_bcast_index(bi, bo_st, ba_bs) * a_mat
+        let b_off = vr_bcast_index(bi, bo_st, bb_bs) * b_mat
+        for i in 0..m {
+            for j in 0..n {
+                let acc: u64 = 0
+                for k in 0..ka {
+                    let ai = if ta { a_off + k * a_c + i } else { a_off + i * a_c + k }
+                    let bi2 = if tb { b_off + j * b_c + k } else { b_off + k * b_c + j }
+                    acc = (acc + a[ai] * b[bi2]) % p
+                }
+                out.push(acc)
+            }
+        }
+    }
+    let out_dims: Vec<u64> = bo_sh.dims.clone()
+    if ra == 1 && rb >= 2 {
+        out_dims.push(n)
+    } else if ra >= 2 && rb == 1 {
+        out_dims.push(m)
+    } else {
+        out_dims.push(m)
+        out_dims.push(n)
+    }
+    .Some((out, Shape { dims: out_dims }))
+}
+
+priv fn vr_pit_sample_prime(
+    g1: Graph,
+    ord1: [NodeId],
+    g2: Graph,
+    ord2: [NodeId],
+    p: u64,
+    uses_exp: bool,
+    uses_sqrt: bool,
+    mut rng: Rng,
+) -> Option<Map<str, Vec<u64>>> {
+    let samples: Map<str, Vec<u64>> = Map.new()
+    let q = (p - 1) / 2
+    let bound: u64 = if uses_exp { q - 1 } else { p - 1 }
+    for i in 0..ord1.len() {
+        let id = ord1[i]
+        let nd = g1.nodes[id.to_u64()]
+        if nd.op is .Input | .Param | .StateRead { .. } {
+            let key = vr_pit_source_key(g1, id)
+            if !samples.contains(key) {
+                let n = nd.meta.shape.numel()
+                let v: Vec<u64> = Vec.with_capacity(n)
+                for _ in 0..n {
+                    let val: u64 = if uses_sqrt && uses_exp {
+                        let r = 1 + (rng.next_u64() % 20000)
+                        r * r
+                    } else if uses_sqrt {
+                        let r = 1 + (rng.next_u64() % bound)
+                        (r * r) % p
+                    } else {
+                        1 + (rng.next_u64() % bound)
+                    }
+                    v.push(val)
+                }
+                samples.insert(move key, move v)
+            }
+        }
+    }
+    for i in 0..ord2.len() {
+        let id = ord2[i]
+        let nd = g2.nodes[id.to_u64()]
+        if nd.op is .Input | .Param | .StateRead { .. } {
+            let key = vr_pit_source_key(g2, id)
+            let n = nd.meta.shape.numel()
+            if samples.get_view(key) is .Some(ev) {
+                if ev.len() != n { return .None }
+            } else {
+                let v: Vec<u64> = Vec.with_capacity(n)
+                for _ in 0..n {
+                    let val: u64 = if uses_sqrt && uses_exp {
+                        let r = 1 + (rng.next_u64() % 20000)
+                        r * r
+                    } else if uses_sqrt {
+                        let r = 1 + (rng.next_u64() % bound)
+                        (r * r) % p
+                    } else {
+                        1 + (rng.next_u64() % bound)
+                    }
+                    v.push(val)
+                }
+                samples.insert(move key, move v)
+            }
+        }
+    }
+    .Some(samples)
+}
+
+/// Checks algebraic equivalence of two `LAX`-fragment subgraphs using dual-prime
+/// polynomial identity testing over `F_{PIT_P1}` and `F_{PIT_P2}`.
+pub fn pit_equiv_check(g1: Graph, out1: NodeId, g2: Graph, out2: NodeId, trials: u32, seed: u64) -> PitResult {
+    let (ord1, ok1, r1, exp1, sq1) = vr_pit_reachable(g1, out1)
+    if !ok1 {
+        return PitResult { equivalent: false, trials: 0, supported: false, reason: "g1: $r1" }
+    }
+    let (ord2, ok2, r2, exp2, sq2) = vr_pit_reachable(g2, out2)
+    if !ok2 {
+        return PitResult { equivalent: false, trials: 0, supported: false, reason: "g2: $r2" }
+    }
+    let s1 = g1.shape_of(out1)
+    let s2 = g2.shape_of(out2)
+    if s1 != s2 {
+        return PitResult { equivalent: false, trials: 0, supported: true, reason: "output shape mismatch: ${s1.format()} vs ${s2.format()}" }
+    }
+    let target = if trials > 0 { trials } else { 1 }
+    let uses_exp = exp1 || exp2
+    let uses_sqrt = sq1 || sq2
+    let (exp_ord1, eok1, er1): (Vec<NodeId>, bool, str) = if exp1 { vr_pit_exp_arg_order(g1, ord1) } else { ([], true, "") }
+    if !eok1 {
+        return PitResult { equivalent: false, trials: 0, supported: false, reason: "g1: $er1" }
+    }
+    let (exp_ord2, eok2, er2): (Vec<NodeId>, bool, str) = if exp2 { vr_pit_exp_arg_order(g2, ord2) } else { ([], true, "") }
+    if !eok2 {
+        return PitResult { equivalent: false, trials: 0, supported: false, reason: "g2: $er2" }
+    }
+    let rng = Rng.new(seed)
+    let passed: u32 = 0
+    let max_attempts = target * 16 + 16
+    let attempt: u32 = 0
+
+    while passed < target && attempt < max_attempts {
+        attempt += 1
+        let uf_seed1 = rng.next_u64()
+        let gen1 = vr_pit_sample_gen(PIT_P1, mut rng)
+        let .Some(samp1) = vr_pit_sample_prime(g1, ord1, g2, ord2, PIT_P1, uses_exp, uses_sqrt, mut rng) else {
+            return PitResult { equivalent: false, trials: passed, supported: true, reason: "source tensor element count mismatch" }
+        }
+        let .Some(v1a) = vr_pit_eval_once(g1, ord1, exp_ord1, out1, samp1, PIT_P1, PIT_Q1, gen1, uf_seed1) else {
+            continue
+        }
+        let .Some(v1b) = vr_pit_eval_once(g2, ord2, exp_ord2, out2, samp1, PIT_P1, PIT_Q1, gen1, uf_seed1) else {
+            continue
+        }
+        if v1a != v1b {
+            return PitResult { equivalent: false, trials: passed + 1, supported: true, reason: "mismatch mod PIT_P1 on trial ${passed + 1}" }
+        }
+
+        let uf_seed2 = rng.next_u64()
+        let gen2 = vr_pit_sample_gen(PIT_P2, mut rng)
+        let .Some(samp2) = vr_pit_sample_prime(g1, ord1, g2, ord2, PIT_P2, uses_exp, uses_sqrt, mut rng) else {
+            return PitResult { equivalent: false, trials: passed, supported: true, reason: "source tensor element count mismatch" }
+        }
+        let .Some(v2a) = vr_pit_eval_once(g1, ord1, exp_ord1, out1, samp2, PIT_P2, PIT_Q2, gen2, uf_seed2) else {
+            continue
+        }
+        let .Some(v2b) = vr_pit_eval_once(g2, ord2, exp_ord2, out2, samp2, PIT_P2, PIT_Q2, gen2, uf_seed2) else {
+            continue
+        }
+        if v2a != v2b {
+            return PitResult { equivalent: false, trials: passed + 1, supported: true, reason: "mismatch mod PIT_P2 on trial ${passed + 1}" }
+        }
+        passed += 1
+    }
+    if passed < target {
+        return PitResult { equivalent: false, trials: passed, supported: false, reason: "exhausted evaluation attempts ($passed/$target) due to div-by-zero or non-QR" }
+    }
+    PitResult { equivalent: true, trials: passed, supported: true, reason: "ok" }
+}

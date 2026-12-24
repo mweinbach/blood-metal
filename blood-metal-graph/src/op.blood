@@ -1,0 +1,941 @@
+namespace blood_metal_graph
+
+/// Fusion and scheduling classification of an `Op`.
+@derive(Copy, Eq, Hash, Show)
+pub enum OpClass {
+    Source
+    Injective
+    Broadcast
+    Reduction
+    OutEwiseFusible
+    ScatterGather
+    MacroMotif
+    Stateful
+    Opaque
+}
+
+/// Elementwise unary operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum UnaryOp {
+    Neg
+    Abs
+    Exp
+    Exp2
+    Ln
+    Sqrt
+    Rsqrt
+    Recip
+    Square
+    Sin
+    Cos
+    Tanh
+    Sigmoid
+    SiLU
+    GeLU
+    GeLUTanh
+    ReLU
+    Softplus
+    Floor
+    Ceil
+    Round
+    Sign
+    Erf
+    LogSigmoid
+    LogicalNot
+    Log2
+    Log10
+    IsFinite
+}
+
+/// Returns the short canonical name of a `UnaryOp`.
+pub fn unary_op_name(u: UnaryOp) -> str {
+    match u {
+        .Neg => "neg"
+        .Abs => "abs"
+        .Exp => "exp"
+        .Exp2 => "exp2"
+        .Ln => "ln"
+        .Sqrt => "sqrt"
+        .Rsqrt => "rsqrt"
+        .Recip => "recip"
+        .Square => "square"
+        .Sin => "sin"
+        .Cos => "cos"
+        .Tanh => "tanh"
+        .Sigmoid => "sigmoid"
+        .SiLU => "silu"
+        .GeLU => "gelu"
+        .GeLUTanh => "gelu_tanh"
+        .ReLU => "relu"
+        .Softplus => "softplus"
+        .Floor => "floor"
+        .Ceil => "ceil"
+        .Round => "round"
+        .Sign => "sign"
+        .Erf => "erf"
+        .LogSigmoid => "log_sigmoid"
+        .LogicalNot => "logical_not"
+        .Log2 => "log2"
+        .Log10 => "log10"
+        .IsFinite => "is_finite"
+    }
+}
+
+/// Elementwise binary operations (with bidirectional NumPy broadcasting).
+@derive(Copy, Eq, Hash, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Max
+    Min
+    Pow
+    Mod
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    LogicalAnd
+    LogicalOr
+    Atan2
+}
+
+/// Returns `true` when `b` yields a `Bool` tensor regardless of input dtype.
+pub fn binary_op_is_cmp(b: BinaryOp) -> bool {
+    b is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .LogicalAnd | .LogicalOr
+}
+
+/// Returns the short canonical name of a `BinaryOp`.
+pub fn binary_op_name(b: BinaryOp) -> str {
+    match b {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .Div => "div"
+        .Max => "max"
+        .Min => "min"
+        .Pow => "pow"
+        .Mod => "mod"
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+        .LogicalAnd => "logical_and"
+        .LogicalOr => "logical_or"
+        .Atan2 => "atan2"
+    }
+}
+
+/// Axis reduction operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReduceOp {
+    Sum
+    Mean
+    Max
+    Min
+    Prod
+    ArgMax
+    ArgMin
+    LogSumExp
+    Any
+    All
+}
+
+/// Returns the short canonical name of a `ReduceOp`.
+pub fn reduce_op_name(r: ReduceOp) -> str {
+    match r {
+        .Sum => "sum"
+        .Mean => "mean"
+        .Max => "max"
+        .Min => "min"
+        .Prod => "prod"
+        .ArgMax => "argmax"
+        .ArgMin => "argmin"
+        .LogSumExp => "logsumexp"
+        .Any => "any"
+        .All => "all"
+    }
+}
+
+/// RMSNorm scaling convention.
+@derive(Copy, Eq, Hash, Show)
+pub enum NormKind {
+    /// Standard `rms(x) * w`.
+    RmsW
+    /// Gemma / Qwen3-Next centered `rms(x) * (1 + w)`.
+    RmsOnePlusW
+    /// Non-parametric unit-scale `rms(x)` (no weight tensor).
+    RmsUnit
+}
+
+/// Rotary positional embedding layout / scaling variant.
+@derive(Copy, Eq, Hash, Show)
+pub enum RopeKind {
+    SplitHalf
+    Interleaved
+    Partial
+    Mrope
+    Yarn
+    None
+}
+
+/// Gated linear unit (GLU) activation variant.
+@derive(Copy, Eq, Hash, Show)
+pub enum GluKind {
+    SwiGlu
+    GeGlu
+    GeGluTanh
+    ClampedAlphaSwiGlu
+    ReGlu
+}
+
+/// Attention masking pattern for `SDPA`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AttnMaskKind {
+    None
+    Causal
+    SlidingWindow
+    Chunked
+    TreeBitmask
+    SparseIndices
+}
+
+/// Linear-attention / state-space / gated-delta recurrence family.
+@derive(Copy, Eq, Hash, Show)
+pub enum RecurrenceKind {
+    RetNet
+    LightningAttn
+    Mamba2Ssd
+    GatedDeltaNet
+    Kda
+    Rwkv7Dplr
+}
+
+/// MoE router scoring normalization variant.
+@derive(Copy, Eq, Hash, Show)
+pub enum RouterScoreKind {
+    Softmax
+    Sigmoid
+    GroupLimitedSigmoid
+}
+
+// Op attribute structs. All floats are stored as IEEE-754 `u32` bits for `Eq + Hash`.
+// Every `@derive(Copy)` struct below is <= 48 bytes to avoid `large_copy_struct` warnings.
+
+/// Attributes for `LinearQ`.
+///
+/// Input ordering: `[x, w, scales?, qbias?, bias?]` governed by `has_scales`, `has_qbias`,
+/// and `has_bias`.
+@derive(Copy, Eq, Hash, Show)
+pub struct LinearQAttr {
+    pub trans_a: bool = false
+    pub trans_b: bool = true
+    pub has_bias: bool = false
+    pub quant: QuantSpec = .None
+    pub has_scales: bool = false
+    pub has_qbias: bool = false
+    pub accum_dtype: DType = .F32
+}
+
+/// Default attribute for an unquantized `nn.Linear`-style matmul (`x @ w^T`).
+pub fn LinearQAttr.dense(has_bias: bool) -> LinearQAttr {
+    LinearQAttr { trans_a: false, trans_b: true, has_bias, quant: .None, has_scales: false, has_qbias: false, accum_dtype: .F32 }
+}
+
+/// Attributes for `RMSNorm`, `RMSNormGated`, `ResidualRmsNorm`, and `RmsNormBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub struct NormAttr {
+    pub kind: NormKind = .RmsW
+    pub eps_bits: u32 = 0x3586_37BD
+    pub has_gate: bool = false
+    pub gate_silu: bool = false
+}
+
+/// Builds a `NormAttr` from a `NormKind` and `f32` epsilon.
+pub fn NormAttr.rms(kind: NormKind, eps: f32) -> NormAttr {
+    NormAttr { kind, eps_bits: f32_to_bits(eps), has_gate: false, gate_silu: false }
+}
+
+/// Returns the `f32` epsilon stored in `a.eps_bits`.
+pub fn NormAttr.eps(a: NormAttr) -> f32 {
+    f32_from_bits(a.eps_bits)
+}
+
+/// Attributes for `RoPE` and `RopeBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RopeAttr {
+    pub kind: RopeKind = .SplitHalf
+    pub theta_bits: u32 = 0x461C_4000
+    pub rotary_dim: u32 = 0
+    pub offset_pos: u32 = 0
+    pub interleaved: bool = false
+    pub yarn_scale_bits: u32 = 0x3F80_0000
+}
+
+/// Returns the `f32` RoPE base frequency `theta`.
+pub fn RopeAttr.theta(a: RopeAttr) -> f32 {
+    f32_from_bits(a.theta_bits)
+}
+
+/// Returns the `f32` YaRN attention/frequency scale factor.
+pub fn RopeAttr.yarn_scale(a: RopeAttr) -> f32 {
+    f32_from_bits(a.yarn_scale_bits)
+}
+
+/// Attributes for `SDPA` and `SdpaBackward`.
+///
+/// Input ordering: `[q, k, v, mask?, sinks?, sparse_idx?]` governed by `has_mask_tensor`,
+/// `has_sinks`, and `has_sparse_idx`. When `valid_kv_len > 0`, keys at `ki >= valid_kv_len`
+/// are masked out (used when a padded sliding-window KV cache exceeds `kv_len + seq_len`).
+@derive(Copy, Eq, Hash, Show)
+pub struct SdpaAttr {
+    pub num_q_heads: u32
+    pub num_kv_heads: u32
+    pub head_dim_qk: u32
+    pub head_dim_v: u32
+    pub scale_bits: u32
+    pub window: u32 = 0
+    pub chunk_size: u32 = 0
+    pub softcap_bits: u32 = 0
+    pub pos_temp_beta_bits: u32 = 0
+    pub valid_kv_len: u32 = 0
+    pub mask_kind: AttnMaskKind = .Causal
+    pub has_sinks: bool = false
+    pub has_mask_tensor: bool = false
+    pub has_sparse_idx: bool = false
+    pub is_gated_out: bool = false
+    pub return_lse: bool = false
+}
+
+/// Returns the `f32` attention score scale (`1 / sqrt(head_dim_qk)` by default).
+pub fn SdpaAttr.scale(a: SdpaAttr) -> f32 {
+    f32_from_bits(a.scale_bits)
+}
+
+/// Returns the `f32` logit softcap (`0.0` disables softcapping).
+pub fn SdpaAttr.softcap(a: SdpaAttr) -> f32 {
+    f32_from_bits(a.softcap_bits)
+}
+
+/// Returns the `f32` position-dependent temperature beta (`0.0` disables).
+pub fn SdpaAttr.pos_temp_beta(a: SdpaAttr) -> f32 {
+    f32_from_bits(a.pos_temp_beta_bits)
+}
+
+/// Attributes for Multi-head Latent Attention (`MLAAttend`).
+///
+/// When `valid_kv_len > 0`, keys at `ki >= valid_kv_len` are masked out (matching `SdpaAttr`).
+@derive(Copy, Eq, Hash, Show)
+pub struct MlaAttr {
+    pub num_heads: u32
+    pub d_c: u32
+    pub d_r: u32
+    pub d_nope: u32
+    pub d_v: u32
+    pub scale_bits: u32
+    pub valid_kv_len: u32 = 0
+    pub absorbed: bool = false
+}
+
+/// Returns the `f32` attention scale of an `MlaAttr`.
+pub fn MlaAttr.scale(a: MlaAttr) -> f32 {
+    f32_from_bits(a.scale_bits)
+}
+
+/// Attributes for `CausalConv1d` and `CausalConv1dBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Conv1dAttr {
+    pub kernel_size: u32
+    pub groups: u32
+    pub has_bias: bool = false
+    pub use_silu: bool = true
+}
+
+/// Attributes for `RecurrenceSSD`, `RecurrenceDelta`, and their backward ops.
+///
+/// `has_alpha` and `has_state` govern optional trailing operands unambiguously;
+/// `layout_bht` selects `[B, Hv, T]` when `true` and `[B, T, Hv]` (default) when `false`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RecurrenceAttr {
+    pub kind: RecurrenceKind
+    pub num_k_heads: u32
+    pub num_v_heads: u32
+    pub head_dim_k: u32
+    pub head_dim_v: u32
+    pub chunk_size: u32 = 64
+    pub l2_norm_qk: bool = true
+    pub is_decode: bool = false
+    pub is_verify: bool = false
+    pub has_alpha: bool = false
+    pub has_state: bool = false
+    pub layout_bht: bool = false
+}
+
+/// Attributes for `RouterTopK`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RouterAttr {
+    pub num_experts: u32
+    pub top_k: u32
+    pub score_kind: RouterScoreKind = .Softmax
+    pub num_groups: u32 = 1
+    pub topk_groups: u32 = 1
+    pub has_bias: bool = false
+    pub renorm: bool = true
+    pub route_scale_bits: u32 = 0x3F80_0000
+}
+
+/// Returns the `f32` routing weight scaling factor.
+pub fn RouterAttr.route_scale(a: RouterAttr) -> f32 {
+    f32_from_bits(a.route_scale_bits)
+}
+
+/// Attributes for `MoEDispatch` and `MoECombine`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MoeAttr {
+    pub num_experts: u32
+    pub top_k: u32
+    pub has_shared: bool = false
+    pub shared_sigmoid_gate: bool = false
+    pub is_latent: bool = false
+    pub latent_dim: u32 = 0
+}
+
+/// Attributes for `GatedGLU` and `GatedGluBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub struct GluAttr {
+    pub kind: GluKind = .SwiGlu
+    pub alpha_bits: u32 = 0x3F80_0000
+    pub limit_bits: u32 = 0
+    pub plus_one: bool = false
+}
+
+/// Returns the `f32` activation slope `alpha` (used by `ClampedAlphaSwiGlu`).
+pub fn GluAttr.alpha(a: GluAttr) -> f32 {
+    f32_from_bits(a.alpha_bits)
+}
+
+/// Returns the `f32` clamp limit (`0.0` disables clamping).
+pub fn GluAttr.limit(a: GluAttr) -> f32 {
+    f32_from_bits(a.limit_bits)
+}
+
+/// Attributes for `CrossEntropy`, `ChunkedCrossEntropy`, and `CrossEntropyBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CrossEntropyAttr {
+    pub ignore_index: i32 = -100
+    pub chunk_vocab: u32 = 0
+    pub label_smoothing_bits: u32 = 0
+}
+
+/// Returns the `f32` label smoothing factor.
+pub fn CrossEntropyAttr.label_smoothing(a: CrossEntropyAttr) -> f32 {
+    f32_from_bits(a.label_smoothing_bits)
+}
+
+/// Attributes for `AdamWStep`.
+@derive(Copy, Eq, Hash, Show)
+pub struct AdamWAttr {
+    pub lr_bits: u32
+    pub beta1_bits: u32 = 0x3F66_6666
+    pub beta2_bits: u32 = 0x3F73_3333
+    pub eps_bits: u32 = 0x322B_CC77
+    pub weight_decay_bits: u32 = 0
+    pub step: u32 = 1
+    pub decoupled: bool = true
+    pub grad_scale_bits: u32 = 0x3F80_0000
+}
+
+/// Returns the `f32` learning rate.
+pub fn AdamWAttr.lr(a: AdamWAttr) -> f32 { f32_from_bits(a.lr_bits) }
+/// Returns the `f32` first-moment decay `beta1`.
+pub fn AdamWAttr.beta1(a: AdamWAttr) -> f32 { f32_from_bits(a.beta1_bits) }
+/// Returns the `f32` second-moment decay `beta2`.
+pub fn AdamWAttr.beta2(a: AdamWAttr) -> f32 { f32_from_bits(a.beta2_bits) }
+/// Returns the `f32` numerical stability constant `eps`.
+pub fn AdamWAttr.eps(a: AdamWAttr) -> f32 { f32_from_bits(a.eps_bits) }
+/// Returns the `f32` weight decay coefficient.
+pub fn AdamWAttr.weight_decay(a: AdamWAttr) -> f32 { f32_from_bits(a.weight_decay_bits) }
+/// Returns the `f32` gradient unscaling factor.
+pub fn AdamWAttr.grad_scale(a: AdamWAttr) -> f32 { f32_from_bits(a.grad_scale_bits) }
+
+/// Attributes for `SgdWStep`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SgdWAttr {
+    pub lr_bits: u32
+    pub momentum_bits: u32 = 0
+    pub weight_decay_bits: u32 = 0
+    pub nesterov: bool = false
+}
+
+/// Returns the `f32` learning rate.
+pub fn SgdWAttr.lr(a: SgdWAttr) -> f32 { f32_from_bits(a.lr_bits) }
+/// Returns the `f32` momentum coefficient.
+pub fn SgdWAttr.momentum(a: SgdWAttr) -> f32 { f32_from_bits(a.momentum_bits) }
+/// Returns the `f32` weight decay coefficient.
+pub fn SgdWAttr.weight_decay(a: SgdWAttr) -> f32 { f32_from_bits(a.weight_decay_bits) }
+
+/// Boundary extension mode for `Pad` and `PadBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PadMode {
+    Constant
+    Reflect
+    Replicate
+}
+
+/// Attributes for `Conv2d` and `Conv2dBackward` (NCHW layout, 32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct Conv2dAttr {
+    pub stride_h: u32 = 1
+    pub stride_w: u32 = 1
+    pub pad_h: u32 = 0
+    pub pad_w: u32 = 0
+    pub dilation_h: u32 = 1
+    pub dilation_w: u32 = 1
+    pub groups: u32 = 1
+    pub has_bias: bool = false
+}
+
+/// Reduction kind for `Pool2d` and `Pool2dBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Pool2dKind {
+    Avg
+    Max
+}
+
+/// Attributes for `Pool2d` and `Pool2dBackward` (NCHW layout, 32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct Pool2dAttr {
+    pub kind: Pool2dKind
+    pub kernel_h: u32
+    pub kernel_w: u32
+    pub stride_h: u32
+    pub stride_w: u32
+    pub pad_h: u32 = 0
+    pub pad_w: u32 = 0
+    pub ceil_mode: bool = false
+    pub count_include_pad: bool = true
+}
+
+/// Interpolation mode for `Resize2d` and `GridSample2d`.
+@derive(Copy, Eq, Hash, Show)
+pub enum InterpMode {
+    Nearest
+    Bilinear
+    Bicubic
+}
+
+/// Attributes for `Resize2d` and `Resize2dBackward` (NCHW layout, 12 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct Resize2dAttr {
+    pub mode: InterpMode
+    pub out_h: u32
+    pub out_w: u32
+    pub align_corners: bool = false
+}
+
+/// Out-of-bounds sampling mode for `GridSample2d` and `GridSample2dBackward`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GridPaddingMode {
+    Zeros
+    Border
+    Reflection
+}
+
+/// Attributes for `GridSample2d` and `GridSample2dBackward` (3 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct GridSample2dAttr {
+    pub mode: InterpMode
+    pub padding: GridPaddingMode = .Zeros
+    pub align_corners: bool = false
+}
+
+/// Normalization convention for `Rfft2` and `Irfft2`.
+@derive(Copy, Eq, Hash, Show)
+pub enum FftNorm {
+    Backward
+    Forward
+    Ortho
+}
+
+/// Attributes for `Unfold2d` and `Fold2d` (32 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct Patch2dAttr {
+    pub kernel_h: u32
+    pub kernel_w: u32
+    pub stride_h: u32 = 1
+    pub stride_w: u32 = 1
+    pub pad_h: u32 = 0
+    pub pad_w: u32 = 0
+    pub dilation_h: u32 = 1
+    pub dilation_w: u32 = 1
+}
+
+/// Canonical SSA operation opcode for `blood-metal-graph`.
+///
+/// Every node yields a single primary tensor (slot `0`). Multi-output ops attach metadata
+/// for auxiliary slots `1..` on `Node.aux_metas` and consumers project them via `TupleGet`:
+/// - `RouterTopK`: slot `0` = weights (`F32`, `[..., top_k]`), slot `1` = indices (`I32`, `[..., top_k]`).
+/// - `TopK`: slot `0` = values, slot `1` = indices (`I32`).
+/// - `SDPA` (`return_lse == true`): slot `0` = output `[B, Hq, Tq, Dv]`, slot `1` = LSE (`F32`, `[B, Hq, Tq]`).
+/// - `ResidualRmsNorm`: slot `0` = normalized output, slot `1` = updated residual `x + r`.
+/// - `RecurrenceDelta`: slot `0` = output `[B, Hv, T, Dv]`, slot `1` = new state `[B, Hv, Dk, Dv]`.
+/// - `RecurrenceSSD`: slot `0` = output `[B, Hv, T, Dv]`, slot `1` = new state `[B, Hv, Dk, Dv]`.
+/// - `CausalConv1d` (when state input present): slot `0` = output, slot `1` = new shift state.
+/// - `MoEDispatch`: slot `0` = permuted tokens `[N*k, D]`, slot `1` = expert offsets (`I32`, `[E+1]`), slot `2` = gather indices (`I32`, `[N*k]`).
+/// - `AdamWStep`: slot `0` = updated param, slot `1` = updated `m`, slot `2` = updated `v`.
+/// - `SgdWStep` (when momentum present): slot `0` = updated param, slot `1` = updated velocity.
+/// - `RmsNormBackward`: slot `0` = `dx`, slot `1` = `dw`.
+/// - `LayerNormBackward`: slot `0` = `dx`, slot `1` = `dw`, slot `2` = `db`.
+/// - `SdpaBackward`: slot `0` = `dq`, slot `1` = `dk`, slot `2` = `dv`.
+/// - `GatedGluBackward`: slot `0` = `dgate`, slot `1` = `dup`.
+/// - `RecurrenceDeltaBackward`: slot `0` = `dq`, slot `1` = `dk`, slot `2` = `dv`, slot `3` = `dstate_init`.
+/// - `RecurrenceSsdBackward`: slot `0` = `dx`, slot `1` = `da`, slot `2` = `db`, slot `3` = `dc`, slot `4` = `dstate_init`.
+/// - `CausalConv1dBackward`: slot `0` = `dx`, slot `1` = `dw`, slot `2` = `db`.
+/// - `Conv2dBackward`: slot `0` = `dx`, slot `1` = `dw`, slot `2` = `db` (when `has_bias == true`).
+/// - `Pool2d` (`kind == .Max`): slot `0` = values, slot `1` = flat `I32` argmax indices (`iy * iw + ix`).
+/// - `GridSample2dBackward`: slot `0` = `dx`, slot `1` = `dgrid`.
+/// - `OrderStat`: slot `0` = values, slot `1` = `I32` first matching index along `axis`.
+@derive(Eq, Hash, Show)
+pub enum Op {
+    // Sources
+    Input
+    Param
+    StateRead { state_slot: u32 }
+    ConstScalar { value_bits: u64, dtype: DType }
+    Fill { value_bits: u64, dtype: DType }
+
+    // Linear / Matrix
+    LinearQ(LinearQAttr)
+    BatchMatMul { trans_a: bool, trans_b: bool }
+    GroupedMatMulQ { trans_b: bool, quant: QuantSpec, num_experts: u32 }
+
+    // Indexing / Memory / State
+    Embedding
+    Gather { axis: u32 }
+    ScatterAdd { axis: u32 }
+    KVCacheUpdate { axis: u32 }
+    StateWrite { state_slot: u32 }
+
+    // Norms
+    RMSNorm(NormAttr)
+    RMSNormGated(NormAttr)
+    ResidualRmsNorm(NormAttr)
+    LayerNorm { eps_bits: u32, has_bias: bool }
+    L2Norm { eps_bits: u32 }
+
+    // Attention / Positional / Pooling
+    RoPE(RopeAttr)
+    SDPA(SdpaAttr)
+    MLAAttend(MlaAttr)
+    SparseIndexer { top_k: u32 }
+    Pool1d { kernel: u32, stride: u32, is_max: bool }
+
+    // Recurrent / Linear-attention
+    CausalConv1d(Conv1dAttr)
+    RecurrenceSSD(RecurrenceAttr)
+    RecurrenceDelta(RecurrenceAttr)
+
+    // Mixture-of-Experts
+    RouterTopK(RouterAttr)
+    MoEDispatch(MoeAttr)
+    MoECombine(MoeAttr)
+
+    // Activations / Elementwise / Reduction
+    GatedGLU(GluAttr)
+    Unary(UnaryOp)
+    UnaryClamp { lo_bits: u32, hi_bits: u32 }
+    UnaryScaleBias { scale_bits: u32, bias_bits: u32 }
+    Binary(BinaryOp)
+    Where
+    Cast { to: DType }
+    Softmax { axis: i32 }
+    Reduce { kind: ReduceOp, axis: i32, keep_dim: bool }
+    TopK { k: u32, axis: i32, largest: bool }
+    OrderStat { axis: i32, k: u64, keep_dim: bool }
+    CumSum { axis: i32, exclusive: bool, reverse: bool }
+
+    // Views / Shape / Tuple projection
+    Reshape
+    Transpose { perm: Vec<u32> }
+    Slice { starts: Vec<u64>, ends: Vec<u64>, steps: Vec<u64> }
+    Concat { axis: u32 }
+    Pad { mode: PadMode, before: Vec<u64>, after: Vec<u64>, value_bits: u64 }
+    Flip { axes: Vec<u32> }
+    Copy
+    BroadcastTo
+    TupleGet { index: u8 }
+
+    // Sampling / Speculative decoding
+    SampleSpec { temp_bits: u32, top_k: u32, top_p_bits: u32 }
+
+    // Spatial / Vision / Signal processing
+    Conv2d(Conv2dAttr)
+    Pool2d(Pool2dAttr)
+    Resize2d(Resize2dAttr)
+    GridSample2d(GridSample2dAttr)
+    Rfft2 { norm: FftNorm }
+    Irfft2 { norm: FftNorm, out_w: u32 }
+    Unfold2d(Patch2dAttr)
+    Fold2d(Patch2dAttr)
+
+    // Training / Autodiff / Rematerialization
+    CrossEntropy(CrossEntropyAttr)
+    ChunkedCrossEntropy(CrossEntropyAttr)
+    CrossEntropyBackward(CrossEntropyAttr)
+    AdamWStep(AdamWAttr)
+    SgdWStep(SgdWAttr)
+    GradAccum
+    Detach
+    RematBegin { region_id: u32 }
+    RematEnd { region_id: u32 }
+    RmsNormBackward(NormAttr)
+    LayerNormBackward { eps_bits: u32 }
+    RopeBackward(RopeAttr)
+    SdpaBackward(SdpaAttr)
+    GatedGluBackward(GluAttr)
+    SoftmaxBackward { axis: i32 }
+    RecurrenceDeltaBackward(RecurrenceAttr)
+    RecurrenceSsdBackward(RecurrenceAttr)
+    CausalConv1dBackward(Conv1dAttr)
+    PadBackward { mode: PadMode, before: Vec<u64>, after: Vec<u64> }
+    SliceBackward { starts: Vec<u64>, steps: Vec<u64> }
+    Conv2dBackward(Conv2dAttr)
+    Pool2dBackward(Pool2dAttr)
+    Resize2dBackward(Resize2dAttr)
+    GridSample2dBackward(GridSample2dAttr)
+}
+
+/// Returns the fusion/scheduling `OpClass` of `op`.
+pub fn op_class(op: Op) -> OpClass {
+    match op {
+        .Input | .Param | .StateRead { .. } | .ConstScalar { .. } | .Fill { .. } => .Source
+        .Unary(_) | .UnaryClamp { .. } | .UnaryScaleBias { .. } | .Cast { .. } | .GatedGLU(_)
+            | .GatedGluBackward(_) | .RoPE(_) | .RopeBackward(_) | .Copy | .Reshape
+            | .Transpose { .. } | .Slice { .. } | .Concat { .. } | .Pad { .. } | .Flip { .. }
+            | .TupleGet { .. } | .Detach | .GradAccum => .Injective
+        .Binary(_) | .Where | .BroadcastTo => .Broadcast
+        .RMSNorm(_) | .RMSNormGated(_) | .ResidualRmsNorm(_) | .LayerNorm { .. } | .L2Norm { .. }
+            | .Softmax { .. } | .Reduce { .. } | .CrossEntropy(_) | .CrossEntropyBackward(_)
+            | .RmsNormBackward(_) | .LayerNormBackward { .. } | .SoftmaxBackward { .. } => .Reduction
+        .LinearQ(_) | .BatchMatMul { .. } | .GroupedMatMulQ { .. } | .Conv2d(_) => .OutEwiseFusible
+        .Embedding | .Gather { .. } | .ScatterAdd { .. } | .MoEDispatch(_) | .MoECombine(_)
+            | .TopK { .. } | .OrderStat { .. } | .SparseIndexer { .. } => .ScatterGather
+        .SDPA(_) | .SdpaBackward(_) | .MLAAttend(_) | .CausalConv1d(_) | .CausalConv1dBackward(_)
+            | .RecurrenceSSD(_) | .RecurrenceSsdBackward(_) | .RecurrenceDelta(_)
+            | .RecurrenceDeltaBackward(_) | .RouterTopK(_) | .ChunkedCrossEntropy(_)
+            | .Pool1d { .. } | .Pool2d(_) | .Pool2dBackward(_) | .Resize2d(_) | .Resize2dBackward(_)
+            | .GridSample2d(_) | .GridSample2dBackward(_) | .Rfft2 { .. } | .Irfft2 { .. }
+            | .CumSum { .. } | .Unfold2d(_) | .Fold2d(_) | .PadBackward { .. }
+            | .SliceBackward { .. } | .Conv2dBackward(_) => .MacroMotif
+        .KVCacheUpdate { .. } | .StateWrite { .. } | .AdamWStep(_) | .SgdWStep(_) => .Stateful
+        .SampleSpec { .. } | .RematBegin { .. } | .RematEnd { .. } => .Opaque
+    }
+}
+
+/// Returns the short canonical mnemonic of `op`.
+pub fn op_name(op: Op) -> str {
+    match op {
+        .Input => "Input"
+        .Param => "Param"
+        .StateRead { .. } => "StateRead"
+        .ConstScalar { .. } => "ConstScalar"
+        .Fill { .. } => "Fill"
+        .LinearQ(_) => "LinearQ"
+        .BatchMatMul { .. } => "BatchMatMul"
+        .GroupedMatMulQ { .. } => "GroupedMatMulQ"
+        .Embedding => "Embedding"
+        .Gather { .. } => "Gather"
+        .ScatterAdd { .. } => "ScatterAdd"
+        .KVCacheUpdate { .. } => "KVCacheUpdate"
+        .StateWrite { .. } => "StateWrite"
+        .RMSNorm(_) => "RMSNorm"
+        .RMSNormGated(_) => "RMSNormGated"
+        .ResidualRmsNorm(_) => "ResidualRmsNorm"
+        .LayerNorm { .. } => "LayerNorm"
+        .L2Norm { .. } => "L2Norm"
+        .RoPE(_) => "RoPE"
+        .SDPA(_) => "SDPA"
+        .MLAAttend(_) => "MLAAttend"
+        .SparseIndexer { .. } => "SparseIndexer"
+        .Pool1d { .. } => "Pool1d"
+        .CausalConv1d(_) => "CausalConv1d"
+        .RecurrenceSSD(_) => "RecurrenceSSD"
+        .RecurrenceDelta(_) => "RecurrenceDelta"
+        .RouterTopK(_) => "RouterTopK"
+        .MoEDispatch(_) => "MoEDispatch"
+        .MoECombine(_) => "MoECombine"
+        .GatedGLU(_) => "GatedGLU"
+        .Unary(u) => "Unary.${unary_op_name(u)}"
+        .UnaryClamp { .. } => "UnaryClamp"
+        .UnaryScaleBias { .. } => "UnaryScaleBias"
+        .Binary(b) => "Binary.${binary_op_name(b)}"
+        .Where => "Where"
+        .Cast { .. } => "Cast"
+        .Softmax { .. } => "Softmax"
+        .Reduce { kind, .. } => "Reduce.${reduce_op_name(kind)}"
+        .TopK { .. } => "TopK"
+        .OrderStat { .. } => "OrderStat"
+        .CumSum { .. } => "CumSum"
+        .Reshape => "Reshape"
+        .Transpose { .. } => "Transpose"
+        .Slice { .. } => "Slice"
+        .Concat { .. } => "Concat"
+        .Pad { .. } => "Pad"
+        .Flip { .. } => "Flip"
+        .Copy => "Copy"
+        .BroadcastTo => "BroadcastTo"
+        .TupleGet { .. } => "TupleGet"
+        .SampleSpec { .. } => "SampleSpec"
+        .Conv2d(_) => "Conv2d"
+        .Pool2d(_) => "Pool2d"
+        .Resize2d(_) => "Resize2d"
+        .GridSample2d(_) => "GridSample2d"
+        .Rfft2 { .. } => "Rfft2"
+        .Irfft2 { .. } => "Irfft2"
+        .Unfold2d(_) => "Unfold2d"
+        .Fold2d(_) => "Fold2d"
+        .CrossEntropy(_) => "CrossEntropy"
+        .ChunkedCrossEntropy(_) => "ChunkedCrossEntropy"
+        .CrossEntropyBackward(_) => "CrossEntropyBackward"
+        .AdamWStep(_) => "AdamWStep"
+        .SgdWStep(_) => "SgdWStep"
+        .GradAccum => "GradAccum"
+        .Detach => "Detach"
+        .RematBegin { .. } => "RematBegin"
+        .RematEnd { .. } => "RematEnd"
+        .RmsNormBackward(_) => "RmsNormBackward"
+        .LayerNormBackward { .. } => "LayerNormBackward"
+        .RopeBackward(_) => "RopeBackward"
+        .SdpaBackward(_) => "SdpaBackward"
+        .GatedGluBackward(_) => "GatedGluBackward"
+        .SoftmaxBackward { .. } => "SoftmaxBackward"
+        .RecurrenceDeltaBackward(_) => "RecurrenceDeltaBackward"
+        .RecurrenceSsdBackward(_) => "RecurrenceSsdBackward"
+        .CausalConv1dBackward(_) => "CausalConv1dBackward"
+        .PadBackward { .. } => "PadBackward"
+        .SliceBackward { .. } => "SliceBackward"
+        .Conv2dBackward(_) => "Conv2dBackward"
+        .Pool2dBackward(_) => "Pool2dBackward"
+        .Resize2dBackward(_) => "Resize2dBackward"
+        .GridSample2dBackward(_) => "GridSample2dBackward"
+    }
+}
+
+/// Returns `true` when `op` has no observable side effects and is safe to CSE/reorder/DCE.
+pub fn op_is_pure(op: Op) -> bool {
+    !(op is .StateRead { .. } | .StateWrite { .. } | .KVCacheUpdate { .. } | .AdamWStep(_) | .SgdWStep(_)
+        | .SampleSpec { .. } | .RematBegin { .. } | .RematEnd { .. } | .GradAccum)
+}
+
+/// Returns `true` when `op` is a zero-compute metadata view over its first input.
+pub fn op_is_view(op: Op) -> bool {
+    op is .Reshape | .Transpose { .. } | .Slice { .. } | .BroadcastTo | .TupleGet { .. } | .Detach
+}
+
+/// Returns `true` when `op`'s primary output always has the exact same shape as its first input.
+pub fn op_preserves_shape(op: Op) -> bool {
+    op is .Unary(_) | .UnaryClamp { .. } | .UnaryScaleBias { .. } | .Cast { .. }
+        | .RMSNorm(_) | .RMSNormGated(_) | .ResidualRmsNorm(_) | .LayerNorm { .. } | .L2Norm { .. }
+        | .RoPE(_) | .RopeBackward(_) | .Softmax { .. } | .SoftmaxBackward { .. }
+        | .GatedGLU(_) | .GatedGluBackward(_) | .Copy | .Detach | .RematBegin { .. }
+        | .RematEnd { .. } | .GradAccum | .KVCacheUpdate { .. } | .StateWrite { .. }
+        | .AdamWStep(_) | .SgdWStep(_) | .ScatterAdd { .. } | .Flip { .. } | .CumSum { .. }
+}
+
+/// Returns `true` when `op` reads or mutates persistent graph state or optimizer state.
+pub fn op_is_stateful(op: Op) -> bool {
+    op is .StateRead { .. } | .StateWrite { .. } | .KVCacheUpdate { .. }
+        | .AdamWStep(_) | .SgdWStep(_) | .GradAccum
+}
+
+/// Returns `true` when `autodiff` defines a reverse-mode VJP rule for `op`.
+pub fn op_supports_backward(op: Op) -> bool {
+    match op {
+        .LinearQ(_) | .BatchMatMul { .. } | .GroupedMatMulQ { .. }
+            | .Embedding | .Gather { .. } | .ScatterAdd { .. }
+            | .RMSNorm(_) | .RMSNormGated(_) | .ResidualRmsNorm(_) | .LayerNorm { .. } | .L2Norm { .. }
+            | .RoPE(_) | .SDPA(_) | .CausalConv1d(_) | .RecurrenceSSD(_) | .RecurrenceDelta(_)
+            | .MoEDispatch(_) | .MoECombine(_) | .GatedGLU(_)
+            | .Unary(_) | .UnaryClamp { .. } | .UnaryScaleBias { .. } | .Binary(_) | .Where
+            | .Cast { .. } | .Softmax { .. } | .Reduce { .. }
+            | .Reshape | .Transpose { .. } | .Slice { .. } | .Concat { .. } | .Pad { .. }
+            | .Flip { .. } | .CumSum { .. } | .OrderStat { .. }
+            | .Conv2d(_) | .Pool2d(_) | .Resize2d(_) | .GridSample2d(_)
+            | .Rfft2 { .. } | .Irfft2 { .. } | .Unfold2d(_) | .Fold2d(_)
+            | .Copy | .BroadcastTo | .TupleGet { .. }
+            | .CrossEntropy(_) | .ChunkedCrossEntropy(_)
+            | .Detach | .RematBegin { .. } | .RematEnd { .. } => true
+        _ => false
+    }
+}
+
+/// Normalizes a possibly-negative Python-style axis into `0..rank`, failing on out-of-range axes.
+pub fn normalize_axis(axis: i32, rank: u64) -> u64 fails { GraphError } {
+    if rank == 0 {
+        fail graph_err("axis", "axis $axis is out of bounds for rank-0 scalar tensor")
+    }
+    let r_i64 = rank.to_i64()
+    let a_i64 = axis.to_i64()
+    let norm = if a_i64 < 0 { a_i64 + r_i64 } else { a_i64 }
+    if norm < 0 || norm >= r_i64 {
+        fail graph_err("axis", "axis $axis is out of bounds for rank $rank")
+    }
+    norm.to_u64()
+}
+
+/// Computes one spatial output dimension for `Conv2d` / `Unfold2d` / `Fold2d`:
+/// `eff_k = (kernel - 1) * dilation + 1`, `out = (in_dim + 2 * pad - eff_k) / stride + 1`.
+pub fn conv2d_output_dim(in_dim: u64, kernel: u64, stride: u32, pad: u32, dilation: u32) -> u64 fails { GraphError } {
+    if kernel == 0 {
+        fail graph_err("conv2d", "kernel size must be >= 1")
+    }
+    if stride == 0 {
+        fail graph_err("conv2d", "stride must be >= 1")
+    }
+    if dilation == 0 {
+        fail graph_err("conv2d", "dilation must be >= 1")
+    }
+    let eff_k = (kernel - 1) * dilation.to_u64() + 1
+    let padded = in_dim + 2 * pad.to_u64()
+    if padded < eff_k {
+        fail graph_err("conv2d", "padded input size ($padded) < effective kernel size ($eff_k)")
+    }
+    (padded - eff_k) / stride.to_u64() + 1
+}
+
+/// Computes one spatial output dimension for `Pool2d` matching PyTorch `avg_pool2d`/`max_pool2d`.
+pub fn pool2d_output_dim(in_dim: u64, kernel: u32, stride: u32, pad: u32, ceil_mode: bool) -> u64 fails { GraphError } {
+    if kernel == 0 {
+        fail graph_err("pool2d", "kernel size must be >= 1")
+    }
+    if stride == 0 {
+        fail graph_err("pool2d", "stride must be >= 1")
+    }
+    let ih = in_dim.to_i64()
+    let kh = kernel.to_i64()
+    let sh = stride.to_i64()
+    let ph = pad.to_i64()
+    let num = ih + 2 * ph - kh
+    if ceil_mode {
+        // Signed `/` truncates toward zero, so exact `ceil(num / sh)` differs by sign of `num`.
+        let q: i64 = if num >= 0 { (num + sh - 1) / sh } else { num / sh }
+        let oh = q + 1
+        if oh < 0 {
+            fail graph_err("pool2d", "computed negative pool2d output size ($oh)")
+        }
+        while oh > 0 && (oh - 1) * sh >= ih + ph {
+            oh -= 1
+        }
+        oh.to_u64()
+    } else {
+        if num < 0 {
+            fail graph_err("pool2d", "padded input size (${ih + 2 * ph}) < kernel size ($kh)")
+        }
+        (num / sh + 1).to_u64()
+    }
+}

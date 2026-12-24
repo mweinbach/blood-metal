@@ -1,0 +1,168 @@
+namespace shaders.tensor_quantized_apple10
+
+// Metal 4.1 / Apple10+ (M5), Apple11+ (M6), and forward Apple12+ Neural Accelerator showcase:
+// - FP4 E2M1, FP8 E4M3, FP8 E5M2, FP8 UE8M0, INT4, UINT4, INT2, UINT2, INT8, UINT8
+// - Multi-plane blockwise scale tensors (`tensor_blockwise<tensor_plane_scales, ..., 32, 1>`)
+// - `packed_metal_fp4_e2m1<8>`, `packed_metal_fp8_e4m3<4>`, `packed_int4b<8>`, `pack`/`unpack`
+//   with explicit `rounding_mode` & `saturation_mode`, `extract<K>`, `is_numeric_format_v`
+// - Quantized `matmul2d` combinations (FP8, FP4, BF16, INT8xINT4, scaled INT2, scaled INT4->FP16)
+// - `convolution2d` with `set_offsets`, `mode::multiply_accumulate`, cooperative destination tensor
+// - Fragment-shader `matmul2d` with `execution_thread`.
+//
+// Note: On Apple7-Apple9 GPUs these ops lower onto SIMD groups; on Apple10+ (M5+) they target
+// per-core integrated Neural Accelerators.
+
+#if !defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__) || !defined(__HAVE_TENSOR_MULTIPLANE__)
+#error "tensor_quantized_apple10 requires Metal 4.1 format and multiplane tensor headers"
+#endif
+
+#if __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ < 270300
+#error "scaled integer matmul2d requires deployment target 27.3 or later"
+#endif
+
+static_assert(is_numeric_format_v<Fp4E2m1>, "FP4 E2M1 is a numeric format")
+static_assert(is_numeric_format_v<Int2b>, "INT2 is a numeric format")
+
+type ScaledInt2Weights = Tensor<
+    Device<Int2b>,
+    Dextents<i32, 2>,
+    TensorHandle,
+    TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>,
+>
+
+type ScaledInt4Weights = Tensor<
+    Device<Int4b>,
+    Dextents<i32, 2>,
+    TensorHandle,
+    TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>,
+>
+
+/// Packs/unpacks 8 FP4 E2M1 and 4 FP8 E4M3 / E5M2 values plus INT4 symmetric saturation.
+@kernel
+pub fn packed_formats_roundtrip(
+    @buffer(0) in_fp4_bytes: Device<Packed4<u8>>,
+    @buffer(1) mut out_fp4_f32: Device<f32>,
+    @buffer(2) in_f32_4: Device<Vec4<f32>>,
+    @buffer(3) mut out_e4m3_f32: Device<Vec4<f32>>,
+    @buffer(4) mut out_e5m2_bytes: Device<Packed4<u8>>,
+    @buffer(5) mut out_int4_bytes: Device<Packed4<u8>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let p4 = PackedFp4E2m1<8>(in_fp4_bytes[tid])
+    let u4 = unpack<f16>(p4)
+    let r4 = pack<Fp4E2m1, ToNearestEven, Saturate>(u4)
+    let _ = r4.as_storage_type()
+    for i in 0u32..8u32 {
+        out_fp4_f32[tid * 8u32 + i] = u4[i].to_f32()
+    }
+
+    let p8 = pack<Fp8E4m3, ToNearestEven, Saturate>(in_f32_4[tid])
+    let p8_sub = p8.extract<4>(0u16)
+    out_e4m3_f32[tid] = unpack<f32>(p8_sub)
+
+    let pe5 = pack<Fp8E5m2, ToNearestEven, None>(in_f32_4[tid])
+    out_e5m2_bytes[tid] = pe5.as_storage_type()
+
+    let v8 = Vec<f16, 8>(1.0h)
+    let pi4 = pack<Int4b, TowardZero, SymmetricSaturate>(v8)
+    out_int4_bytes[tid] = pi4.as_storage_type()
+}
+
+/// FP8 E4M3, FP8 E5M2, FP4 E2M1, BF16, and INT8xINT4 quantized GEMM showcase.
+@kernel
+pub fn quantized_matmul_suite(
+    @buffer(0) a_fp8: Tensor<Device<Fp8E4m3>, Extents<i32, 32, 32>>,
+    @buffer(1) b_fp8: Tensor<Device<Fp8E4m3>, Extents<i32, 32, 32>>,
+    @buffer(2) mut c_fp16: Tensor<Device<f16>, Extents<i32, 32, 32>>,
+    @buffer(3) a_fp4: Tensor<Device<Fp4E2m1>, Extents<i32, 32, 32>>,
+    @buffer(4) b_fp4: Tensor<Device<Fp4E2m1>, Extents<i32, 32, 32>>,
+    @buffer(5) mut c_fp32: Tensor<Device<f32>, Extents<i32, 32, 32>>,
+    @buffer(6) a_bf: Tensor<Device<bf16>, Extents<i32, 32, 32>>,
+    @buffer(7) b_bf: Tensor<Device<bf16>, Extents<i32, 32, 32>>,
+    @buffer(8) a_i8: Tensor<Device<i8>, Extents<i32, 32, 32>>,
+    @buffer(9) b_i4: Tensor<Device<Int4b>, Extents<i32, 32, 32>>,
+    @buffer(10) mut c_i32: Tensor<Device<i32>, Extents<i32, 32, 32>>,
+) {
+    const d32 = matmul2d_descriptor(32, 32, 32)
+    let op_fp8: MatMul2d<d32, ExecutionSimdgroup>
+    op_fp8.run(a_fp8, b_fp8, c_fp16)
+
+    let op_fp4: MatMul2d<d32, ExecutionSimdgroup>
+    op_fp4.run(a_fp4, b_fp4, c_fp32)
+
+    let op_bf: MatMul2d<d32, ExecutionSimdgroup>
+    op_bf.run(a_bf, b_bf, c_fp32)
+
+    let op_i4: MatMul2d<d32, ExecutionSimdgroup>
+    op_i4.run(a_i8, b_i4, c_i32)
+}
+
+/// Blockwise UE8M0-scaled INT2 (FP16 x INT2 -> FP16) and INT4 (INT8 x INT4 -> FP16, 27.3+).
+@kernel
+pub fn scaled_blockwise_matmul(
+    @buffer(0) act_f16: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(1) wt_i2: ScaledInt2Weights,
+    @buffer(2) mut out_f16: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(3) act_i8: Tensor<Device<i8>, Dextents<i32, 2>>,
+    @buffer(4) wt_i4: ScaledInt4Weights,
+    @buffer(5) mut out_f16_b: Tensor<Device<f16>, Dextents<i32, 2>>,
+) {
+    // Right tensor with scale factors must be transposed (`transpose_right = true`).
+    const desc = matmul2d_descriptor(16, 16, 32, false, true)
+    let op_i2: MatMul2d<desc, ExecutionSimdgroup>
+    op_i2.run(act_f16, wt_i2, out_f16)
+
+    let op_i4: MatMul2d<desc, ExecutionSimdgroup>
+    op_i4.run(act_i8, wt_i4, out_f16_b)
+}
+
+/// 2D convolution with `set_offsets`, `multiply_accumulate`, and cooperative destination tensor.
+@kernel
+pub fn conv2d_coop_relu(
+    @buffer(0) act: Tensor<Device<f16>, Dextents<i32, 4>>,
+    @buffer(1) wt: Tensor<Device<f16>, Dextents<i32, 4>>,
+    @buffer(2) mut dst: Tensor<Device<f16>, Dextents<i32, 4>>,
+) {
+    const desc = convolution2d_descriptor(
+        Vec4<i32>(16, 8, 8, 1),
+        Vec4<i32>(16, 8, 8, 1),
+        Vec2<i32>(3, 3),
+        .Nhwc,
+        .Hwio,
+        Vec2<i32>(1, 1),
+        Vec2<i32>(1, 1),
+        1,
+        false,
+        .MultiplyAccumulate,
+    )
+    let conv: Conv2d<desc, ExecutionSimdgroups<4>>
+    conv.set_offsets(Vec2<i32>(-1, -1))
+    let ct = conv.get_destination_cooperative_tensor<decltype(act), decltype(wt), f16>()
+    #pragma clang loop unroll(full)
+    for i in 0u16..ct.get_capacity() {
+        if ct.is_valid_element(i) {
+            ct[i] = 0.0h
+        }
+    }
+    conv.run(act, wt, ct)
+    #pragma clang loop unroll(full)
+    for i in 0u16..ct.get_capacity() {
+        if ct.is_valid_element(i) {
+            ct[i] = max(ct[i], 0.0h)
+        }
+    }
+    ct.store(dst)
+}
+
+/// Fragment shader using `matmul2d` with the only legal fragment scope (`execution_thread`).
+@fragment
+pub fn frag_tiny_mlp(
+    @buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 4>>,
+    @buffer(1) b: Tensor<Device<f16>, Extents<i32, 4, 16>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Extents<i32, 4, 4>>,
+) -> Vec4<f32> {
+    const desc = matmul2d_descriptor(4, 4, 16)
+    let op: MatMul2d<desc, ExecutionThread>
+    op.run(a, b, c)
+    Vec4<f32>(c[0, 0], c[1, 0], c[2, 0], c[3, 0])
+}

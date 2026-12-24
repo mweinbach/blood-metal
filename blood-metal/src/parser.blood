@@ -1,0 +1,2334 @@
+namespace blood_metal
+
+pub struct ParseResult {
+    pub ast: Ast
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv struct Parser {
+    src: str
+    tokens: Vec<Token>
+    pos: u64
+    ast: Ast
+    diags: Vec<Diagnostic>
+    depth: u64 = 0
+    reported_depth: bool = false
+}
+
+priv fn Parser.new(src: str, move tokens: Vec<Token>) -> Parser {
+    Parser {
+        src: src.clone()
+        tokens
+        pos: 0
+        ast: Ast.new()
+        diags: []
+        depth: 0
+        reported_depth: false
+    }
+}
+
+priv fn p_cur(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn p_peek(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn p_at(p: Parser, kind: TokenKind) -> bool {
+    p_cur(p).kind == kind
+}
+
+priv fn p_at_eof(p: Parser) -> bool {
+    p_cur(p).kind is .Eof
+}
+
+priv fn p_at_ident(p: Parser, word: str) -> bool {
+    let tok = p_cur(p)
+    (tok.kind is .Ident) && token_view(p.src, tok) == word
+}
+
+priv fn p_advance(mut p: Parser) -> Token {
+    let tok = p_cur(p)
+    if !(tok.kind is .Eof) {
+        p.pos += 1
+    }
+    tok
+}
+
+priv fn p_eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p_at(p, kind) {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_prev_span(p: Parser) -> Span {
+    if p.pos > 0 {
+        p.tokens[p.pos - 1].span
+    } else {
+        Span.at(0)
+    }
+}
+
+priv fn p_newline_between(p: Parser, prev_tok: Token, next_tok: Token) -> bool {
+    let i = prev_tok.span.end
+    let end = next_tok.span.start
+    while i < end && i < p.src.len() {
+        if p.src.byte(i) == '\n' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn p_newline_before(p: Parser) -> bool {
+    if p.pos == 0 { return false }
+    p_newline_between(p, p.tokens[p.pos - 1], p_cur(p))
+}
+
+priv fn p_text(p: Parser, tok: Token) -> str {
+    let raw = token_lexeme(p.src, tok)
+    if (tok.kind is .Ident) && raw.starts_with("r#") {
+        let s: view str = raw[2..]
+        s.to_owned()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn p_err(mut p: Parser, code: str, span: Span, msg: str) {
+    if p.reported_depth { return }
+    p.diags.push(diag_error(code, "", span, msg))
+}
+
+priv fn p_check_depth(mut p: Parser) -> bool {
+    if p.reported_depth {
+        return true
+    }
+    if p.depth > 256 {
+        p_err(mut p, "nesting_too_deep", p_cur(p).span, "expression/type nesting exceeds maximum depth of 256")
+        p.reported_depth = true
+        return true
+    }
+    false
+}
+
+priv fn p_expect(mut p: Parser, kind: TokenKind) -> Option<Token> {
+    if p_at(p, kind) {
+        .Some(p_advance(mut p))
+    } else {
+        let tok = p_cur(p)
+        p_err(mut p, "expected_token", tok.span, "expected ${token_kind_name(kind)}, found ${token_kind_name(tok.kind)}")
+        .None
+    }
+}
+
+priv fn p_expect_ident(mut p: Parser) -> Option<(str, Span)> {
+    let tok = p_cur(p)
+    if tok.kind is .Ident {
+        let _ = p_advance(mut p)
+        .Some((p_text(p, tok), tok.span))
+    } else {
+        p_err(mut p, "expected_ident", tok.span, "expected identifier, found ${token_kind_name(tok.kind)}")
+        .None
+    }
+}
+
+priv fn p_expect_attr_ident(mut p: Parser) -> Option<(str, Span)> {
+    let tok = p_cur(p)
+    if tok.kind is .Ident || tok.kind is .KwType || tok.kind is .KwConst || tok.kind is .KwIn || tok.kind is .KwLoop || tok.kind is .KwMatch {
+        let _ = p_advance(mut p)
+        .Some((p_text(p, tok), tok.span))
+    } else {
+        p_err(mut p, "expected_ident", tok.span, "expected identifier, found ${token_kind_name(tok.kind)}")
+        .None
+    }
+}
+
+/// Parses an integer literal with optional radix prefix (`0x`, `0b`, `0o`), `_`, and suffix.
+pub fn parse_int_value(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n == 0 { return .None }
+    let base: u64 = 10
+    let start: u64 = 0
+    if n >= 2 && raw.byte(0) == '0' {
+        let b1 = raw.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            start = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            start = 2
+        } else if b1 == 'o' || b1 == 'O' {
+            base = 8
+            start = 2
+        }
+    }
+    let acc: u64 = 0
+    let count: u64 = 0
+    let i = start
+    while i < n {
+        let c = raw.byte(i)
+        if c == '_' {
+            i += 1
+            continue
+        }
+        let d: Option<u64> = if c >= '0' && c <= '9' {
+            .Some((c - '0').to_u64())
+        } else if base == 16 && c >= 'a' && c <= 'f' {
+            .Some((10 + (c - 'a')).to_u64())
+        } else if base == 16 && c >= 'A' && c <= 'F' {
+            .Some((10 + (c - 'A')).to_u64())
+        } else {
+            .None
+        }
+        if d is .Some(dv) {
+            if dv >= base { break }
+            acc = acc.wrapping_mul(base).wrapping_add(dv)
+            count += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if count == 0 { .None } else { .Some(acc) }
+}
+
+priv fn p_parse_int_checked(raw: str) -> Option<(u64, bool)> {
+    let n = raw.len()
+    if n == 0 { return .None }
+    let base: u64 = 10
+    let start: u64 = 0
+    if n >= 2 && raw.byte(0) == '0' {
+        let b1 = raw.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            start = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            start = 2
+        } else if b1 == 'o' || b1 == 'O' {
+            base = 8
+            start = 2
+        }
+    }
+    let acc: u64 = 0
+    let count: u64 = 0
+    let overflowed = false
+    let i = start
+    while i < n {
+        let c = raw.byte(i)
+        if c == '_' {
+            i += 1
+            continue
+        }
+        let d: Option<u64> = if c >= '0' && c <= '9' {
+            .Some((c - '0').to_u64())
+        } else if base == 16 && c >= 'a' && c <= 'f' {
+            .Some((10 + (c - 'a')).to_u64())
+        } else if base == 16 && c >= 'A' && c <= 'F' {
+            .Some((10 + (c - 'A')).to_u64())
+        } else {
+            .None
+        }
+        if d is .Some(dv) {
+            if dv >= base { break }
+            if acc > (std.u64.MAX - dv) / base {
+                overflowed = true
+                acc = std.u64.MAX
+            } else {
+                acc = acc * base + dv
+            }
+            count += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if count == 0 { .None } else { .Some((acc, overflowed)) }
+}
+
+priv fn unquote_string(raw: str) -> str {
+    if raw.len() < 2 { return "" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = raw.len() - 1
+    while i < end {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < end {
+            let nxt = raw.byte(i + 1)
+            match nxt {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                '\\' => out.push_byte('\\')
+                '"' => out.push_byte('"')
+                _ => out.push_byte(nxt)
+            }
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn p_parse_attrs(mut p: Parser) -> Vec<Attr> {
+    let attrs: Vec<Attr> = []
+    while p_at(p, .At) {
+        let at_tok = p_advance(mut p)
+        let .Some(head) = p_expect_attr_ident(mut p) else { break }
+        let name = head.0
+        let end_span = head.1
+        while p_eat(mut p, .Dot) {
+            if p_expect_attr_ident(mut p) is .Some(seg) {
+                name.push(".")
+                name.push(seg.0)
+                end_span = seg.1
+            } else {
+                break
+            }
+        }
+        let args: Vec<AttrArg> = []
+        if p_eat(mut p, .LParen) {
+            while !p_at(p, .RParen) && !p_at_eof(p) {
+                let tok = p_cur(p)
+                if tok.kind is .IntLit {
+                    let _ = p_advance(mut p)
+                    let raw = p_text(p, tok)
+                    let val = parse_int_value(raw) ?? 0
+                    args.push(.Int { raw, value: val, span: tok.span })
+                } else if tok.kind is .StringLit {
+                    let _ = p_advance(mut p)
+                    let raw = token_lexeme(p.src, tok)
+                    args.push(.Str { value: unquote_string(raw), span: tok.span })
+                } else if tok.kind is .Ident || tok.kind is .KwConst || tok.kind is .KwType || tok.kind is .KwIn {
+                    let _ = p_advance(mut p)
+                    let id = p_text(p, tok)
+                    // Support parameterized attribute tag like `max_levels<4>`.
+                    if p_at(p, .Lt) {
+                        let _ = p_advance(mut p)
+                        id.push("<")
+                        let first_a = true
+                        while !p_at(p, .Gt) && !p_at_eof(p) {
+                            if !first_a { id.push(", ") }
+                            first_a = false
+                            let it = p_advance(mut p)
+                            id.push(p_text(p, it))
+                            let _ = p_eat(mut p, .Comma)
+                        }
+                        let _ = p_eat(mut p, .Gt)
+                        id.push(">")
+                    }
+                    if p_eat(mut p, .Colon) {
+                        let vt = p_cur(p)
+                        let val_text = if vt.kind is .StringLit {
+                            let _ = p_advance(mut p)
+                            unquote_string(token_lexeme(p.src, vt))
+                        } else if vt.kind is .Dot {
+                            let _ = p_advance(mut p)
+                            if p_expect_attr_ident(mut p) is .Some(vs) { vs.0 } else { "" }
+                        } else if vt.kind is .Ident || vt.kind is .IntLit || vt.kind is .FloatLit || vt.kind is .KwTrue || vt.kind is .KwFalse {
+                            let _ = p_advance(mut p)
+                            p_text(p, vt)
+                        } else {
+                            p_err(mut p, "expected_attr_value", vt.span, "expected attribute argument value")
+                            ""
+                        }
+                        args.push(.Named { key: id, value: val_text, span: Span.join(tok.span, p_prev_span(p)) })
+                    } else {
+                        args.push(.Ident { name: id, span: Span.join(tok.span, p_prev_span(p)) })
+                    }
+                } else {
+                    p_err(mut p, "expected_attr_arg", tok.span, "expected attribute argument, found ${token_kind_name(tok.kind)}")
+                    let _ = p_advance(mut p)
+                }
+                if !p_eat(mut p, .Comma) {
+                    break
+                }
+            }
+            if p_expect(mut p, .RParen) is .Some(rp) {
+                end_span = rp.span
+            }
+        }
+        attrs.push(Attr { name, args, span: Span.join(at_tok.span, end_span) })
+    }
+    attrs
+}
+
+priv fn p_close_angle(mut p: Parser) {
+    if p_at(p, .Gt) {
+        p.pos += 1
+    } else if p_at(p, .Shr) {
+        let sp = p_cur(p).span
+        p.tokens[p.pos] = Token { kind: .Gt, span: Span.range(sp.start + 1, sp.end) }
+    } else {
+        let tok = p_cur(p)
+        p_err(mut p, "expected_gt", tok.span, "expected `>` to close generic arguments, found ${token_kind_name(tok.kind)}")
+    }
+}
+
+priv fn p_parse_type_params(mut p: Parser) -> Vec<TypeParamDecl> {
+    let params: Vec<TypeParamDecl> = []
+    if !p_eat(mut p, .Lt) { return params }
+    while !p_at(p, .Gt) && !p_at(p, .Shr) && !p_at_eof(p) {
+        let start = p_cur(p).span
+        let is_const = p_eat(mut p, .KwConst)
+        let .Some(nm) = p_expect_ident(mut p) else { break }
+        let cty: Option<TypeExprId> = if is_const {
+            if p_eat(mut p, .Colon) {
+                .Some(p_parse_type(mut p))
+            } else {
+                .None
+            }
+        } else {
+            if p_eat(mut p, .Colon) {
+                let _ = p_parse_type(mut p)
+                while p_eat(mut p, .Plus) {
+                    let _ = p_parse_type(mut p)
+                }
+            }
+            .None
+        }
+        params.push(TypeParamDecl {
+            name: nm.0
+            is_const
+            const_ty: cty
+            span: Span.join(start, p_prev_span(p))
+        })
+        if !p_eat(mut p, .Comma) { break }
+    }
+    p_close_angle(mut p)
+    params
+}
+
+priv fn p_parse_type_args(mut p: Parser) -> Vec<TypeArg> {
+    let args: Vec<TypeArg> = []
+    if !p_eat(mut p, .Lt) { return args }
+    while !p_at(p, .Gt) && !p_at(p, .Shr) && !p_at_eof(p) {
+        let tok = p_cur(p)
+        if tok.kind is .IntLit {
+            let _ = p_advance(mut p)
+            let raw = p_text(p, tok)
+            let val = parse_int_value(raw) ?? 0
+            args.push(.Int { value: val, span: tok.span })
+        } else {
+            let tid = p_parse_type(mut p)
+            args.push(.Type(tid))
+        }
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p_close_angle(mut p)
+    args
+}
+
+priv fn p_parse_type(mut p: Parser) -> TypeExprId {
+    if p_check_depth(mut p) {
+        let sp = p_cur(p).span
+        let _ = p_advance(mut p)
+        return p.ast.add_type(.Named { name: "void", args: [], member: .None }, sp)
+    }
+    p.depth += 1
+    let res = p_parse_type_inner(mut p)
+    p.depth -= 1
+    res
+}
+
+priv fn p_parse_type_inner(mut p: Parser) -> TypeExprId {
+    let tok = p_cur(p)
+    if tok.kind is .KwFn {
+        let _ = p_advance(mut p)
+        let _ = p_expect(mut p, .LParen)
+        let params: Vec<TypeExprId> = []
+        while !p_at(p, .RParen) && !p_at_eof(p) {
+            params.push(p_parse_type(mut p))
+            if !p_eat(mut p, .Comma) { break }
+        }
+        let _ = p_expect(mut p, .RParen)
+        let ret: Option<TypeExprId> = if p_eat(mut p, .Arrow) { .Some(p_parse_type(mut p)) } else { .None }
+        return p.ast.add_type(.FnType { params, ret }, Span.join(tok.span, p_prev_span(p)))
+    }
+    if tok.kind is .LParen {
+        let _ = p_advance(mut p)
+        if p_expect(mut p, .RParen) is .Some(rp) {
+            return p.ast.add_type(.Unit, Span.join(tok.span, rp.span))
+        }
+        return p.ast.add_type(.Unit, tok.span)
+    }
+    if tok.kind is .LBracket {
+        let _ = p_advance(mut p)
+        let elem = p_parse_type(mut p)
+        let len_expr = ""
+        let len_val: Option<u64> = .None
+        if p_eat(mut p, .Semi) {
+            let lt = p_cur(p)
+            if lt.kind is .IntLit {
+                let _ = p_advance(mut p)
+                let raw = p_text(p, lt)
+                len_val = parse_int_value(raw)
+                len_expr = raw
+            } else if lt.kind is .Ident {
+                let _ = p_advance(mut p)
+                len_expr = p_text(p, lt)
+            } else {
+                p_err(mut p, "expected_array_len", lt.span, "expected constant array length")
+            }
+        } else {
+            p_err(mut p, "unsized_slice", p_cur(p).span, "Metal arrays require a compile-time length `[T; N]`; use `Device<T>` for runtime-sized buffers")
+        }
+        let end_sp = if p_expect(mut p, .RBracket) is .Some(rb) { rb.span } else { p_cur(p).span }
+        return p.ast.add_type(.Array { elem, len_expr, len_val }, Span.join(tok.span, end_sp))
+    }
+    if tok.kind is .Ident {
+        let name = p_text(p, tok)
+        let _ = p_advance(mut p)
+        if name == "decltype" && p_eat(mut p, .LParen) {
+            let inner = p_parse_expr(mut p, true)
+            let _ = p_expect(mut p, .RParen)
+            return p.ast.add_type(.DeclType(inner), Span.join(tok.span, p_prev_span(p)))
+        }
+        // Support `const` prefix inside `Tensor` / `Extents` or `mut` inside `Tensor<mut Device<f32>>`? No, check `::` paths.
+        while p_eat(mut p, .ColonColon) {
+            if p_expect_attr_ident(mut p) is .Some(seg) {
+                name.push("::")
+                name.push(seg.0)
+            } else {
+                break
+            }
+        }
+        let args = if p_at(p, .Lt) { p_parse_type_args(mut p) } else { [] }
+        let member: Option<str> = if p_eat(mut p, .ColonColon) {
+            if p_expect_attr_ident(mut p) is .Some(ms) { .Some(ms.0) } else { .None }
+        } else {
+            .None
+        }
+        return p.ast.add_type(.Named { name, args, member }, Span.join(tok.span, p_prev_span(p)))
+    }
+    p_err(mut p, "expected_type", tok.span, "expected type, found ${token_kind_name(tok.kind)}")
+    let _ = p_advance(mut p)
+    p.ast.add_type(.Named { name: "void", args: [], member: .None }, tok.span)
+}
+
+priv fn p_skip_to_next_item(mut p: Parser) {
+    while !p_at_eof(p) {
+        let k = p_cur(p).kind
+        if k is .At | .KwPub | .KwPriv | .KwFn | .KwStruct | .KwEnum | .KwType | .KwConst | .KwNamespace {
+            return
+        }
+        if p_at_ident(p, "union") || p_at_ident(p, "class") || p_at_ident(p, "trait") || p_at_ident(p, "impl") || p_at_ident(p, "extern") || p_at_ident(p, "static") || p_at_ident(p, "virtual") || p_at_ident(p, "instantiate") || p_at_ident(p, "specialize") || p_at_ident(p, "static_assert") || p_at(p, .Pragma) {
+            return
+        }
+        p.pos += 1
+    }
+}
+
+priv fn p_parse_fields(mut p: Parser) -> Vec<FieldDecl> {
+    p_parse_aggregate_body(mut p, false, .None, .None, [])
+}
+
+priv fn p_parse_aggregate_body(mut p: Parser, is_class: bool, owner: Option<str>, owner_idx: Option<u64>, owner_tparams: Vec<TypeParamDecl>) -> Vec<FieldDecl> {
+    let fields: Vec<FieldDecl> = []
+    while !p_at(p, .RBrace) && !p_at_eof(p) {
+        let f_start = p_cur(p).span
+        let f_attrs = p_parse_attrs(mut p)
+        let saw_pub = p_eat(mut p, .KwPub)
+        let saw_priv = p_eat(mut p, .KwPriv)
+        let f_pub = if saw_pub { true } else if saw_priv { false } else { !is_class }
+        let m_static = false
+        let m_const = false
+        while true {
+            if p_at_ident(p, "static") {
+                m_static = true
+                let _ = p_advance(mut p)
+            } else if p_at_ident(p, "virtual") {
+                let vt = p_advance(mut p)
+                p_err(mut p, "virtual_forbidden", vt.span, "Metal does not support `virtual` member functions (MSL §1.5.4)")
+            } else if p_at(p, .KwConst) && (p_peek(p, 1).kind is .KwFn) {
+                m_const = true
+                let _ = p_advance(mut p)
+            } else {
+                break
+            }
+        }
+        if p_at(p, .KwFn) && owner.is_some() {
+            p_parse_fn(mut p, move f_attrs, f_pub, m_static, m_const, false, false, [], owner, owner_idx, owner_tparams, f_start)
+            continue
+        }
+        let f_mut = p_eat(mut p, .KwMut)
+        let .Some(fnm) = p_expect_ident(mut p) else {
+            while !p_at(p, .Comma) && !p_at(p, .RBrace) && !p_at_eof(p) { p.pos += 1 }
+            let _ = p_eat(mut p, .Comma)
+            continue
+        }
+        let _ = p_expect(mut p, .Colon)
+        let fty = p_parse_type(mut p)
+        let def_val: Option<ExprId> = if p_eat(mut p, .Eq) {
+            .Some(p_parse_expr(mut p, true))
+        } else {
+            .None
+        }
+        let _ = p_eat(mut p, .Comma)
+        let _ = p_eat(mut p, .Semi)
+        fields.push(FieldDecl {
+            attrs: f_attrs
+            is_pub: f_pub
+            is_mut: f_mut
+            name: fnm.0
+            ty: fty
+            default_val: def_val
+            span: Span.join(f_start, p_prev_span(p))
+        })
+    }
+    fields
+}
+
+priv fn p_parse_struct(mut p: Parser, move attrs: Vec<Attr>, is_pub: bool, is_class: bool, is_spec: bool, spec_tparams: Vec<TypeParamDecl>, start_span: Span) {
+    let _ = p_advance(mut p) // `struct` or `class`
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let type_params: Vec<TypeParamDecl> = if is_spec {
+        spec_tparams.clone()
+    } else if p_at(p, .Lt) {
+        p_parse_type_params(mut p)
+    } else {
+        []
+    }
+    let spec_args: Vec<TypeArg> = if is_spec && p_at(p, .Lt) {
+        p_parse_type_args(mut p)
+    } else {
+        []
+    }
+    if p_eat(mut p, .Colon) {
+        let base_sp = p_cur(p).span
+        while !p_at(p, .LBrace) && !p_at_eof(p) { p.pos += 1 }
+        p_err(mut p, "derived_class_forbidden", base_sp, "Metal does not support derived classes or inheritance (MSL §1.5.4)")
+    }
+    if p_expect(mut p, .LBrace).is_none() {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let idx = p.ast.structs.len()
+    let fields = p_parse_aggregate_body(mut p, is_class, .Some(nm.0.clone()), .Some(idx), type_params)
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.structs.push(StructDecl {
+        attrs
+        is_pub
+        is_class
+        is_specialization: is_spec
+        name: nm.0
+        type_params
+        spec_args
+        fields
+        span: Span.join(start_span, end_sp)
+    })
+    p.ast.items.push(.Struct(idx))
+}
+
+priv fn p_parse_union(mut p: Parser, move attrs: Vec<Attr>, is_pub: bool, start_span: Span) {
+    let _ = p_advance(mut p) // `union`
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    if p_expect(mut p, .LBrace).is_none() {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let fields = p_parse_fields(mut p)
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    let idx = p.ast.unions.len()
+    p.ast.unions.push(UnionDecl {
+        attrs
+        is_pub
+        name: nm.0
+        fields
+        span: Span.join(start_span, end_sp)
+    })
+    p.ast.items.push(.Union(idx))
+}
+
+priv fn p_parse_enum(mut p: Parser, move attrs: Vec<Attr>, is_pub: bool, start_span: Span) {
+    let _ = p_advance(mut p) // `enum`
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    if p_expect(mut p, .LBrace).is_none() {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let variants: Vec<EnumVariant> = []
+    let is_tagged = false
+    while !p_at(p, .RBrace) && !p_at_eof(p) {
+        let .Some(vnm) = p_expect_ident(mut p) else {
+            while !p_at(p, .Comma) && !p_at(p, .RBrace) && !p_at_eof(p) { p.pos += 1 }
+            let _ = p_eat(mut p, .Comma)
+            continue
+        }
+        let has_payload = false
+        let payload_tuple: Vec<TypeExprId> = []
+        let payload_struct: Vec<FieldDecl> = []
+        let val: Option<i64> = .None
+        if p_eat(mut p, .LParen) {
+            has_payload = true
+            is_tagged = true
+            while !p_at(p, .RParen) && !p_at_eof(p) {
+                payload_tuple.push(p_parse_type(mut p))
+                if !p_eat(mut p, .Comma) { break }
+            }
+            let _ = p_expect(mut p, .RParen)
+        } else if p_eat(mut p, .LBrace) {
+            has_payload = true
+            is_tagged = true
+            payload_struct = p_parse_fields(mut p)
+            let _ = p_expect(mut p, .RBrace)
+        } else if p_eat(mut p, .Eq) {
+            let neg = p_eat(mut p, .Minus)
+            let it = p_cur(p)
+            if it.kind is .IntLit {
+                let _ = p_advance(mut p)
+                let raw = p_text(p, it)
+                if p_parse_int_checked(raw) is .Some(parsed) {
+                    let uv = parsed.0
+                    let overflowed = parsed.1
+                    if neg {
+                        if overflowed || uv > 9223372036854775808 {
+                            p_err(mut p, "int_overflow", it.span, "enum discriminant overflows `i64`")
+                        } else {
+                            val = .Some((uv ^ std.u64.MAX).wrapping_add(1).to_i64())
+                        }
+                    } else if overflowed || uv > 9223372036854775807 {
+                        p_err(mut p, "int_overflow", it.span, "enum discriminant overflows `i64`")
+                    } else {
+                        val = .Some(uv.to_i64())
+                    }
+                }
+            } else {
+                p_err(mut p, "expected_discriminant", it.span, "expected integer discriminant for enum variant")
+            }
+        }
+        let _ = p_eat(mut p, .Comma)
+        let _ = p_eat(mut p, .Semi)
+        variants.push(EnumVariant {
+            name: vnm.0
+            value: val
+            has_payload
+            payload_tuple
+            payload_struct
+            span: Span.join(vnm.1, p_prev_span(p))
+        })
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    let idx = p.ast.enums.len()
+    p.ast.enums.push(EnumDecl {
+        attrs
+        is_pub
+        is_tagged
+        name: nm.0
+        variants
+        span: Span.join(start_span, end_sp)
+    })
+    p.ast.items.push(.Enum(idx))
+}
+
+priv fn p_parse_trait(mut p: Parser, start_span: Span) {
+    let _ = p_advance(mut p) // `trait`
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    if p_at(p, .Lt) {
+        let _ = p_parse_type_params(mut p)
+    }
+    if p_expect(mut p, .LBrace).is_none() {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let methods: Vec<TraitMethodSig> = []
+    while !p_at(p, .RBrace) && !p_at_eof(p) {
+        while p_eat(mut p, .Semi) {}
+        if p_at(p, .RBrace) || p_at_eof(p) { break }
+        let m_start = p_cur(p).span
+        let _ = p_parse_attrs(mut p)
+        let _ = p_eat(mut p, .KwPub)
+        let _ = p_eat(mut p, .KwPriv)
+        if p_eat(mut p, .KwFn) {
+            let .Some(mnm) = p_expect_ident(mut p) else {
+                while !p_at(p, .Semi) && !p_at(p, .RBrace) && !p_at(p, .KwFn) && !p_at_eof(p) { p.pos += 1 }
+                continue
+            }
+            if p_at(p, .Lt) {
+                let _ = p_parse_type_params(mut p)
+            }
+            let _ = p_expect(mut p, .LParen)
+            let has_self = false
+            let param_count: u64 = 0
+            let pi: u64 = 0
+            while !p_at(p, .RParen) && !p_at_eof(p) {
+                let _ = p_parse_attrs(mut p)
+                let _ = p_eat(mut p, .KwMut)
+                let _ = p_eat(mut p, .KwMove)
+                let .Some(pnm) = p_expect_ident(mut p) else {
+                    while !p_at(p, .Comma) && !p_at(p, .RParen) && !p_at_eof(p) { p.pos += 1 }
+                    let _ = p_eat(mut p, .Comma)
+                    continue
+                }
+                if pi == 0 && pnm.0 == "self" {
+                    has_self = true
+                    if p_eat(mut p, .Colon) {
+                        let _ = p_parse_type(mut p)
+                    }
+                } else {
+                    param_count += 1
+                    let _ = p_expect(mut p, .Colon)
+                    let _ = p_parse_type(mut p)
+                }
+                pi += 1
+                if !p_eat(mut p, .Comma) { break }
+            }
+            let _ = p_expect(mut p, .RParen)
+            if p_eat(mut p, .Arrow) {
+                let _ = p_parse_type(mut p)
+            }
+            if p_at(p, .LBrace) {
+                p_err(mut p, "trait_default_unsupported", p_cur(p).span, "default method bodies in `trait` declarations are not supported")
+                let bdepth: i64 = 0
+                while !p_at_eof(p) {
+                    if p_eat(mut p, .LBrace) {
+                        bdepth += 1
+                    } else if p_eat(mut p, .RBrace) {
+                        bdepth -= 1
+                        if bdepth <= 0 { break }
+                    } else {
+                        let _ = p_advance(mut p)
+                    }
+                }
+            }
+            let _ = p_eat(mut p, .Semi)
+            methods.push(TraitMethodSig {
+                name: mnm.0
+                has_self
+                param_count
+                span: Span.join(m_start, p_prev_span(p))
+            })
+        } else {
+            let tok = p_cur(p)
+            p_err(mut p, "expected_fn", tok.span, "expected `fn` signature inside `trait` block, found ${token_kind_name(tok.kind)}")
+            if !p_at(p, .RBrace) && !p_at_eof(p) {
+                let _ = p_advance(mut p)
+            }
+        }
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.traits.push(TraitDecl {
+        name: nm.0
+        methods
+        span: Span.join(start_span, end_sp)
+    })
+}
+
+priv fn p_parse_impl(mut p: Parser, start_span: Span) {
+    let _ = p_advance(mut p) // `impl`
+    let impl_tparams: Vec<TypeParamDecl> = if p_at(p, .Lt) {
+        p_parse_type_params(mut p)
+    } else {
+        []
+    }
+    let .Some(first_nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    if p_at(p, .Lt) {
+        let _ = p_parse_type_args(mut p)
+    }
+    let trait_name_opt: Option<str> = .None
+    let target_type = first_nm.0.clone()
+    if p_eat(mut p, .KwFor) {
+        trait_name_opt = .Some(first_nm.0.clone())
+        let .Some(tnm) = p_expect_ident(mut p) else {
+            p_skip_to_next_item(mut p)
+            return
+        }
+        target_type = tnm.0
+        if p_at(p, .Lt) {
+            let _ = p_parse_type_args(mut p)
+        }
+    }
+    if p_expect(mut p, .LBrace).is_none() {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let method_names: Vec<str> = []
+    while !p_at(p, .RBrace) && !p_at_eof(p) {
+        while p_eat(mut p, .Semi) {}
+        if p_at(p, .RBrace) || p_at_eof(p) { break }
+        let m_start = p_cur(p).span
+        let m_attrs = p_parse_attrs(mut p)
+        let saw_pub = p_eat(mut p, .KwPub)
+        let saw_priv = p_eat(mut p, .KwPriv)
+        let m_pub = if saw_pub { true } else if saw_priv { false } else { true }
+        let m_static = false
+        let m_const = false
+        while true {
+            if p_at_ident(p, "static") {
+                m_static = true
+                let _ = p_advance(mut p)
+            } else if p_at_ident(p, "virtual") {
+                let vt = p_advance(mut p)
+                p_err(mut p, "virtual_forbidden", vt.span, "Metal does not support `virtual` member functions (MSL §1.5.4)")
+            } else if p_at(p, .KwConst) && (p_peek(p, 1).kind is .KwFn) {
+                m_const = true
+                let _ = p_advance(mut p)
+            } else {
+                break
+            }
+        }
+        if p_at(p, .KwFn) {
+            let fn_idx = p.ast.fns.len()
+            p_parse_fn(mut p, move m_attrs, m_pub, m_static, m_const, false, false, [], .Some(target_type.clone()), .None, impl_tparams, m_start)
+            if fn_idx < p.ast.fns.len() {
+                method_names.push(p.ast.fns[fn_idx].name.clone())
+            }
+        } else {
+            let tok = p_cur(p)
+            p_err(mut p, "expected_fn", tok.span, "expected `fn` declaration inside `impl` block, found ${token_kind_name(tok.kind)}")
+            if !p_at(p, .RBrace) && !p_at_eof(p) {
+                let _ = p_advance(mut p)
+            }
+        }
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    if trait_name_opt is .Some(tname) {
+        p.ast.impls.push(ImplCheck {
+            trait_name: tname.clone()
+            target_type
+            method_names
+            span: Span.join(start_span, end_sp)
+        })
+    }
+}
+
+priv fn p_parse_type_alias(mut p: Parser, is_pub: bool, start_span: Span) {
+    let _ = p_advance(mut p) // `type`
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let type_params = if p_at(p, .Lt) { p_parse_type_params(mut p) } else { [] }
+    let _ = p_expect(mut p, .Eq)
+    let target = p_parse_type(mut p)
+    let _ = p_eat(mut p, .Semi)
+    let idx = p.ast.aliases.len()
+    p.ast.aliases.push(TypeAliasDecl {
+        is_pub
+        name: nm.0
+        type_params
+        target
+        span: Span.join(start_span, p_prev_span(p))
+    })
+    p.ast.items.push(.TypeAlias(idx))
+}
+
+priv fn p_parse_const(mut p: Parser, move attrs: Vec<Attr>, is_pub: bool, is_static: bool, is_extern: bool, start_span: Span) {
+    let _ = p_advance(mut p) // `const`
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let _ = p_expect(mut p, .Colon)
+    let ty = p_parse_type(mut p)
+    let init: Option<ExprId> = if p_eat(mut p, .Eq) {
+        .Some(p_parse_expr(mut p, true))
+    } else {
+        .None
+    }
+    let _ = p_eat(mut p, .Semi)
+    let idx = p.ast.consts.len()
+    p.ast.consts.push(ConstDecl {
+        attrs
+        is_pub
+        is_static
+        is_extern
+        name: nm.0
+        ty
+        init
+        span: Span.join(start_span, p_prev_span(p))
+    })
+    p.ast.items.push(.Const(idx))
+}
+
+priv fn p_looks_like_owner_tparams(p: Parser) -> bool {
+    if !p_at(p, .Lt) { return false }
+    let depth: u64 = 0
+    let off: u64 = 0
+    while p.pos + off < p.tokens.len() {
+        let k = p.tokens[p.pos + off].kind
+        if k is .Lt { depth += 1 }
+        else if k is .Gt {
+            depth -= 1
+            if depth == 0 {
+                return p.pos + off + 1 < p.tokens.len() && (p.tokens[p.pos + off + 1].kind is .Dot)
+            }
+        } else if k is .LParen | .LBrace | .Semi | .Eof {
+            return false
+        }
+        off += 1
+    }
+    false
+}
+
+priv fn p_looks_like_type_path(p: Parser) -> bool {
+    if !p_at(p, .Lt) { return false }
+    let depth: u64 = 0
+    let off: u64 = 0
+    while p.pos + off < p.tokens.len() {
+        let k = p.tokens[p.pos + off].kind
+        if k is .Lt { depth += 1 }
+        else if k is .Gt {
+            depth -= 1
+            if depth == 0 {
+                return p.pos + off + 1 < p.tokens.len() && (p.tokens[p.pos + off + 1].kind is .ColonColon)
+            }
+        } else if k is .LParen | .LBrace | .Semi | .Eof {
+            return false
+        }
+        off += 1
+    }
+    false
+}
+
+priv fn p_parse_fn(mut p: Parser, move attrs: Vec<Attr>, is_pub: bool, is_static: bool, is_const: bool, is_extern: bool, is_spec: bool, spec_tparams: Vec<TypeParamDecl>, owner_override: Option<str>, owner_idx: Option<u64>, owner_tp_override: Vec<TypeParamDecl>, start_span: Span) {
+    let _ = p_advance(mut p) // `fn`
+    let .Some(first_nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let owner_type = owner_override.clone()
+    let owner_type_params = owner_tp_override.clone()
+    let fn_name = first_nm.0
+    if owner_type.is_none() {
+        if p_at(p, .Dot) && !p_starts_match_arm_dot(p) {
+            let _ = p_advance(mut p)
+            if p_expect_ident(mut p) is .Some(mnm) {
+                owner_type = .Some(fn_name)
+                fn_name = mnm.0
+            }
+        } else if p_looks_like_owner_tparams(p) {
+            let otp = p_parse_type_params(mut p)
+            let _ = p_eat(mut p, .Dot)
+            if p_expect_ident(mut p) is .Some(mnm) {
+                owner_type = .Some(fn_name)
+                owner_type_params = otp
+                fn_name = mnm.0
+            }
+        }
+    }
+    let type_params: Vec<TypeParamDecl> = if is_spec {
+        spec_tparams.clone()
+    } else if p_at(p, .Lt) {
+        p_parse_type_params(mut p)
+    } else {
+        []
+    }
+    let spec_args: Vec<TypeArg> = if is_spec && p_at(p, .Lt) {
+        p_parse_type_args(mut p)
+    } else {
+        []
+    }
+    let _ = p_expect(mut p, .LParen)
+    let params: Vec<ParamDecl> = []
+    while !p_at(p, .RParen) && !p_at_eof(p) {
+        let p_start = p_cur(p).span
+        let p_attrs = p_parse_attrs(mut p)
+        let is_mut = p_eat(mut p, .KwMut)
+        let is_move = p_eat(mut p, .KwMove)
+        let .Some(pnm) = p_expect_ident(mut p) else {
+            while !p_at(p, .Comma) && !p_at(p, .RParen) && !p_at_eof(p) { p.pos += 1 }
+            let _ = p_eat(mut p, .Comma)
+            continue
+        }
+        let pty = if pnm.0 == "self" && !p_at(p, .Colon) {
+            p.ast.add_type(.Named { name: "Self", args: [], member: .None }, pnm.1)
+        } else {
+            let _ = p_expect(mut p, .Colon)
+            p_parse_type(mut p)
+        }
+        let def_val: Option<ExprId> = if p_eat(mut p, .Eq) {
+            .Some(p_parse_expr(mut p, true))
+        } else {
+            .None
+        }
+        params.push(ParamDecl {
+            attrs: p_attrs
+            is_mut
+            is_move
+            name: pnm.0
+            ty: pty
+            default_val: def_val
+            span: Span.join(p_start, p_prev_span(p))
+        })
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = p_expect(mut p, .RParen)
+    let ret_ty: Option<TypeExprId> = if p_eat(mut p, .Arrow) {
+        .Some(p_parse_type(mut p))
+    } else {
+        .None
+    }
+    let body: Option<BlockId> = if is_extern && !p_at(p, .LBrace) {
+        let _ = p_eat(mut p, .Semi)
+        .None
+    } else {
+        .Some(p_parse_block(mut p))
+    }
+    let end_sp = match body {
+        .Some(b) => p.ast.blocks[b.idx].span
+        .None => p_prev_span(p)
+    }
+    let idx = p.ast.fns.len()
+    p.ast.fns.push(FnDecl {
+        attrs
+        is_pub
+        is_static
+        is_const
+        is_extern
+        is_specialization: is_spec
+        owner_type
+        owner_struct_idx: owner_idx
+        owner_type_params
+        name: fn_name
+        type_params
+        spec_args
+        params
+        ret_ty
+        body
+        span: Span.join(start_span, end_sp)
+    })
+    p.ast.items.push(.Fn(idx))
+}
+
+priv fn p_parse_instantiate(mut p: Parser, move attrs: Vec<Attr>, start_span: Span) {
+    let _ = p_advance(mut p) // `instantiate`
+    let _ = p_eat(mut p, .KwFn)
+    let .Some(nm) = p_expect_ident(mut p) else {
+        p_skip_to_next_item(mut p)
+        return
+    }
+    let type_args = if p_at(p, .Lt) { p_parse_type_args(mut p) } else { [] }
+    let _ = p_eat(mut p, .Semi)
+    let idx = p.ast.instantiations.len()
+    p.ast.instantiations.push(InstantiateDecl {
+        attrs
+        fn_name: nm.0
+        type_args
+        span: Span.join(start_span, p_prev_span(p))
+    })
+    p.ast.items.push(.Instantiate(idx))
+}
+
+priv fn p_parse_static_assert_args(mut p: Parser) -> (ExprId, str) {
+    let _ = p_expect(mut p, .LParen)
+    let cond = p_parse_expr(mut p, true)
+    let msg = "static assertion failed"
+    if p_eat(mut p, .Comma) {
+        let mt = p_cur(p)
+        if mt.kind is .StringLit {
+            let _ = p_advance(mut p)
+            msg = unquote_string(token_lexeme(p.src, mt))
+        } else {
+            p_err(mut p, "expected_string", mt.span, "`static_assert` message must be a string literal")
+        }
+    }
+    let _ = p_expect(mut p, .RParen)
+    let _ = p_eat(mut p, .Semi)
+    (cond, msg)
+}
+
+priv fn assign_op_of(k: TokenKind) -> Option<AssignOp> {
+    match k {
+        .Eq => .Some(.Assign)
+        .PlusEq => .Some(.Add)
+        .MinusEq => .Some(.Sub)
+        .StarEq => .Some(.Mul)
+        .SlashEq => .Some(.Div)
+        .PercentEq => .Some(.Rem)
+        .AmpEq => .Some(.BitAnd)
+        .PipeEq => .Some(.BitOr)
+        .CaretEq => .Some(.BitXor)
+        .ShlEq => .Some(.Shl)
+        .ShrEq => .Some(.Shr)
+        _ => .None
+    }
+}
+
+priv fn p_is_stmt_start(p: Parser) -> bool {
+    let k = p_cur(p).kind
+    (k is .KwLet | .KwConst | .KwReturn | .KwBreak | .KwContinue | .KwWhile | .KwFor | .KwIf | .KwMatch | .KwLoop | .At | .Pragma)
+        || p_at_ident(p, "do")
+        || p_at_ident(p, "static_assert")
+        || p_at_ident(p, "goto")
+}
+
+priv fn p_sync_stmt(mut p: Parser, must_advance: bool) {
+    let start_pos = p.pos
+    let depth: u64 = 0
+    while !p_at_eof(p) {
+        if depth == 0 && p_at(p, .RBrace) { return }
+        if depth == 0 && p_eat(mut p, .Semi) { return }
+        if depth == 0 && (!must_advance || p.pos > start_pos) && p_newline_before(p) && p_is_stmt_start(p) { return }
+        if p_at(p, .LBrace) {
+            depth += 1
+        } else if p_at(p, .RBrace) && depth > 0 {
+            depth -= 1
+        }
+        let _ = p_advance(mut p)
+    }
+}
+
+priv fn p_parse_block(mut p: Parser) -> BlockId {
+    if p_check_depth(mut p) {
+        let sp = p_cur(p).span
+        let _ = p_advance(mut p)
+        return p.ast.add_block(Block { stmts: [], tail: .None, span: sp })
+    }
+    p.depth += 1
+    let res = p_parse_block_inner(mut p)
+    p.depth -= 1
+    res
+}
+
+priv fn p_parse_block_inner(mut p: Parser) -> BlockId {
+    let start_sp = p_cur(p).span
+    if p_expect(mut p, .LBrace).is_none() {
+        return p.ast.add_block(Block { stmts: [], tail: .None, span: start_sp })
+    }
+    let stmts: Vec<StmtId> = []
+    let tail: Option<ExprId> = .None
+    while !p_at(p, .RBrace) && !p_at_eof(p) && !p.reported_depth {
+        while p_eat(mut p, .Semi) {}
+        if p_at(p, .RBrace) || p_at_eof(p) { break }
+        let loop_pos = p.pos
+
+        let s_start = p_cur(p).span
+        if p_at(p, .Pragma) {
+            let pt = p_advance(mut p)
+            stmts.push(p.ast.add_stmt(.Pragma { text: p_text(p, pt) }, pt.span))
+            continue
+        }
+        if p_at_ident(p, "goto") {
+            let gt = p_advance(mut p)
+            p_err(mut p, "goto_forbidden", gt.span, "Metal does not support `goto` statements (MSL §1.5.4)")
+            if p_at(p, .Ident) { let _ = p_advance(mut p) }
+            continue
+        }
+        if p_at_ident(p, "do") && (p_peek(p, 1).kind is .LBrace) {
+            let _ = p_advance(mut p)
+            let body = p_parse_block(mut p)
+            if p_expect(mut p, .KwWhile).is_none() {
+                let err_sp = p_cur(p).span
+                p_sync_stmt(mut p, false)
+                let err_cond = p.ast.add_expr(.Error, err_sp)
+                stmts.push(p.ast.add_stmt(.DoWhile { body, cond: err_cond }, Span.join(s_start, p_prev_span(p))))
+                continue
+            }
+            let cond = p_parse_expr(mut p, false)
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.DoWhile { body, cond }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        if p_at_ident(p, "static_assert") && (p_peek(p, 1).kind is .LParen) {
+            let _ = p_advance(mut p)
+            let sa = p_parse_static_assert_args(mut p)
+            stmts.push(p.ast.add_stmt(.StaticAssert { cond: sa.0, message: sa.1 }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        let attrs = if p_at(p, .At) { p_parse_attrs(mut p) } else { [] }
+        if p_at(p, .KwLet) || p_at(p, .KwConst) {
+            let is_const = p_advance(mut p).kind is .KwConst
+            if !is_const && (p_at(p, .Dot) || ((p_cur(p).kind is .Ident) && (p_peek(p, 1).kind is .Dot | .ColonColon | .LParen))) {
+                let pat = p_parse_pattern_ex(mut p, false)
+                let _ = p_expect(mut p, .Eq)
+                let init_e = p_parse_expr(mut p, true)
+                let _ = p_expect(mut p, .KwElse)
+                let else_block = p_parse_block(mut p)
+                let _ = p_eat(mut p, .Semi)
+                stmts.push(p.ast.add_stmt(.LetElse { pattern: pat, init: init_e, else_block }, Span.join(s_start, p_prev_span(p))))
+                continue
+            }
+            if !is_const && p_at(p, .KwMut) {
+                let mt = p_advance(mut p)
+                p_err(mut p, "old_syntax", mt.span, "Blood bindings are mutable by default; write `let x = ...` without `mut`")
+            }
+            let .Some(nm) = p_expect_ident(mut p) else {
+                p_sync_stmt(mut p, false)
+                continue
+            }
+            let ty: Option<TypeExprId> = if p_eat(mut p, .Colon) { .Some(p_parse_type(mut p)) } else { .None }
+            let init: Option<ExprId> = if p_eat(mut p, .Eq) { .Some(p_parse_expr(mut p, true)) } else { .None }
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.Let { attrs, is_const, name: nm.0, ty, init }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        if p_at(p, .KwReturn) {
+            let _ = p_advance(mut p)
+            let val: Option<ExprId> = if p_at(p, .RBrace) || p_at(p, .Semi) || p_at_eof(p) || p_newline_before(p) {
+                .None
+            } else {
+                .Some(p_parse_expr(mut p, true))
+            }
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.Return { value: val }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        if p_at(p, .KwBreak) {
+            let _ = p_advance(mut p)
+            let val: Option<ExprId> = if p_at(p, .RBrace) || p_at(p, .Semi) || p_at_eof(p) || p_newline_before(p) {
+                .None
+            } else {
+                .Some(p_parse_expr(mut p, true))
+            }
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.Break { value: val }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        if p_at(p, .KwContinue) {
+            let _ = p_advance(mut p)
+            let args: Vec<ExprId> = []
+            if p_at(p, .LParen) && !p_newline_before(p) {
+                let _ = p_advance(mut p)
+                while !p_at(p, .RParen) && !p_at_eof(p) {
+                    args.push(p_parse_expr(mut p, true))
+                    if !p_eat(mut p, .Comma) { break }
+                }
+                let _ = p_expect(mut p, .RParen)
+            }
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.Continue { args }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        if p_at(p, .KwWhile) {
+            let _ = p_advance(mut p)
+            let cond = p_parse_expr(mut p, false)
+            let body = p_parse_block(mut p)
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.While { cond, body }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        if p_at(p, .KwFor) {
+            let _ = p_advance(mut p)
+            let .Some(vnm) = p_expect_ident(mut p) else {
+                p_sync_stmt(mut p, false)
+                continue
+            }
+            let _ = p_expect(mut p, .KwIn)
+            let start_e = p_parse_expr(mut p, false)
+            if p_at(p, .DotDot) || p_at(p, .DotDotEq) {
+                let inclusive = p_eat(mut p, .DotDotEq)
+                if !inclusive {
+                    let _ = p_advance(mut p)
+                }
+                let end_e = p_parse_expr(mut p, false)
+                let body = p_parse_block(mut p)
+                let _ = p_eat(mut p, .Semi)
+                stmts.push(p.ast.add_stmt(.For { var: vnm.0, start: start_e, end: end_e, inclusive, body }, Span.join(s_start, p_prev_span(p))))
+            } else {
+                let body = p_parse_block(mut p)
+                let _ = p_eat(mut p, .Semi)
+                stmts.push(p.ast.add_stmt(.ForEach { var: vnm.0, iter: start_e, body }, Span.join(s_start, p_prev_span(p))))
+            }
+            continue
+        }
+
+        if attrs.len() > 0 && (p_at(p, .RBrace) || p_at_eof(p)) {
+            p_err(mut p, "expected_stmt", s_start, "expected statement after attribute")
+            break
+        }
+        let expr = p_parse_expr(mut p, true)
+        if assign_op_of(p_cur(p).kind) is .Some(aop) {
+            let _ = p_advance(mut p)
+            let rhs = p_parse_expr(mut p, true)
+            let _ = p_eat(mut p, .Semi)
+            stmts.push(p.ast.add_stmt(.Assign { attrs, op: aop, target: expr, value: rhs }, Span.join(s_start, p_prev_span(p))))
+            continue
+        }
+        let had_semi = p_eat(mut p, .Semi)
+        if !had_semi && p_at(p, .RBrace) && attrs.len() == 0 {
+            tail = .Some(expr)
+            break
+        }
+        stmts.push(p.ast.add_stmt(.Expr { attrs, expr }, Span.join(s_start, p.ast.exprs[expr.idx].span)))
+        if p.pos == loop_pos {
+            p_sync_stmt(mut p, true)
+        }
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.add_block(Block { stmts, tail, span: Span.join(start_sp, end_sp) })
+}
+
+priv fn bin_op_info(k: TokenKind) -> Option<(BinOp, u8)> {
+    match k {
+        .PipePipe => .Some((.Or, 1))
+        .AmpAmp => .Some((.And, 2))
+        .EqEq => .Some((.Eq, 3))
+        .BangEq => .Some((.Ne, 3))
+        .Lt => .Some((.Lt, 4))
+        .LtEq => .Some((.Le, 4))
+        .Gt => .Some((.Gt, 4))
+        .GtEq => .Some((.Ge, 4))
+        .Pipe => .Some((.BitOr, 5))
+        .Caret => .Some((.BitXor, 6))
+        .Amp => .Some((.BitAnd, 7))
+        .Shl => .Some((.Shl, 8))
+        .Shr => .Some((.Shr, 8))
+        .Plus => .Some((.Add, 9))
+        .Minus => .Some((.Sub, 9))
+        .Star => .Some((.Mul, 10))
+        .Slash => .Some((.Div, 10))
+        .Percent => .Some((.Rem, 10))
+        _ => .None
+    }
+}
+
+priv fn p_parse_expr(mut p: Parser, allow_struct: bool) -> ExprId {
+    if p_check_depth(mut p) {
+        let sp = p_cur(p).span
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.Error, sp)
+    }
+    p.depth += 1
+    let res = p_parse_expr_inner(mut p, allow_struct)
+    p.depth -= 1
+    res
+}
+
+priv fn p_parse_expr_inner(mut p: Parser, allow_struct: bool) -> ExprId {
+    let lhs = p_parse_bin(mut p, 1, allow_struct)
+    if p_eat(mut p, .Question) {
+        let then_e = p_parse_expr(mut p, true)
+        let _ = p_expect(mut p, .Colon)
+        let else_e = p_parse_expr(mut p, allow_struct)
+        let sp = Span.join(p.ast.exprs[lhs.idx].span, p.ast.exprs[else_e.idx].span)
+        return p.ast.add_expr(.Ternary { cond: lhs, then_expr: then_e, else_expr: else_e }, sp)
+    }
+    lhs
+}
+
+priv fn p_parse_bin(mut p: Parser, min_prec: u8, allow_struct: bool) -> ExprId {
+    let lhs = p_parse_unary(mut p, allow_struct)
+    while !p.reported_depth {
+        let tok = p_cur(p)
+        if (tok.kind is .Minus || tok.kind is .Star) && p_newline_before(p) {
+            let nxt = p_peek(p, 1)
+            if nxt.span.start == tok.span.end {
+                break
+            }
+        }
+        let .Some(info) = bin_op_info(tok.kind) else { break }
+        let op = info.0
+        let prec = info.1
+        if prec < min_prec { break }
+        let _ = p_advance(mut p)
+        let rhs = p_parse_bin(mut p, prec + 1, allow_struct)
+        let sp = Span.join(p.ast.exprs[lhs.idx].span, p.ast.exprs[rhs.idx].span)
+        lhs = p.ast.add_expr(.Binary { op, lhs, rhs }, sp)
+    }
+    lhs
+}
+
+priv fn p_parse_unary(mut p: Parser, allow_struct: bool) -> ExprId {
+    let tok = p_cur(p)
+    let uop: Option<UnOp> = match tok.kind {
+        .Minus => .Some(.Neg)
+        .Bang => .Some(.Not)
+        .Tilde => .Some(.BitNot)
+        .Star => .Some(.Deref)
+        .Amp => .Some(.AddrOf)
+        _ => .None
+    }
+    if uop is .Some(op) {
+        if p_check_depth(mut p) {
+            let _ = p_advance(mut p)
+            return p.ast.add_expr(.Error, tok.span)
+        }
+        let _ = p_advance(mut p)
+        p.depth += 1
+        let inner = p_parse_unary(mut p, allow_struct)
+        p.depth -= 1
+        return p.ast.add_expr(.Unary { op, expr: inner }, Span.join(tok.span, p.ast.exprs[inner.idx].span))
+    }
+    p_parse_postfix(mut p, allow_struct)
+}
+
+priv fn p_parse_call_args(mut p: Parser) -> Vec<CallArg> {
+    let args: Vec<CallArg> = []
+    let _ = p_expect(mut p, .LParen)
+    while !p_at(p, .RParen) && !p_at_eof(p) && !p.reported_depth {
+        let a_start = p_cur(p).span
+        let label: Option<str> = .None
+        if (p_cur(p).kind is .Ident) && (p_peek(p, 1).kind is .Colon) {
+            let lt = p_advance(mut p)
+            let _ = p_advance(mut p)
+            label = .Some(p_text(p, lt))
+        }
+        let is_mut = p_eat(mut p, .KwMut)
+        let _ = p_eat(mut p, .KwMove)
+        let expr = p_parse_expr(mut p, true)
+        args.push(CallArg { label, is_mut, expr, span: Span.join(a_start, p.ast.exprs[expr.idx].span) })
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = p_expect(mut p, .RParen)
+    args
+}
+
+/// Checks whether `<...>` at `p.pos` is immediately followed by `(`.
+priv fn p_looks_like_generic_call(p: Parser) -> bool {
+    if !p_at(p, .Lt) { return false }
+    let angle: i64 = 0
+    let paren: i64 = 0
+    let i = p.pos
+    while i < p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k is .LParen {
+            paren += 1
+        } else if k is .RParen {
+            if paren == 0 { return false }
+            paren -= 1
+        } else if paren == 0 {
+            if k is .Lt {
+                angle += 1
+            } else if k is .Gt {
+                angle -= 1
+                if angle == 0 {
+                    let nxt = if i + 1 < p.tokens.len() { p.tokens[i + 1].kind } else { TokenKind.Eof }
+                    return nxt is .LParen
+                }
+            } else if k is .Shr {
+                angle -= 2
+                if angle <= 0 {
+                    let nxt = if i + 1 < p.tokens.len() { p.tokens[i + 1].kind } else { TokenKind.Eof }
+                    return angle == 0 && (nxt is .LParen)
+                }
+            } else if k is .Semi | .LBrace | .RBrace | .Eof | .AmpAmp | .PipePipe | .EqEq | .BangEq {
+                return false
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn p_starts_match_arm_dot(p: Parser) -> bool {
+    if !p_newline_before(p) || !(p_cur(p).kind is .Dot) || !(p_peek(p, 1).kind is .Ident) {
+        return false
+    }
+    let k2 = p_peek(p, 2).kind
+    if k2 is .FatArrow | .Pipe | .KwIf | .LBrace {
+        return true
+    }
+    if k2 is .LParen {
+        let depth: i64 = 1
+        let off: u64 = 3
+        while depth > 0 {
+            let tk = p_peek(p, off).kind
+            if tk is .Eof { return false }
+            if tk is .LParen { depth += 1 }
+            else if tk is .RParen { depth -= 1 }
+            off += 1
+        }
+        return p_peek(p, off).kind is .FatArrow | .Pipe | .KwIf
+    }
+    false
+}
+
+priv fn p_stops_newline_dot(p: Parser, expr: ExprId) -> bool {
+    if !p_newline_before(p) { return false }
+    if p.ast.exprs[expr.idx].kind is .If { .. } | .Match { .. } | .Loop { .. } | .Block(_) {
+        return true
+    }
+    let nxt = p_peek(p, 1)
+    if nxt.kind is .Ident {
+        let nm = p_text(p, nxt)
+        if nm.len() > 0 && nm.byte(0) >= 'A' && nm.byte(0) <= 'Z' {
+            return true
+        }
+    }
+    p_starts_match_arm_dot(p)
+}
+
+priv fn p_parse_postfix(mut p: Parser, allow_struct: bool) -> ExprId {
+    let expr = p_parse_primary(mut p, allow_struct)
+    while !p.reported_depth {
+        if p_at(p, .LParen) && !p_newline_before(p) {
+            let args = p_parse_call_args(mut p)
+            let sp = Span.join(p.ast.exprs[expr.idx].span, p_prev_span(p))
+            expr = p.ast.add_expr(.Call { callee: expr, type_args: [], args }, sp)
+            continue
+        }
+        if p_looks_like_generic_call(p) {
+            let targs = p_parse_type_args(mut p)
+            let args = p_parse_call_args(mut p)
+            let sp = Span.join(p.ast.exprs[expr.idx].span, p_prev_span(p))
+            expr = p.ast.add_expr(.Call { callee: expr, type_args: targs, args }, sp)
+            continue
+        }
+        if p_at(p, .LBracket) && !p_newline_before(p) {
+            let _ = p_advance(mut p)
+            let indices: Vec<ExprId> = []
+            while !p_at(p, .RBracket) && !p_at_eof(p) {
+                indices.push(p_parse_expr(mut p, true))
+                if !p_eat(mut p, .Comma) { break }
+            }
+            let _ = p_expect(mut p, .RBracket)
+            let sp = Span.join(p.ast.exprs[expr.idx].span, p_prev_span(p))
+            expr = p.ast.add_expr(.Index { receiver: expr, indices }, sp)
+            continue
+        }
+        if p_at(p, .Dot) && !p_stops_newline_dot(p, expr) {
+            let _ = p_advance(mut p)
+            let tok = p_cur(p)
+            if tok.kind is .Ident | .KwType {
+                let _ = p_advance(mut p)
+                let member = p_text(p, tok)
+                if p_at(p, .LParen) && !p_newline_before(p) {
+                    let args = p_parse_call_args(mut p)
+                    let sp = Span.join(p.ast.exprs[expr.idx].span, p_prev_span(p))
+                    expr = p.ast.add_expr(.MethodCall { receiver: expr, method: member, type_args: [], args }, sp)
+                } else if p_looks_like_generic_call(p) {
+                    let targs = p_parse_type_args(mut p)
+                    let args = p_parse_call_args(mut p)
+                    let sp = Span.join(p.ast.exprs[expr.idx].span, p_prev_span(p))
+                    expr = p.ast.add_expr(.MethodCall { receiver: expr, method: member, type_args: targs, args }, sp)
+                } else if allow_struct && p_looks_like_struct_lit(p) && (p.ast.exprs[expr.idx].kind is .Ident { .. }) {
+                    let ename = match p.ast.exprs[expr.idx].kind { .Ident { name: en } => en.clone(), _ => "" }
+                    let start_sp = p.ast.exprs[expr.idx].span
+                    expr = p_parse_variant_struct_lit(mut p, .Some(ename), member, start_sp)
+                } else {
+                    let sp = Span.join(p.ast.exprs[expr.idx].span, tok.span)
+                    expr = p.ast.add_expr(.Field { receiver: expr, name: member }, sp)
+                }
+                continue
+            }
+            p_err(mut p, "expected_member", tok.span, "expected field or method name after `.`")
+            break
+        }
+        break
+    }
+    expr
+}
+
+priv fn p_looks_like_struct_lit(p: Parser) -> bool {
+    if !p_at(p, .LBrace) { return false }
+    let t1 = p_peek(p, 1).kind
+    if t1 is .RBrace | .DotDot { return true }
+    if t1 is .Ident {
+        let t2 = p_peek(p, 2).kind
+        return t2 is .Colon | .Comma | .RBrace
+    }
+    false
+}
+
+/// Checks whether `{ ... }` starts a Blood brace lambda `{ x => ... }` or `{ (x: T) -> R => ... }`.
+priv fn p_is_var_template_name(name: str) -> bool {
+    name == "dynamic_length_v" || name == "is_numeric_format_v" || name == "is_cooperative_tensor_v"
+        || name == "tuple_size_v" || name == "is_device_coherent_v"
+        || name == "is_simdgroup_matrix_element_v"
+        || name == "is_execution_threads_v" || name == "is_execution_simdgroups_v"
+        || name == "is_execution_dthreads_v" || name == "is_execution_dsimdgroups_v"
+        || name == "is_execution_thread_v" || name == "is_execution_simdgroup_v"
+        || name == "is_same_v" || name == "is_integral_v" || name == "is_floating_point_v"
+        || name == "is_arithmetic_v" || name == "is_signed_v" || name == "is_unsigned_v"
+        || name == "is_const_v" || name == "is_volatile_v" || name == "is_array_v"
+        || name == "is_pointer_v" || name == "is_reference_v" || name == "is_abstract_v"
+        || name == "is_constructible_v" || name == "is_convertible_v" || name == "is_trivial_v"
+        || name == "is_trivially_copyable_v" || name == "is_class_v" || name == "is_enum_v"
+        || name == "is_void_v" || name == "is_scalar_v" || name == "is_vector_v" || name == "is_matrix_v"
+        || name == "is_empty_v" || name == "is_union_v" || name == "is_fundamental_v"
+        || name == "is_object_v" || name == "is_function_v" || name == "is_null_pointer_v"
+        || name == "is_standard_layout_v" || name == "is_trivially_destructible_v"
+        || name == "is_trivially_default_constructible_v" || name == "is_copy_constructible_v"
+        || name == "is_move_constructible_v" || name == "is_assignable_v" || name == "is_base_of_v"
+        || name == "conjunction_v" || name == "disjunction_v" || name == "negation_v"
+}
+
+priv fn p_looks_like_lambda(p: Parser) -> bool {
+    if !p_at(p, .LBrace) { return false }
+    let i = p.pos + 1
+    let paren: i64 = 0
+    while i < p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k is .LParen {
+            paren += 1
+        } else if k is .RParen {
+            if paren == 0 { return false }
+            paren -= 1
+        } else if paren == 0 {
+            if k is .FatArrow { return true }
+            if k is .LBrace | .RBrace | .Semi | .Eof | .KwLet | .KwReturn | .KwIf | .KwWhile | .KwFor | .KwMatch | .KwLoop {
+                return false
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn p_parse_lambda(mut p: Parser) -> ExprId {
+    let start_sp = p_advance(mut p).span // `{`
+    let params: Vec<LambdaParam> = []
+    let ret_ty: Option<TypeExprId> = .None
+    if !p_at(p, .FatArrow) {
+        let has_parens = p_eat(mut p, .LParen)
+        while !(has_parens && p_at(p, .RParen)) && !(!has_parens && p_at(p, .FatArrow)) && !p_at_eof(p) {
+            let ps = p_cur(p).span
+            let is_mut = p_eat(mut p, .KwMut)
+            let .Some(nm) = p_expect_ident(mut p) else { break }
+            let ty: Option<TypeExprId> = if p_eat(mut p, .Colon) { .Some(p_parse_type(mut p)) } else { .None }
+            params.push(LambdaParam { name: nm.0, is_mut, ty, span: Span.join(ps, p_prev_span(p)) })
+            if !p_eat(mut p, .Comma) { break }
+        }
+        if has_parens {
+            let _ = p_expect(mut p, .RParen)
+        }
+        if p_eat(mut p, .Arrow) {
+            ret_ty = .Some(p_parse_type(mut p))
+        }
+    }
+    let _ = p_expect(mut p, .FatArrow)
+    let body = p_parse_expr(mut p, true)
+    if !(p.ast.exprs[body.idx].kind is .Block(_)) {
+        if assign_op_of(p_cur(p).kind) is .Some(aop) {
+            let _ = p_advance(mut p)
+            let rhs = p_parse_expr(mut p, true)
+            let stmt_sp = Span.join(p.ast.exprs[body.idx].span, p.ast.exprs[rhs.idx].span)
+            let sid = p.ast.add_stmt(.Assign { attrs: [], op: aop, target: body, value: rhs }, stmt_sp)
+            let bid = p.ast.add_block(Block { stmts: [sid], tail: .None, span: stmt_sp })
+            body = p.ast.add_expr(.Block(bid), stmt_sp)
+        }
+    }
+    let _ = p_eat(mut p, .Semi)
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.add_expr(.Lambda { params, ret_ty, body }, Span.join(start_sp, end_sp))
+}
+
+priv fn p_parse_struct_lit(mut p: Parser, move name: str, start_span: Span) -> ExprId {
+    let _ = p_expect(mut p, .LBrace)
+    let fields: Vec<FieldInit> = []
+    let rest: Option<ExprId> = .None
+    while !p_at(p, .RBrace) && !p_at_eof(p) {
+        if p_eat(mut p, .DotDot) {
+            rest = .Some(p_parse_expr(mut p, true))
+            let _ = p_eat(mut p, .Comma)
+            break
+        }
+        let .Some(fnm) = p_expect_ident(mut p) else {
+            while !p_at(p, .Comma) && !p_at(p, .RBrace) && !p_at_eof(p) { p.pos += 1 }
+            let _ = p_eat(mut p, .Comma)
+            continue
+        }
+        let val = if p_eat(mut p, .Colon) {
+            p_parse_expr(mut p, true)
+        } else {
+            p.ast.add_expr(.Ident { name: fnm.0.clone() }, fnm.1)
+        }
+        let fsp = Span.join(fnm.1, p.ast.exprs[val.idx].span)
+        fields.push(FieldInit { name: fnm.0, expr: val, span: fsp })
+        if !p_eat(mut p, .Comma) && !p_newline_before(p) {
+            if !p_at(p, .RBrace) {
+                let _ = p_eat(mut p, .Semi)
+            }
+        }
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.add_expr(.StructLit { name, fields, rest }, Span.join(start_span, end_sp))
+}
+
+priv fn p_parse_variant_struct_lit(mut p: Parser, enum_name: Option<str>, variant: str, start_span: Span) -> ExprId {
+    let _ = p_expect(mut p, .LBrace)
+    let fields: Vec<FieldInit> = []
+    while !p_at(p, .RBrace) && !p_at_eof(p) {
+        let .Some(fnm) = p_expect_ident(mut p) else {
+            while !p_at(p, .Comma) && !p_at(p, .RBrace) && !p_at_eof(p) { p.pos += 1 }
+            let _ = p_eat(mut p, .Comma)
+            continue
+        }
+        let val = if p_eat(mut p, .Colon) {
+            p_parse_expr(mut p, true)
+        } else {
+            p.ast.add_expr(.Ident { name: fnm.0.clone() }, fnm.1)
+        }
+        let fsp = Span.join(fnm.1, p.ast.exprs[val.idx].span)
+        fields.push(FieldInit { name: fnm.0, expr: val, span: fsp })
+        if !p_eat(mut p, .Comma) && !p_newline_before(p) {
+            if !p_at(p, .RBrace) {
+                let _ = p_eat(mut p, .Semi)
+            }
+        }
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.add_expr(.VariantStructLit { enum_name: enum_name.clone(), variant: variant.clone(), fields }, Span.join(start_span, end_sp))
+}
+
+priv fn p_looks_like_generic_dot_member(p: Parser) -> bool {
+    if !p_at(p, .Lt) { return false }
+    let depth: i64 = 0
+    let off: u64 = 0
+    while p.pos + off < p.tokens.len() {
+        let k = p.tokens[p.pos + off].kind
+        if k is .Lt { depth += 1 }
+        else if k is .Gt {
+            depth -= 1
+            if depth == 0 {
+                return (p_peek(p, off + 1).kind is .Dot) && (p_peek(p, off + 2).kind is .Ident)
+            }
+        } else if k is .Shr {
+            depth -= 2
+            if depth <= 0 {
+                return depth == 0 && (p_peek(p, off + 1).kind is .Dot) && (p_peek(p, off + 2).kind is .Ident)
+            }
+        } else if k is .LParen | .LBrace | .RBrace | .Semi | .Eof | .AmpAmp | .PipePipe | .EqEq | .BangEq | .Eq {
+            return false
+        }
+        off += 1
+    }
+    false
+}
+
+priv fn p_parse_primary(mut p: Parser, allow_struct: bool) -> ExprId {
+    if p_check_depth(mut p) {
+        let sp = p_cur(p).span
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.Error, sp)
+    }
+    p.depth += 1
+    let res = p_parse_primary_inner(mut p, allow_struct)
+    p.depth -= 1
+    res
+}
+
+priv fn p_parse_primary_inner(mut p: Parser, allow_struct: bool) -> ExprId {
+    let tok = p_cur(p)
+    if tok.kind is .KwTrue {
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.BoolLit { value: true }, tok.span)
+    }
+    if tok.kind is .KwFalse {
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.BoolLit { value: false }, tok.span)
+    }
+    if tok.kind is .IntLit {
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.IntLit { raw: p_text(p, tok) }, tok.span)
+    }
+    if tok.kind is .FloatLit {
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.FloatLit { raw: p_text(p, tok) }, tok.span)
+    }
+    if tok.kind is .StringLit {
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.StringLit { value: unquote_string(token_lexeme(p.src, tok)) }, tok.span)
+    }
+    if tok.kind is .Dot {
+        let _ = p_advance(mut p)
+        let .Some(vnm) = p_expect_ident(mut p) else {
+            return p.ast.add_expr(.Error, tok.span)
+        }
+        if allow_struct && p_looks_like_struct_lit(p) {
+            return p_parse_variant_struct_lit(mut p, .None, vnm.0, tok.span)
+        }
+        return p.ast.add_expr(.DotVariant { name: vnm.0 }, Span.join(tok.span, vnm.1))
+    }
+    if tok.kind is .Ident {
+        let _ = p_advance(mut p)
+        let name = p_text(p, tok)
+        if p_is_var_template_name(name) && p_at(p, .Lt) {
+            let targs = p_parse_type_args(mut p)
+            return p.ast.add_expr(.VarTemplate { name, type_args: targs }, Span.join(tok.span, p_prev_span(p)))
+        }
+        if p_looks_like_type_path(p) {
+            let targs = p_parse_type_args(mut p)
+            let _ = p_eat(mut p, .ColonColon)
+            if p_expect_ident(mut p) is .Some(mem) {
+                let base_ty = p.ast.add_type(.Named { name, args: targs, member: .None }, Span.join(tok.span, mem.1))
+                return p.ast.add_expr(.TypeMember { base: base_ty, member: mem.0 }, Span.join(tok.span, mem.1))
+            }
+        }
+        if name == "Option" && p_looks_like_generic_dot_member(p) {
+            let targs = p_parse_type_args(mut p)
+            let _ = p_eat(mut p, .Dot)
+            if p_expect_ident(mut p) is .Some(mem) {
+                let base_ty = p.ast.add_type(.Named { name, args: targs, member: .None }, Span.join(tok.span, mem.1))
+                return p.ast.add_expr(.TypeMember { base: base_ty, member: mem.0 }, Span.join(tok.span, mem.1))
+            }
+        }
+        if p_at(p, .ColonColon) {
+            let parts: Vec<str> = [name]
+            while p_eat(mut p, .ColonColon) {
+                if p_expect_attr_ident(mut p) is .Some(seg) {
+                    parts.push(seg.0)
+                } else {
+                    break
+                }
+            }
+            return p.ast.add_expr(.Path { parts }, Span.join(tok.span, p_prev_span(p)))
+        }
+        if allow_struct && p_looks_like_struct_lit(p) {
+            return p_parse_struct_lit(mut p, move name, tok.span)
+        }
+        return p.ast.add_expr(.Ident { name }, tok.span)
+    }
+    if tok.kind is .LParen {
+        let _ = p_advance(mut p)
+        if p_eat(mut p, .RParen) {
+            return p.ast.add_expr(.Unit, Span.join(tok.span, p_prev_span(p)))
+        }
+        let first = p_parse_expr(mut p, true)
+        if p_eat(mut p, .Comma) {
+            let elems: Vec<ExprId> = [first]
+            while !p_at(p, .RParen) && !p_at_eof(p) {
+                elems.push(p_parse_expr(mut p, true))
+                if !p_eat(mut p, .Comma) { break }
+            }
+            let _ = p_expect(mut p, .RParen)
+            return p.ast.add_expr(.Tuple { elems }, Span.join(tok.span, p_prev_span(p)))
+        }
+        let _ = p_expect(mut p, .RParen)
+        return first
+    }
+    if tok.kind is .LBracket {
+        let _ = p_advance(mut p)
+        if p_eat(mut p, .RBracket) {
+            return p.ast.add_expr(.ArrayLit { elems: [] }, Span.join(tok.span, p_prev_span(p)))
+        }
+        let first = p_parse_expr(mut p, true)
+        if p_eat(mut p, .Semi) {
+            let ct = p_cur(p)
+            let count_expr = ""
+            let count_val: Option<u64> = .None
+            if ct.kind is .IntLit {
+                let _ = p_advance(mut p)
+                let raw = p_text(p, ct)
+                count_val = parse_int_value(raw)
+                count_expr = raw
+            } else if ct.kind is .Ident {
+                let _ = p_advance(mut p)
+                count_expr = p_text(p, ct)
+            } else {
+                p_err(mut p, "expected_array_len", ct.span, "expected constant array repeat count")
+            }
+            let _ = p_expect(mut p, .RBracket)
+            return p.ast.add_expr(.ArrayRepeat { value: first, count_expr, count_val }, Span.join(tok.span, p_prev_span(p)))
+        }
+        let elems: Vec<ExprId> = [first]
+        while p_eat(mut p, .Comma) {
+            if p_at(p, .RBracket) { break }
+            elems.push(p_parse_expr(mut p, true))
+        }
+        let _ = p_expect(mut p, .RBracket)
+        return p.ast.add_expr(.ArrayLit { elems }, Span.join(tok.span, p_prev_span(p)))
+    }
+    if tok.kind is .LBrace {
+        if p_looks_like_lambda(p) {
+            return p_parse_lambda(mut p)
+        }
+        let blk = p_parse_block(mut p)
+        return p.ast.add_expr(.Block(blk), p.ast.blocks[blk.idx].span)
+    }
+    if tok.kind is .KwIf {
+        return p_parse_if(mut p)
+    }
+    if tok.kind is .KwMatch {
+        return p_parse_match(mut p)
+    }
+    if tok.kind is .KwLoop {
+        return p_parse_loop(mut p)
+    }
+    p_err(mut p, "expected_expr", tok.span, "expected expression, found ${token_kind_name(tok.kind)}")
+    let _ = p_advance(mut p)
+    p.ast.add_expr(.Error, tok.span)
+}
+
+priv fn p_parse_if(mut p: Parser) -> ExprId {
+    if p_check_depth(mut p) {
+        let sp = p_cur(p).span
+        let _ = p_advance(mut p)
+        return p.ast.add_expr(.Error, sp)
+    }
+    p.depth += 1
+    let res = p_parse_if_inner(mut p)
+    p.depth -= 1
+    res
+}
+
+priv fn p_parse_if_inner(mut p: Parser) -> ExprId {
+    let start_sp = p_advance(mut p).span // `if`
+    let cond = p_parse_expr(mut p, false)
+    if p_at_ident(p, "is") {
+        let _ = p_advance(mut p)
+        let pat = p_parse_pattern_ex(mut p, true)
+        let guard: Option<ExprId> = if p_eat(mut p, .AmpAmp) {
+            .Some(p_parse_expr(mut p, false))
+        } else {
+            .None
+        }
+        let then_block = p_parse_block(mut p)
+        let then_sp = p.ast.blocks[then_block.idx].span
+        let then_expr = p.ast.add_expr(.Block(then_block), then_sp)
+        let else_expr: ExprId = if p_eat(mut p, .KwElse) {
+            if p_at(p, .KwIf) {
+                p_parse_if(mut p)
+            } else {
+                let eb = p_parse_block(mut p)
+                p.ast.add_expr(.Block(eb), p.ast.blocks[eb.idx].span)
+            }
+        } else {
+            p.ast.add_expr(.Unit, then_sp)
+        }
+        let else_sp = p.ast.exprs[else_expr.idx].span
+        let end_sp = p_prev_span(p)
+        let arms: Vec<MatchArm> = [
+            MatchArm { pattern: pat, guard, body: then_expr, span: Span.join(start_sp, then_sp) },
+            MatchArm { pattern: .Wildcard { span: else_sp }, guard: .None, body: else_expr, span: else_sp },
+        ]
+        return p.ast.add_expr(.Match { scrutinee: cond, arms }, Span.join(start_sp, end_sp))
+    }
+    let then_block = p_parse_block(mut p)
+    let else_expr: Option<ExprId> = if p_eat(mut p, .KwElse) {
+        if p_at(p, .KwIf) {
+            .Some(p_parse_if(mut p))
+        } else {
+            let eb = p_parse_block(mut p)
+            .Some(p.ast.add_expr(.Block(eb), p.ast.blocks[eb.idx].span))
+        }
+    } else {
+        .None
+    }
+    p.ast.add_expr(.If { cond, then_block, else_expr }, Span.join(start_sp, p_prev_span(p)))
+}
+
+priv fn p_looks_like_struct_pat(p: Parser, in_if_cond: bool) -> bool {
+    if !p_looks_like_struct_lit(p) { return false }
+    let depth: i64 = 0
+    let off: u64 = 0
+    while p.pos + off < p.tokens.len() {
+        let k = p.tokens[p.pos + off].kind
+        if k is .LBrace { depth += 1 }
+        else if k is .RBrace {
+            depth -= 1
+            if depth == 0 {
+                let rbrace_tok = p.tokens[p.pos + off]
+                let nxt_tok = p_peek(p, off + 1)
+                let nxt = nxt_tok.kind
+                if in_if_cond {
+                    return (nxt is .LBrace | .Pipe | .AmpAmp) && !p_newline_between(p, rbrace_tok, nxt_tok)
+                }
+                return nxt is .FatArrow | .Pipe | .KwIf | .Eq
+            }
+        } else if k is .Eof {
+            return false
+        }
+        off += 1
+    }
+    false
+}
+
+priv fn p_parse_variant_pat_payload(mut p: Parser, in_if_cond: bool) -> (Vec<str>, Vec<(str, str)>) {
+    let bindings: Vec<str> = []
+    let field_bindings: Vec<(str, str)> = []
+    if p_eat(mut p, .LParen) {
+        while !p_at(p, .RParen) && !p_at_eof(p) {
+            let .Some(bnm) = p_expect_ident(mut p) else {
+                while !p_at(p, .Comma) && !p_at(p, .RParen) && !p_at_eof(p) { p.pos += 1 }
+                let _ = p_eat(mut p, .Comma)
+                continue
+            }
+            bindings.push(bnm.0)
+            if !p_eat(mut p, .Comma) { break }
+        }
+        let _ = p_expect(mut p, .RParen)
+    } else if p_looks_like_struct_pat(p, in_if_cond) {
+        let _ = p_advance(mut p) // `{`
+        while !p_at(p, .RBrace) && !p_at_eof(p) {
+            if p_eat(mut p, .DotDot) {
+                let _ = p_eat(mut p, .Comma)
+                break
+            }
+            let .Some(fnm) = p_expect_ident(mut p) else {
+                while !p_at(p, .Comma) && !p_at(p, .RBrace) && !p_at_eof(p) { p.pos += 1 }
+                let _ = p_eat(mut p, .Comma)
+                continue
+            }
+            let local_nm = if p_eat(mut p, .Colon) {
+                if p_expect_ident(mut p) is .Some(lnm) { lnm.0 } else { fnm.0.clone() }
+            } else {
+                fnm.0.clone()
+            }
+            field_bindings.push((fnm.0, local_nm))
+            if !p_eat(mut p, .Comma) { break }
+        }
+        let _ = p_expect(mut p, .RBrace)
+    }
+    (bindings, field_bindings)
+}
+
+priv fn p_parse_pattern_atom(mut p: Parser, in_if_cond: bool) -> Pattern {
+    if p_check_depth(mut p) {
+        let sp = p_cur(p).span
+        let _ = p_advance(mut p)
+        return .Wildcard { span: sp }
+    }
+    p.depth += 1
+    let res = p_parse_pattern_atom_inner(mut p, in_if_cond)
+    p.depth -= 1
+    res
+}
+
+priv fn p_parse_pattern_atom_inner(mut p: Parser, in_if_cond: bool) -> Pattern {
+    let tok = p_cur(p)
+    if tok.kind is .KwTrue {
+        let _ = p_advance(mut p)
+        return .Bool { value: true, span: tok.span }
+    }
+    if tok.kind is .KwFalse {
+        let _ = p_advance(mut p)
+        return .Bool { value: false, span: tok.span }
+    }
+    if tok.kind is .Minus {
+        let _ = p_advance(mut p)
+        let it = p_cur(p)
+        if it.kind is .IntLit {
+            let _ = p_advance(mut p)
+            return .Int { raw: p_text(p, it), neg: true, span: Span.join(tok.span, it.span) }
+        }
+        p_err(mut p, "expected_pattern", it.span, "expected integer literal after `-` in pattern")
+        return .Wildcard { span: tok.span }
+    }
+    if tok.kind is .IntLit {
+        let _ = p_advance(mut p)
+        return .Int { raw: p_text(p, tok), neg: false, span: tok.span }
+    }
+    if tok.kind is .Dot {
+        let _ = p_advance(mut p)
+        let .Some(vnm) = p_expect_ident(mut p) else { return .Wildcard { span: tok.span } }
+        let pl = p_parse_variant_pat_payload(mut p, in_if_cond)
+        return .Variant { enum_name: .None, variant: vnm.0, bindings: pl.0.clone(), field_bindings: pl.1.clone(), span: Span.join(tok.span, p_prev_span(p)) }
+    }
+    if tok.kind is .Ident {
+        let _ = p_advance(mut p)
+        let name = p_text(p, tok)
+        if name == "_" {
+            return .Wildcard { span: tok.span }
+        }
+        if p_eat(mut p, .Dot) || p_eat(mut p, .ColonColon) {
+            let .Some(vnm) = p_expect_ident(mut p) else { return .Wildcard { span: tok.span } }
+            let pl = p_parse_variant_pat_payload(mut p, in_if_cond)
+            return .Variant { enum_name: .Some(name), variant: vnm.0, bindings: pl.0.clone(), field_bindings: pl.1.clone(), span: Span.join(tok.span, p_prev_span(p)) }
+        }
+        let pl = p_parse_variant_pat_payload(mut p, in_if_cond)
+        return .Variant { enum_name: .None, variant: name, bindings: pl.0.clone(), field_bindings: pl.1.clone(), span: Span.join(tok.span, p_prev_span(p)) }
+    }
+    p_err(mut p, "expected_pattern", tok.span, "expected match pattern, found ${token_kind_name(tok.kind)}")
+    let _ = p_advance(mut p)
+    .Wildcard { span: tok.span }
+}
+
+priv fn p_parse_pattern_ex(mut p: Parser, in_if_cond: bool) -> Pattern {
+    let first = p_parse_pattern_atom(mut p, in_if_cond)
+    if !p_at(p, .Pipe) { return first }
+    let start_sp = pattern_span(first)
+    let alts: Vec<Pattern> = [first]
+    while p_eat(mut p, .Pipe) {
+        alts.push(p_parse_pattern_atom(mut p, in_if_cond))
+    }
+    .Or { alts, span: Span.join(start_sp, p_prev_span(p)) }
+}
+
+priv fn p_parse_pattern(mut p: Parser) -> Pattern {
+    p_parse_pattern_ex(mut p, false)
+}
+
+priv fn pattern_span(pat: Pattern) -> Span {
+    match pat {
+        .Wildcard(span) => span
+        .Int { span, .. } => span
+        .Bool { span, .. } => span
+        .Variant { span, .. } => span
+        .Or { span, .. } => span
+    }
+}
+
+priv fn p_parse_match(mut p: Parser) -> ExprId {
+    let start_sp = p_advance(mut p).span // `match`
+    let scrutinee = p_parse_expr(mut p, false)
+    if p_expect(mut p, .LBrace).is_none() {
+        return p.ast.add_expr(.Error, start_sp)
+    }
+    let arms: Vec<MatchArm> = []
+    while !p_at(p, .RBrace) && !p_at_eof(p) && !p.reported_depth {
+        let a_start = p_cur(p).span
+        let pat = p_parse_pattern(mut p)
+        let guard: Option<ExprId> = if p_eat(mut p, .KwIf) {
+            .Some(p_parse_expr(mut p, false))
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, .FatArrow)
+        let body = p_parse_expr(mut p, true)
+        let _ = p_eat(mut p, .Comma)
+        arms.push(MatchArm { pattern: pat, guard, body, span: Span.join(a_start, p_prev_span(p)) })
+    }
+    let end_sp = if p_expect(mut p, .RBrace) is .Some(rb) { rb.span } else { p_prev_span(p) }
+    p.ast.add_expr(.Match { scrutinee, arms }, Span.join(start_sp, end_sp))
+}
+
+priv fn p_parse_loop(mut p: Parser) -> ExprId {
+    let start_sp = p_advance(mut p).span // `loop`
+    let bindings: Vec<LoopBinding> = []
+    if p_eat(mut p, .LParen) {
+        while !p_at(p, .RParen) && !p_at_eof(p) {
+            let b_start = p_cur(p).span
+            let .Some(nm) = p_expect_ident(mut p) else { break }
+            let ty: Option<TypeExprId> = if p_eat(mut p, .Colon) { .Some(p_parse_type(mut p)) } else { .None }
+            let _ = p_expect(mut p, .Eq)
+            let init = p_parse_expr(mut p, true)
+            bindings.push(LoopBinding { name: nm.0, ty, init, span: Span.join(b_start, p.ast.exprs[init.idx].span) })
+            if !p_eat(mut p, .Comma) { break }
+        }
+        let _ = p_expect(mut p, .RParen)
+    }
+    let body = p_parse_block(mut p)
+    p.ast.add_expr(.Loop { bindings, body }, Span.join(start_sp, p.ast.blocks[body.idx].span))
+}
+
+/// Parses Blood-to-Metal source text into an `Ast` and diagnostics.
+pub fn parse(src: str) -> ParseResult {
+    let lexed = lex(src)
+    let p = Parser.new(src, move lexed.tokens)
+    p.diags = lexed.diagnostics
+
+    while !p_at_eof(p) && !p.reported_depth {
+        while p_eat(mut p, .Semi) {}
+        if p_at_eof(p) { break }
+
+        if p_at(p, .KwNamespace) {
+            let _ = p_advance(mut p)
+            if p_expect_ident(mut p) is .Some(first) {
+                let parts: Vec<str> = [first.0]
+                while p_eat(mut p, .Dot) {
+                    if p_expect_ident(mut p) is .Some(seg) {
+                        parts.push(seg.0)
+                    } else {
+                        break
+                    }
+                }
+                p.ast.namespace_parts = parts
+            }
+            let _ = p_eat(mut p, .Semi)
+            continue
+        }
+
+        let start_sp = p_cur(p).span
+        if p_at(p, .Pragma) {
+            let pt = p_advance(mut p)
+            let pidx = p.ast.pragmas.len()
+            p.ast.pragmas.push(p_text(p, pt))
+            p.ast.items.push(.Pragma(pidx))
+            continue
+        }
+        if p_at_ident(p, "static_assert") && (p_peek(p, 1).kind is .LParen) {
+            let _ = p_advance(mut p)
+            let sa = p_parse_static_assert_args(mut p)
+            let idx = p.ast.static_asserts.len()
+            p.ast.static_asserts.push(StaticAssertDecl { cond: sa.0, message: sa.1, span: Span.join(start_sp, p_prev_span(p)) })
+            p.ast.items.push(.StaticAssert(idx))
+            continue
+        }
+
+        let attrs = p_parse_attrs(mut p)
+        let is_pub = p_eat(mut p, .KwPub)
+        let _ = p_eat(mut p, .KwPriv)
+        let is_static = false
+        let is_extern = false
+        let is_const_fn = false
+        let is_spec = false
+        let spec_tparams: Vec<TypeParamDecl> = []
+        while true {
+            if p_at_ident(p, "specialize") {
+                is_spec = true
+                let _ = p_advance(mut p)
+                if p_at(p, .Lt) {
+                    spec_tparams = p_parse_type_params(mut p)
+                }
+            } else if p_at_ident(p, "static") {
+                is_static = true
+                let _ = p_advance(mut p)
+            } else if p_at_ident(p, "extern") {
+                is_extern = true
+                let _ = p_advance(mut p)
+            } else if p_at_ident(p, "virtual") {
+                let vt = p_advance(mut p)
+                p_err(mut p, "virtual_forbidden", vt.span, "Metal does not support `virtual` functions (MSL §1.5.4)")
+            } else if p_at(p, .KwConst) && (p_peek(p, 1).kind is .KwFn) {
+                is_const_fn = true
+                let _ = p_advance(mut p)
+            } else if p_eat(mut p, .KwPub) {
+                is_pub = true
+            } else if p_eat(mut p, .KwPriv) {
+                is_pub = false
+            } else {
+                break
+            }
+        }
+
+        let k = p_cur(p).kind
+        if k is .KwStruct {
+            p_parse_struct(mut p, move attrs, is_pub, false, is_spec, spec_tparams, start_sp)
+        } else if p_at_ident(p, "class") {
+            p_parse_struct(mut p, move attrs, is_pub, true, is_spec, spec_tparams, start_sp)
+        } else if p_at_ident(p, "union") {
+            p_parse_union(mut p, move attrs, is_pub, start_sp)
+        } else if k is .KwEnum {
+            p_parse_enum(mut p, move attrs, is_pub, start_sp)
+        } else if p_at_ident(p, "trait") {
+            p_parse_trait(mut p, start_sp)
+        } else if p_at_ident(p, "impl") {
+            p_parse_impl(mut p, start_sp)
+        } else if k is .KwType {
+            p_parse_type_alias(mut p, is_pub, start_sp)
+        } else if k is .KwConst {
+            p_parse_const(mut p, move attrs, is_pub, is_static, is_extern, start_sp)
+        } else if k is .KwFn {
+            p_parse_fn(mut p, move attrs, is_pub, is_static, is_const_fn, is_extern, is_spec, spec_tparams, .None, .None, [], start_sp)
+        } else if p_at_ident(p, "instantiate") {
+            p_parse_instantiate(mut p, move attrs, start_sp)
+        } else {
+            let tok = p_cur(p)
+            p_err(mut p, "expected_item", tok.span, "expected top-level item (`fn`, `struct`, `union`, `enum`, `type`, `const`, `instantiate`, `static_assert`), found ${token_kind_name(tok.kind)}")
+            let _ = p_advance(mut p)
+            p_skip_to_next_item(mut p)
+        }
+    }
+
+    ParseResult { ast: p.ast, diagnostics: p.diags }
+}

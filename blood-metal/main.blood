@@ -1,0 +1,936 @@
+namespace blood_metal
+
+const VERSION: str = "0.9.1"
+
+priv fn usage_text() -> str {
+    """
+    blood-metal $VERSION — Blood-to-Metal Shading Language compiler (MSL 4.1 / Metal.framework 27.3)
+
+    USAGE:
+      blood-metal compile <input.blood|-> [-o <out>] [--emit msl|air|metallib] [--std <ver>] [OPTIONS]
+      blood-metal check   <input.blood|-> [--std <ver>] [--pipeline <a:b|o:m:f>]... [OPTIONS]
+      blood-metal reflect <input.blood|-> [-o <out.json>] [--std <ver>] [OPTIONS]
+      blood-metal layout  <input.blood|-> [--std <ver>] [OPTIONS]
+      blood-metal header  <input.blood|-> [--lang c|blood] [-o <out>] [--std <ver>] [OPTIONS]
+      blood-metal build   <in.blood>... -o <out.metallib> [--cache-dir <dir>] [--no-cache] [-MD] [-MF <out.d>] [OPTIONS]
+      blood-metal watch   <in.blood>... -o <out.metallib> [--once] [--interval-ms <ms>] [BUILD OPTIONS]
+      blood-metal stats   <input.blood|lib.metallib|mod.air> [--air] [--format=text|json] [OPTIONS]
+      blood-metal analyze <input.blood|-> [-o <out>] [--format=text|json] [OPTIONS]
+      blood-metal render  <input.blood|-> [--pixel-formats | --tile-budget <fmt,...> [--samples <1|2|4|8>]] [-o <out>] [--format=text|json] [OPTIONS]
+      blood-metal chips   [--format=text|json]
+      blood-metal formats [--chip <model|auto>] [--format=text|json]
+      blood-metal fmt     [--check] [--write] <file.blood|->...
+      blood-metal lsp
+      blood-metal --help | --version
+
+    VERSIONS (--std):
+      macos-metal2.0..2.4, ios-metal2.0..2.4, metal3.0, metal3.1, metal3.2 (default), metal4.0, metal4.1
+
+    GPU FAMILIES (-gpu-family / --gpu-family):
+      apple1..apple11 (MTLGPUFamilyApple1..11), apple12+ (forward-compatible 1000+N),
+      mac1, mac2, common1..3, maccatalyst1..2, metal3, metal4,
+      chip aliases: m1 (apple7), m2 (apple8), m3/m4 (apple9), m5 (apple10), m6 (apple11), m7 (apple12)
+
+    OPTIONS:
+      -D <name[=def]>                             Define a preprocessor macro (repeatable, §1.6.1)
+      -I <dir>                                    Add an `#include` search directory (repeatable, §1.6.1)
+      -E                                          Run preprocessor only and print expanded source
+      -O0, -O1, -O2, -O3, -O                      MSL optimization level (`-O0` default; `-O` aliases `-O2`; `-O3` implies `--assume-noalias`)
+      --assume-noalias                            Assume disjoint device/threadgroup pointer arguments (`__restrict`)
+      --opt-report                                Print applied optimizations and chip memory analysis to stderr
+      --no-opt-fma                                Disable `fma()` contraction during optimization
+      --auto-early-z                              Force `early_fragment_tests` at `-O2+` even when a fragment shader writes memory
+      --fast-render                               Enable `-O3`, fast math, fast FP32 functions, and `--auto-early-z`
+      --emit-lines                                Emit `#line` directives mapped back to source files
+      --bounds-check                              Clamp statically bounded array/vector/matrix indices
+      --auto-pipeline                             Automatically discover and check §5.7 pipeline pairs
+      --verify-metal                              Verify emitted MSL with `xcrun metal -fsyntax-only`
+      --format=text|json                          Output format: diagnostics on stderr, `chips`/`formats`/`analyze`/`render`/`stats` on stdout (default `text`)
+      --chip <model|auto>, -mcpu=<model>          Target Apple Silicon chip model (`m1`..`m6`, `a14`..`a20-pro`, `auto`; see `chips`)
+      -gpu-family <family>                        Target GPU family (`apple10`, `apple11`, `apple12`, `m5`, `mac2`, `metal4`, §1.6.15)
+      -arch <arch>                                Target architecture (`air64`, `air64_v28`, `applegpu_g15d`, `applegpu_g17`, §1.6.15)
+      -mmacosx-version-min=<X.Y[.Z]>              Minimum macOS deployment target (sets `__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__`)
+      -mios-version-min=<X.Y[.Z]>                 Minimum iOS deployment target (sets `__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__`)
+      --deployment-target <X.Y[.Z]>               Override deployment target version (e.g. `27.3` for MPP linear layout / constant tensors)
+      --emit <msl|air|metallib>                   Output format (default `msl`; `air`/`metallib` invoke Apple `xcrun metal`/`metallib`)
+      --reflect <out.json>                        Write JSON reflection alongside compiled output
+      --c-header <out.h>                          Write C11/C++17 host ABI header alongside compiled output
+      --blood-header <out.blood>                  Write Blood-native `@repr(C)` & `Metal.framework` ABI header
+      --pipeline <v:f|o:m|m:f|o:m:f>              Check §5.7 raster pipeline links (repeatable)
+      --platform <macos|ios|unified>              Override platform for predefined macros (§1.6.2)
+      --keep-namespace                            Wrap emitted MSL in the source `namespace`
+      --no-header                                 Omit leading `// Generated by blood-metal` comment
+      -fmetal-math-mode=<fast|relaxed|safe>       Floating-point optimization mode (§1.6.3)
+      -fmetal-math-fp32-functions=<fast|precise>  FP32 math precision mode (§1.6.3)
+      -fmetal-rtz-fp-conversion                   Round-toward-zero float conversions (Metal 4.1+, §1.6.3)
+      -fpreserve-invariance                       Preserve `@invariant` vertex outputs (§1.6.4)
+      -fmax-total-threads-per-threadgroup=<N>     Default max threadgroup size (Metal 3.0+, §1.6.6)
+      -ftexture-write-rounding-mode=<native|rte|rtz>  Texture write rounding (Metal 2.3+, §1.6.7)
+      -fmetal-enable-logging                      Enable `os_log` support (Metal 3.2+, §1.6.9)
+      -frecord-sources                            Embed shader source in compiled Metal AIR/metallib
+      -gline-tables-only                          Emit line-table debug info in compiled Metal AIR/metallib
+      -MO                                         Optimize compiled Metal AIR/metallib for size
+      -Wmetal-addr-spaces                         Warn when member functions omit `self` address space (§1.6.11)
+      -Werror                                     Treat all warnings as errors (§1.6.12)
+      -w                                          Suppress all warnings (§1.6.12)
+
+    BUILD / WATCH / STATS OPTIONS:
+      --cache-dir <dir>                           Directory for cached `.air` objects (default `.blood-metal-cache`)
+      --no-cache                                  Disable `.air` build cache and compile every input freshly
+      -MD                                         Write a Makefile depfile (`<out>.d` unless overridden by `-MF`)
+      -MF <depfile>                               Write a Makefile depfile to `<depfile>` (implies `-MD`)
+      --once                                      Run a single `watch` build pass and exit with its status
+      --interval-ms <N>                           Polling interval in milliseconds for `watch` (default `300`, range `50..=10000`)
+      --air                                       Also compile `.blood` input to temp `.air`/`.metallib` and report sizes/symbols
+    """
+}
+
+priv fn read_input(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Malformed } {
+    if path == "-" {
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+        buf.to_str()?
+    } else {
+        std.sys.Fs.read_text(path)?
+    }
+}
+
+priv fn write_output(path: Option<str>, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path is .Some(p) {
+        std.sys.write_text(p, text)?
+    } else {
+        std.sys.Stdio.write_out(text)?
+    }
+}
+
+priv fn emit_cli_diagnostics(display_name: str, src: str, sm: SourceMap, diags: [Diagnostic], json: bool) needs { std.sys.Stdio } {
+    if json {
+        std.sys.Stdio.eprintln(format_diagnostics_json(display_name, src, sm, diags))
+    } else if diags.len() > 0 {
+        let txt = if sm.origins.is_empty() {
+            format_diagnostics(display_name, src, diags)
+        } else {
+            format_diagnostics_mapped(display_name, src, sm, diags)
+        }
+        if !txt.is_empty() {
+            let trimmed = if txt.ends_with("\n") {
+                let v: view str = txt[0..(txt.len() - 1)]
+                v.to_owned()
+            } else {
+                txt
+            }
+            std.sys.Stdio.eprintln(trimmed)
+        }
+    }
+}
+
+priv fn write_stdout_or_err(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: failed to write stdout: $kind")
+            1
+        }
+    }
+}
+
+priv fn parse_pipeline_spec(spec: str) -> Vec<PipelineCheck> {
+    let parts = spec.split(":")
+    let out: Vec<PipelineCheck> = []
+    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+        out.push(PipelineCheck { producer: parts[0].clone(), fragment: parts[1].clone() })
+    } else if parts.len() == 3 && !parts[0].is_empty() && !parts[1].is_empty() && !parts[2].is_empty() {
+        out.push(PipelineCheck { producer: parts[0].clone(), fragment: parts[1].clone() })
+        out.push(PipelineCheck { producer: parts[1].clone(), fragment: parts[2].clone() })
+    }
+    out
+}
+
+priv fn parse_define_spec(spec: str) -> (str, str) {
+    let eq_pos: Option<u64> = try { .Some(spec.find("=")?) } catch { NotFound { .. } => .None }
+    if eq_pos is .Some(pos) {
+        let k: view str = spec[0..pos]
+        let v: view str = spec[(pos + 1)..]
+        (k.to_owned(), v.to_owned())
+    } else {
+        (spec.clone(), "1")
+    }
+}
+
+priv fn run_probe_stdout(prog: str, argv: Vec<str>, max_bytes: u64, quiet_json: bool) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let cmd = std.sys.command(prog)
+        cmd.args = argv.clone()
+        let out = std.sys.run_bytes(cmd, max_bytes)?
+        if !(out.status is .Code { code: 0 }) {
+            if !quiet_json {
+                std.sys.Stdio.eprintln("warning: host chip probe `$prog` exited with non-zero status")
+            }
+            return .None
+        }
+        .Some(std.text.from_utf8_lossy(out.stdout))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !quiet_json {
+                std.sys.Stdio.eprintln("warning: failed to run `$prog` for host chip detection ($kind)")
+            }
+            .None
+        }
+    }
+}
+
+priv fn parse_core_count_after(t: str, prefix_len: u64) -> Option<u32> {
+    let rest_v: view str = t[prefix_len..]
+    let rest = rest_v.trim()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' {
+        end += 1
+    }
+    if end > 0 {
+        let digits_v: view str = rest[0..end]
+        parse_small_u32(digits_v.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn value_mentions_apple(t: str, prefix_len: u64) -> bool {
+    let rest_v: view str = t[prefix_len..]
+    let norm = chip_collapse_sep(ascii_lower(rest_v.trim()))
+    let padded = "-$norm-"
+    padded.contains("-apple-")
+}
+
+priv fn parse_display_gpu_cores(text: str) -> u32 {
+    let cores_prefix = "Total Number of Cores:"
+    let vendor_prefix = "Vendor:"
+    let chipset_prefix = "Chipset Model:"
+    let saw_any_header = false
+    let first_cores: u32 = 0
+    let block_has_chipset = false
+    let block_has_vendor = false
+    let block_is_apple = false
+    let block_cores: u32 = 0
+
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            if block_is_apple && block_cores > 0 {
+                return block_cores
+            }
+            block_has_chipset = false
+            block_has_vendor = false
+            block_is_apple = false
+            block_cores = 0
+        } else if t.starts_with(chipset_prefix) {
+            if block_has_chipset || block_cores > 0 {
+                if block_is_apple && block_cores > 0 {
+                    return block_cores
+                }
+                block_has_chipset = false
+                block_has_vendor = false
+                block_is_apple = false
+                block_cores = 0
+            }
+            saw_any_header = true
+            block_has_chipset = true
+            if value_mentions_apple(t, chipset_prefix.len()) {
+                block_is_apple = true
+            }
+        } else if t.starts_with(vendor_prefix) {
+            if block_has_vendor || (!block_has_chipset && block_cores > 0) {
+                if block_is_apple && block_cores > 0 {
+                    return block_cores
+                }
+                block_has_chipset = false
+                block_has_vendor = false
+                block_is_apple = false
+                block_cores = 0
+            }
+            saw_any_header = true
+            block_has_vendor = true
+            if value_mentions_apple(t, vendor_prefix.len()) {
+                block_is_apple = true
+            }
+        } else if t.starts_with(cores_prefix) {
+            if parse_core_count_after(t, cores_prefix.len()) is .Some(n) {
+                if first_cores == 0 {
+                    first_cores = n
+                }
+                if block_cores == 0 {
+                    block_cores = n
+                }
+            }
+        }
+    }
+    if block_is_apple && block_cores > 0 {
+        return block_cores
+    }
+    if !saw_any_header { first_cores } else { 0u32 }
+}
+
+priv fn detect_host_chip(quiet_json: bool) -> Option<ChipModel> needs { std.sys.Process, std.sys.Stdio } {
+    let .Some(brand_raw) = run_probe_stdout("sysctl", ["-n", "machdep.cpu.brand_string"], 4096, quiet_json) else {
+        return .None
+    }
+    let brand = brand_raw.trim()
+    if brand.is_empty() {
+        return .None
+    }
+    let cores: u32 = if run_probe_stdout("system_profiler", ["SPDisplaysDataType"], 1048576, quiet_json) is .Some(disp) {
+        parse_display_gpu_cores(disp)
+    } else {
+        0
+    }
+    let detected = detect_chip_model(brand, cores)
+    if cores == 0 && !quiet_json {
+        if detected is .Some(full) {
+            if detect_chip_model(brand, 1) is .Some(binned) {
+                if binned != full {
+                    let full_spec = full.spec()
+                    std.sys.Stdio.eprintln("warning: could not query GPU core count for `$brand`; assuming full unbinned SKU `${full_spec.id}`")
+                }
+            }
+        }
+    }
+    detected
+}
+
+@derive(Copy, Eq)
+priv enum FlagParse {
+    Unmatched
+    Matched { next_i: u64, updated: Options }
+    Error
+}
+
+priv fn try_parse_common_flag(args: [str], idx: u64, opts: Options, mut pp_cfg: PreprocessConfig, mut platform_explicit: bool) -> FlagParse needs { std.sys.Process, std.sys.Stdio } {
+    let i = idx
+    let cur = opts
+    let a = args[i].clone()
+    if a == "-D" {
+        i += 1
+        if i >= args.len() {
+            std.sys.Stdio.eprintln("error: `-D` requires `<name>` or `<name>=<def>`")
+            return .Error
+        }
+        pp_cfg.defines.push(parse_define_spec(args[i]))
+    } else if a.starts_with("-D") && a.len() > 2 {
+        let spec: view str = a[2..]
+        pp_cfg.defines.push(parse_define_spec(spec.to_owned()))
+    } else if a == "-I" {
+        i += 1
+        if i >= args.len() {
+            std.sys.Stdio.eprintln("error: `-I` requires a directory path")
+            return .Error
+        }
+        pp_cfg.include_dirs.push(args[i].clone())
+    } else if a.starts_with("-I") && a.len() > 2 {
+        let dir: view str = a[2..]
+        pp_cfg.include_dirs.push(dir.to_owned())
+    } else if a == "--chip" || a == "-mcpu" || a.starts_with("--chip=") || a.starts_with("-mcpu=") {
+        let val = if a.starts_with("--chip=") {
+            let s: view str = a[7..]
+            s.to_owned()
+        } else if a.starts_with("-mcpu=") {
+            let s: view str = a[6..]
+            s.to_owned()
+        } else {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires an Apple Silicon chip model (e.g. m3-max, m4, auto)")
+                return .Error
+            }
+            args[i].clone()
+        }
+        let lower_val = ascii_lower(val.trim())
+        if lower_val == "auto" || lower_val == "native" {
+            if detect_host_chip(cur.json_diagnostics) is .Some(cm) {
+                cur = cur.with_chip(cm)
+            } else {
+                cur = cur.with_chip(.Any)
+                if !cur.json_diagnostics {
+                    std.sys.Stdio.eprintln("warning: could not detect host Apple Silicon chip; using generic target")
+                }
+            }
+        } else if parse_chip_model(val) is .Some(cm) {
+            cur = cur.with_chip(cm)
+        } else {
+            std.sys.Stdio.eprintln("error: unknown Apple Silicon chip `$val` (run `blood-metal chips` to list all supported models)")
+            return .Error
+        }
+    } else if a == "-gpu-family" || a == "--gpu-family" || a.starts_with("-gpu-family=") || a.starts_with("--gpu-family=") {
+        let fam_str = if a.starts_with("-gpu-family=") {
+            let s: view str = a[12..]
+            s.to_owned()
+        } else if a.starts_with("--gpu-family=") {
+            let s: view str = a[13..]
+            s.to_owned()
+        } else {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires a GPU family (e.g. apple10, apple11, apple12, m5, mac2, metal4)")
+                return .Error
+            }
+            args[i].clone()
+        }
+        if parse_gpu_family(fam_str) is .Some(fam) {
+            cur = cur.with_gpu_family(fam)
+        } else {
+            std.sys.Stdio.eprintln("error: unknown GPU family `$fam_str` (expected apple1..appleN, m1..m7, mac1..2, common1..3, maccatalyst1..2, metal3, metal4)")
+            return .Error
+        }
+    } else if a == "-arch" || a == "--arch" || a.starts_with("-arch=") || a.starts_with("--arch=") {
+        let arch_str = if a.starts_with("-arch=") {
+            let s: view str = a[6..]
+            s.to_owned()
+        } else if a.starts_with("--arch=") {
+            let s: view str = a[7..]
+            s.to_owned()
+        } else {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires an architecture (e.g. air64, air64_v28, applegpu_g15d, applegpu_g17)")
+                return .Error
+            }
+            args[i].clone()
+        }
+        if parse_gpu_arch(arch_str) is .Some(ar) {
+            cur = cur.with_arch(ar)
+        } else {
+            std.sys.Stdio.eprintln("error: unknown architecture `$arch_str` (expected air64, air64_v<N>, applegpu_g<N>[var], intel, amd)")
+            return .Error
+        }
+    } else if a.starts_with("-mmacosx-version-min=") || a.starts_with("-mios-version-min=") || a.starts_with("--deployment-target=") || a == "--deployment-target" {
+        let is_ios = a.starts_with("-mios-version-min=")
+        let is_mac = a.starts_with("-mmacosx-version-min=")
+        let ver_s = if is_mac {
+            let s: view str = a[21..]
+            s.to_owned()
+        } else if is_ios {
+            let s: view str = a[18..]
+            s.to_owned()
+        } else if a.starts_with("--deployment-target=") {
+            let s: view str = a[20..]
+            s.to_owned()
+        } else {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--deployment-target` requires a version (e.g. 27.3)")
+                return .Error
+            }
+            args[i].clone()
+        }
+        if parse_deployment_os_version(ver_s) is .Some(code) {
+            cur = cur.with_deployment_os(code)
+            if is_ios {
+                cur = Options { platform: .IOS, ..cur }
+                platform_explicit = true
+            } else if is_mac {
+                cur = Options { platform: .MacOS, ..cur }
+                platform_explicit = true
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: invalid deployment version `$ver_s` (expected `X.Y`, `X.Y.Z`, or `XXYYZZ`)")
+            return .Error
+        }
+    } else if a == "--std" || a.starts_with("-std=") || a.starts_with("--std=") {
+        let ver_str = if a.starts_with("-std=") {
+            let s: view str = a[5..]
+            s.to_owned()
+        } else if a.starts_with("--std=") {
+            let s: view str = a[6..]
+            s.to_owned()
+        } else {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--std` requires a Metal version (e.g. metal3.2)")
+                return .Error
+            }
+            args[i].clone()
+        }
+        if parse_language_version_with_platform(ver_str) is .Some(pair) {
+            let next_platform = if (pair.1 is .Unified) && platform_explicit {
+                cur.platform
+            } else {
+                pair.1
+            }
+            cur = Options { platform: next_platform, ..cur.with_version(pair.0) }
+        } else {
+            std.sys.Stdio.eprintln("error: unsupported Metal version `$ver_str` (expected macos-metal2.0..2.4, ios-metal2.0..2.4, metal3.0..metal4.1)")
+            return .Error
+        }
+    } else if a == "--platform" {
+        i += 1
+        if i >= args.len() {
+            std.sys.Stdio.eprintln("error: `--platform` requires `macos`, `ios`, or `unified`")
+            return .Error
+        }
+        let pv = args[i].clone()
+        if pv == "macos" {
+            cur = Options { platform: .MacOS, ..cur }
+            platform_explicit = true
+        } else if pv == "ios" {
+            cur = Options { platform: .IOS, ..cur }
+            platform_explicit = true
+        } else if pv == "unified" {
+            cur = Options { platform: .Unified, ..cur }
+            platform_explicit = true
+        } else {
+            std.sys.Stdio.eprintln("error: unsupported platform `$pv` (expected `macos`, `ios`, or `unified`)")
+            return .Error
+        }
+    } else if a == "-fmetal-math-mode=fast" {
+        cur = Options { math_mode: .Fast, ..cur }
+    } else if a == "-fmetal-math-mode=relaxed" {
+        cur = Options { math_mode: .Relaxed, fast_render: false, ..cur }
+    } else if a == "-fmetal-math-mode=safe" {
+        cur = Options { math_mode: .Safe, fast_render: false, ..cur }
+    } else if a == "-fmetal-math-fp32-functions=fast" {
+        cur = Options { fp32_functions: .Fast, ..cur }
+    } else if a == "-fmetal-math-fp32-functions=precise" {
+        cur = Options { fp32_functions: .Precise, ..cur }
+    } else if a == "-fmetal-rtz-fp-conversion" {
+        cur = Options { rtz_fp_conversion: true, ..cur }
+    } else if a == "-fpreserve-invariance" {
+        cur = Options { preserve_invariance: true, ..cur }
+    } else if a == "-fmetal-enable-logging" {
+        cur = Options { enable_logging: true, ..cur }
+    } else if a.starts_with("-fmax-total-threads-per-threadgroup=") {
+        let ns: view str = a[36..]
+        let parsed_n: Option<u64> = try { .Some(std.num.parse_u64(ns.to_owned())?) } catch {
+            Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if parsed_n is .Some(n) {
+            cur = Options { max_threads_per_tg: .Some(n), ..cur }
+        } else {
+            std.sys.Stdio.eprintln("error: invalid integer in `$a`")
+            return .Error
+        }
+    } else if a == "-ftexture-write-rounding-mode=native" {
+        cur = Options { tex_write_rounding: .Native, ..cur }
+    } else if a == "-ftexture-write-rounding-mode=rte" {
+        cur = Options { tex_write_rounding: .Rte, ..cur }
+    } else if a == "-ftexture-write-rounding-mode=rtz" {
+        cur = Options { tex_write_rounding: .Rtz, ..cur }
+    } else if a == "-Wmetal-addr-spaces" {
+        cur = Options { warn_missing_addr_spaces: true, ..cur }
+    } else if a == "-O0" {
+        cur = cur.with_opt_level(0)
+    } else if a == "-O1" {
+        cur = cur.with_opt_level(1)
+    } else if a == "-O2" || a == "-O" {
+        cur = cur.with_opt_level(2)
+    } else if a == "-O3" {
+        cur = cur.with_opt_level(3)
+    } else if a == "--assume-noalias" {
+        cur = Options { assume_noalias: true, ..cur }
+    } else if a == "--opt-report" {
+        cur = Options { opt_report: true, ..cur }
+    } else if a == "--no-opt-fma" {
+        cur = Options { no_opt_fma: true, ..cur }
+    } else if a == "--auto-early-z" {
+        cur = Options { auto_early_z: true, ..cur }
+    } else if a == "--fast-render" {
+        // `Options.default()` already defaults `math_mode` and `fp32_functions` to `.Fast`;
+        // keeping `cur`'s values preserves explicit earlier `-fmetal-math-*` overrides.
+        let next_opt: u8 = if cur.opt_level < 3 { 3 } else { cur.opt_level }
+        cur = Options {
+            opt_level: next_opt
+            auto_early_z: true
+            fast_render: cur.math_mode is .Fast
+            ..cur
+        }
+    } else if a == "--emit-lines" {
+        cur = Options { emit_line_directives: true, ..cur }
+    } else if a == "--bounds-check" {
+        cur = Options { bounds_check: true, ..cur }
+    } else if a == "--auto-pipeline" {
+        cur = Options { auto_pipeline: true, ..cur }
+    } else if a == "--format=json" {
+        cur = Options { json_diagnostics: true, ..cur }
+    } else if a == "--format=text" {
+        cur = Options { json_diagnostics: false, ..cur }
+    } else if a == "-frecord-sources" {
+        cur = Options { record_sources: true, ..cur }
+    } else if a == "-gline-tables-only" {
+        cur = Options { debug_info: true, ..cur }
+    } else if a == "-MO" {
+        cur = Options { optimize_metal_size: true, ..cur }
+    } else if a == "-Werror" {
+        cur = Options { warnings_as_errors: true, ..cur }
+    } else if a == "-w" {
+        cur = Options { suppress_warnings: true, ..cur }
+    } else if a == "--keep-namespace" {
+        cur = cur.with_keep_namespace(true)
+    } else if a == "--no-header" {
+        cur = Options { emit_header: false, ..cur }
+    } else {
+        return .Unmatched
+    }
+    FlagParse.Matched { next_i: i + 1, updated: cur }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2
+    }
+    let cmd = args[0].clone()
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return write_stdout_or_err(usage_text())
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return write_stdout_or_err("blood-metal $VERSION (MSL 4.1)\n")
+    }
+    if cmd == "build" {
+        return run_build_cmd(args)
+    }
+    if cmd == "watch" {
+        return run_watch_cmd(args)
+    }
+    if cmd == "stats" {
+        return run_stats_cmd(args)
+    }
+    if cmd == "chips" {
+        return run_chips_cmd(args)
+    }
+    if cmd == "formats" {
+        return run_formats_cmd(args)
+    }
+    if cmd == "analyze" {
+        return run_analyze_cmd(args)
+    }
+    if cmd == "render" {
+        return run_render_cmd(args)
+    }
+    if cmd == "lsp" {
+        if args.len() > 1 {
+            for ai in 1..args.len() {
+                if args[ai] == "-h" || args[ai] == "--help" {
+                    return write_stdout_or_err(usage_text())
+                }
+            }
+            std.sys.Stdio.eprintln("error: unknown argument for lsp: `${args[1]}`")
+            return 2
+        }
+        return run_lsp()
+    }
+    if cmd == "fmt" {
+        return run_fmt_cmd(args)
+    }
+    if cmd != "compile" && cmd != "check" && cmd != "reflect" && cmd != "layout" && cmd != "header" {
+        std.sys.Stdio.eprintln("error: unknown command `$cmd`\n\n${usage_text()}")
+        return 2
+    }
+
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let reflect_out: Option<str> = .None
+    let c_header_out: Option<str> = .None
+    let blood_header_out: Option<str> = .None
+    let emit_kind: str = "msl"
+    let header_lang: str = "c"
+    let preprocess_only = false
+    let pipelines: Vec<PipelineCheck> = []
+    let pp_cfg = PreprocessConfig.empty()
+    let opts = Options.default()
+    let platform_explicit = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return write_stdout_or_err(usage_text())
+        } else if a == "-E" {
+            preprocess_only = true
+        } else if a == "-o" || a == "--output" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires a file path")
+                return 2
+            }
+            output = .Some(args[i].clone())
+        } else if a == "--reflect" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--reflect` requires a file path")
+                return 2
+            }
+            reflect_out = .Some(args[i].clone())
+        } else if a == "--c-header" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--c-header` requires a file path")
+                return 2
+            }
+            c_header_out = .Some(args[i].clone())
+        } else if a == "--blood-header" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--blood-header` requires a file path")
+                return 2
+            }
+            blood_header_out = .Some(args[i].clone())
+        } else if a == "--emit" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--emit` requires `msl`, `air`, or `metallib`")
+                return 2
+            }
+            let ek = args[i].clone()
+            if ek != "msl" && ek != "air" && ek != "metallib" {
+                std.sys.Stdio.eprintln("error: unsupported `--emit` value `$ek` (expected `msl`, `air`, or `metallib`)")
+                return 2
+            }
+            emit_kind = ek
+        } else if a == "--lang" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--lang` requires `c` or `blood`")
+                return 2
+            }
+            let lv = args[i].clone()
+            if lv != "c" && lv != "blood" {
+                std.sys.Stdio.eprintln("error: unsupported `--lang` value `$lv` (expected `c` or `blood`)")
+                return 2
+            }
+            header_lang = lv
+        } else if a == "--pipeline" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--pipeline` requires `<vert:frag>`, `<obj:mesh>`, `<mesh:frag>`, or `<obj:mesh:frag>`")
+                return 2
+            }
+            let pcs = parse_pipeline_spec(args[i])
+            if pcs.len() > 0 {
+                for pc in pcs { pipelines.push(pc.clone()) }
+            } else {
+                std.sys.Stdio.eprintln("error: invalid `--pipeline` `${args[i]}` (expected `a:b` or `a:b:c`)")
+                return 2
+            }
+        } else if a == "--verify-metal" {
+            opts = Options { verify_metal: true, emit_line_directives: true, ..opts }
+        } else {
+            match try_parse_common_flag(args, i, opts, mut pp_cfg, mut platform_explicit) {
+                .Matched { next_i, updated } => {
+                    opts = updated
+                    i = next_i
+                    continue
+                }
+                .Error => return 2
+                .Unmatched => {
+                    if a.starts_with("-") && a != "-" {
+                        std.sys.Stdio.eprintln("error: unknown flag `$a`")
+                        return 2
+                    } else if input.is_none() {
+                        input = .Some(a)
+                    } else {
+                        std.sys.Stdio.eprintln("error: unexpected extra argument `$a`")
+                        return 2
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    let .Some(in_path) = input else {
+        std.sys.Stdio.eprintln("error: missing input `.blood` file")
+        return 2
+    }
+
+    let src = try {
+        read_input(in_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to read `$path`: $kind")
+            return 1
+        }
+        Malformed { at } => {
+            std.sys.Stdio.eprintln("error: input `$in_path` is not valid UTF-8 (byte $at)")
+            return 1
+        }
+    }
+
+    let display_name = if in_path == "-" { "<stdin>" } else { in_path.clone() }
+    let pp = preprocess_with_fs(src, display_name, opts, pp_cfg)
+    if preprocess_only {
+        let pdiags = finalize_diagnostics(pp.diagnostics, opts)
+        emit_cli_diagnostics(display_name, pp.source, pp.source_map, pdiags, opts.json_diagnostics)
+        if has_errors(pdiags) { return 1 }
+        return try {
+            write_output(output, pp.source)?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: failed to write `$path`: $kind")
+                1
+            }
+        }
+    }
+
+    let res = if display_name == "<input>" && pp.included_files.is_empty() && pp.diagnostics.is_empty() && !src.contains("#") && !src.contains("import") && pp_cfg.defines.is_empty() && !opts.emit_line_directives && pp.source_map.origins.is_empty() {
+        if pipelines.is_empty() {
+            compile(src, opts)
+        } else {
+            compile_with_pipelines(src, opts, pipelines)
+        }
+    } else if pp.source_map.origins.is_empty() && !opts.emit_line_directives && pp.source_map.default_file.is_empty() {
+        compile_preprocessed(pp.source, opts, pipelines, pp.diagnostics)
+    } else {
+        compile_preprocessed_mapped(pp.source, move pp.source_map, opts, pipelines, pp.diagnostics)
+    }
+
+    emit_cli_diagnostics(display_name, res.preprocessed, res.source_map, res.diagnostics, opts.json_diagnostics)
+    if !res.ok {
+        return 1
+    }
+    if res.ok && opts.opt_report && !opts.json_diagnostics && !res.opt_report.is_empty() {
+        let rep_txt = if res.opt_report.ends_with("\n") {
+            let v: view str = res.opt_report[0..(res.opt_report.len() - 1)]
+            v.to_owned()
+        } else {
+            res.opt_report.clone()
+        }
+        std.sys.Stdio.eprintln(rep_txt)
+    }
+
+    try {
+        if opts.verify_metal && (cmd == "check" || (cmd == "compile" && emit_kind == "msl")) {
+            let vrc = run_metal_verify(res.msl, opts)?
+            if vrc != 0 { return vrc }
+        }
+        if cmd == "compile" {
+            if emit_kind == "msl" {
+                write_output(output, res.msl)?
+            } else {
+                let .Some(out_path) = output else {
+                    std.sys.Stdio.eprintln("error: `--emit $emit_kind` requires `-o <output-path>`")
+                    return 2
+                }
+                let rc = run_metal_toolchain(res.msl, out_path, emit_kind == "metallib", opts)?
+                if rc != 0 { return rc }
+            }
+            if reflect_out is .Some(rp) {
+                std.sys.write_text(rp, res.reflection_json)?
+            }
+            if c_header_out is .Some(cp) {
+                std.sys.write_text(cp, res.c_header)?
+            }
+            if blood_header_out is .Some(bp) {
+                std.sys.write_text(bp, res.blood_header)?
+            }
+        } else if cmd == "reflect" {
+            write_output(output, res.reflection_json)?
+        } else if cmd == "layout" {
+            write_output(output, res.layout_report)?
+        } else if cmd == "header" {
+            let text = if header_lang == "blood" { res.blood_header } else { res.c_header }
+            write_output(output, text)?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to write `$path`: $kind")
+            1
+        }
+    }
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_xcrun_capture(argv: Vec<str>) -> (u8, str, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("xcrun")
+    cmd.args = argv.clone()
+    let out = std.sys.run_bytes(cmd, 4194304)?
+    let stdout_s = std.text.from_utf8_lossy(out.stdout)
+    let stderr_s = try { std.text.from_utf8(out.stderr)? } catch { Malformed { .. } => "xcrun failed with non-UTF-8 stderr" }
+    let code: u8 = match out.status {
+        .Code { code } => code
+        .Signal { number } => if number < 128 { 128 + number } else { 255 }
+        .Unknown => 1
+    }
+    (code, stdout_s, stderr_s)
+}
+
+priv fn run_xcrun(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = run_xcrun_capture(argv)?
+    if !res.2.is_empty() {
+        std.sys.Stdio.eprintln(res.2)
+    }
+    res.0
+}
+
+/// Builds `xcrun metal` arguments for portable `.air` bytecode (omitting `-gpu-family` and non-AIR `-arch`).
+pub fn build_portable_metal_args(opts: Options) -> Vec<str> {
+    let m_args: Vec<str> = ["metal"]
+    let rflags = opts.recommended_metal_flags()
+    let fi: u64 = 0
+    while fi < rflags.len() {
+        let fl = rflags[fi].clone()
+        // Omit `-gpu-family` and non-AIR `-arch` for portable `.air` bytecode (xcrun materialize-arch).
+        if fl == "-gpu-family" {
+            fi += 2
+            continue
+        }
+        if fl == "-arch" && fi + 1 < rflags.len() {
+            if !rflags[fi + 1].starts_with("air64") {
+                fi += 2
+                continue
+            }
+            m_args.push(fl)
+            m_args.push(rflags[fi + 1].clone())
+            fi += 2
+            continue
+        }
+        m_args.push(fl)
+        fi += 1
+    }
+    m_args
+}
+
+priv fn run_metal_verify(msl: str, opts: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = u64_to_hex16(std.hash.fnv1a(msl))
+    let base = pick_temp_base("/tmp/bm_verify_", h, [".metal"])?
+    let tmp_metal = "${base}.metal"
+    std.sys.write_text(tmp_metal, msl)?
+    defer {
+        let _ = try_remove_file(tmp_metal)
+    }
+    let m_args = build_portable_metal_args(opts)
+    m_args.push("-fsyntax-only")
+    m_args.push(tmp_metal.clone())
+    run_xcrun(m_args)?
+}
+
+priv fn run_metal_toolchain(msl: str, out_path: str, make_metallib: bool, opts: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let tmp_metal = "${out_path}.tmp.metal"
+    let air_path = if make_metallib { "${out_path}.tmp.air" } else { out_path.clone() }
+    std.sys.write_text(tmp_metal, msl)?
+    defer {
+        let _ = try_remove_file(tmp_metal)
+        if make_metallib { let _ = try_remove_file(air_path) }
+    }
+    let m_args = build_portable_metal_args(opts)
+    m_args.push("-c")
+    m_args.push(tmp_metal.clone())
+    m_args.push("-o")
+    m_args.push(air_path.clone())
+    let rc1 = run_xcrun(m_args)?
+    if rc1 != 0 || !make_metallib { return rc1 }
+    run_xcrun(["metallib", air_path.clone(), "-o", out_path.clone()])?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    run_cli(std.os.args())
+}

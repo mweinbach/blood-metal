@@ -1,0 +1,1452 @@
+namespace blood_metal
+
+/// Compile-time constant value produced by `c_eval_const_expr`.
+@derive(Copy, Eq, Show)
+pub enum ConstVal {
+    Int(i64)
+    Uint(u64)
+    Bool(bool)
+    Float(f64)
+}
+
+/// Local binding entry used when walking function bodies for `static_assert`.
+@derive(Copy, Eq, Show)
+priv enum CcLocal {
+    Known(ConstVal)
+    Shadowed
+}
+
+/// Result of an overflow-safe, exact layout query that rejects unmodeled layouts (e.g. bitfields).
+@derive(Copy, Eq, Show)
+priv enum CcSafeLayout {
+    Known(Layout)
+    Overflow
+    Unknown
+}
+
+/// Memoization cache shared across compile-time constant and layout queries to avoid O(2^n) walks.
+priv struct CcMemo {
+    const_vals: Vec<u8>
+    const_res: Vec<ConstVal>
+    struct_state: Vec<u8>
+    struct_res: Vec<CcSafeLayout>
+    union_state: Vec<u8>
+    union_res: Vec<CcSafeLayout>
+}
+
+priv fn cc_memo_new(c: Checker) -> CcMemo {
+    let const_vals: Vec<u8> = []
+    let const_res: Vec<ConstVal> = []
+    for _ in 0..c.ast.consts.len() {
+        const_vals.push(0)
+        const_res.push(.Int(0))
+    }
+    let struct_state: Vec<u8> = []
+    let struct_res: Vec<CcSafeLayout> = []
+    for _ in 0..c.ast.structs.len() {
+        struct_state.push(0)
+        struct_res.push(.Unknown)
+    }
+    let union_state: Vec<u8> = []
+    let union_res: Vec<CcSafeLayout> = []
+    for _ in 0..c.ast.unions.len() {
+        union_state.push(0)
+        union_res.push(.Unknown)
+    }
+    CcMemo { const_vals, const_res, struct_state, struct_res, union_state, union_res }
+}
+
+priv fn cc_i64_max() -> i64 {
+    9223372036854775807
+}
+
+priv fn cc_i64_min() -> i64 {
+    let m: i64 = -9223372036854775807
+    m - 1
+}
+
+priv fn cc_u64_wrap_sub(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        std.u64.MAX - (b - a - 1)
+    }
+}
+
+priv fn cc_u64_add_checked(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+priv fn cc_u64_mul_checked(a: u64, b: u64) -> Option<u64> {
+    if b == 0 {
+        .Some(0)
+    } else if a > std.u64.MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn cc_align_up_checked(offset: u64, align: u64) -> Option<u64> {
+    if align <= 1 { return .Some(offset) }
+    let rem = offset % align
+    if rem == 0 {
+        .Some(offset)
+    } else {
+        cc_u64_add_checked(offset, align - rem)
+    }
+}
+
+priv fn cc_i64_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > cc_i64_max() - b { return .None }
+    if b < 0 && a < cc_i64_min() - b { return .None }
+    .Some(a + b)
+}
+
+priv fn cc_i64_sub(a: i64, b: i64) -> Option<i64> {
+    if b < 0 && a > cc_i64_max() + b { return .None }
+    if b > 0 && a < cc_i64_min() + b { return .None }
+    .Some(a - b)
+}
+
+priv fn cc_i64_mul(a: i64, b: i64) -> Option<i64> {
+    if a == 0 || b == 0 { return .Some(0) }
+    let min_v = cc_i64_min()
+    let max_v = cc_i64_max()
+    if (a == min_v && b == -1) || (b == min_v && a == -1) { return .None }
+    if a > 0 {
+        if b > 0 {
+            if a > max_v / b { return .None }
+        } else if b < min_v / a {
+            return .None
+        }
+    } else if b > 0 {
+        if a < min_v / b { return .None }
+    } else if a < max_v / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn cc_i64_div(a: i64, b: i64) -> Option<i64> {
+    if b == 0 || (a == cc_i64_min() && b == -1) { return .None }
+    .Some(a / b)
+}
+
+priv fn cc_i64_rem(a: i64, b: i64) -> Option<i64> {
+    if b == 0 || (a == cc_i64_min() && b == -1) { return .None }
+    .Some(a % b)
+}
+
+priv fn cc_i64_neg(a: i64) -> Option<i64> {
+    if a == cc_i64_min() { return .None }
+    .Some(-a)
+}
+
+priv fn cc_i64_shl(a: i64, b: i64) -> Option<i64> {
+    if a < 0 || b < 0 || b >= 64 { return .None }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    let shifted = au << bu
+    if shifted > 9223372036854775807 || (shifted >> bu) != au { return .None }
+    .Some(shifted.to_i64())
+}
+
+priv fn cc_i64_shr(a: i64, b: i64) -> Option<i64> {
+    if b < 0 || b >= 64 { return .None }
+    .Some(a >> b)
+}
+
+priv fn cc_is_finite_f64(v: f64) -> bool {
+    v == v && (v - v) == 0.0
+}
+
+priv fn cc_is_finite_f32(v: f32) -> bool {
+    let z: f32 = 0.0
+    v == v && (v - v) == z
+}
+
+priv fn cc_round_f32(v: f64) -> Option<ConstVal> {
+    if !cc_is_finite_f64(v) { return .None }
+    let f = v.to_f32()
+    if cc_is_finite_f32(f) { .Some(.Float(f.to_f64())) } else { .None }
+}
+
+priv fn cc_is_f32_ty(ts: TypeStore, ty: TyId) -> bool {
+    if ty.idx >= ts.nodes.len() { return false }
+    let eff = c_unwrap_uniform(ts, ty)
+    eff.idx < ts.nodes.len() && (ts.nodes[eff.idx] is .Scalar(.F32) | .FloatLiteral)
+}
+
+priv fn cc_parse_u64_checked(raw: str) -> Option<u64> {
+    let suf = c_extract_literal_suffix(raw)
+    if suf.len() >= raw.len() { return .None }
+    let end = raw.len() - suf.len()
+    let base: u64 = 10
+    let start: u64 = 0
+    if end >= 2 && raw.byte(0) == '0' {
+        let b1 = raw.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            start = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            start = 2
+        } else if b1 == 'o' || b1 == 'O' || (b1 >= '0' && b1 <= '9') {
+            return .None
+        }
+    }
+    let acc: u64 = 0
+    let count: u64 = 0
+    let i = start
+    while i < end {
+        let ch = raw.byte(i)
+        if ch == '_' {
+            i += 1
+            continue
+        }
+        let dv: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if base == 16 && ch >= 'a' && ch <= 'f' {
+            (10u8 + (ch - 'a')).to_u64()
+        } else if base == 16 && ch >= 'A' && ch <= 'F' {
+            (10u8 + (ch - 'A')).to_u64()
+        } else {
+            return .None
+        }
+        if dv >= base { return .None }
+        if acc > std.u64.MAX / base { return .None }
+        let prod = acc * base
+        if prod > std.u64.MAX - dv { return .None }
+        acc = prod + dv
+        count += 1
+        i += 1
+    }
+    if count == 0 || (base == 10 && raw.byte(0) == '0' && count > 1) { .None } else { .Some(acc) }
+}
+
+priv fn cc_parse_f64(raw: str) -> Option<f64> {
+    let core = e_strip_num_suffix_and_underscores(raw)
+    if core.is_empty() { return .None }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(core)?) } catch {
+        Malformed { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if cc_is_finite_f64(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn cc_parse_f32(raw: str) -> Option<f64> {
+    let core = e_strip_num_suffix_and_underscores(raw)
+    if core.is_empty() { return .None }
+    let parsed: Option<f32> = try { .Some(std.num.parse_f32(core)?) } catch {
+        Malformed { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if cc_is_finite_f32(v) {
+            return .Some(v.to_f64())
+        }
+    }
+    .None
+}
+
+priv fn cc_is_narrow_int_ty(ts: TypeStore, ty: TyId) -> bool {
+    if ty.idx >= ts.nodes.len() { return false }
+    let eff = c_unwrap_uniform(ts, ty)
+    eff.idx < ts.nodes.len() && (ts.nodes[eff.idx] is .Scalar(.U8) | .Scalar(.U16) | .Scalar(.I8) | .Scalar(.I16))
+}
+
+priv fn cc_promote_int_ty(ts: TypeStore, ty: TyId) -> TyId {
+    if cc_is_narrow_int_ty(ts, ty) { ts.ty_i32 } else { ty }
+}
+
+priv fn cc_promote_narrow_val(ts: TypeStore, ty: TyId, val: ConstVal) -> ConstVal {
+    if !cc_is_narrow_int_ty(ts, ty) { return val }
+    match val {
+        .Uint(u) if u <= 9223372036854775807 => .Int(u.to_i64())
+        _ => val
+    }
+}
+
+priv fn cc_coerce_uint(val: ConstVal, mask: u64) -> Option<ConstVal> {
+    match val {
+        .Uint(u) => .Some(.Uint(u & mask))
+        .Int(i) => .Some(.Uint(i.to_u64() & mask))
+        _ => .None
+    }
+}
+
+priv fn cc_coerce_signed(val: ConstVal, lo: i64, hi: i64) -> Option<ConstVal> {
+    match val {
+        .Int(i) => if i >= lo && i <= hi { .Some(.Int(i)) } else { .None }
+        .Uint(u) => if u <= 9223372036854775807 {
+            let iv = u.to_i64()
+            if iv >= lo && iv <= hi { .Some(.Int(iv)) } else { .None }
+        } else {
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn cc_coerce_const_val(ts: TypeStore, ty: TyId, val: ConstVal) -> Option<ConstVal> {
+    if ty.idx >= ts.nodes.len() { return .Some(val) }
+    let eff = c_unwrap_uniform(ts, ty)
+    if eff.idx >= ts.nodes.len() { return .Some(val) }
+    match ts.nodes[eff.idx] {
+        .Scalar(.U8) => cc_coerce_uint(val, 255)
+        .Scalar(.U16) => cc_coerce_uint(val, 65535)
+        .Scalar(.U32) => cc_coerce_uint(val, 4294967295)
+        .Scalar(.U64) | .SizeT => cc_coerce_uint(val, std.u64.MAX)
+        .Scalar(.I8) => cc_coerce_signed(val, -128, 127)
+        .Scalar(.I16) => cc_coerce_signed(val, -32768, 32767)
+        .Scalar(.I32) => cc_coerce_signed(val, -2147483648, 2147483647)
+        .Scalar(.I64) | .PtrDiffT => cc_coerce_signed(val, cc_i64_min(), cc_i64_max())
+        .Scalar(.F16) | .Scalar(.Bf16) => .None
+        .Scalar(.F32) | .FloatLiteral => match val {
+            .Float(f) => cc_round_f32(f)
+            _ => .None
+        }
+        _ => .Some(val)
+    }
+}
+
+priv fn cc_unsigned_res_ty(ts: TypeStore, eval_ty: TyId, lty: TyId, rty: TyId, a: u64, b: u64) -> TyId {
+    if cc_ty_is_unsigned(ts, eval_ty) { return eval_ty }
+    if a > 4294967295 || b > 4294967295 { return ts.ty_u64 }
+    let le = if lty.idx < ts.nodes.len() { c_unwrap_uniform(ts, lty) } else { lty }
+    let re = if rty.idx < ts.nodes.len() { c_unwrap_uniform(ts, rty) } else { rty }
+    if (le.idx < ts.nodes.len() && (ts.nodes[le.idx] is .Scalar(.U64) | .Scalar(.I64) | .SizeT | .PtrDiffT))
+        || (re.idx < ts.nodes.len() && (ts.nodes[re.idx] is .Scalar(.U64) | .Scalar(.I64) | .SizeT | .PtrDiffT))
+    {
+        return ts.ty_u64
+    }
+    ts.ty_u32
+}
+
+priv fn cc_uint_bits(ts: TypeStore, ty: TyId) -> u64 {
+    if ty.idx >= ts.nodes.len() { return 64 }
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(.U8) => 8
+        .Scalar(.U16) => 16
+        .Scalar(.U32) => 32
+        _ => 64
+    }
+}
+
+priv fn cc_uint_mask(ts: TypeStore, ty: TyId) -> u64 {
+    if ty.idx >= ts.nodes.len() { return std.u64.MAX }
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(.U8) => 255
+        .Scalar(.U16) => 65535
+        .Scalar(.U32) => 4294967295
+        _ => std.u64.MAX
+    }
+}
+
+priv fn cc_int_bits(ts: TypeStore, ty: TyId) -> i64 {
+    if ty.idx >= ts.nodes.len() { return 64 }
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(.I8) => 8
+        .Scalar(.I16) => 16
+        .Scalar(.I32) => 32
+        _ => 64
+    }
+}
+
+priv fn cc_signed_fits(ts: TypeStore, ty: TyId, v: i64) -> bool {
+    if ty.idx >= ts.nodes.len() { return true }
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(.I8) => v >= -128 && v <= 127
+        .Scalar(.I16) => v >= -32768 && v <= 32767
+        .Scalar(.I32) => v >= -2147483648 && v <= 2147483647
+        _ => true
+    }
+}
+
+priv fn cc_ty_is_unsigned(ts: TypeStore, ty: TyId) -> bool {
+    if ty.idx >= ts.nodes.len() { return false }
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(sc) => scalar_is_unsigned_int(sc)
+        .SizeT => true
+        _ => false
+    }
+}
+
+priv fn cc_eval_uint_bin(ts: TypeStore, res_ty: TyId, op: BinOp, a: u64, b: u64) -> Option<ConstVal> {
+    let mask = cc_uint_mask(ts, res_ty)
+    let bits = cc_uint_bits(ts, res_ty)
+    match op {
+        .Add => .Some(.Uint(a.wrapping_add(b) & mask))
+        .Sub => .Some(.Uint(cc_u64_wrap_sub(a, b) & mask))
+        .Mul => .Some(.Uint(a.wrapping_mul(b) & mask))
+        .Div => if b == 0 { .None } else { .Some(.Uint(a / b)) }
+        .Rem => if b == 0 { .None } else { .Some(.Uint(a % b)) }
+        .BitAnd => .Some(.Uint(a & b))
+        .BitOr => .Some(.Uint(a | b))
+        .BitXor => .Some(.Uint(a ^ b))
+        .Shl => if b >= bits { .None } else { .Some(.Uint((a << b) & mask)) }
+        .Shr => if b >= bits { .None } else { .Some(.Uint(a >> b)) }
+        .Eq => .Some(.Bool(a == b))
+        .Ne => .Some(.Bool(a != b))
+        .Lt => .Some(.Bool(a < b))
+        .Le => .Some(.Bool(a <= b))
+        .Gt => .Some(.Bool(a > b))
+        .Ge => .Some(.Bool(a >= b))
+        .And | .Or => .None
+    }
+}
+
+priv fn cc_eval_int_bin(ts: TypeStore, res_ty: TyId, op: BinOp, a: i64, b: i64) -> Option<ConstVal> {
+    let bits = cc_int_bits(ts, res_ty)
+    match op {
+        .Add => {
+            let r = cc_i64_add(a, b)?
+            if cc_signed_fits(ts, res_ty, r) { .Some(.Int(r)) } else { .None }
+        }
+        .Sub => {
+            let r = cc_i64_sub(a, b)?
+            if cc_signed_fits(ts, res_ty, r) { .Some(.Int(r)) } else { .None }
+        }
+        .Mul => {
+            let r = cc_i64_mul(a, b)?
+            if cc_signed_fits(ts, res_ty, r) { .Some(.Int(r)) } else { .None }
+        }
+        .Div => {
+            let r = cc_i64_div(a, b)?
+            if cc_signed_fits(ts, res_ty, r) { .Some(.Int(r)) } else { .None }
+        }
+        .Rem => {
+            if bits == 32 && a == -2147483648 && b == -1 { return .None }
+            let r = cc_i64_rem(a, b)?
+            if cc_signed_fits(ts, res_ty, r) { .Some(.Int(r)) } else { .None }
+        }
+        .BitAnd => .Some(.Int(a & b))
+        .BitOr => .Some(.Int(a | b))
+        .BitXor => .Some(.Int(a ^ b))
+        .Shl => {
+            if b < 0 || b >= bits { return .None }
+            let r = cc_i64_shl(a, b)?
+            if cc_signed_fits(ts, res_ty, r) { .Some(.Int(r)) } else { .None }
+        }
+        .Shr => {
+            if b < 0 || b >= bits { return .None }
+            let r = cc_i64_shr(a, b)?
+            .Some(.Int(r))
+        }
+        .Eq => .Some(.Bool(a == b))
+        .Ne => .Some(.Bool(a != b))
+        .Lt => .Some(.Bool(a < b))
+        .Le => .Some(.Bool(a <= b))
+        .Gt => .Some(.Bool(a > b))
+        .Ge => .Some(.Bool(a >= b))
+        .And | .Or => .None
+    }
+}
+
+priv fn cc_eval_float_bin(op: BinOp, a: f64, b: f64) -> Option<ConstVal> {
+    if !cc_is_finite_f64(a) || !cc_is_finite_f64(b) { return .None }
+    let af = a.to_f32()
+    let bf = b.to_f32()
+    if !cc_is_finite_f32(af) || !cc_is_finite_f32(bf) { return .None }
+    let z: f32 = 0.0
+    match op {
+        .Add => {
+            let r = af + bf
+            if cc_is_finite_f32(r) { .Some(.Float(r.to_f64())) } else { .None }
+        }
+        .Sub => {
+            let r = af - bf
+            if cc_is_finite_f32(r) { .Some(.Float(r.to_f64())) } else { .None }
+        }
+        .Mul => {
+            let r = af * bf
+            if cc_is_finite_f32(r) { .Some(.Float(r.to_f64())) } else { .None }
+        }
+        .Div => {
+            if bf == z { return .None }
+            let r = af / bf
+            if cc_is_finite_f32(r) { .Some(.Float(r.to_f64())) } else { .None }
+        }
+        .Eq => .Some(.Bool(af == bf))
+        .Ne => .Some(.Bool(af != bf))
+        .Lt => .Some(.Bool(af < bf))
+        .Le => .Some(.Bool(af <= bf))
+        .Gt => .Some(.Bool(af > bf))
+        .Ge => .Some(.Bool(af >= bf))
+        _ => .None
+    }
+}
+
+priv fn cc_compute_struct_layout(c: Checker, si: u64, mut memo: CcMemo, depth: u64) -> CcSafeLayout {
+    if si >= c.ts.structs.len() || si >= c.ast.structs.len() { return .Unknown }
+    if c.ast.structs[si].type_params.len() > 0 || c.ast.structs[si].is_specialization { return .Unknown }
+    let align = c.ts.structs[si].align
+    let size = c.ts.structs[si].size
+    if align == 0 || c.ts.structs[si].is_arg_buffer { return .Unknown }
+    if si < c.field_bits.len() {
+        for fb in c.field_bits[si] {
+            if fb.is_some() { return .Unknown }
+        }
+    }
+    if si < c.struct_field_tys.len() {
+        for fty in c.struct_field_tys[si] {
+            match cc_safe_ty_layout(c, fty, mut memo, depth + 1) {
+                .Known(_) => ()
+                .Overflow => return .Overflow
+                .Unknown => return .Unknown
+            }
+        }
+    }
+    .Known(Layout { size, align })
+}
+
+priv fn cc_safe_struct_layout(c: Checker, si: u64, mut memo: CcMemo, depth: u64) -> CcSafeLayout {
+    if si >= c.ts.structs.len() || si >= c.ast.structs.len() { return .Unknown }
+    let cached = si < memo.struct_state.len()
+    if cached {
+        let st = memo.struct_state[si]
+        if st == 1 { return .Unknown }
+        if st == 2 { return memo.struct_res[si] }
+        if depth > 64 { return .Unknown }
+        memo.struct_state[si] = 1
+    } else if depth > 64 {
+        return .Unknown
+    }
+    let res = cc_compute_struct_layout(c, si, mut memo, depth)
+    if cached {
+        memo.struct_res[si] = res
+        memo.struct_state[si] = 2
+    }
+    res
+}
+
+priv fn cc_compute_union_layout(c: Checker, ui: u64, mut memo: CcMemo, depth: u64) -> CcSafeLayout {
+    if ui >= c.ts.unions.len() || ui >= c.ast.unions.len() || ui >= c.union_field_tys.len() { return .Unknown }
+    let ul_align = c.ts.unions[ui].align
+    let ul_size = c.ts.unions[ui].size
+    if ul_align == 0 { return .Unknown }
+    let n_fields = c.ast.unions[ui].fields.len()
+    if n_fields != c.union_field_tys[ui].len() { return .Unknown }
+    let max_size: u64 = 0
+    let max_align: u64 = if ui < c.union_aligns.len() && c.union_aligns[ui] > 0 { c.union_aligns[ui] } else { 1 }
+    for fi in 0..n_fields {
+        if has_attr(c.ast.unions[ui].fields[fi].attrs, "bits") { return .Unknown }
+        let fty = c.union_field_tys[ui][fi]
+        match cc_safe_ty_layout(c, fty, mut memo, depth + 1) {
+            .Known(fl) => {
+                if fl.align == 0 { return .Unknown }
+                if fl.size > max_size { max_size = fl.size }
+                if fl.align > max_align { max_align = fl.align }
+            }
+            .Overflow => return .Overflow
+            .Unknown => return .Unknown
+        }
+    }
+    let raw_size = if max_size == 0 { max_align } else { max_size }
+    let .Some(total) = cc_align_up_checked(raw_size, max_align) else { return .Overflow }
+    if total != ul_size || max_align != ul_align { return .Unknown }
+    .Known(Layout { size: ul_size, align: ul_align })
+}
+
+priv fn cc_safe_union_layout(c: Checker, ui: u64, mut memo: CcMemo, depth: u64) -> CcSafeLayout {
+    if ui >= c.ts.unions.len() || ui >= c.ast.unions.len() { return .Unknown }
+    let cached = ui < memo.union_state.len()
+    if cached {
+        let st = memo.union_state[ui]
+        if st == 1 { return .Unknown }
+        if st == 2 { return memo.union_res[ui] }
+        if depth > 64 { return .Unknown }
+        memo.union_state[ui] = 1
+    } else if depth > 64 {
+        return .Unknown
+    }
+    let res = cc_compute_union_layout(c, ui, mut memo, depth)
+    if cached {
+        memo.union_res[ui] = res
+        memo.union_state[ui] = 2
+    }
+    res
+}
+
+/// Computes an overflow-safe, exact layout for `ty`, rejecting bitfields, templates, and unsized types.
+priv fn cc_safe_ty_layout(c: Checker, ty: TyId, mut memo: CcMemo, depth: u64) -> CcSafeLayout {
+    if depth > 64 || ty.idx >= c.ts.nodes.len() { return .Unknown }
+    match c.ts.nodes[ty.idx] {
+        .Uniform(elem) => cc_safe_ty_layout(c, elem, mut memo, depth + 1)
+        .Ptr { kind: .Ref, elem, .. } => cc_safe_ty_layout(c, elem, mut memo, depth + 1)
+        .Array { elem, len } | .MetalArray { elem, len } => {
+            match cc_safe_ty_layout(c, elem, mut memo, depth + 1) {
+                .Known(el) => {
+                    let .Some(stride) = cc_align_up_checked(el.size, el.align) else { return .Overflow }
+                    let .Some(total) = cc_u64_mul_checked(stride, len) else { return .Overflow }
+                    .Known(Layout { size: total, align: el.align })
+                }
+                .Overflow => .Overflow
+                .Unknown => .Unknown
+            }
+        }
+        .Struct { decl_idx, type_args, .. } => {
+            if type_args.len() > 0 { .Unknown } else { cc_safe_struct_layout(c, decl_idx, mut memo, depth + 1) }
+        }
+        .Union { decl_idx, .. } => cc_safe_union_layout(c, decl_idx, mut memo, depth + 1)
+        .Option(elem) => match cc_safe_ty_layout(c, elem, mut memo, depth + 1) {
+            .Known(el) => {
+                let al = if el.align > 4 { el.align } else { 4 }
+                let .Some(off) = cc_align_up_checked(4, el.align) else { return .Overflow }
+                let .Some(raw) = cc_u64_add_checked(off, el.size) else { return .Overflow }
+                let .Some(total) = cc_align_up_checked(raw, al) else { return .Overflow }
+                .Known(Layout { size: total, align: al })
+            }
+            .Overflow => .Overflow
+            .Unknown => .Unknown
+        }
+        .Enum { name, underlying } => {
+            if c.enum_map.lookup(name) is .Some(ei) {
+                if ei < c.enum_infos.len() && c.enum_infos[ei].is_tagged {
+                    return .Unknown
+                }
+            }
+            let sz = scalar_size(underlying)
+            .Known(Layout { size: sz, align: sz })
+        }
+        .Error | .Void | .Auto | .TypeParam { .. } | .DeclType { .. } | .IntLiteral | .FloatLiteral => .Unknown
+        _ => match type_layout(c.ts, ty) {
+            .Some(l) => .Known(l)
+            .None => .Unknown
+        }
+    }
+}
+
+priv fn cc_layout_of_known_name(c: Checker, name: str, mut memo: CcMemo, depth: u64) -> Option<Layout> {
+    if parse_scalar_name(name) is .Some(sc) {
+        let sz = scalar_size(sc)
+        return .Some(Layout { size: sz, align: sz })
+    }
+    if name == "size_t" || name == "usize" || name == "ptrdiff_t" || name == "isize" {
+        return .Some(Layout { size: 8, align: 8 })
+    }
+    if parse_vec_shorthand(name) is .Some(vi) {
+        return .Some(if vi.2 { packed_vec_layout(vi.0, vi.1) } else { vec_layout(vi.0, vi.1) })
+    }
+    if parse_mat_shorthand(name) is .Some(mi) {
+        return .Some(mat_layout(mi.0, mi.1, mi.2))
+    }
+    if c.struct_map.lookup(name) is .Some(si) {
+        return match cc_safe_struct_layout(c, si, mut memo, depth + 1) {
+            .Known(l) => .Some(l)
+            _ => .None
+        }
+    }
+    if c.union_map.lookup(name) is .Some(ui) {
+        return match cc_safe_union_layout(c, ui, mut memo, depth + 1) {
+            .Known(l) => .Some(l)
+            _ => .None
+        }
+    }
+    if c.enum_map.lookup(name) is .Some(ei) {
+        if ei < c.enum_infos.len() {
+            if c.enum_infos[ei].is_tagged { return .None }
+            let sz = scalar_size(c.enum_infos[ei].underlying)
+            return .Some(Layout { size: sz, align: sz })
+        }
+    }
+    if c.alias_map.lookup(name) is .Some(ai) {
+        if ai < c.ast.aliases.len() && c.ast.aliases[ai].type_params.len() == 0 && ai < c.alias_resolved.len() {
+            if c.alias_resolved[ai] is .Some(rt) {
+                return match cc_safe_ty_layout(c, rt, mut memo, depth + 1) {
+                    .Known(l) => .Some(l)
+                    _ => .None
+                }
+            }
+        }
+    }
+    if name == "Ray" || name == "ray" { return .Some(Layout { size: 48, align: 16 }) }
+    if name == "MTLDrawPrimitivesIndirectArguments" || name == "MTLDrawPatchIndirectArguments" {
+        return .Some(Layout { size: 16, align: 4 })
+    }
+    if name == "MTLDrawIndexedPrimitivesIndirectArguments" { return .Some(Layout { size: 20, align: 4 }) }
+    if name == "MTLQuadTessellationFactorsHalf" { return .Some(Layout { size: 12, align: 2 }) }
+    if name == "MTLTriangleTessellationFactorsHalf" { return .Some(Layout { size: 8, align: 2 }) }
+    if name == "MTLDispatchThreadgroupsIndirectArguments" { return .Some(Layout { size: 12, align: 4 }) }
+    if name == "MTLDispatchThreadsIndirectArguments" { return .Some(Layout { size: 24, align: 4 }) }
+    .None
+}
+
+priv fn cc_scalar_of_type_expr(c: Checker, tt: TypeExprId) -> Option<Scalar> {
+    if tt.idx >= c.ast.types.len() { return .None }
+    match c.ast.types[tt.idx].kind {
+        .Named { name, args, member: .None } if args.len() == 0 => parse_scalar_name(name)
+        _ => .None
+    }
+}
+
+priv fn cc_parse_mat_generic_dims(name: str) -> Option<(u8, u8)> {
+    if name.len() != 6 || !name.starts_with("Mat") || name.byte(4) != 'x' { return .None }
+    let cc = name.byte(3)
+    let rc = name.byte(5)
+    let cols: u8 = if cc == '2' { 2 } else if cc == '3' { 3 } else if cc == '4' { 4 } else { return .None }
+    let rows: u8 = if rc == '2' { 2 } else if rc == '3' { 3 } else if rc == '4' { 4 } else { return .None }
+    .Some((cols, rows))
+}
+
+priv fn cc_compute_const_decl(c: Checker, ci_idx: u64, mut memo: CcMemo, depth: u64) -> Option<ConstVal> {
+    if ci_idx >= c.const_infos.len() || ci_idx >= c.ast.consts.len() { return .None }
+    let ci = c.const_infos[ci_idx].clone()
+    if !(ci.kind is .Regular) || ci.is_extern || ci.depends_on_fn_const {
+        return .None
+    }
+    if c.ast.consts[ci_idx].init is .Some(init_e) {
+        let empty: Map<str, CcLocal> = Map.new()
+        if cc_eval_const_with_locals(c, init_e, empty, mut memo, depth + 1) is .Some(v) {
+            return cc_coerce_const_val(c.ts, ci.ty, v)
+        }
+        return .None
+    }
+    if ci.const_int is .Some(v) {
+        let raw_val = if cc_ty_is_unsigned(c.ts, ci.ty) {
+            ConstVal.Uint(v)
+        } else if v <= 9223372036854775807 {
+            ConstVal.Int(v.to_i64())
+        } else {
+            ConstVal.Uint(v)
+        }
+        return cc_coerce_const_val(c.ts, ci.ty, raw_val)
+    }
+    .None
+}
+
+priv fn cc_eval_const_decl(c: Checker, ci_idx: u64, mut memo: CcMemo, depth: u64) -> Option<ConstVal> {
+    if ci_idx >= c.const_infos.len() || ci_idx >= c.ast.consts.len() { return .None }
+    let cached = ci_idx < memo.const_vals.len()
+    if cached {
+        let st = memo.const_vals[ci_idx]
+        if st == 1 || st == 2 { return .None }
+        if st == 3 { return .Some(memo.const_res[ci_idx]) }
+        if depth > 64 { return .None }
+        memo.const_vals[ci_idx] = 1
+    } else if depth > 64 {
+        return .None
+    }
+    let res = cc_compute_const_decl(c, ci_idx, mut memo, depth)
+    if cached {
+        if res is .Some(v) {
+            memo.const_res[ci_idx] = v
+            memo.const_vals[ci_idx] = 3
+        } else {
+            memo.const_vals[ci_idx] = 2
+        }
+    }
+    res
+}
+
+priv fn cc_eval_const_name(c: Checker, name: str, locals: Map<str, CcLocal>, mut memo: CcMemo, depth: u64) -> Option<ConstVal> {
+    if depth > 64 || name.is_empty() { return .None }
+    if locals.lookup(name) is .Some(loc) {
+        return match loc {
+            .Known(v) => .Some(v)
+            .Shadowed => .None
+        }
+    }
+    let ci_idx = c.const_map.lookup(name)?
+    cc_eval_const_decl(c, ci_idx, mut memo, depth)
+}
+
+priv fn cc_layout_of_type_expr(c: Checker, tt: TypeExprId, locals: Map<str, CcLocal>, mut memo: CcMemo, depth: u64) -> Option<Layout> {
+    if depth > 64 || tt.idx >= c.ast.types.len() { return .None }
+    match c.ast.types[tt.idx].kind {
+        .Array { elem, len_expr, len_val } => {
+            let el = cc_layout_of_type_expr(c, elem, locals, mut memo, depth + 1)?
+            let cnt: u64 = if len_val is .Some(v) {
+                v
+            } else {
+                match cc_eval_const_name(c, len_expr, locals, mut memo, depth + 1)? {
+                    .Uint(u) => u
+                    .Int(iv) if iv >= 0 => iv.to_u64()
+                    _ => return .None
+                }
+            }
+            let stride = cc_align_up_checked(el.size, el.align)?
+            let total = cc_u64_mul_checked(stride, cnt)?
+            .Some(Layout { size: total, align: el.align })
+        }
+        .Named { name, args, member: .None } => {
+            if args.len() == 0 {
+                return cc_layout_of_known_name(c, name, mut memo, depth + 1)
+            }
+            if args.len() == 1 {
+                if args[0] is .Type(inner) {
+                    if name == "Atomic" || name == "Uniform" || name == "uniform"
+                        || name == "Constant" || name == "Thread" || name == "DeviceRef"
+                        || name == "ThreadgroupRef" || name == "ObjectData" || name == "RayData"
+                        || name == "GenericRef"
+                    {
+                        return cc_layout_of_type_expr(c, inner, locals, mut memo, depth + 1)
+                    }
+                    if name == "Option" {
+                        let el = cc_layout_of_type_expr(c, inner, locals, mut memo, depth + 1)?
+                        let al = if el.align > 4 { el.align } else { 4 }
+                        let off = cc_align_up_checked(4, el.align)?
+                        let raw = cc_u64_add_checked(off, el.size)?
+                        let total = cc_align_up_checked(raw, al)?
+                        return .Some(Layout { size: total, align: al })
+                    }
+                    if name == "Device" || name == "ConstantBuf" || name == "ThreadPtr"
+                        || name == "Threadgroup" || name == "ThreadgroupImageblock"
+                        || name == "ObjectDataPtr" || name == "Generic"
+                    {
+                        return .Some(Layout { size: 8, align: 8 })
+                    }
+                    if name == "Vec2" || name == "Vec3" || name == "Vec4" {
+                        let sc = cc_scalar_of_type_expr(c, inner)?
+                        let len: u8 = if name == "Vec2" { 2 } else if name == "Vec3" { 3 } else { 4 }
+                        return .Some(vec_layout(sc, len))
+                    }
+                    if name == "Packed2" || name == "Packed3" || name == "Packed4" {
+                        let sc = cc_scalar_of_type_expr(c, inner)?
+                        let len: u8 = if name == "Packed2" { 2 } else if name == "Packed3" { 3 } else { 4 }
+                        return .Some(packed_vec_layout(sc, len))
+                    }
+                    if cc_parse_mat_generic_dims(name) is .Some(dims) {
+                        let sc = cc_scalar_of_type_expr(c, inner)?
+                        if sc is .F32 | .F16 {
+                            return .Some(mat_layout(sc, dims.0, dims.1))
+                        }
+                    }
+                }
+                return .None
+            }
+            if args.len() == 2 {
+                if name == "Vec" || name == "vec" || name == "PackedVec" || name == "packed_vec" {
+                    if args[0] is .Type(inner) && args[1] is .Int { value, .. } {
+                        if value >= 2 && value <= 4 {
+                            let sc = cc_scalar_of_type_expr(c, inner)?
+                            let len = value.to_u8()
+                            let packed = name == "PackedVec" || name == "packed_vec"
+                            return .Some(if packed { packed_vec_layout(sc, len) } else { vec_layout(sc, len) })
+                        }
+                    }
+                }
+                if name == "Array" || name == "MetalArray" || name == "array" {
+                    if args[0] is .Type(inner) && args[1] is .Int { value, .. } {
+                        let el = cc_layout_of_type_expr(c, inner, locals, mut memo, depth + 1)?
+                        let stride = cc_align_up_checked(el.size, el.align)?
+                        let total = cc_u64_mul_checked(stride, value)?
+                        return .Some(Layout { size: total, align: el.align })
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn cc_lookup_enum_variant(c: Checker, enum_name: str, variant_name: str) -> Option<ConstVal> {
+    let ei = c.enum_map.lookup(enum_name)?
+    if ei >= c.enum_infos.len() || c.enum_infos[ei].is_tagged { return .None }
+    for v in c.enum_infos[ei].variants {
+        if v.0 == variant_name {
+            return .Some(.Int(v.1))
+        }
+    }
+    .None
+}
+
+priv fn cc_eval_const_with_locals(c: Checker, eid: ExprId, locals: Map<str, CcLocal>, mut memo: CcMemo, depth: u64) -> Option<ConstVal> {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return .None }
+    let ety = if eid.idx < c.expr_tys.len() { c.expr_tys[eid.idx] } else { c.ts.ty_error }
+    match c.ast.exprs[eid.idx].kind {
+        .BoolLit { value } => .Some(.Bool(value))
+        .IntLit { raw } => {
+            let suf = c_extract_literal_suffix(raw)
+            let v = cc_parse_u64_checked(raw)?
+            let is_hex_or_bin = raw.len() >= 2 && raw.byte(0) == '0'
+                && (raw.byte(1) == 'x' || raw.byte(1) == 'X' || raw.byte(1) == 'b' || raw.byte(1) == 'B')
+            let eff = if ety.idx < c.ts.nodes.len() { c_unwrap_uniform(c.ts, ety) } else { ety }
+            if suf.starts_with("u") || suf.starts_with("U") || cc_ty_is_unsigned(c.ts, ety) {
+                .Some(.Uint(v))
+            } else if suf.is_empty() && is_hex_or_bin && v > 2147483647 && v <= 4294967295 {
+                .Some(.Uint(v))
+            } else if v > 9223372036854775807 {
+                .Some(.Uint(v))
+            } else if !is_hex_or_bin && v > 2147483647 && eff.idx < c.ts.nodes.len() && (c.ts.nodes[eff.idx] is .Scalar(.I32)) {
+                .None
+            } else {
+                .Some(.Int(v.to_i64()))
+            }
+        }
+        .FloatLit { raw } => {
+            let suf = c_extract_literal_suffix(raw)
+            if suf == "f16" || suf == "h" || suf == "H" || suf == "bf16" || suf == "bf" || suf == "BF" || suf == "f64" {
+                return .None
+            }
+            if !cc_is_f32_ty(c.ts, ety) { return .None }
+            let f = cc_parse_f32(raw)?
+            .Some(.Float(f))
+        }
+        .Ident { name } => cc_eval_const_name(c, name, locals, mut memo, depth)
+        .Unary { op, expr } => {
+            let ity = if expr.idx < c.expr_tys.len() { c.expr_tys[expr.idx] } else { c.ts.ty_error }
+            let raw_inner = cc_eval_const_with_locals(c, expr, locals, mut memo, depth + 1)?
+            let inner = if op is .Neg | .BitNot { cc_promote_narrow_val(c.ts, ity, raw_inner) } else { raw_inner }
+            let uty = if op is .Neg | .BitNot {
+                cc_promote_int_ty(c.ts, if cc_is_narrow_int_ty(c.ts, ity) { c.ts.ty_i32 } else { ety })
+            } else {
+                ety
+            }
+            match op {
+                .Neg => match inner {
+                    .Int(a) => {
+                        let r = cc_i64_neg(a)?
+                        if cc_signed_fits(c.ts, uty, r) { .Some(.Int(r)) } else { .None }
+                    }
+                    .Float(f) => if cc_is_f32_ty(c.ts, ety) { cc_round_f32(-f) } else { .None }
+                    _ => .None
+                }
+                .Not => match inner {
+                    .Bool(b) => .Some(.Bool(!b))
+                    _ => .None
+                }
+                .BitNot => match inner {
+                    .Int(a) => .Some(.Int(a ^ -1))
+                    .Uint(a) => {
+                        let u_ty = cc_unsigned_res_ty(c.ts, uty, ity, ity, a, 0)
+                        .Some(.Uint((a ^ std.u64.MAX) & cc_uint_mask(c.ts, u_ty)))
+                    }
+                    _ => .None
+                }
+                .Deref | .AddrOf => .None
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op is .And {
+                let lv = cc_eval_const_with_locals(c, lhs, locals, mut memo, depth + 1)?
+                return match lv {
+                    .Bool(false) => .Some(.Bool(false))
+                    .Bool(true) => match cc_eval_const_with_locals(c, rhs, locals, mut memo, depth + 1) {
+                        .Some(.Bool(b)) => .Some(.Bool(b))
+                        _ => .None
+                    }
+                    _ => .None
+                }
+            }
+            if op is .Or {
+                let lv = cc_eval_const_with_locals(c, lhs, locals, mut memo, depth + 1)?
+                return match lv {
+                    .Bool(true) => .Some(.Bool(true))
+                    .Bool(false) => match cc_eval_const_with_locals(c, rhs, locals, mut memo, depth + 1) {
+                        .Some(.Bool(b)) => .Some(.Bool(b))
+                        _ => .None
+                    }
+                    _ => .None
+                }
+            }
+            let lty = if lhs.idx < c.expr_tys.len() { c.expr_tys[lhs.idx] } else { c.ts.ty_error }
+            let rty = if rhs.idx < c.expr_tys.len() { c.expr_tys[rhs.idx] } else { c.ts.ty_error }
+            let lv = cc_promote_narrow_val(c.ts, lty, cc_eval_const_with_locals(c, lhs, locals, mut memo, depth + 1)?)
+            let rv = cc_promote_narrow_val(c.ts, rty, cc_eval_const_with_locals(c, rhs, locals, mut memo, depth + 1)?)
+            let eval_ty = if op is .Shl | .Shr {
+                cc_promote_int_ty(c.ts, lty)
+            } else {
+                cc_promote_int_ty(c.ts, ety)
+            }
+            match (lv, rv) {
+                (.Bool(a), .Bool(b)) => match op {
+                    .Eq => .Some(.Bool(a == b))
+                    .Ne => .Some(.Bool(a != b))
+                    _ => .None
+                }
+                (.Int(a), .Int(b)) => cc_eval_int_bin(c.ts, eval_ty, op, a, b)
+                (.Uint(a), .Uint(b)) => {
+                    let uty = cc_unsigned_res_ty(c.ts, eval_ty, lty, rty, a, b)
+                    cc_eval_uint_bin(c.ts, uty, op, a, b)
+                }
+                (.Int(a), .Uint(b)) => {
+                    if op is .Shl | .Shr {
+                        if b <= 9223372036854775807 {
+                            cc_eval_int_bin(c.ts, eval_ty, op, a, b.to_i64())
+                        } else {
+                            .None
+                        }
+                    } else if a >= 0 {
+                        let au = a.to_u64()
+                        let uty = cc_unsigned_res_ty(c.ts, eval_ty, lty, rty, au, b)
+                        cc_eval_uint_bin(c.ts, uty, op, au, b)
+                    } else {
+                        .None
+                    }
+                }
+                (.Uint(a), .Int(b)) => {
+                    if b >= 0 {
+                        let bu = b.to_u64()
+                        let uty = cc_unsigned_res_ty(c.ts, eval_ty, lty, rty, a, bu)
+                        cc_eval_uint_bin(c.ts, uty, op, a, bu)
+                    } else {
+                        .None
+                    }
+                }
+                (.Float(a), .Float(b)) => {
+                    let is_cmp = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+                    let ok_f = if is_cmp {
+                        cc_is_f32_ty(c.ts, lty) && cc_is_f32_ty(c.ts, rty)
+                    } else {
+                        cc_is_f32_ty(c.ts, ety)
+                    }
+                    if ok_f { cc_eval_float_bin(op, a, b) } else { .None }
+                }
+                _ => .None
+            }
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            if cc_eval_const_with_locals(c, cond, locals, mut memo, depth + 1) is .Some(.Bool(b)) {
+                cc_eval_const_with_locals(c, if b { then_expr } else { else_expr }, locals, mut memo, depth + 1)
+            } else {
+                .None
+            }
+        }
+        .Block(bid) => {
+            if bid.idx >= c.ast.blocks.len() || c.ast.blocks[bid.idx].stmts.len() > 0 { return .None }
+            if c.ast.blocks[bid.idx].tail is .Some(te) {
+                cc_eval_const_with_locals(c, te, locals, mut memo, depth + 1)
+            } else {
+                .None
+            }
+        }
+        .If { cond, then_block, else_expr } => {
+            let .Some(eb) = else_expr else { return .None }
+            let .Some(.Bool(b)) = cc_eval_const_with_locals(c, cond, locals, mut memo, depth + 1) else { return .None }
+            if b {
+                if then_block.idx >= c.ast.blocks.len() || c.ast.blocks[then_block.idx].stmts.len() > 0 {
+                    return .None
+                }
+                if c.ast.blocks[then_block.idx].tail is .Some(te) {
+                    cc_eval_const_with_locals(c, te, locals, mut memo, depth + 1)
+                } else {
+                    .None
+                }
+            } else {
+                cc_eval_const_with_locals(c, eb, locals, mut memo, depth + 1)
+            }
+        }
+        .Call { type_args, args, .. } => {
+            let is_size = false
+            let is_align = false
+            let note_msl: Option<str> = .None
+            if eid.idx < c.expr_notes.len() {
+                match c.expr_notes[eid.idx] {
+                    .SizeOf { msl_type } => {
+                        is_size = true
+                        note_msl = .Some(msl_type.clone())
+                    }
+                    .AlignOf { msl_type } => {
+                        is_align = true
+                        note_msl = .Some(msl_type.clone())
+                    }
+                    _ => ()
+                }
+            }
+            if !is_size && !is_align { return .None }
+            let lay: Option<Layout> = .None
+            if type_args.len() == 1 {
+                if type_args[0] is .Type(tt) {
+                    lay = cc_layout_of_type_expr(c, tt, locals, mut memo, depth + 1)
+                }
+            } else if type_args.len() == 0 && args.len() == 1 {
+                let a_eid = args[0].expr
+                if a_eid.idx < c.expr_tys.len() {
+                    if cc_safe_ty_layout(c, c.expr_tys[a_eid.idx], mut memo, depth + 1) is .Known(l) {
+                        lay = .Some(l)
+                    }
+                }
+            }
+            if lay.is_none() {
+                if note_msl is .Some(msl_name) {
+                    lay = cc_layout_of_known_name(c, msl_name, mut memo, depth + 1)
+                }
+            }
+            if lay is .Some(l) {
+                .Some(.Uint(if is_size { l.size } else { l.align }))
+            } else {
+                .None
+            }
+        }
+        .Path { parts } => {
+            if parts.len() == 2 {
+                cc_lookup_enum_variant(c, parts[0], parts[1])
+            } else {
+                .None
+            }
+        }
+        .DotVariant { name } => {
+            if ety.idx < c.ts.nodes.len() {
+                if c.ts.nodes[ety.idx] is .Enum { name: ename, .. } {
+                    return cc_lookup_enum_variant(c, ename, name)
+                }
+            }
+            .None
+        }
+        .MethodCall { receiver, method, type_args, args } => {
+            if type_args.len() != 0 || args.len() != 0 { return .None }
+            if eid.idx >= c.expr_notes.len() || !(c.expr_notes[eid.idx] is .CastTo(_)) { return .None }
+            let rv = cc_eval_const_with_locals(c, receiver, locals, mut memo, depth + 1)?
+            if method == "to_u8" {
+                match rv {
+                    .Int(v) => .Some(.Uint(v.to_u64() & 255))
+                    .Uint(v) => .Some(.Uint(v & 255))
+                    .Bool(b) => .Some(.Uint(if b { 1 } else { 0 }))
+                    .Float(f) => if cc_is_finite_f64(f) && f >= 0.0 && f <= 255.0 {
+                        .Some(.Uint(f.to_u8().to_u64()))
+                    } else {
+                        .None
+                    }
+                }
+            } else if method == "to_i8" {
+                match rv {
+                    .Int(v) => .Some(.Int(v.to_i8().to_i64()))
+                    .Uint(v) => .Some(.Int(v.to_i8().to_i64()))
+                    .Bool(b) => .Some(.Int(if b { 1 } else { 0 }))
+                    .Float(f) => if cc_is_finite_f64(f) && f >= -128.0 && f <= 127.0 {
+                        .Some(.Int(f.to_i8().to_i64()))
+                    } else {
+                        .None
+                    }
+                }
+            } else if method == "to_u16" {
+                match rv {
+                    .Int(v) => .Some(.Uint(v.to_u64() & 65535))
+                    .Uint(v) => .Some(.Uint(v & 65535))
+                    .Bool(b) => .Some(.Uint(if b { 1 } else { 0 }))
+                    .Float(f) => if cc_is_finite_f64(f) && f >= 0.0 && f <= 65535.0 {
+                        .Some(.Uint(f.to_u16().to_u64()))
+                    } else {
+                        .None
+                    }
+                }
+            } else if method == "to_i16" {
+                match rv {
+                    .Int(v) => .Some(.Int(v.to_i16().to_i64()))
+                    .Uint(v) => .Some(.Int(v.to_i16().to_i64()))
+                    .Bool(b) => .Some(.Int(if b { 1 } else { 0 }))
+                    .Float(f) => if cc_is_finite_f64(f) && f >= -32768.0 && f <= 32767.0 {
+                        .Some(.Int(f.to_i16().to_i64()))
+                    } else {
+                        .None
+                    }
+                }
+            } else if method == "to_u32" {
+                match rv {
+                    .Int(v) => .Some(.Uint(v.to_u32().to_u64()))
+                    .Uint(v) => .Some(.Uint(v & 4294967295))
+                    .Bool(b) => .Some(.Uint(if b { 1 } else { 0 }))
+                    .Float(f) => if cc_is_finite_f64(f) && f >= 0.0 && f <= 4294967295.0 {
+                        .Some(.Uint(f.to_u32().to_u64()))
+                    } else {
+                        .None
+                    }
+                }
+            } else if method == "to_i32" {
+                match rv {
+                    .Int(v) => .Some(.Int(v.to_i32().to_i64()))
+                    .Uint(v) => .Some(.Int(v.to_i32().to_i64()))
+                    .Bool(b) => .Some(.Int(if b { 1 } else { 0 }))
+                    .Float(f) => if cc_is_finite_f64(f) && f >= -2147483648.0 && f <= 2147483647.0 {
+                        .Some(.Int(f.to_i32().to_i64()))
+                    } else {
+                        .None
+                    }
+                }
+            } else if method == "to_u64" {
+                match rv {
+                    .Int(v) => .Some(.Uint(v.to_u64()))
+                    .Uint(v) => .Some(.Uint(v))
+                    .Bool(b) => .Some(.Uint(if b { 1 } else { 0 }))
+                    .Float(_) => .None
+                }
+            } else if method == "to_i64" {
+                match rv {
+                    .Int(v) => .Some(.Int(v))
+                    .Uint(v) => .Some(.Int(v.to_i64()))
+                    .Bool(b) => .Some(.Int(if b { 1 } else { 0 }))
+                    .Float(_) => .None
+                }
+            } else if method == "to_f32" {
+                match rv {
+                    .Int(v) => {
+                        let f = v.to_f32()
+                        if cc_is_finite_f32(f) { .Some(.Float(f.to_f64())) } else { .None }
+                    }
+                    .Uint(v) => {
+                        let f = v.to_f32()
+                        if cc_is_finite_f32(f) { .Some(.Float(f.to_f64())) } else { .None }
+                    }
+                    .Float(f) => cc_round_f32(f)
+                    .Bool(_) => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Evaluates `eid` as a compile-time constant expression without trapping on overflow or division by zero.
+priv fn c_eval_const_expr(c: Checker, eid: ExprId, depth: u64) -> Option<ConstVal> {
+    let empty: Map<str, CcLocal> = Map.new()
+    let memo = cc_memo_new(c)
+    cc_eval_const_with_locals(c, eid, empty, mut memo, depth)
+}
+
+priv fn cc_report_static_assert(mut c: Checker, val_opt: Option<ConstVal>, message: str, span: Span) {
+    let .Some(val) = val_opt else { return }
+    let failed = match val {
+        .Bool(b) => !b
+        .Int(v) => v == 0
+        .Uint(v) => v == 0
+        .Float(_) => false
+    }
+    if failed {
+        let msg = if message.is_empty() || message == "static assertion failed" {
+            "static assertion failed"
+        } else {
+            "static assertion failed: $message"
+        }
+        c_err(mut c, "static_assert_failed", "§1.5.2", span, msg)
+    }
+}
+
+priv fn cc_walk_expr(mut c: Checker, eid: ExprId, locals: Map<str, CcLocal>, mut memo: CcMemo, depth: u64) {
+    if depth > 64 || eid.idx >= c.ast.exprs.len() { return }
+    match c.ast.exprs[eid.idx].kind.clone() {
+        .Block(bid) => {
+            let inner = locals.clone()
+            cc_walk_block(mut c, bid, mut inner, mut memo, depth + 1)
+        }
+        .If { cond, then_block, else_expr } => {
+            cc_walk_expr(mut c, cond, locals, mut memo, depth + 1)
+            let inner = locals.clone()
+            cc_walk_block(mut c, then_block, mut inner, mut memo, depth + 1)
+            if else_expr is .Some(ee) {
+                cc_walk_expr(mut c, ee, locals, mut memo, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            cc_walk_expr(mut c, scrutinee, locals, mut memo, depth + 1)
+            for arm in arms {
+                let arm_locals = locals.clone()
+                let bnames: Vec<str> = []
+                pat_collect_bindings(arm.pattern, mut bnames)
+                for bn in bnames {
+                    arm_locals.insert(bn.clone(), .Shadowed)
+                }
+                if arm.guard is .Some(ge) {
+                    cc_walk_expr(mut c, ge, arm_locals, mut memo, depth + 1)
+                }
+                cc_walk_expr(mut c, arm.body, arm_locals, mut memo, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            let inner = locals.clone()
+            for b in bindings {
+                cc_walk_expr(mut c, b.init, inner, mut memo, depth + 1)
+                inner.insert(b.name.clone(), .Shadowed)
+            }
+            cc_walk_block(mut c, body, mut inner, mut memo, depth + 1)
+        }
+        .Lambda { params, body, .. } => {
+            let inner = locals.clone()
+            for lp in params {
+                inner.insert(lp.name.clone(), .Shadowed)
+            }
+            cc_walk_expr(mut c, body, inner, mut memo, depth + 1)
+        }
+        .Unary { expr, .. } => cc_walk_expr(mut c, expr, locals, mut memo, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            cc_walk_expr(mut c, lhs, locals, mut memo, depth + 1)
+            cc_walk_expr(mut c, rhs, locals, mut memo, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            cc_walk_expr(mut c, cond, locals, mut memo, depth + 1)
+            cc_walk_expr(mut c, then_expr, locals, mut memo, depth + 1)
+            cc_walk_expr(mut c, else_expr, locals, mut memo, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            cc_walk_expr(mut c, callee, locals, mut memo, depth + 1)
+            for a in args {
+                cc_walk_expr(mut c, a.expr, locals, mut memo, depth + 1)
+            }
+        }
+        .MethodCall { receiver, args, .. } => {
+            cc_walk_expr(mut c, receiver, locals, mut memo, depth + 1)
+            for a in args {
+                cc_walk_expr(mut c, a.expr, locals, mut memo, depth + 1)
+            }
+        }
+        .Field { receiver, .. } => cc_walk_expr(mut c, receiver, locals, mut memo, depth + 1)
+        .Index { receiver, indices } => {
+            cc_walk_expr(mut c, receiver, locals, mut memo, depth + 1)
+            for ix in indices {
+                cc_walk_expr(mut c, ix, locals, mut memo, depth + 1)
+            }
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                cc_walk_expr(mut c, f.expr, locals, mut memo, depth + 1)
+            }
+            if rest is .Some(re) {
+                cc_walk_expr(mut c, re, locals, mut memo, depth + 1)
+            }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                cc_walk_expr(mut c, f.expr, locals, mut memo, depth + 1)
+            }
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems {
+                cc_walk_expr(mut c, el, locals, mut memo, depth + 1)
+            }
+        }
+        .ArrayRepeat { value, .. } => cc_walk_expr(mut c, value, locals, mut memo, depth + 1)
+        _ => ()
+    }
+}
+
+priv fn cc_walk_stmt(mut c: Checker, sid: StmtId, mut locals: Map<str, CcLocal>, mut memo: CcMemo, depth: u64) {
+    if depth > 64 || sid.idx >= c.ast.stmts.len() { return }
+    let st = c.ast.stmts[sid.idx].clone()
+    match st.kind {
+        .StaticAssert { cond, message } => {
+            if cond.idx < c.expr_tys.len() && is_type_error(c.expr_tys[cond.idx]) { return }
+            let val = cc_eval_const_with_locals(c, cond, locals, mut memo, 0)
+            cc_report_static_assert(mut c, val, message, st.span)
+        }
+        .Let { is_const, name, init, .. } => {
+            if init is .Some(ie) {
+                cc_walk_expr(mut c, ie, locals, mut memo, depth + 1)
+            }
+            if name != "_" {
+                if is_const {
+                    if init is .Some(ie) {
+                        if cc_eval_const_with_locals(c, ie, locals, mut memo, 0) is .Some(v) {
+                            let stored: Option<ConstVal> = if sid.idx < c.stmt_tys.len() {
+                                cc_coerce_const_val(c.ts, c.stmt_tys[sid.idx], v)
+                            } else {
+                                .Some(v)
+                            }
+                            if stored is .Some(sv) {
+                                locals.insert(name.clone(), .Known(sv))
+                            } else {
+                                locals.insert(name.clone(), .Shadowed)
+                            }
+                        } else {
+                            locals.insert(name.clone(), .Shadowed)
+                        }
+                    } else {
+                        locals.insert(name.clone(), .Shadowed)
+                    }
+                } else {
+                    locals.insert(name.clone(), .Shadowed)
+                }
+            }
+        }
+        .Assign { target, value, .. } => {
+            cc_walk_expr(mut c, target, locals, mut memo, depth + 1)
+            cc_walk_expr(mut c, value, locals, mut memo, depth + 1)
+        }
+        .Expr { expr, .. } => cc_walk_expr(mut c, expr, locals, mut memo, depth + 1)
+        .Return { value } | .Break { value } => {
+            if value is .Some(ve) {
+                cc_walk_expr(mut c, ve, locals, mut memo, depth + 1)
+            }
+        }
+        .Continue { args } => {
+            for a in args {
+                cc_walk_expr(mut c, a, locals, mut memo, depth + 1)
+            }
+        }
+        .While { cond, body } => {
+            cc_walk_expr(mut c, cond, locals, mut memo, depth + 1)
+            let inner = locals.clone()
+            cc_walk_block(mut c, body, mut inner, mut memo, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            let inner = locals.clone()
+            cc_walk_block(mut c, body, mut inner, mut memo, depth + 1)
+            cc_walk_expr(mut c, cond, locals, mut memo, depth + 1)
+        }
+        .For { var, start, end, body, .. } => {
+            cc_walk_expr(mut c, start, locals, mut memo, depth + 1)
+            cc_walk_expr(mut c, end, locals, mut memo, depth + 1)
+            let inner = locals.clone()
+            inner.insert(var.clone(), .Shadowed)
+            cc_walk_block(mut c, body, mut inner, mut memo, depth + 1)
+        }
+        .ForEach { var, iter, body } => {
+            cc_walk_expr(mut c, iter, locals, mut memo, depth + 1)
+            let inner = locals.clone()
+            if var != "_" { inner.insert(var.clone(), .Shadowed) }
+            cc_walk_block(mut c, body, mut inner, mut memo, depth + 1)
+        }
+        .LetElse { pattern, init, else_block } => {
+            cc_walk_expr(mut c, init, locals, mut memo, depth + 1)
+            let inner = locals.clone()
+            cc_walk_block(mut c, else_block, mut inner, mut memo, depth + 1)
+            let bnames: Vec<str> = []
+            pat_collect_bindings(pattern, mut bnames)
+            for bn in bnames {
+                locals.insert(bn.clone(), .Shadowed)
+            }
+        }
+        .Pragma { .. } => ()
+    }
+}
+
+priv fn cc_walk_block(mut c: Checker, bid: BlockId, mut locals: Map<str, CcLocal>, mut memo: CcMemo, depth: u64) {
+    if depth > 64 || bid.idx >= c.ast.blocks.len() { return }
+    let blk = c.ast.blocks[bid.idx].clone()
+    for sid in blk.stmts {
+        cc_walk_stmt(mut c, sid, mut locals, mut memo, depth + 1)
+    }
+    if blk.tail is .Some(te) {
+        cc_walk_expr(mut c, te, locals, mut memo, depth + 1)
+    }
+}
+
+/// Evaluates top-level and function-local `static_assert` declarations on concrete expressions.
+priv fn c_eval_static_asserts(mut c: Checker) {
+    let memo = cc_memo_new(c)
+    let empty: Map<str, CcLocal> = Map.new()
+    for i in 0..c.ast.static_asserts.len() {
+        let sa = c.ast.static_asserts[i].clone()
+        if sa.cond.idx < c.expr_tys.len() && is_type_error(c.expr_tys[sa.cond.idx]) {
+            continue
+        }
+        let val = cc_eval_const_with_locals(c, sa.cond, empty, mut memo, 0)
+        cc_report_static_assert(mut c, val, sa.message, sa.span)
+    }
+    for fi in 0..c.ast.fns.len() {
+        let fd = c.ast.fns[fi].clone()
+        if fd.type_params.len() > 0 || fd.owner_type_params.len() > 0 { continue }
+        if fi < c.fn_infos.len() {
+            if c.fn_infos[fi].owner_struct is .Some(si) {
+                if si < c.ast.structs.len() && c.ast.structs[si].type_params.len() > 0 {
+                    continue
+                }
+            }
+        }
+        let .Some(bid) = fd.body else { continue }
+        let locals: Map<str, CcLocal> = Map.new()
+        for p in fd.params {
+            locals.insert(p.name.clone(), .Shadowed)
+        }
+        if fi < c.fn_infos.len() && (c.fn_infos[fi].has_self || c.fn_infos[fi].is_constructor || c.fn_infos[fi].is_destructor) {
+            locals.insert("self", .Shadowed)
+        }
+        cc_walk_block(mut c, bid, mut locals, mut memo, 0)
+    }
+}

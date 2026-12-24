@@ -1,0 +1,1266 @@
+namespace blood_metal_graph
+
+// Pure-Blood, zero-FFI JSON DOM helper (backed by strict RFC 8259 `std.json.Cursor`).
+
+/// Owned JSON value DOM shared by `formats`, `models`, and `artifact`.
+pub enum JsonVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    U64(u64)
+    Float(f64)
+    Str(str)
+    Arr(Vec<JsonVal>)
+    Obj(Map<str, JsonVal>)
+}
+
+priv const FMT_JSON_MAX_DEPTH: u32 = 128
+
+priv fn fmt_json_has_float_marker(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' { return true }
+    }
+    false
+}
+
+priv fn fmt_json_read(c: std.json.Cursor, depth: u32) -> JsonVal fails { GraphError } {
+    if depth > FMT_JSON_MAX_DEPTH {
+        fail graph_err("json", "JSON nesting depth exceeds limit")
+    }
+    let kind = try { c.kind()? } catch {
+        e => fail graph_err("json", "invalid JSON: ${e.format()}")
+    }
+    match kind {
+        .Null => .Null
+        .Bool => {
+            let v = try { c.as_bool()? } catch {
+                e => fail graph_err("json", e.format())
+            }
+            .Bool(v)
+        }
+        .Number => {
+            let raw = try { c.raw()? } catch {
+                e => fail graph_err("json", e.format())
+            }
+            if !fmt_json_has_float_marker(raw) {
+                let maybe_i: Option<i64> = try { .Some(c.as_i64()?) } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if maybe_i is .Some(iv) {
+                    return .Int(iv)
+                }
+                let maybe_u: Option<u64> = try { .Some(c.as_u64()?) } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if maybe_u is .Some(uv) {
+                    return .U64(uv)
+                }
+            }
+            let fv = try { c.as_f64()? } catch {
+                e => fail graph_err("json", e.format())
+            }
+            .Float(fv)
+        }
+        .Str => {
+            let s = try { c.as_str()? } catch {
+                e => fail graph_err("json", e.format())
+            }
+            .Str(s)
+        }
+        .Array => {
+            let cur = c
+            let items: Vec<JsonVal> = []
+            while true {
+                let step = try { cur.next_elem()? } catch {
+                    e => fail graph_err("json", e.format())
+                }
+                let .Some(elem) = step else { break }
+                items.push(fmt_json_read(elem, depth + 1)?)
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let cur = c
+            let map: Map<str, JsonVal> = Map.new()
+            while true {
+                let step = try { cur.next_field()? } catch {
+                    e => fail graph_err("json", e.format())
+                }
+                let .Some(field) = step else { break }
+                let k = try { field.key_str()? } catch {
+                    e => fail graph_err("json", e.format())
+                }
+                let v = fmt_json_read(field.value, depth + 1)?
+                map.insert(move k, move v)
+            }
+            .Obj(map)
+        }
+    }
+}
+
+/// Parses a UTF-8 JSON byte slice into an owned `JsonVal`.
+pub fn parse_json_bytes(src: [u8]) -> JsonVal fails { GraphError } {
+    let c = std.json.Cursor.new(src)
+    let val = fmt_json_read(c, 0)?
+    let trailing = c
+    try { trailing.skip_value()? } catch {
+        e => fail graph_err("json", e.format())
+    }
+    if !trailing.at_end() {
+        fail graph_err("json", "unexpected trailing JSON tokens at byte ${trailing.offset()}")
+    }
+    val
+}
+
+/// Parses a JSON string into an owned `JsonVal`.
+pub fn parse_json(src: str) -> JsonVal fails { GraphError } {
+    parse_json_bytes(src)?
+}
+
+/// Returns a borrowed view of object field `key`, or `.None` if `v` is not an object or lacks `key`.
+pub fn JsonVal.get(v: JsonVal, key: str) -> Option<view JsonVal> from { v } {
+    match v {
+        .Obj(m) => m.get_view(key)
+        _ => .None
+    }
+}
+
+/// Returns `true` when `v` is `JsonVal.Null`.
+pub fn JsonVal.is_null(v: JsonVal) -> bool {
+    v is .Null
+}
+
+/// Extracts an owned `str` from a `JsonVal.Str`.
+pub fn JsonVal.as_str(v: JsonVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Extracts a `bool` from a `JsonVal.Bool`.
+pub fn JsonVal.as_bool(v: JsonVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// Extracts an `i64` from a `JsonVal.Int`, in-range `JsonVal.U64`, or exact integral `Float`.
+pub fn JsonVal.as_i64(v: JsonVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .U64(u) => if u <= 9223372036854775807 { .Some(u.to_i64()) } else { .None }
+        .Float(f) => if std.f64.is_finite(f) && f > -9007199254740992.0 && f < 9007199254740992.0 && std.f64.trunc(f) == f { .Some(f.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Extracts a non-negative `u64` from a `JsonVal.Int`, `JsonVal.U64`, or exact integral `Float`.
+pub fn JsonVal.as_u64(v: JsonVal) -> Option<u64> {
+    match v {
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }
+        .U64(u) => .Some(u)
+        .Float(f) => if std.f64.is_finite(f) && f >= 0.0 && f < 9007199254740992.0 && std.f64.trunc(f) == f { .Some(f.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Extracts an `f64` from a `JsonVal.Float`, `JsonVal.Int`, or `JsonVal.U64`.
+pub fn JsonVal.as_f64(v: JsonVal) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        .U64(u) => .Some(u.to_f64())
+        _ => .None
+    }
+}
+
+/// Looks up a string field on a `JsonVal.Obj`.
+pub fn JsonVal.get_str(v: JsonVal, key: str) -> Option<str> {
+    let .Some(fv) = v.get(key) else { return .None }
+    fv.as_str()
+}
+
+/// Looks up a boolean field on a `JsonVal.Obj`.
+pub fn JsonVal.get_bool(v: JsonVal, key: str) -> Option<bool> {
+    let .Some(fv) = v.get(key) else { return .None }
+    fv.as_bool()
+}
+
+/// Looks up an `i64` field on a `JsonVal.Obj`.
+pub fn JsonVal.get_i64(v: JsonVal, key: str) -> Option<i64> {
+    let .Some(fv) = v.get(key) else { return .None }
+    fv.as_i64()
+}
+
+/// Looks up a `u64` field on a `JsonVal.Obj`.
+pub fn JsonVal.get_u64(v: JsonVal, key: str) -> Option<u64> {
+    let .Some(fv) = v.get(key) else { return .None }
+    fv.as_u64()
+}
+
+/// Looks up an `f64` field on a `JsonVal.Obj`.
+pub fn JsonVal.get_f64(v: JsonVal, key: str) -> Option<f64> {
+    let .Some(fv) = v.get(key) else { return .None }
+    fv.as_f64()
+}
+
+/// Looks up an array-of-strings field on a `JsonVal.Obj`.
+pub fn JsonVal.get_str_list(v: JsonVal, key: str) -> Option<Vec<str>> {
+    let .Some(fv) = v.get(key) else { return .None }
+    match fv {
+        .Arr(items) => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(s) = items[i].as_str() else { return .None }
+                out.push(move s)
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Looks up an array-of-`u64` field on a `JsonVal.Obj`.
+pub fn JsonVal.get_u64_list(v: JsonVal, key: str) -> Option<Vec<u64>> {
+    let .Some(fv) = v.get(key) else { return .None }
+    match fv {
+        .Arr(items) => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(n) = items[i].as_u64() else { return .None }
+                out.push(n)
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+// Safetensors parser and writer
+
+/// One tensor descriptor parsed from a `.safetensors` header.
+@derive(Eq, Show)
+pub struct SafeTensorEntry {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+/// Parsed `.safetensors` header (supports prefix slices of multi-gigabyte files).
+pub struct SafeTensorsHeader {
+    pub header_bytes: u64
+    pub data_base_offset: u64
+    pub metadata: Map<str, str>
+    pub tensors: Vec<SafeTensorEntry>
+    pub index: Map<str, u64>
+}
+
+/// Input tensor payload passed to `write_safetensors`.
+pub struct SafeTensorWrite {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub data: Vec<u8>
+}
+
+priv const FMT_MAX_SAFETENSORS_HEADER: u64 = 100_000_000
+
+priv fn fmt_checked_numel(dims: [u64]) -> u64 fails { GraphError } {
+    let n: u64 = 1
+    for i in 0..dims.len() {
+        n = try { std.u64.checked_mul(n, dims[i])? } catch {
+            std.Overflow { .. } => fail graph_err("overflow", "tensor numel overflow")
+        }
+    }
+    n
+}
+
+priv fn fmt_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn fmt_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn fmt_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    fmt_read_u32_le(bytes, at).to_u64() | (fmt_read_u32_le(bytes, at + 4).to_u64() << 32)
+}
+
+priv fn fmt_sort_ranges(mut ranges: Vec<(u64, u64)>) {
+    let n = ranges.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < n && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tmp = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = ranges[end]
+        ranges[end] = ranges[0]
+        ranges[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < end && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let t2 = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+/// Parses and validates a `.safetensors` header from a full file or leading prefix slice.
+///
+/// Validates `bytes.len() <= total_file_size`, the `u64` LE header length, UTF-8 validity,
+/// duplicate/unknown keys, non-overlapping `data_offsets`, `data_start <= data_end`,
+/// `data_base_offset + data_end <= total_file_size`, and exact byte length matching
+/// `dtype.storage_bytes(numel)`.
+pub fn parse_safetensors_header(bytes: [u8], total_file_size: u64) -> SafeTensorsHeader fails { GraphError } {
+    if bytes.len() > total_file_size {
+        fail graph_err("safetensors", "input buffer length ${bytes.len()} exceeds total_file_size $total_file_size")
+    }
+    if bytes.len() < 8 {
+        fail graph_err("safetensors", "truncated header length: got ${bytes.len()} bytes, need >= 8")
+    }
+    let header_bytes = fmt_read_u64_le(bytes, 0)
+    if header_bytes > FMT_MAX_SAFETENSORS_HEADER {
+        fail graph_err("safetensors", "header length $header_bytes exceeds 100 MB limit")
+    }
+    let data_base_offset = try { std.u64.checked_add(8, header_bytes)? } catch {
+        std.Overflow { .. } => fail graph_err("safetensors", "header length overflow")
+    }
+    if bytes.len() < data_base_offset {
+        fail graph_err("safetensors", "truncated header payload: got ${bytes.len()} bytes, need $data_base_offset")
+    }
+    if total_file_size < data_base_offset {
+        fail graph_err("safetensors", "total_file_size $total_file_size < data_base_offset $data_base_offset")
+    }
+    let hdr_slice = bytes[8..data_base_offset]
+    try { std.bytes.validate_utf8(hdr_slice)? } catch {
+        std.Malformed { .. } => fail graph_err("safetensors", "header is not valid UTF-8")
+    }
+
+    let root = std.json.Cursor.new(hdr_slice)
+    let rkind = try { root.kind()? } catch {
+        e => fail graph_err("safetensors", "invalid header JSON: ${e.format()}")
+    }
+    if !(rkind is .Object) {
+        fail graph_err("safetensors", "header root must be a JSON object")
+    }
+
+    let metadata: Map<str, str> = Map.new()
+    let seen_metadata = false
+    let tensors: Vec<SafeTensorEntry> = []
+    let index: Map<str, u64> = Map.new()
+    let ranges: Vec<(u64, u64)> = []
+
+    while true {
+        let step = try { root.next_field()? } catch {
+            e => fail graph_err("safetensors", "header parse error: ${e.format()}")
+        }
+        let .Some(field) = step else { break }
+        let key = try { field.key_str()? } catch {
+            e => fail graph_err("safetensors", "invalid header key: ${e.format()}")
+        }
+        if key == "__metadata__" {
+            if seen_metadata {
+                fail graph_err("safetensors", "duplicate __metadata__ section")
+            }
+            seen_metadata = true
+            let mc = field.value
+            let mk = try { mc.kind()? } catch {
+                e => fail graph_err("safetensors", "__metadata__ error: ${e.format()}")
+            }
+            if mk is .Null { continue }
+            if !(mk is .Object) {
+                fail graph_err("safetensors", "__metadata__ must be a JSON object")
+            }
+            while true {
+                let mstep = try { mc.next_field()? } catch {
+                    e => fail graph_err("safetensors", "__metadata__ error: ${e.format()}")
+                }
+                let .Some(mf) = mstep else { break }
+                let mk_s = try { mf.key_str()? } catch {
+                    e => fail graph_err("safetensors", e.format())
+                }
+                if metadata.contains(mk_s) {
+                    fail graph_err("safetensors", "duplicate __metadata__ key '$mk_s'")
+                }
+                let mv_s = try { mf.value.as_str()? } catch {
+                    e => fail graph_err("safetensors", "__metadata__ value for '$mk_s' must be string: ${e.format()}")
+                }
+                metadata.insert(move mk_s, move mv_s)
+            }
+            continue
+        }
+
+        if index.contains(key) {
+            fail graph_err("safetensors", "duplicate tensor name '$key'")
+        }
+
+        let tc = field.value
+        let tkind = try { tc.kind()? } catch {
+            e => fail graph_err("safetensors", "tensor '$key' invalid descriptor: ${e.format()}")
+        }
+        if !(tkind is .Object) {
+            fail graph_err("safetensors", "tensor '$key' descriptor must be a JSON object")
+        }
+        let seen_dtype = false
+        let seen_shape = false
+        let seen_offsets = false
+        let dt_str = ""
+        let shape: Vec<u64> = []
+        let offs: Vec<u64> = []
+        while true {
+            let tstep = try { tc.next_field()? } catch {
+                e => fail graph_err("safetensors", "tensor '$key' parse error: ${e.format()}")
+            }
+            let .Some(tf) = tstep else { break }
+            let fk = try { tf.key_str()? } catch {
+                e => fail graph_err("safetensors", "tensor '$key' invalid field key: ${e.format()}")
+            }
+            if fk == "dtype" {
+                if seen_dtype { fail graph_err("safetensors", "tensor '$key' has duplicate field 'dtype'") }
+                seen_dtype = true
+                dt_str = try { tf.value.as_str()? } catch {
+                    e => fail graph_err("safetensors", "tensor '$key' invalid dtype: ${e.format()}")
+                }
+            } else if fk == "shape" {
+                if seen_shape { fail graph_err("safetensors", "tensor '$key' has duplicate field 'shape'") }
+                seen_shape = true
+                let sc = tf.value
+                let skind = try { sc.kind()? } catch {
+                    e => fail graph_err("safetensors", "tensor '$key' invalid shape: ${e.format()}")
+                }
+                if !(skind is .Array) {
+                    fail graph_err("safetensors", "tensor '$key' shape must be an array")
+                }
+                while true {
+                    let sstep = try { sc.next_elem()? } catch {
+                        e => fail graph_err("safetensors", "tensor '$key' invalid shape: ${e.format()}")
+                    }
+                    let .Some(dim_c) = sstep else { break }
+                    let d = try { dim_c.as_u64()? } catch {
+                        e => fail graph_err("safetensors", "tensor '$key' non-u64 shape dim: ${e.format()}")
+                    }
+                    shape.push(d)
+                }
+            } else if fk == "data_offsets" {
+                if seen_offsets { fail graph_err("safetensors", "tensor '$key' has duplicate field 'data_offsets'") }
+                seen_offsets = true
+                let oc_arr = tf.value
+                let okind = try { oc_arr.kind()? } catch {
+                    e => fail graph_err("safetensors", "tensor '$key' invalid data_offsets: ${e.format()}")
+                }
+                if !(okind is .Array) {
+                    fail graph_err("safetensors", "tensor '$key' data_offsets must be an array")
+                }
+                while true {
+                    let ostep = try { oc_arr.next_elem()? } catch {
+                        e => fail graph_err("safetensors", "tensor '$key' invalid data_offsets: ${e.format()}")
+                    }
+                    let .Some(oc) = ostep else { break }
+                    let o = try { oc.as_u64()? } catch {
+                        e => fail graph_err("safetensors", "tensor '$key' invalid offset: ${e.format()}")
+                    }
+                    offs.push(o)
+                }
+            } else {
+                fail graph_err("safetensors", "tensor '$key' has unknown field '$fk'")
+            }
+        }
+        if !seen_dtype { fail graph_err("safetensors", "tensor '$key' missing dtype") }
+        if !seen_shape { fail graph_err("safetensors", "tensor '$key' missing shape") }
+        if !seen_offsets { fail graph_err("safetensors", "tensor '$key' missing data_offsets") }
+        let .Some(dtype) = DType.from_safetensors_str(dt_str) else {
+            fail graph_err("safetensors", "tensor '$key' has unsupported dtype '$dt_str'")
+        }
+        if offs.len() != 2 {
+            fail graph_err("safetensors", "tensor '$key' data_offsets must have length 2")
+        }
+        let data_start = offs[0]
+        let data_end = offs[1]
+        if data_start > data_end {
+            fail graph_err("safetensors", "tensor '$key' has data_start ($data_start) > data_end ($data_end)")
+        }
+        let abs_end = try { std.u64.checked_add(data_base_offset, data_end)? } catch {
+            std.Overflow { .. } => fail graph_err("safetensors", "tensor '$key' offset overflow")
+        }
+        if abs_end > total_file_size {
+            fail graph_err("safetensors", "tensor '$key' ends at $abs_end past file size $total_file_size")
+        }
+        let numel = fmt_checked_numel(shape)?
+        let expected_bytes = dtype.storage_bytes_checked(numel)?
+        let actual_bytes = data_end - data_start
+        if actual_bytes != expected_bytes {
+            fail graph_err("safetensors", "tensor '$key' byte size $actual_bytes != expected $expected_bytes")
+        }
+
+        let entry_idx = tensors.len()
+        index.insert(key.clone(), entry_idx)
+        ranges.push((data_start, data_end))
+        tensors.push(SafeTensorEntry { name: key, dtype, shape, data_start, data_end })
+    }
+
+    if !root.at_end() {
+        fail graph_err("safetensors", "unexpected trailing bytes in header JSON at offset ${root.offset()}")
+    }
+    fmt_sort_ranges(mut ranges)
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].1 {
+            fail graph_err("safetensors", "overlapping tensor data_offsets [${ranges[i - 1].0}, ${ranges[i - 1].1}) and [${ranges[i].0}, ${ranges[i].1})")
+        }
+    }
+    if !ranges.is_empty() {
+        let last_end = ranges[ranges.len() - 1].1
+        let max_abs = try { std.u64.checked_add(data_base_offset, last_end)? } catch {
+            std.Overflow { .. } => fail graph_err("safetensors", "tensor end offset overflow")
+        }
+        if max_abs > total_file_size {
+            fail graph_err("safetensors", "tensor data ends at $max_abs past file size $total_file_size")
+        }
+    }
+    SafeTensorsHeader { header_bytes, data_base_offset, metadata, tensors, index }
+}
+
+/// Serializes `tensors` and optional string `metadata` into a valid `.safetensors` byte vector
+/// with an 8-byte-aligned JSON header.
+pub fn write_safetensors(tensors: Vec<SafeTensorWrite>, metadata: Map<str, str>) -> Vec<u8> fails { GraphError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if metadata.len() > 0 {
+        w.key("__metadata__")
+        w.begin_object()
+        let mkeys = metadata.keys_view()
+        for i in 0..mkeys.len() {
+            let k = mkeys[i]
+            if metadata.get_view(k) is .Some(v) {
+                w.field_str(k, v)
+            }
+        }
+        w.end_object()
+    }
+
+    let cursor: u64 = 0
+    let seen_names: Set<str> = Set.new()
+    for i in 0..tensors.len() {
+        let t = tensors[i]
+        if t.name == "__metadata__" {
+            fail graph_err("safetensors", "tensor name '__metadata__' is reserved")
+        }
+        if !seen_names.insert(t.name.clone()) {
+            fail graph_err("safetensors", "duplicate tensor name '${t.name}'")
+        }
+        let .Some(dt_name) = t.dtype.safetensors_name() else {
+            fail graph_err("safetensors", "tensor '${t.name}' dtype ${t.dtype.short_name()} cannot be written to safetensors")
+        }
+        let numel = fmt_checked_numel(t.shape)?
+        let expected = t.dtype.storage_bytes_checked(numel)?
+        if t.data.len() != expected {
+            fail graph_err("safetensors", "tensor '${t.name}' payload ${t.data.len()} != expected $expected bytes")
+        }
+        let end = try { std.u64.checked_add(cursor, expected)? } catch {
+            std.Overflow { .. } => fail graph_err("safetensors", "total payload size overflow")
+        }
+        w.key(t.name)
+        w.begin_object()
+        w.field_str("dtype", dt_name)
+        w.key("shape")
+        w.begin_array()
+        for j in 0..t.shape.len() {
+            w.u64(t.shape[j])
+        }
+        w.end_array()
+        w.key("data_offsets")
+        w.begin_array()
+        w.u64(cursor)
+        w.u64(end)
+        w.end_array()
+        w.end_object()
+        cursor = end
+    }
+    w.end_object()
+
+    let hdr = std.json.Writer.finish_bytes(move w)
+    while (hdr.len() % 8) != 0 {
+        hdr.push_byte(' ')
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + hdr.len() + cursor)
+    out.push_u64_le(hdr.len())
+    out.push_bytes(hdr)
+    for i in 0..tensors.len() {
+        out.push_bytes(tensors[i].data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fmt_get_scale_min_k4(bytes: [u8], sc_off: u64, j: u64) -> (f32, f32) {
+    if j < 4 {
+        let sc = bytes[sc_off + j] & 63
+        let mv = bytes[sc_off + j + 4] & 63
+        return (sc.to_f32(), mv.to_f32())
+    }
+    let qj4 = bytes[sc_off + j + 4]
+    let sc = (qj4 & 0x0F) | ((bytes[sc_off + j - 4] >> 6) << 4)
+    let mv = (qj4 >> 4) | ((bytes[sc_off + j] >> 6) << 4)
+    (sc.to_f32(), mv.to_f32())
+}
+
+/// Decodes raw little-endian tensor bytes into `f32`.
+///
+/// Supports scalar dtypes, low-nibble-first `I4`/`U4`/`F4E2M1`, GGUF `Q8_0`/`Q4_K`/`Q6_K`
+/// (matching llama.cpp block layouts, truncating cleanly when `numel` is not block-aligned),
+/// and `Mxfp4AoS` (llama.cpp `block_mxfp4`: `[e: u8, qs: [u8; 16]]` with low nibbles in
+/// positions `0..16` and high nibbles in positions `16..32`).
+pub fn decode_tensor_to_f32(bytes: [u8], dtype: DType, numel: u64) -> Vec<f32> fails { GraphError } {
+    let need = dtype.storage_bytes_checked(numel)?
+    if bytes.len() < need {
+        fail graph_err("decode", "buffer too small for $numel ${dtype.short_name()} elems: got ${bytes.len()}, need $need")
+    }
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    match dtype {
+        .F32 => {
+            for i in 0..numel { out.push(f32_from_bits(fmt_read_u32_le(bytes, i * 4))) }
+        }
+        .F16 => {
+            for i in 0..numel { out.push(f16_bits_to_f32(fmt_read_u16_le(bytes, i * 2))) }
+        }
+        .BF16 => {
+            for i in 0..numel { out.push(bf16_bits_to_f32(fmt_read_u16_le(bytes, i * 2))) }
+        }
+        .F8E4M3 => {
+            for i in 0..numel { out.push(fp8_e4m3_decode(bytes[i])) }
+        }
+        .F8E5M2 => {
+            for i in 0..numel { out.push(fp8_e5m2_decode(bytes[i])) }
+        }
+        .F8UE8M0 => {
+            for i in 0..numel { out.push(fp8_ue8m0_decode(bytes[i])) }
+        }
+        .F4E2M1 => {
+            for i in 0..numel {
+                let b = bytes[i / 2]
+                let nib: u8 = if (i & 1) == 0 { b & 0x0F } else { b >> 4 }
+                out.push(fp4_e2m1_decode(nib))
+            }
+        }
+        .I8 => {
+            for i in 0..numel { out.push(bytes[i].to_i8().to_f32()) }
+        }
+        .U8 => {
+            for i in 0..numel { out.push(bytes[i].to_f32()) }
+        }
+        .I16 => {
+            for i in 0..numel { out.push(fmt_read_u16_le(bytes, i * 2).to_i16().to_f32()) }
+        }
+        .U16 => {
+            for i in 0..numel { out.push(fmt_read_u16_le(bytes, i * 2).to_f32()) }
+        }
+        .I32 => {
+            for i in 0..numel { out.push(fmt_read_u32_le(bytes, i * 4).to_i32().to_f32()) }
+        }
+        .U32 => {
+            for i in 0..numel { out.push(fmt_read_u32_le(bytes, i * 4).to_f32()) }
+        }
+        .I64 => {
+            for i in 0..numel { out.push(fmt_read_u64_le(bytes, i * 8).to_i64().to_f32()) }
+        }
+        .U64 => {
+            for i in 0..numel { out.push(fmt_read_u64_le(bytes, i * 8).to_f32()) }
+        }
+        .I4 => {
+            for i in 0..numel {
+                let b = bytes[i / 2]
+                let nib: u8 = if (i & 1) == 0 { b & 0x0F } else { b >> 4 }
+                let v: i32 = if nib >= 8 { nib.to_i32() - 16 } else { nib.to_i32() }
+                out.push(v.to_f32())
+            }
+        }
+        .U4 => {
+            for i in 0..numel {
+                let b = bytes[i / 2]
+                let nib: u8 = if (i & 1) == 0 { b & 0x0F } else { b >> 4 }
+                out.push(nib.to_f32())
+            }
+        }
+        .Bool => {
+            for i in 0..numel { out.push(if bytes[i] != 0 { 1.0 } else { 0.0 }) }
+        }
+        .Q8_0 => {
+            let blocks = if numel == 0 { 0 } else { ((numel - 1) / 32) + 1 }
+            let emitted: u64 = 0
+            for bi in 0..blocks {
+                let base = bi * 34
+                let scale = f16_bits_to_f32(fmt_read_u16_le(bytes, base))
+                for j in 0..32 {
+                    if emitted >= numel { break }
+                    let q = bytes[base + 2 + j].to_i8().to_f32()
+                    out.push(q * scale)
+                    emitted += 1
+                }
+            }
+        }
+        .Q4_K => {
+            let blocks = if numel == 0 { 0 } else { ((numel - 1) / 256) + 1 }
+            let emitted: u64 = 0
+            for bi in 0..blocks {
+                let base = bi * 144
+                let d = f16_bits_to_f32(fmt_read_u16_le(bytes, base))
+                let dmin = f16_bits_to_f32(fmt_read_u16_le(bytes, base + 2))
+                let sc_off = base + 4
+                let qs_off = base + 16
+                for g in 0u64..4 {
+                    let is_idx = g * 2
+                    let (sc0, m0) = fmt_get_scale_min_k4(bytes, sc_off, is_idx)
+                    let (sc1, m1) = fmt_get_scale_min_k4(bytes, sc_off, is_idx + 1)
+                    let d1 = d * sc0
+                    let min1 = dmin * m0
+                    let d2 = d * sc1
+                    let min2 = dmin * m1
+                    let ql_off = qs_off + g * 32
+                    for l in 0u64..32 {
+                        if emitted >= numel { break }
+                        let q = (bytes[ql_off + l] & 0x0F).to_f32()
+                        out.push(d1 * q - min1)
+                        emitted += 1
+                    }
+                    for l in 0u64..32 {
+                        if emitted >= numel { break }
+                        let q = (bytes[ql_off + l] >> 4).to_f32()
+                        out.push(d2 * q - min2)
+                        emitted += 1
+                    }
+                }
+            }
+        }
+        .Q6_K => {
+            let blocks = if numel == 0 { 0 } else { ((numel - 1) / 256) + 1 }
+            let emitted: u64 = 0
+            for bi in 0..blocks {
+                let base = bi * 210
+                let d = f16_bits_to_f32(fmt_read_u16_le(bytes, base + 208))
+                for n128 in 0u64..2 {
+                    let ql_b = base + n128 * 64
+                    let qh_b = base + 128 + n128 * 32
+                    let sc_b = base + 192 + n128 * 8
+                    for l in 0u64..32 {
+                        if emitted >= numel { break }
+                        let is_idx = l / 16
+                        let q1 = ((bytes[ql_b + l] & 0x0F) | ((bytes[qh_b + l] & 0x03) << 4)).to_i32() - 32
+                        let sc = bytes[sc_b + is_idx].to_i8().to_f32()
+                        out.push(d * sc * q1.to_f32())
+                        emitted += 1
+                    }
+                    for l in 0u64..32 {
+                        if emitted >= numel { break }
+                        let is_idx = l / 16
+                        let q2 = ((bytes[ql_b + l + 32] & 0x0F) | (((bytes[qh_b + l] >> 2) & 0x03) << 4)).to_i32() - 32
+                        let sc = bytes[sc_b + is_idx + 2].to_i8().to_f32()
+                        out.push(d * sc * q2.to_f32())
+                        emitted += 1
+                    }
+                    for l in 0u64..32 {
+                        if emitted >= numel { break }
+                        let is_idx = l / 16
+                        let q3 = ((bytes[ql_b + l] >> 4) | (((bytes[qh_b + l] >> 4) & 0x03) << 4)).to_i32() - 32
+                        let sc = bytes[sc_b + is_idx + 4].to_i8().to_f32()
+                        out.push(d * sc * q3.to_f32())
+                        emitted += 1
+                    }
+                    for l in 0u64..32 {
+                        if emitted >= numel { break }
+                        let is_idx = l / 16
+                        let q4 = ((bytes[ql_b + l + 32] >> 4) | (((bytes[qh_b + l] >> 6) & 0x03) << 4)).to_i32() - 32
+                        let sc = bytes[sc_b + is_idx + 6].to_i8().to_f32()
+                        out.push(d * sc * q4.to_f32())
+                        emitted += 1
+                    }
+                }
+            }
+        }
+        .Mxfp4AoS => {
+            let blocks = if numel == 0 { 0 } else { ((numel - 1) / 32) + 1 }
+            let emitted: u64 = 0
+            for bi in 0..blocks {
+                let base = bi * 17
+                let scale = fp8_ue8m0_decode(bytes[base])
+                for j in 0..16 {
+                    if emitted >= numel { break }
+                    let lo = bytes[base + 1 + j] & 0x0F
+                    out.push(fp4_e2m1_decode(lo) * scale)
+                    emitted += 1
+                }
+                for j in 0..16 {
+                    if emitted >= numel { break }
+                    let hi = bytes[base + 1 + j] >> 4
+                    out.push(fp4_e2m1_decode(hi) * scale)
+                    emitted += 1
+                }
+            }
+        }
+        _ => fail graph_err("decode", "CPU f32 decoding is not implemented for ${dtype.short_name()}")
+    }
+    out
+}
+
+/// Encodes `f32` values into little-endian bytes for `F32`, `F16`, `BF16`, or `F8E4M3`.
+pub fn encode_f32_to_bytes(vals: [f32], dtype: DType) -> Vec<u8> fails { GraphError } {
+    let out = std.bytes.Bytes.with_capacity(dtype.storage_bytes(vals.len()))
+    match dtype {
+        .F32 => {
+            for i in 0..vals.len() { out.push_u32_le(f32_to_bits(vals[i])) }
+        }
+        .F16 => {
+            for i in 0..vals.len() { out.push_u16_le(f32_to_f16_bits(vals[i])) }
+        }
+        .BF16 => {
+            for i in 0..vals.len() { out.push_u16_le(f32_to_bf16_bits(vals[i])) }
+        }
+        .F8E4M3 => {
+            for i in 0..vals.len() { out.push_byte(fp8_e4m3_encode(vals[i])) }
+        }
+        _ => fail graph_err("encode", "encoding from f32 is not implemented for ${dtype.short_name()}")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a sharded Hugging Face `model.safetensors.index.json` and returns `weight_map`.
+pub fn parse_safetensors_index(json: str) -> Map<str, str> fails { GraphError } {
+    let root = std.json.Cursor.new(json)
+    let wm = try { root.field("weight_map")? } catch {
+        e => fail graph_err("safetensors_index", "missing weight_map: ${e.format()}")
+    }
+    let out: Map<str, str> = Map.new()
+    while true {
+        let step = try { wm.next_field()? } catch {
+            e => fail graph_err("safetensors_index", e.format())
+        }
+        let .Some(f) = step else { break }
+        let k = try { f.key_str()? } catch {
+            e => fail graph_err("safetensors_index", e.format())
+        }
+        let v = try { f.value.as_str()? } catch {
+            e => fail graph_err("safetensors_index", e.format())
+        }
+        out.insert(move k, move v)
+    }
+    out
+}
+
+// GGUF v2 / v3 header, metadata, and tensor-table parser
+
+/// Metadata value stored in a GGUF header KV table (arrays are bounds-checked and skipped,
+/// recording `ArrayLen { elem_type, len }` to avoid materializing giant tokenizer tables).
+pub enum GgufValue {
+    U8(u8)
+    I8(i8)
+    U16(u16)
+    I16(i16)
+    U32(u32)
+    I32(i32)
+    F32(f32)
+    Bool(bool)
+    Str(str)
+    U64(u64)
+    I64(i64)
+    F64(f64)
+    ArrayLen { elem_type: u32, len: u64 }
+}
+
+/// Tensor descriptor from a GGUF header with `dims` normalized to row-major (outermost-first).
+@derive(Eq, Show)
+pub struct GgufTensorInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub ggml_type: u32
+    pub dtype: Option<DType>
+    pub offset: u64
+}
+
+/// Parsed GGUF v2 or v3 header.
+pub struct GgufHeader {
+    pub version: u32
+    pub tensor_count: u64
+    pub kv_count: u64
+    pub alignment: u64
+    pub data_base_offset: u64
+    pub kv: Map<str, GgufValue>
+    pub tensors: Vec<GgufTensorInfo>
+    pub index: Map<str, u64>
+}
+
+priv fn fmt_gguf_read_str(mut r: std.bytes.Reader) -> str fails { GraphError } {
+    let .Some(len) = r.u64_le() else {
+        fail graph_err("gguf", "truncated string length")
+    }
+    let .Some(raw) = r.take(len) else {
+        fail graph_err("gguf", "truncated string body of $len bytes")
+    }
+    try { std.bytes.to_str(raw)? } catch {
+        std.Malformed { .. } => fail graph_err("gguf", "invalid UTF-8 string in GGUF")
+    }
+}
+
+priv fn fmt_gguf_scalar_size(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => .Some(1)
+        2 | 3 => .Some(2)
+        4 | 5 | 6 => .Some(4)
+        10 | 11 | 12 => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn fmt_gguf_skip_value(mut r: std.bytes.Reader, vtype: u32, depth: u32) fails { GraphError } {
+    if depth > 16 {
+        fail graph_err("gguf", "GGUF array nesting exceeds depth limit")
+    }
+    if fmt_gguf_scalar_size(vtype) is .Some(sz) {
+        let .Some(_) = r.skip(sz) else {
+            fail graph_err("gguf", "truncated scalar of type $vtype")
+        }
+        return
+    }
+    if vtype == 8 {
+        let .Some(len) = r.u64_le() else { fail graph_err("gguf", "truncated array string length") }
+        let .Some(_) = r.skip(len) else { fail graph_err("gguf", "truncated array string body") }
+        return
+    }
+    if vtype == 9 {
+        let .Some(elem_type) = r.u32_le() else { fail graph_err("gguf", "truncated nested array elem_type") }
+        let .Some(len) = r.u64_le() else { fail graph_err("gguf", "truncated nested array length") }
+        if fmt_gguf_scalar_size(elem_type) is .Some(sz) {
+            let total = try { std.u64.checked_mul(len, sz)? } catch {
+                std.Overflow { .. } => fail graph_err("gguf", "array byte length overflow")
+            }
+            let .Some(_) = r.skip(total) else { fail graph_err("gguf", "truncated scalar array of $len elems") }
+            return
+        }
+        for _ in 0..len {
+            fmt_gguf_skip_value(mut r, elem_type, depth + 1)?
+        }
+        return
+    }
+    fail graph_err("gguf", "unknown GGUF value type $vtype")
+}
+
+priv fn fmt_gguf_read_value(mut r: std.bytes.Reader, vtype: u32) -> GgufValue fails { GraphError } {
+    match vtype {
+        0 => {
+            let .Some(v) = r.u8() else { fail graph_err("gguf", "truncated u8") }
+            .U8(v)
+        }
+        1 => {
+            let .Some(v) = r.i8() else { fail graph_err("gguf", "truncated i8") }
+            .I8(v)
+        }
+        2 => {
+            let .Some(v) = r.u16_le() else { fail graph_err("gguf", "truncated u16") }
+            .U16(v)
+        }
+        3 => {
+            let .Some(v) = r.i16_le() else { fail graph_err("gguf", "truncated i16") }
+            .I16(v)
+        }
+        4 => {
+            let .Some(v) = r.u32_le() else { fail graph_err("gguf", "truncated u32") }
+            .U32(v)
+        }
+        5 => {
+            let .Some(v) = r.i32_le() else { fail graph_err("gguf", "truncated i32") }
+            .I32(v)
+        }
+        6 => {
+            let .Some(v) = r.u32_le() else { fail graph_err("gguf", "truncated f32") }
+            .F32(f32_from_bits(v))
+        }
+        7 => {
+            let .Some(v) = r.u8() else { fail graph_err("gguf", "truncated bool") }
+            .Bool(v != 0)
+        }
+        8 => .Str(fmt_gguf_read_str(mut r)?)
+        9 => {
+            let .Some(elem_type) = r.u32_le() else { fail graph_err("gguf", "truncated array elem_type") }
+            let .Some(len) = r.u64_le() else { fail graph_err("gguf", "truncated array len") }
+            if fmt_gguf_scalar_size(elem_type) is .Some(sz) {
+                let total = try { std.u64.checked_mul(len, sz)? } catch {
+                    std.Overflow { .. } => fail graph_err("gguf", "array byte length overflow")
+                }
+                let .Some(_) = r.skip(total) else { fail graph_err("gguf", "truncated scalar array of $len elems") }
+            } else {
+                for _ in 0..len {
+                    fmt_gguf_skip_value(mut r, elem_type, 1)?
+                }
+            }
+            .ArrayLen { elem_type, len }
+        }
+        10 => {
+            let .Some(v) = r.u64_le() else { fail graph_err("gguf", "truncated u64") }
+            .U64(v)
+        }
+        11 => {
+            let .Some(v) = r.i64_le() else { fail graph_err("gguf", "truncated i64") }
+            .I64(v)
+        }
+        12 => {
+            let .Some(v) = r.u64_le() else { fail graph_err("gguf", "truncated f64") }
+            .F64(f64_from_bits(v))
+        }
+        _ => fail graph_err("gguf", "unknown GGUF metadata type $vtype")
+    }
+}
+
+/// Parses a GGUF v2 or v3 file header from a byte slice (full file or header prefix).
+///
+/// Reverses GGUF innermost-first tensor dimensions into row-major outermost-first order
+/// and computes `data_base_offset` aligned to `general.alignment` (default 32).
+pub fn parse_gguf_header(bytes: [u8]) -> GgufHeader fails { GraphError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.u32_le() else {
+        fail graph_err("gguf", "truncated GGUF magic")
+    }
+    if magic != 0x4655_4747 {
+        fail graph_err("gguf", "invalid GGUF magic (expected 'GGUF')")
+    }
+    let .Some(version) = r.u32_le() else { fail graph_err("gguf", "truncated GGUF version") }
+    if version != 2 && version != 3 {
+        fail graph_err("gguf", "unsupported GGUF version $version (expected 2 or 3)")
+    }
+    let .Some(tensor_count) = r.u64_le() else { fail graph_err("gguf", "truncated tensor_count") }
+    let .Some(kv_count) = r.u64_le() else { fail graph_err("gguf", "truncated kv_count") }
+
+    let kv: Map<str, GgufValue> = Map.new()
+    let alignment: u64 = 32
+    for _ in 0..kv_count {
+        let key = fmt_gguf_read_str(mut r)?
+        if kv.contains(key) {
+            fail graph_err("gguf", "duplicate KV key '$key'")
+        }
+        let .Some(vtype) = r.u32_le() else { fail graph_err("gguf", "truncated KV value type for '$key'") }
+        let val = fmt_gguf_read_value(mut r, vtype)?
+        if key == "general.alignment" {
+            let parsed_opt: Option<u64> = match val {
+                .U32(a) => .Some(a.to_u64())
+                .U64(a) => .Some(a)
+                .I32(a) => if a > 0 { .Some(a.to_u64()) } else { .None }
+                .I64(a) => if a > 0 { .Some(a.to_u64()) } else { .None }
+                _ => .None
+            }
+            let .Some(parsed_align) = parsed_opt else {
+                fail graph_err("gguf", "invalid general.alignment (must be a positive integer)")
+            }
+            if parsed_align == 0 || parsed_align > 1_048_576 || (parsed_align & (parsed_align - 1)) != 0 {
+                fail graph_err("gguf", "invalid general.alignment $parsed_align (must be power of 2 in 1..=1048576)")
+            }
+            alignment = parsed_align
+        }
+        kv.insert(move key, move val)
+    }
+
+    let tensors: Vec<GgufTensorInfo> = []
+    let index: Map<str, u64> = Map.new()
+    for _ in 0..tensor_count {
+        let name = fmt_gguf_read_str(mut r)?
+        if index.contains(name) {
+            fail graph_err("gguf", "duplicate tensor name '$name'")
+        }
+        let .Some(n_dims) = r.u32_le() else { fail graph_err("gguf", "truncated n_dims for '$name'") }
+        if n_dims > 16 {
+            fail graph_err("gguf", "tensor '$name' has excessive rank $n_dims")
+        }
+        let dims: Vec<u64> = Vec.with_capacity(n_dims.to_u64())
+        for _ in 0..n_dims {
+            let .Some(d) = r.u64_le() else { fail graph_err("gguf", "truncated dim for '$name'") }
+            dims.push(d)
+        }
+        dims.reverse()
+        let _ = fmt_checked_numel(dims)?
+        let .Some(ggml_type) = r.u32_le() else { fail graph_err("gguf", "truncated ggml_type for '$name'") }
+        let .Some(offset) = r.u64_le() else { fail graph_err("gguf", "truncated offset for '$name'") }
+        if (offset % alignment) != 0 {
+            fail graph_err("gguf", "tensor '$name' offset $offset is not aligned to $alignment")
+        }
+        let dtype = DType.from_ggml_type(ggml_type)
+        index.insert(name.clone(), tensors.len())
+        tensors.push(GgufTensorInfo { name, dims, ggml_type, dtype, offset })
+    }
+
+    let pos = r.pos()
+    let rem = pos % alignment
+    let data_base_offset = if rem == 0 {
+        pos
+    } else {
+        try { std.u64.checked_add(pos, alignment - rem)? } catch {
+            std.Overflow { .. } => fail graph_err("gguf", "aligned data_base_offset overflow")
+        }
+    }
+    GgufHeader { version, tensor_count, kv_count, alignment, data_base_offset, kv, tensors, index }
+}
+
+/// Repacks `num_blocks` of 17-byte llama.cpp `block_mxfp4` AoS (`[e: u8, qs: [u8; 16]]`,
+/// split-half nibbles `qs[j] & 0x0F = e_j`, `qs[j] >> 4 = e_{j+16}`) into OCP MXFP4 /
+/// Metal 4.1 interleaved SoA `(data_bytes, scale_bytes)` (`byte[j] = e_{2j} | (e_{2j+1} << 4)`).
+///
+/// Fails if `aos` contains fewer than `num_blocks` complete 17-byte blocks.
+pub fn repack_mxfp4_aos_to_soa(aos: [u8], num_blocks: u64) -> (Vec<u8>, Vec<u8>) fails { GraphError } {
+    let avail = aos.len() / 17
+    if num_blocks > avail {
+        fail graph_err("mxfp4", "truncated MXFP4 AoS buffer: got ${aos.len()} bytes ($avail blocks), need $num_blocks blocks")
+    }
+    let data_bytes = try { std.u64.checked_mul(num_blocks, 16)? } catch {
+        std.Overflow { .. } => fail graph_err("mxfp4", "MXFP4 num_blocks $num_blocks overflows byte count")
+    }
+    let data = std.bytes.Bytes.with_capacity(data_bytes)
+    let scales = std.bytes.Bytes.with_capacity(num_blocks)
+    for bi in 0..num_blocks {
+        let base = bi * 17
+        scales.push_byte(aos[base])
+        let qbase = base + 1
+        for j in 0u64..8 {
+            let b0 = aos[qbase + 2 * j]
+            let b1 = aos[qbase + 2 * j + 1]
+            data.push_byte((b0 & 0x0F) | ((b1 & 0x0F) << 4))
+        }
+        for j in 0u64..8 {
+            let b0 = aos[qbase + 2 * j]
+            let b1 = aos[qbase + 2 * j + 1]
+            data.push_byte((b0 >> 4) | (b1 & 0xF0))
+        }
+    }
+    (std.bytes.Bytes.into_vec(move data), std.bytes.Bytes.into_vec(move scales))
+}
+
+/// Packs unsigned quantized `vals` low-bits-first into `u32` words for MLX affine
+/// quantization (`bits` must be `2`, `4`, or `8`; `epw = 32 / bits` values per word,
+/// each masked to `bits` bits, with zero padding in a partial trailing word).
+pub fn pack_mlx_affine_u32(vals: [u8], bits: u32) -> Vec<u32> fails { GraphError } {
+    if bits != 2 && bits != 4 && bits != 8 {
+        fail graph_err("mlx_affine", "unsupported MLX affine bit-width $bits (expected 2, 4, or 8)")
+    }
+    let n = vals.len()
+    if n == 0 { return [] }
+    let epw: u64 = (32 / bits).to_u64()
+    let mask: u32 = (1u32 << bits) - 1
+    let n_words = ((n - 1) / epw) + 1
+    let out: Vec<u32> = Vec.with_capacity(n_words)
+    for wi in 0..n_words {
+        let word: u32 = 0
+        let base = wi * epw
+        for j in 0..epw {
+            let idx = base + j
+            if idx >= n { break }
+            let v = vals[idx].to_u32() & mask
+            let shift: u32 = j.to_u32() * bits
+            word = word | (v << shift)
+        }
+        out.push(word)
+    }
+    out
+}
+
+/// Unpacks `numel` unsigned MLX affine quantized values packed low-bits-first in `words`
+/// into `f32` (`bits` must be `2`, `4`, or `8`).
+pub fn unpack_mlx_affine_u32(words: [u32], bits: u32, numel: u64) -> Vec<f32> fails { GraphError } {
+    if bits != 2 && bits != 4 && bits != 8 {
+        fail graph_err("mlx_affine", "unsupported MLX affine bit-width $bits (expected 2, 4, or 8)")
+    }
+    if numel == 0 { return [] }
+    let epw: u64 = (32 / bits).to_u64()
+    let need_words = ((numel - 1) / epw) + 1
+    if words.len() < need_words {
+        fail graph_err("mlx_affine", "packed MLX affine buffer too small for $numel ${bits}-bit elems: got ${words.len()} words, need $need_words")
+    }
+    let mask: u32 = (1u32 << bits) - 1
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    for i in 0..numel {
+        let wi = i / epw
+        let lane = (i - wi * epw).to_u32()
+        let shift: u32 = lane * bits
+        let v = (words[wi] >> shift) & mask
+        out.push(v.to_f32())
+    }
+    out
+}
+
+/// Detects the checkpoint quantization naming convention from tensor names and `quant_method`.
+///
+/// Returns one of `"modelopt_nvfp4"`, `"compressed_tensors_nvfp4"`, `"gpt_oss_mxfp4"`,
+/// `"deepseek_fp8_block2d"`, `"mlx_affine"`, or `"none"`.
+pub fn detect_quant_convention(tensor_names: [str], quant_method: str) -> str {
+    let qm = std.text.ascii_lower_str(quant_method)
+    if qm.contains("compressed-tensors") || qm.contains("compressed_tensors") {
+        return "compressed_tensors_nvfp4"
+    }
+    if qm.contains("modelopt") || qm.contains("nvfp4") {
+        return "modelopt_nvfp4"
+    }
+    if qm.contains("mxfp4") {
+        return "gpt_oss_mxfp4"
+    }
+    if qm.contains("fp8") {
+        return "deepseek_fp8_block2d"
+    }
+    if qm.contains("mlx") {
+        return "mlx_affine"
+    }
+
+    let has_weight_scale_2 = false
+    let has_weight_global_scale = false
+    let has_weight_packed = false
+    let has_weight_scale_inv = false
+    let has_blocks = false
+    let has_scales_suffix = false
+    let has_biases_suffix = false
+
+    for i in 0..tensor_names.len() {
+        let name = tensor_names[i]
+        if name.ends_with(".weight_scale_2") { has_weight_scale_2 = true }
+        if name.ends_with(".weight_global_scale") { has_weight_global_scale = true }
+        if name.ends_with(".weight_packed") { has_weight_packed = true }
+        if name.ends_with(".weight_scale_inv") { has_weight_scale_inv = true }
+        if name.ends_with("_blocks") || name.ends_with(".blocks") { has_blocks = true }
+        if name.ends_with(".scales") { has_scales_suffix = true }
+        if name.ends_with(".biases") { has_biases_suffix = true }
+    }
+
+    if has_weight_packed || has_weight_global_scale { return "compressed_tensors_nvfp4" }
+    if has_weight_scale_2 { return "modelopt_nvfp4" }
+    if has_blocks { return "gpt_oss_mxfp4" }
+    if has_weight_scale_inv { return "deepseek_fp8_block2d" }
+    if has_scales_suffix && has_biases_suffix { return "mlx_affine" }
+    "none"
+}

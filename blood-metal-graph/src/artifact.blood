@@ -1,0 +1,656 @@
+namespace blood_metal_graph
+
+// Versioned, BLAKE3-authenticated `.bmdl` compiled-graph artifact codec.
+//
+// Binary layout:
+//   [0..4)                             ASCII magic "BMDL"
+//   [4..8)                             u32 LE version (1)
+//   [8..12)                            u32 LE json_len
+//   [12..12+json_len)                  UTF-8 RFC 8259 JSON manifest
+//   [12+json_len..20+json_len)         u64 LE payload_len
+//   [20+json_len..20+json_len+pay_len) concatenated kernel MSL + metallib payload blobs
+//   [end-32..end)                      32-byte BLAKE3 digest over all preceding bytes
+
+/// Four-byte ASCII magic header of a `.bmdl` artifact.
+pub const BMDL_MAGIC: str = "BMDL"
+
+/// Current `.bmdl` container format version.
+pub const BMDL_VERSION: u32 = 1
+
+priv const ART_HEADER_FIXED_BYTES: u64 = 12
+priv const ART_MIN_FILE_BYTES: u64 = 4 + 4 + 4 + 8 + 32
+priv const ART_MAX_JSON_BYTES: u64 = 128 * 1024 * 1024
+
+/// Compiled (or source-only) GPU kernel blob embedded inside a `BmdlBundle`.
+@derive(Eq, Show)
+pub struct KernelBlob {
+    pub name: str
+    pub entry: str
+    pub msl: str
+    pub metallib: Vec<u8>
+    pub tg_x: u32
+    pub tg_y: u32
+    pub tg_z: u32
+    pub grid_x: u32
+    pub grid_y: u32
+    pub grid_z: u32
+    pub static_tg_bytes: u32
+    pub is_persistent: bool
+}
+
+/// Manifest entry describing one expected model parameter tensor.
+@derive(Eq, Show)
+pub struct WeightManifestEntry {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub quant: str
+    pub bytes: u64
+    pub requires_grad: bool
+}
+
+/// Self-contained compiled graph artifact serialized to/from `.bmdl`.
+pub struct BmdlBundle {
+    pub model_name: str
+    pub fingerprint: str
+    pub chip_id: str
+    pub toolchain_version: str
+    pub mode_str: str
+    pub tier_str: str
+    pub graph_ir: str
+    pub total_arena_bytes: u64
+    pub original_op_count: u64
+    pub fused_group_count: u64
+    pub rules_applied_count: u32
+    pub weights: Vec<WeightManifestEntry>
+    pub kernels: Vec<KernelBlob>
+    pub plan_json: str
+    pub metadata: Map<str, str>
+}
+
+priv fn art_hex_lower(n: u8) -> u8 {
+    let d = n & 0x0F
+    if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+priv fn art_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c == 0x08 {
+            b.push_str("\\b")
+        } else if c == 0x0C {
+            b.push_str("\\f")
+        } else if c < 0x20 {
+            b.push_str("\\u00")
+            b.push_byte(art_hex_lower(c >> 4))
+            b.push_byte(art_hex_lower(c))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn art_kv_str(mut b: std.bytes.Bytes, comma: bool, key: str, val: str) {
+    if comma { b.push_byte(',') }
+    art_push_json_str(mut b, key)
+    b.push_byte(':')
+    art_push_json_str(mut b, val)
+}
+
+priv fn art_kv_u64(mut b: std.bytes.Bytes, comma: bool, key: str, val: u64) {
+    if comma { b.push_byte(',') }
+    art_push_json_str(mut b, key)
+    b.push_byte(':')
+    b.push_u64(val)
+}
+
+priv fn art_kv_bool(mut b: std.bytes.Bytes, comma: bool, key: str, val: bool) {
+    if comma { b.push_byte(',') }
+    art_push_json_str(mut b, key)
+    b.push_byte(':')
+    b.push_str(if val { "true" } else { "false" })
+}
+
+priv fn art_str_lt(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let m = if la < lb { la } else { lb }
+    for i in 0..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return ba < bb }
+    }
+    la < lb
+}
+
+priv fn art_sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if art_str_lt(xs[swap_i], xs[child]) { swap_i = child }
+            if child + 1 < n && art_str_lt(xs[swap_i], xs[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = xs[root].clone()
+            xs[root] = xs[swap_i].clone()
+            xs[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = xs[end].clone()
+        xs[end] = xs[0].clone()
+        xs[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if art_str_lt(xs[swap_i], xs[child]) { swap_i = child }
+            if child + 1 < end && art_str_lt(xs[swap_i], xs[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let t2 = xs[root].clone()
+            xs[root] = xs[swap_i].clone()
+            xs[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn art_dtype_from_str(s: str) -> Option<DType> {
+    if s == "f32" { return .Some(.F32) }
+    if s == "f16" { return .Some(.F16) }
+    if s == "bf16" { return .Some(.BF16) }
+    if s == "f8e4m3" { return .Some(.F8E4M3) }
+    if s == "f8e5m2" { return .Some(.F8E5M2) }
+    if s == "f8ue8m0" { return .Some(.F8UE8M0) }
+    if s == "f4e2m1" { return .Some(.F4E2M1) }
+    if s == "i8" { return .Some(.I8) }
+    if s == "u8" { return .Some(.U8) }
+    if s == "i16" { return .Some(.I16) }
+    if s == "u16" { return .Some(.U16) }
+    if s == "i32" { return .Some(.I32) }
+    if s == "u32" { return .Some(.U32) }
+    if s == "i64" { return .Some(.I64) }
+    if s == "u64" { return .Some(.U64) }
+    if s == "i4" { return .Some(.I4) }
+    if s == "u4" { return .Some(.U4) }
+    if s == "bool" { return .Some(.Bool) }
+    if s == "q8_0" { return .Some(.Q8_0) }
+    if s == "q4_k" { return .Some(.Q4_K) }
+    if s == "q6_k" { return .Some(.Q6_K) }
+    if s == "iq4_xs" { return .Some(.IQ4_XS) }
+    if s == "mxfp4_aos" { return .Some(.Mxfp4AoS) }
+    DType.from_safetensors_str(s)
+}
+
+priv fn art_req_str(obj: JsonVal, key: str, ctx: str) -> str fails { GraphError } {
+    let .Some(v) = obj.get_str(key) else {
+        fail graph_err("bmdl", "$ctx missing string field '$key'")
+    }
+    v
+}
+
+priv fn art_req_u64(obj: JsonVal, key: str, ctx: str) -> u64 fails { GraphError } {
+    let .Some(fv) = obj.get(key) else {
+        fail graph_err("bmdl", "$ctx missing u64 field '$key'")
+    }
+    let parsed: Option<u64> = match fv {
+        .Int(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }
+        .U64(u) => .Some(u)
+        _ => .None
+    }
+    let .Some(v) = parsed else {
+        fail graph_err("bmdl", "$ctx field '$key' must be a non-negative integer")
+    }
+    v
+}
+
+priv fn art_req_u32(obj: JsonVal, key: str, ctx: str) -> u32 fails { GraphError } {
+    let v = art_req_u64(obj, key, ctx)?
+    if v > 0xFFFF_FFFF {
+        fail graph_err("bmdl", "$ctx field '$key' ($v) exceeds u32 range")
+    }
+    v.to_u32()
+}
+
+priv fn art_req_bool(obj: JsonVal, key: str, ctx: str) -> bool fails { GraphError } {
+    let .Some(v) = obj.get_bool(key) else {
+        fail graph_err("bmdl", "$ctx missing bool field '$key'")
+    }
+    v
+}
+
+priv fn art_checked_add(a: u64, b: u64, msg: str) -> u64 fails { GraphError } {
+    try { std.u64.checked_add(a, b)? } catch {
+        std.Overflow { .. } => fail graph_err("bmdl", msg)
+    }
+}
+
+priv fn art_slice_to_vec(sl: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(sl.len())
+    b.push_bytes(sl)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn art_sort_ranges(mut ranges: Vec<(u64, u64)>) {
+    let n = ranges.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < n && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tmp = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = ranges[end]
+        ranges[end] = ranges[0]
+        ranges[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < end && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let t2 = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+/// Encodes `b` deterministically into the `.bmdl` v1 binary format with a trailing
+/// 32-byte BLAKE3 integrity digest over all preceding bytes.
+pub fn encode_bmdl(b: BmdlBundle) -> Vec<u8> fails { GraphError } {
+    let payload = std.bytes.Bytes.new()
+    let msl_offs: Vec<u64> = Vec.with_capacity(b.kernels.len())
+    let msl_lens: Vec<u64> = Vec.with_capacity(b.kernels.len())
+    let lib_offs: Vec<u64> = Vec.with_capacity(b.kernels.len())
+    let lib_lens: Vec<u64> = Vec.with_capacity(b.kernels.len())
+
+    for i in 0..b.kernels.len() {
+        let mo = payload.len()
+        payload.push_str(b.kernels[i].msl)
+        let ml = payload.len() - mo
+        msl_offs.push(mo)
+        msl_lens.push(ml)
+
+        let lo = payload.len()
+        payload.push_bytes(b.kernels[i].metallib)
+        let ll = payload.len() - lo
+        lib_offs.push(lo)
+        lib_lens.push(ll)
+    }
+
+    let j = std.bytes.Bytes.new()
+    j.push_byte('{')
+    art_kv_str(mut j, false, "model_name", b.model_name)
+    art_kv_str(mut j, true, "fingerprint", b.fingerprint)
+    art_kv_str(mut j, true, "chip_id", b.chip_id)
+    art_kv_str(mut j, true, "toolchain_version", b.toolchain_version)
+    art_kv_str(mut j, true, "mode_str", b.mode_str)
+    art_kv_str(mut j, true, "tier_str", b.tier_str)
+    art_kv_str(mut j, true, "graph_ir", b.graph_ir)
+    art_kv_u64(mut j, true, "total_arena_bytes", b.total_arena_bytes)
+    art_kv_u64(mut j, true, "original_op_count", b.original_op_count)
+    art_kv_u64(mut j, true, "fused_group_count", b.fused_group_count)
+    art_kv_u64(mut j, true, "rules_applied_count", b.rules_applied_count.to_u64())
+    art_kv_str(mut j, true, "plan_json", b.plan_json)
+
+    j.push_str(",\"weights\":[")
+    for i in 0..b.weights.len() {
+        if i > 0 { j.push_byte(',') }
+        let w = b.weights[i]
+        j.push_byte('{')
+        art_kv_str(mut j, false, "name", w.name)
+        art_kv_str(mut j, true, "dtype", w.dtype.short_name())
+        j.push_str(",\"shape\":[")
+        for d in 0..w.shape.len() {
+            if d > 0 { j.push_byte(',') }
+            j.push_u64(w.shape[d])
+        }
+        j.push_byte(']')
+        art_kv_str(mut j, true, "quant", w.quant)
+        art_kv_u64(mut j, true, "bytes", w.bytes)
+        art_kv_bool(mut j, true, "requires_grad", w.requires_grad)
+        j.push_byte('}')
+    }
+    j.push_byte(']')
+
+    j.push_str(",\"kernels\":[")
+    for i in 0..b.kernels.len() {
+        if i > 0 { j.push_byte(',') }
+        let k = b.kernels[i]
+        j.push_byte('{')
+        art_kv_str(mut j, false, "name", k.name)
+        art_kv_str(mut j, true, "entry", k.entry)
+        art_kv_u64(mut j, true, "msl_off", msl_offs[i])
+        art_kv_u64(mut j, true, "msl_len", msl_lens[i])
+        art_kv_u64(mut j, true, "metallib_off", lib_offs[i])
+        art_kv_u64(mut j, true, "metallib_len", lib_lens[i])
+        art_kv_u64(mut j, true, "tg_x", k.tg_x.to_u64())
+        art_kv_u64(mut j, true, "tg_y", k.tg_y.to_u64())
+        art_kv_u64(mut j, true, "tg_z", k.tg_z.to_u64())
+        art_kv_u64(mut j, true, "grid_x", k.grid_x.to_u64())
+        art_kv_u64(mut j, true, "grid_y", k.grid_y.to_u64())
+        art_kv_u64(mut j, true, "grid_z", k.grid_z.to_u64())
+        art_kv_u64(mut j, true, "static_tg_bytes", k.static_tg_bytes.to_u64())
+        art_kv_bool(mut j, true, "is_persistent", k.is_persistent)
+        j.push_byte('}')
+    }
+    j.push_byte(']')
+
+    j.push_str(",\"metadata\":{")
+    let raw_keys = b.metadata.keys_view()
+    let sorted_keys: Vec<str> = Vec.with_capacity(raw_keys.len())
+    for i in 0..raw_keys.len() { sorted_keys.push(raw_keys[i].clone()) }
+    art_sort_strings(mut sorted_keys)
+    let first_meta = true
+    for i in 0..sorted_keys.len() {
+        let mk = sorted_keys[i]
+        if b.metadata.get_view(mk) is .Some(mv) {
+            art_kv_str(mut j, !first_meta, mk, mv)
+            first_meta = false
+        }
+    }
+    j.push_str("}}")
+
+    let json_len = j.len()
+    if json_len > ART_MAX_JSON_BYTES {
+        fail graph_err("bmdl", ".bmdl manifest json_len $json_len exceeds $ART_MAX_JSON_BYTES limit")
+    }
+    let payload_len = payload.len()
+    let out = std.bytes.Bytes.with_capacity(ART_MIN_FILE_BYTES + json_len + payload_len)
+    out.push_str(BMDL_MAGIC)
+    out.push_u32_le(BMDL_VERSION)
+    out.push_u32_le(json_len.to_u32())
+    out.push_bytes(j)
+    out.push_u64_le(payload_len)
+    out.push_bytes(payload)
+
+    let digest: [u8; 32] = std.hash.blake3(out)
+    for i in 0u64..32 {
+        out.push_byte(digest[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes and validates a `.bmdl` v1 byte slice.
+///
+/// Verifies magic (`"BMDL"`), version (`1`), trailing 32-byte BLAKE3 digest, strict UTF-8
+/// JSON manifest via `parse_json_bytes`, and exact payload slice bounds.
+pub fn decode_bmdl(bytes: [u8]) -> BmdlBundle fails { GraphError } {
+    if bytes.len() < ART_MIN_FILE_BYTES {
+        fail graph_err("bmdl", "truncated .bmdl artifact: got ${bytes.len()} bytes, need >= $ART_MIN_FILE_BYTES")
+    }
+    if bytes[0] != 'B' || bytes[1] != 'M' || bytes[2] != 'D' || bytes[3] != 'L' {
+        fail graph_err("bmdl", "invalid .bmdl magic header (expected 'BMDL')")
+    }
+
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.take(4)
+    let .Some(version) = r.u32_le() else { fail graph_err("bmdl", "truncated .bmdl version") }
+    if version != BMDL_VERSION {
+        fail graph_err("bmdl", "unsupported .bmdl version $version (expected $BMDL_VERSION)")
+    }
+    let .Some(json_len_u32) = r.u32_le() else { fail graph_err("bmdl", "truncated .bmdl json_len") }
+    let json_len = json_len_u32.to_u64()
+    if json_len > ART_MAX_JSON_BYTES {
+        fail graph_err("bmdl", ".bmdl json_len $json_len exceeds $ART_MAX_JSON_BYTES limit")
+    }
+
+    // Verify trailing 32-byte BLAKE3 digest before trusting JSON or payload contents.
+    let body_end = bytes.len() - 32
+    let body = bytes[0..body_end]
+    let expected: [u8; 32] = std.hash.blake3(body)
+    let diff: u8 = 0
+    for i in 0u64..32 {
+        diff |= expected[i] ^ bytes[body_end + i]
+    }
+    if diff != 0 {
+        fail graph_err("bmdl_checksum", ".bmdl BLAKE3 digest mismatch (corrupted or tampered artifact)")
+    }
+
+    let json_end = art_checked_add(ART_HEADER_FIXED_BYTES, json_len, "json_len overflow")?
+    let pay_len_end = art_checked_add(json_end, 8, "payload header offset overflow")?
+    if pay_len_end > body_end {
+        fail graph_err("bmdl", "truncated .bmdl manifest: json_len $json_len exceeds body size $body_end")
+    }
+
+    let pr = std.bytes.Reader.new(bytes[json_end..pay_len_end])
+    let .Some(payload_len) = pr.u64_le() else { fail graph_err("bmdl", "truncated .bmdl payload_len") }
+    let payload_end = art_checked_add(pay_len_end, payload_len, "payload_len overflow")?
+    if payload_end != body_end {
+        fail graph_err("bmdl", ".bmdl payload_len mismatch: header ends at $payload_end, body ends at $body_end")
+    }
+
+    let json_slice = bytes[ART_HEADER_FIXED_BYTES..json_end]
+    try { std.bytes.validate_utf8(json_slice)? } catch {
+        std.Malformed { .. } => fail graph_err("bmdl", ".bmdl manifest is not valid UTF-8")
+    }
+    let root = parse_json_bytes(json_slice)?
+    if !(root is .Obj(_)) {
+        fail graph_err("bmdl", ".bmdl manifest root must be a JSON object")
+    }
+
+    let model_name = art_req_str(root, "model_name", "manifest")?
+    let fingerprint = art_req_str(root, "fingerprint", "manifest")?
+    let chip_id = art_req_str(root, "chip_id", "manifest")?
+    let toolchain_version = art_req_str(root, "toolchain_version", "manifest")?
+    let mode_str = art_req_str(root, "mode_str", "manifest")?
+    let tier_str = art_req_str(root, "tier_str", "manifest")?
+    let graph_ir = art_req_str(root, "graph_ir", "manifest")?
+    let total_arena_bytes = art_req_u64(root, "total_arena_bytes", "manifest")?
+    let original_op_count = art_req_u64(root, "original_op_count", "manifest")?
+    let fused_group_count = art_req_u64(root, "fused_group_count", "manifest")?
+    let rules_applied_count = art_req_u32(root, "rules_applied_count", "manifest")?
+    let plan_json = art_req_str(root, "plan_json", "manifest")?
+
+    let weights: Vec<WeightManifestEntry> = []
+    let .Some(w_val) = root.get("weights") else {
+        fail graph_err("bmdl", "manifest missing array field 'weights'")
+    }
+    match w_val {
+        .Arr(items) => {
+            for i in 0..items.len() {
+                let ctx = "weights[$i]"
+                let it = items[i]
+                let name = art_req_str(it, "name", ctx)?
+                let dt_s = art_req_str(it, "dtype", ctx)?
+                let .Some(dtype) = art_dtype_from_str(dt_s) else {
+                    fail graph_err("bmdl", "$ctx has unknown dtype '$dt_s'")
+                }
+                let .Some(shape) = it.get_u64_list("shape") else {
+                    fail graph_err("bmdl", "$ctx missing u64 array 'shape'")
+                }
+                let quant = art_req_str(it, "quant", ctx)?
+                let wbytes = art_req_u64(it, "bytes", ctx)?
+                let requires_grad = art_req_bool(it, "requires_grad", ctx)?
+                weights.push(WeightManifestEntry { name, dtype, shape, quant, bytes: wbytes, requires_grad })
+            }
+        }
+        _ => fail graph_err("bmdl", "manifest field 'weights' must be a JSON array")
+    }
+
+    let payload_slice = bytes[pay_len_end..payload_end]
+    let kernels: Vec<KernelBlob> = []
+    let .Some(k_val) = root.get("kernels") else {
+        fail graph_err("bmdl", "manifest missing array field 'kernels'")
+    }
+    match k_val {
+        .Arr(items) => {
+            let slices: Vec<(u64, u64)> = []
+            let total_copied: u64 = 0
+            for i in 0..items.len() {
+                let ctx = "kernels[$i]"
+                let it = items[i]
+                let name = art_req_str(it, "name", ctx)?
+                let entry = art_req_str(it, "entry", ctx)?
+                let msl_off = art_req_u64(it, "msl_off", ctx)?
+                let msl_len = art_req_u64(it, "msl_len", ctx)?
+                let msl_end = art_checked_add(msl_off, msl_len, "$ctx msl slice overflow")?
+                if msl_end > payload_len {
+                    fail graph_err("bmdl", "$ctx msl slice [$msl_off, $msl_end) exceeds payload_len $payload_len")
+                }
+                total_copied = art_checked_add(total_copied, msl_len, "$ctx total payload overflow")?
+                if total_copied > payload_len {
+                    fail graph_err("bmdl", ".bmdl kernel payload slices exceed payload_len $payload_len")
+                }
+                if msl_len > 0 {
+                    slices.push((msl_off, msl_end))
+                }
+                let msl = try { std.bytes.to_str(payload_slice[msl_off..msl_end])? } catch {
+                    std.Malformed { .. } => fail graph_err("bmdl", "$ctx msl payload is not valid UTF-8")
+                }
+
+                let lib_off = art_req_u64(it, "metallib_off", ctx)?
+                let lib_len = art_req_u64(it, "metallib_len", ctx)?
+                let lib_end = art_checked_add(lib_off, lib_len, "$ctx metallib slice overflow")?
+                if lib_end > payload_len {
+                    fail graph_err("bmdl", "$ctx metallib slice [$lib_off, $lib_end) exceeds payload_len $payload_len")
+                }
+                total_copied = art_checked_add(total_copied, lib_len, "$ctx total payload overflow")?
+                if total_copied > payload_len {
+                    fail graph_err("bmdl", ".bmdl kernel payload slices exceed payload_len $payload_len")
+                }
+                if lib_len > 0 {
+                    slices.push((lib_off, lib_end))
+                }
+                let metallib = art_slice_to_vec(payload_slice[lib_off..lib_end])
+
+                let tg_x = art_req_u32(it, "tg_x", ctx)?
+                let tg_y = art_req_u32(it, "tg_y", ctx)?
+                let tg_z = art_req_u32(it, "tg_z", ctx)?
+                let grid_x = art_req_u32(it, "grid_x", ctx)?
+                let grid_y = art_req_u32(it, "grid_y", ctx)?
+                let grid_z = art_req_u32(it, "grid_z", ctx)?
+                let static_tg_bytes = art_req_u32(it, "static_tg_bytes", ctx)?
+                let is_persistent = art_req_bool(it, "is_persistent", ctx)?
+                kernels.push(KernelBlob {
+                    name
+                    entry
+                    msl
+                    metallib
+                    tg_x
+                    tg_y
+                    tg_z
+                    grid_x
+                    grid_y
+                    grid_z
+                    static_tg_bytes
+                    is_persistent
+                })
+            }
+            art_sort_ranges(mut slices)
+            for si in 1..slices.len() {
+                if slices[si].0 < slices[si - 1].1 {
+                    fail graph_err("bmdl", "overlapping .bmdl payload slices [${slices[si - 1].0}, ${slices[si - 1].1}) and [${slices[si].0}, ${slices[si].1})")
+                }
+            }
+        }
+        _ => fail graph_err("bmdl", "manifest field 'kernels' must be a JSON array")
+    }
+
+    let metadata: Map<str, str> = Map.new()
+    if root.get("metadata") is .Some(m_val) {
+        match m_val {
+            .Obj(m) => {
+                let mkeys = m.keys_view()
+                for i in 0..mkeys.len() {
+                    let mk = mkeys[i]
+                    if m.get_view(mk) is .Some(mv) {
+                        let .Some(s) = mv.as_str() else {
+                            fail graph_err("bmdl", "metadata['$mk'] must be a string")
+                        }
+                        metadata.insert(mk.clone(), move s)
+                    }
+                }
+            }
+            .Null => ()
+            _ => fail graph_err("bmdl", "manifest field 'metadata' must be a JSON object")
+        }
+    }
+
+    BmdlBundle {
+        model_name
+        fingerprint
+        chip_id
+        toolchain_version
+        mode_str
+        tier_str
+        graph_ir
+        total_arena_bytes
+        original_op_count
+        fused_group_count
+        rules_applied_count
+        weights
+        kernels
+        plan_json
+        metadata
+    }
+}
+
+priv fn art_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Returns a concise human-readable summary of a `BmdlBundle`.
+pub fn bmdl_summary(b: BmdlBundle) -> str {
+    let total_w_bytes: u64 = 0
+    for i in 0..b.weights.len() {
+        total_w_bytes = art_sat_add(total_w_bytes, b.weights[i].bytes)
+    }
+    let total_msl_bytes: u64 = 0
+    let total_lib_bytes: u64 = 0
+    for i in 0..b.kernels.len() {
+        total_msl_bytes = art_sat_add(total_msl_bytes, b.kernels[i].msl.len())
+        total_lib_bytes = art_sat_add(total_lib_bytes, b.kernels[i].metallib.len())
+    }
+    let fp_short = if b.fingerprint.len() > 16 && b.fingerprint.is_char_boundary(16) {
+        let sub: view str = b.fingerprint[0..16]
+        sub.to_owned()
+    } else {
+        b.fingerprint.clone()
+    }
+    "BMDL v$BMDL_VERSION '${b.model_name}' chip=${b.chip_id} mode=${b.mode_str} tier=${b.tier_str} fp=$fp_short ops=${b.original_op_count}->${b.fused_group_count} rules=${b.rules_applied_count} arena=${b.total_arena_bytes}B weights=${b.weights.len()}(${total_w_bytes}B) kernels=${b.kernels.len()}(msl=${total_msl_bytes}B,metallib=${total_lib_bytes}B)"
+}

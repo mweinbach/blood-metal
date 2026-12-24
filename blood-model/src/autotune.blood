@@ -1,0 +1,849 @@
+namespace blood_model
+
+/// Evaluation result for a single `TileSchedule` candidate tested by `autotune_matmul`.
+pub struct TuneCandidateResult {
+    pub sched: blood_metal_graph.TileSchedule
+    pub label: str
+    pub compile_ok: bool
+    pub verify_ok: bool
+    pub max_abs: f64
+    pub median_ns: u64
+    pub gflops_x10: u64
+    pub gbps_x10: u64
+    pub error: str
+}
+
+/// Summary report returned by `autotune_matmul`.
+pub struct TuneReport {
+    pub shape_key: str
+    pub chip_id: str
+    pub cache_hit: bool
+    pub best_idx: u64
+    pub candidates: Vec<TuneCandidateResult>
+    pub baseline_ns: u64
+    pub best_ns: u64
+    pub speedup_x100: u64
+}
+
+priv fn at_hex_nibble(v: u8) -> str {
+    match v & 0xF {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+priv fn at_shape_key(m: u64, n: u64, k: u64, dtype: blood_metal_graph.DType, trans_b: bool, chip_id: str) -> str {
+    let tb = if trans_b { "T" } else { "N" }
+    let raw = "v3:${blood_metal_graph.VERSION}|$chip_id|${dtype.short_name()}|${m}x${n}x${k}|tb=$tb"
+    let h = std.hash.Blake3.new()
+    h.update(raw)
+    let digest: [u8; 32] = h.finish()
+    let b = std.text.Builder.new()
+    b.push_str(chip_id)
+    b.push_str("_")
+    b.push_str(dtype.short_name())
+    b.push_str("_")
+    b.push_u64(m)
+    b.push_str("x")
+    b.push_u64(n)
+    b.push_str("x")
+    b.push_u64(k)
+    b.push_str("_")
+    b.push_str(tb)
+    b.push_str("_")
+    for i in 0..8 {
+        let byte = digest[i]
+        b.push_str(at_hex_nibble(byte >> 4))
+        b.push_str(at_hex_nibble(byte & 0xF))
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn at_backend_str(b: blood_metal_graph.MatMulBackend) -> str {
+    match b {
+        .Gemv1Row => "gemv1"
+        .GemvBm => "gemv_bm"
+        .SimdgroupTiled => "sg_tiled"
+        .MppMatMul2d => "mpp"
+        .NaiveTiled => "naive_tiled"
+        .GroupedRagged => "grouped_ragged"
+    }
+}
+
+priv fn at_backend_from_str(s: str) -> blood_metal_graph.MatMulBackend {
+    if s == "gemv1" { return .Gemv1Row }
+    if s == "gemv_bm" { return .GemvBm }
+    if s == "sg_tiled" { return .SimdgroupTiled }
+    if s == "mpp" { return .MppMatMul2d }
+    if s == "grouped_ragged" { return .GroupedRagged }
+    .NaiveTiled
+}
+
+priv fn at_sched_label(sc: blood_metal_graph.TileSchedule) -> str {
+    let bt = at_backend_str(sc.backend)
+    match sc.backend {
+        .Gemv1Row => "${bt}(sg=${sc.simd_groups},tg=${sc.tg_x})"
+        .GemvBm => "${bt}(bm=${sc.bm_rows},sg=${sc.simd_groups},tg=${sc.tg_x})"
+        .MppMatMul2d => {
+            let dk = if sc.bk_dynamic && sc.split_k <= 1 { "dyn" } else { "${sc.tile_k}" }
+            if sc.split_k > 1 {
+                "${bt}(${sc.tile_m}x${sc.tile_n}x${dk},sk=${sc.split_k})"
+            } else {
+                "${bt}(${sc.tile_m}x${sc.tile_n}x${dk})"
+            }
+        }
+        _ => "${bt}(${sc.tile_m}x${sc.tile_n}x${sc.tile_k},sk=${sc.split_k})"
+    }
+}
+
+priv fn at_sched_same(a: blood_metal_graph.TileSchedule, b: blood_metal_graph.TileSchedule) -> bool {
+    a.backend == b.backend
+        && a.tile_m == b.tile_m
+        && a.tile_n == b.tile_n
+        && a.tile_k == b.tile_k
+        && a.bm_rows == b.bm_rows
+        && a.tg_x == b.tg_x
+        && a.tg_y == b.tg_y
+        && a.tg_z == b.tg_z
+        && a.simd_groups == b.simd_groups
+        && a.split_k == b.split_k
+        && a.bk_dynamic == b.bk_dynamic
+}
+
+priv fn at_push_unique(mut xs: Vec<blood_metal_graph.TileSchedule>, s: blood_metal_graph.TileSchedule) {
+    for i in 0..xs.len() {
+        if at_sched_same(xs[i], s) {
+            return
+        }
+    }
+    xs.push(s.clone())
+}
+
+priv fn at_default_sched_template(backend: blood_metal_graph.MatMulBackend) -> blood_metal_graph.TileSchedule {
+    blood_metal_graph.TileSchedule {
+        backend
+        tile_m: 16
+        tile_n: 16
+        tile_k: 16
+        bk_dynamic: false
+        tile_v: 16
+        chunk_c: 1
+        bm_rows: 1
+        tg_x: 128
+        tg_y: 1
+        tg_z: 1
+        simd_groups: 4
+        split_k: 1
+        vec_width: 4
+        stage_a_tg: true
+        stage_b_tg: true
+        static_tg_bytes: 0
+        est_regs_32b: 48
+        use_persistent: false
+        persistent_tgs: 0
+        accum_f32: true
+    }
+}
+
+priv fn at_rate_x10(work: f64, ns: u64) -> u64 {
+    if ns == 0 || work <= 0.0 || !std.f64.is_finite(work) {
+        return 0
+    }
+    let val = (work * 10.0) / ns.to_f64()
+    if !std.f64.is_finite(val) || val <= 0.0 {
+        0
+    } else if val >= std.u64.MAX.to_f64() {
+        std.u64.MAX
+    } else {
+        val.to_u64()
+    }
+}
+
+priv fn at_ratio_x100(num: u64, den: u64) -> u64 {
+    if den == 0 || num == 0 {
+        return 100
+    }
+    if num <= std.u64.MAX / 100 {
+        (num * 100) / den
+    } else {
+        ((num.to_f64() * 100.0) / den.to_f64()).to_u64()
+    }
+}
+
+priv fn at_make_plan(base: blood_metal_graph.CompiledPlan, cg: blood_metal_graph.CodegenResult) -> blood_metal_graph.CompiledPlan {
+    blood_metal_graph.CompiledPlan {
+        name: base.name.clone()
+        fingerprint: base.fingerprint.clone()
+        chip_id: base.chip_id.clone()
+        chip_name: base.chip_name.clone()
+        gpu_gen: base.gpu_gen
+        mode: base.mode
+        graph: base.graph.clone()
+        original_op_count: base.original_op_count
+        cse_eliminated: base.cse_eliminated
+        const_folded: base.const_folded
+        egraph_stats: base.egraph_stats.clone()
+        fusion: base.fusion.clone()
+        arena: base.arena.clone()
+        cost: base.cost
+        codegen: cg.clone()
+        layer3_errors: base.layer3_errors.clone()
+    }
+}
+
+priv fn at_hex_nib_u8(v: u8) -> u8 {
+    let x = v & 0xF
+    if x < 10 { 48 + x } else { 87 + x }
+}
+
+priv fn at_push_json_str(mut b: std.text.Builder, s: str) {
+    let raw = std.bytes.Bytes.with_capacity(s.len() + 2)
+    raw.push_byte(34)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            raw.push_str("\\\"")
+        } else if ch == 92 {
+            raw.push_str("\\\\")
+        } else if ch == 8 {
+            raw.push_str("\\b")
+        } else if ch == 12 {
+            raw.push_str("\\f")
+        } else if ch == 10 {
+            raw.push_str("\\n")
+        } else if ch == 13 {
+            raw.push_str("\\r")
+        } else if ch == 9 {
+            raw.push_str("\\t")
+        } else if ch < 0x20 {
+            raw.push_str("\\u00")
+            raw.push_byte(at_hex_nib_u8(ch >> 4))
+            raw.push_byte(at_hex_nib_u8(ch & 0xF))
+        } else {
+            raw.push_byte(ch)
+        }
+    }
+    raw.push_byte(34)
+    let encoded = try { raw.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+    b.push_str(encoded)
+}
+
+priv struct CacheEntry {
+    sched: blood_metal_graph.TileSchedule
+    label: str
+    best_ns: u64
+    baseline_ns: u64
+    max_abs: f64
+    gflops_x10: u64
+    gbps_x10: u64
+}
+
+priv fn at_load_cache(path: str) -> Map<str, CacheEntry> needs { std.sys.Fs } {
+    let out: Map<str, CacheEntry> = Map.new()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return out
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return out
+        std.Malformed { .. } => return out
+    }
+    let root = try { blood_metal_graph.parse_json(text)? } catch {
+        blood_metal_graph.GraphError { .. } => return out
+    }
+    match root {
+        .Obj(m) => {
+            let keys = m.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if m.get_view(k) is .Some(v) {
+                    let bstr = v.get_str("backend") ?? "naive_tiled"
+                    let sc = at_default_sched_template(at_backend_from_str(bstr))
+                    sc.tile_m = (v.get_u64("tile_m") ?? 16).to_u32()
+                    sc.tile_n = (v.get_u64("tile_n") ?? 16).to_u32()
+                    sc.tile_k = (v.get_u64("tile_k") ?? 16).to_u32()
+                    sc.bm_rows = (v.get_u64("bm_rows") ?? 1).to_u32()
+                    sc.tg_x = (v.get_u64("tg_x") ?? 128).to_u32()
+                    sc.tg_y = (v.get_u64("tg_y") ?? 1).to_u32()
+                    sc.simd_groups = (v.get_u64("simd_groups") ?? 4).to_u32()
+                    let raw_sk = (v.get_u64("split_k") ?? 1).to_u32()
+                    sc.split_k = if raw_sk == 0 { 1 } else { raw_sk }
+                    sc.bk_dynamic = v.get_bool("bk_dynamic") ?? false
+                    let lbl = v.get_str("label") ?? at_sched_label(sc)
+                    out.insert(k.clone(), CacheEntry {
+                        sched: sc
+                        label: lbl
+                        best_ns: v.get_u64("best_ns") ?? 0
+                        baseline_ns: v.get_u64("baseline_ns") ?? 0
+                        max_abs: v.get_f64("max_abs") ?? 0.0
+                        gflops_x10: v.get_u64("gflops_x10") ?? 0
+                        gbps_x10: v.get_u64("gbps_x10") ?? 0
+                    })
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+priv fn at_save_cache(path: str, entries: Map<str, CacheEntry>) needs { std.sys.Fs } fails { ModelError } {
+    let b = std.text.Builder.new()
+    b.push_str("{\n")
+    let keys = entries.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(e) = entries.get_view(k) else { continue }
+        if i > 0 {
+            b.push_str(",\n")
+        }
+        b.push_str("  ")
+        at_push_json_str(mut b, k)
+        b.push_str(": {")
+        b.push_str("\"label\":")
+        at_push_json_str(mut b, e.label)
+        b.push_str(",\"backend\":")
+        at_push_json_str(mut b, at_backend_str(e.sched.backend))
+        b.push_str(",\"tile_m\":")
+        b.push_u64(e.sched.tile_m.to_u64())
+        b.push_str(",\"tile_n\":")
+        b.push_u64(e.sched.tile_n.to_u64())
+        b.push_str(",\"tile_k\":")
+        b.push_u64(e.sched.tile_k.to_u64())
+        b.push_str(",\"bm_rows\":")
+        b.push_u64(e.sched.bm_rows.to_u64())
+        b.push_str(",\"tg_x\":")
+        b.push_u64(e.sched.tg_x.to_u64())
+        b.push_str(",\"tg_y\":")
+        b.push_u64(e.sched.tg_y.to_u64())
+        b.push_str(",\"simd_groups\":")
+        b.push_u64(e.sched.simd_groups.to_u64())
+        b.push_str(",\"split_k\":")
+        b.push_u64(e.sched.split_k.to_u64())
+        b.push_str(",\"bk_dynamic\":")
+        b.push_str(if e.sched.bk_dynamic { "true" } else { "false" })
+        b.push_str(",\"best_ns\":")
+        b.push_u64(e.best_ns)
+        b.push_str(",\"baseline_ns\":")
+        b.push_u64(e.baseline_ns)
+        b.push_str(",\"max_abs\":")
+        let ma = if std.f64.is_finite(e.max_abs) { e.max_abs } else { 0.0 }
+        b.push_str("$ma")
+        b.push_str(",\"gflops_x10\":")
+        b.push_u64(e.gflops_x10)
+        b.push_str(",\"gbps_x10\":")
+        b.push_u64(e.gbps_x10)
+        b.push_str("}")
+    }
+    b.push_str("\n}\n")
+    let text = std.text.Builder.finish(move b)
+    try { std.sys.write_text(path, text)? } catch {
+        e => fail wrap_io_err("write autotune cache '$path'", e)
+    }
+}
+
+priv fn at_encode_vals(vals: [f64], dt: blood_metal_graph.DType) -> Vec<u8> fails { ModelError } {
+    let f32s: Vec<f32> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        f32s.push(vals[i].to_f32())
+    }
+    try { blood_metal_graph.encode_f32_to_bytes(f32s, dt)? } catch {
+        e => fail wrap_graph_err("encode autotune tensor ${dt.short_name()}", e)
+    }
+}
+
+priv fn at_decode_f32(raw: [u8], dt: blood_metal_graph.DType, numel: u64) -> Vec<f32> fails { ModelError } {
+    try { blood_metal_graph.decode_tensor_to_f32(raw, dt, numel)? } catch {
+        e => fail wrap_graph_err("decode autotune tensor ${dt.short_name()}", e)
+    }
+}
+
+/// Autotunes a dense `LinearQ` matmul `[M, K] @ [N, K]^T` (or `[K, N]` if `!trans_b`) on the
+/// live Metal GPU using `CounterHeap` precise timestamps and Successive Halving (2-iter screen,
+/// full `iters` on top 4). Every candidate is verified against a live baseline using Layer 4
+/// `compare_f32_to_f64` before it can win. Results are optionally cached by BLAKE3 shape key.
+pub fn autotune_matmul(
+    m: u64,
+    n: u64,
+    k: u64,
+    dtype: blood_metal_graph.DType,
+    trans_b: bool,
+    chip: blood_metal.ChipSpec,
+    warmup: u32,
+    iters: u32,
+    cache_path: Option<str>,
+) -> TuneReport needs { blood_metal_rt.MetalSys, std.sys.Fs } fails { ModelError } {
+    if m == 0 || n == 0 || k == 0 {
+        fail model_err("autotune_matmul requires m, n, k > 0 (got ${m}x${n}x${k})")
+    }
+    let shape_key = at_shape_key(m, n, k, dtype, trans_b, chip.id)
+
+    // 1. Check BLAKE3 cache if provided.
+    if cache_path is .Some(cp) {
+        let cached = at_load_cache(cp)
+        if cached.get_view(shape_key) is .Some(ent) {
+            let cand = TuneCandidateResult {
+                sched: ent.sched.clone()
+                label: ent.label.clone()
+                compile_ok: true
+                verify_ok: true
+                max_abs: ent.max_abs
+                median_ns: ent.best_ns
+                gflops_x10: ent.gflops_x10
+                gbps_x10: ent.gbps_x10
+                error: ""
+            }
+            return TuneReport {
+                shape_key
+                chip_id: chip.id.clone()
+                cache_hit: true
+                best_idx: 0
+                candidates: [cand]
+                baseline_ns: ent.baseline_ns
+                best_ns: ent.best_ns
+                speedup_x100: at_ratio_x100(ent.baseline_ns, ent.best_ns)
+            }
+        }
+    }
+
+    // 2. Build single-op `LinearQ` graph.
+    let g = blood_metal_graph.Graph.new("autotune_matmul")
+    let a = g.input("a", dtype, blood_metal_graph.Shape.d2(m, k))
+    let b_sh = if trans_b { blood_metal_graph.Shape.d2(n, k) } else { blood_metal_graph.Shape.d2(k, n) }
+    let b = g.param("b", dtype, b_sh, false)
+    let attr = blood_metal_graph.LinearQAttr {
+        trans_a: false
+        trans_b
+        has_bias: false
+        quant: .None
+        has_scales: false
+        has_qbias: false
+        accum_dtype: .F32
+    }
+    let c = g.linear_q(a, b, .None, .None, .None, attr)
+    g.mark_output(c)
+
+    let mode: blood_metal_graph.CompileMode = if m == 1 { .InferenceDecode } else { .InferencePrefill }
+    let opts = blood_metal_graph.CompileOptions {
+        mode
+        opt: blood_metal_graph.OptConfig.o0()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+    let base_plan = try { blood_metal_graph.compile_graph(g, chip, opts)? } catch {
+        e => fail wrap_graph_err("compile baseline matmul", e)
+    }
+    if base_plan.fusion.groups.is_empty() {
+        fail model_err("autotune_matmul: fusion produced 0 groups")
+    }
+    let grp = base_plan.fusion.groups[0].clone()
+    let a_id = base_plan.graph.inputs[0]
+    let b_id = base_plan.graph.params[0]
+    let c_id = base_plan.graph.outputs[0]
+
+    // Deterministic input data scaled by 1/sqrt(k) for numerical stability across F16/BF16/F32.
+    let rng = blood_metal_graph.Rng.new(0xA107_100E)
+    let scale = 1.0 / std.f64.sqrt(k.to_f64())
+    let a_vals: Vec<f64> = Vec.with_capacity(m * k)
+    for _ in 0..(m * k) {
+        a_vals.push(rng.next_normal() * scale)
+    }
+    let b_vals: Vec<f64> = Vec.with_capacity(n * k)
+    for _ in 0..(n * k) {
+        b_vals.push(rng.next_normal() * scale)
+    }
+    let a_bytes = at_encode_vals(a_vals, dtype)?
+    let b_bytes = at_encode_vals(b_vals, dtype)?
+
+    // 3. Run live baseline (`NaiveTiled` 16x16x16, falling back to `base_plan`) to capture reference output.
+    let naive_sched = at_default_sched_template(.NaiveTiled)
+    naive_sched.tile_m = 16
+    naive_sched.tile_n = 16
+    naive_sched.tile_k = 16
+    naive_sched.tg_x = 16
+    naive_sched.tg_y = 16
+    let ref_plan_opt: Option<blood_metal_graph.CompiledPlan> = try {
+        let rcg = blood_metal_graph.compile_group_candidate(base_plan.graph, grp, naive_sched, chip, 2, "ref")?
+        let ref_all_ok = !rcg.kernels.is_empty()
+        for rki in 0..rcg.kernels.len() {
+            if !rcg.kernels[rki].compile_ok {
+                ref_all_ok = false
+                break
+            }
+        }
+        if ref_all_ok {
+            .Some(at_make_plan(base_plan, rcg))
+        } else {
+            .None
+        }
+    } catch {
+        blood_metal_graph.GraphError { .. } => .None
+    }
+    let ref_plan = match ref_plan_opt {
+        .Some(p) => p
+        .None => base_plan.clone()
+    }
+    let ref_sess = GpuSession.new(ref_plan, true)?
+    defer { GpuSession.release(move ref_sess) }
+    ref_sess.write_node_bytes(a_id, a_bytes)?
+    ref_sess.write_node_bytes(b_id, b_bytes)?
+    let _ = ref_sess.run()?
+    let ref_raw = ref_sess.read_node_bytes(c_id)?
+    let ref_f32 = at_decode_f32(ref_raw, dtype, m * n)?
+    let ref_f64: Vec<f64> = Vec.with_capacity(ref_f32.len())
+    for i in 0..ref_f32.len() {
+        ref_f64.push(ref_f32[i].to_f64())
+    }
+    let ref_stats = ref_sess.bench(warmup, if iters > 0 { iters } else { 4 })?
+    let baseline_ns = ref_stats.median_ns
+
+    // 4. Enumerate feasible schedules and ensure required backend families are present.
+    let enum_cfg = blood_metal_graph.OptConfig.default_infer()
+    let scheds = blood_metal_graph.enumerate_schedules(base_plan.graph, grp, chip, mode, enum_cfg)
+    let g1 = at_default_sched_template(.Gemv1Row)
+    g1.tile_m = 1
+    g1.tile_n = 4
+    g1.tile_k = 64
+    g1.tg_x = 128
+    g1.simd_groups = 4
+    at_push_unique(mut scheds, g1)
+
+    let gbm = at_default_sched_template(.GemvBm)
+    gbm.tile_m = 4
+    gbm.bm_rows = 4
+    gbm.tile_n = 4
+    gbm.tile_k = 64
+    gbm.tg_x = 128
+    gbm.simd_groups = 4
+    at_push_unique(mut scheds, gbm)
+
+    let sg = at_default_sched_template(.SimdgroupTiled)
+    sg.tile_m = 32
+    sg.tile_n = 32
+    sg.tile_k = 16
+    sg.tg_x = 128
+    sg.simd_groups = 4
+    at_push_unique(mut scheds, sg)
+
+    at_push_unique(mut scheds, naive_sched)
+
+    if chip.gpu_gen >= 15 && (dtype is .F16 | .BF16) && m >= 8 && n >= 16 && k >= 16 && (m % 8 == 0) && (n % 8 == 0) && (k % 8 == 0) {
+        let mpp = at_default_sched_template(.MppMatMul2d)
+        mpp.tile_m = 32
+        mpp.tile_n = 32
+        mpp.tile_k = 32
+        mpp.bk_dynamic = true
+        mpp.tg_x = 128
+        mpp.simd_groups = 4
+        at_push_unique(mut scheds, mpp)
+
+        if k >= 256 {
+            let sk_vals: [u32; 3] = [2, 4, 8]
+            let mpp_tiles: [(u32, u32); 2] = [(32, 32), (32, 64)]
+            for ti in 0u64..2 {
+                for ski in 0u64..3 {
+                    let msk = at_default_sched_template(.MppMatMul2d)
+                    msk.tile_m = mpp_tiles[ti].0
+                    msk.tile_n = mpp_tiles[ti].1
+                    msk.tile_k = 32
+                    msk.bk_dynamic = false
+                    msk.split_k = sk_vals[ski]
+                    msk.tg_x = 128
+                    msk.simd_groups = 4
+                    at_push_unique(mut scheds, msk)
+                }
+            }
+        }
+    }
+
+    // Deduplicate candidate schedules (including split_k > 1 schedules).
+    let unique: Vec<blood_metal_graph.TileSchedule> = []
+    for i in 0..scheds.len() {
+        at_push_unique(mut unique, scheds[i])
+    }
+
+    let flops: f64 = 2.0 * m.to_f64() * n.to_f64() * k.to_f64()
+    let bytes_moved: f64 = (dtype.storage_bytes(m * k) + dtype.storage_bytes(n * k) + dtype.storage_bytes(m * n)).to_f64()
+    let preset: blood_metal_graph.GatePreset = match dtype {
+        .F32 => .F32
+        .F16 => .F16
+        .BF16 => .BF16
+        _ => .Loose
+    }
+
+    // 5. Stage 1 of Successive Halving: compile, verify equivalence, quick 2-iter screen.
+    let results: Vec<TuneCandidateResult> = Vec.with_capacity(unique.len())
+    let passing_idxs: Vec<u64> = []
+    let passing_plans: Vec<blood_metal_graph.CompiledPlan> = []
+    let seen_fps: Set<str> = Set.new()
+
+    for ci in 0..unique.len() {
+        let sc = unique[ci].clone()
+        let lbl = at_sched_label(sc)
+        let cg_res: Result<blood_metal_graph.CodegenResult, ModelError> = try {
+            try { blood_metal_graph.compile_group_candidate(base_plan.graph, grp, sc, chip, 2, "c$ci")? } catch {
+                e => fail wrap_graph_err("codegen", e)
+            }
+        }
+        match cg_res {
+            .Err(e) => {
+                results.push(TuneCandidateResult {
+                    sched: sc, label: lbl, compile_ok: false, verify_ok: false,
+                    max_abs: 0.0, median_ns: 0, gflops_x10: 0, gbps_x10: 0, error: e.message
+                })
+            }
+            .Ok(cg) => {
+                let all_k_ok = true
+                let any_tensor = false
+                let k_err = ""
+                let fp_b = std.hash.Blake3.new()
+                for ki in 0..cg.kernels.len() {
+                    let ck = cg.kernels[ki]
+                    if !ck.compile_ok {
+                        all_k_ok = false
+                        k_err = if ck.diagnostics.is_empty() { "compile failed" } else { ck.diagnostics[0].clone() }
+                        break
+                    }
+                    if ck.uses_tensors {
+                        any_tensor = true
+                    }
+                    fp_b.update(ck.msl.replace(ck.entry, "__e__"))
+                }
+                if !all_k_ok {
+                    results.push(TuneCandidateResult {
+                        sched: sc, label: lbl, compile_ok: false, verify_ok: false,
+                        max_abs: 0.0, median_ns: 0, gflops_x10: 0, gbps_x10: 0, error: k_err
+                    })
+                    continue
+                }
+                if (sc.backend is .MppMatMul2d) && !any_tensor {
+                    results.push(TuneCandidateResult {
+                        sched: sc, label: lbl, compile_ok: false, verify_ok: false,
+                        max_abs: 0.0, median_ns: 0, gflops_x10: 0, gbps_x10: 0,
+                        error: "mpp backend fell back to non-tensor kernel"
+                    })
+                    continue
+                }
+                for di in 0..cg.dispatches.len() {
+                    let ds = cg.dispatches[di]
+                    fp_b.update("${ds.grid_x},${ds.grid_y},${ds.grid_z},${ds.tg_x},${ds.tg_y},${ds.tg_z};")
+                }
+                let fpd: [u8; 32] = fp_b.finish()
+                let fp_tb = std.text.Builder.new()
+                for fi in 0..16 {
+                    fp_tb.push_str(at_hex_nibble(fpd[fi] >> 4))
+                    fp_tb.push_str(at_hex_nibble(fpd[fi] & 0xF))
+                }
+                let fp_str = std.text.Builder.finish(move fp_tb)
+                if seen_fps.contains(fp_str) {
+                    continue
+                }
+                seen_fps.insert(fp_str)
+                let cplan = at_make_plan(base_plan, cg)
+                let eval_res: Result<(bool, f64, u64), ModelError> = try {
+                    let sess = GpuSession.new(cplan, true)?
+                    defer { GpuSession.release(move sess) }
+                    sess.write_node_bytes(a_id, a_bytes)?
+                    sess.write_node_bytes(b_id, b_bytes)?
+                    let _ = sess.run()?
+                    let out_raw = sess.read_node_bytes(c_id)?
+                    let out_f32 = at_decode_f32(out_raw, dtype, m * n)?
+                    let (v_ok, dm) = blood_metal_graph.compare_f32_to_f64(out_f32, ref_f64, preset)
+                    if !v_ok {
+                        (false, dm.max_abs, 0)
+                    } else {
+                        let st = sess.bench(1, 2)?
+                        (true, dm.max_abs, st.median_ns)
+                    }
+                }
+                match eval_res {
+                    .Err(e) => {
+                        results.push(TuneCandidateResult {
+                            sched: sc, label: lbl, compile_ok: false, verify_ok: false,
+                            max_abs: 0.0, median_ns: 0, gflops_x10: 0, gbps_x10: 0, error: e.message
+                        })
+                    }
+                    .Ok((v_ok, max_abs, screen_ns)) => {
+                        let res_idx = results.len()
+                        results.push(TuneCandidateResult {
+                            sched: sc
+                            label: lbl
+                            compile_ok: true
+                            verify_ok: v_ok
+                            max_abs
+                            median_ns: screen_ns
+                            gflops_x10: at_rate_x10(flops, screen_ns)
+                            gbps_x10: at_rate_x10(bytes_moved, screen_ns)
+                            error: if v_ok { "" } else { "equivalence check failed (max_abs=$max_abs)" }
+                        })
+                        if v_ok {
+                            passing_idxs.push(res_idx)
+                            passing_plans.push(cplan)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if passing_idxs.is_empty() {
+        return TuneReport {
+            shape_key
+            chip_id: chip.id.clone()
+            cache_hit: false
+            best_idx: 0
+            candidates: results
+            baseline_ns
+            best_ns: 0
+            speedup_x100: 0
+        }
+    }
+
+    // 6. Stage 2 of Successive Halving: sort passing candidates by screen time and bench top 4.
+    let order: Vec<u64> = Vec.with_capacity(passing_idxs.len())
+    for i in 0..passing_idxs.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let key = order[i]
+        let key_ns = results[passing_idxs[key]].median_ns
+        let j = i
+        while j > 0 && results[passing_idxs[order[j - 1]]].median_ns > key_ns {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let full_iters = if iters > 0 { iters } else { 8 }
+    let top_k: u64 = if order.len() < 4 { order.len() } else { 4 }
+    let best_idx: u64 = passing_idxs[order[0]]
+    let best_ns: u64 = std.u64.MAX
+
+    for ti in 0..top_k {
+        let pi = order[ti]
+        let ci = passing_idxs[pi]
+        let st_res: Result<TimingStats, ModelError> = try {
+            let sess = GpuSession.new(passing_plans[pi], true)?
+            defer { GpuSession.release(move sess) }
+            sess.write_node_bytes(a_id, a_bytes)?
+            sess.write_node_bytes(b_id, b_bytes)?
+            sess.bench(warmup, full_iters)?
+        }
+        if st_res is .Ok(st) {
+            let med = st.median_ns
+            results[ci].median_ns = med
+            results[ci].gflops_x10 = at_rate_x10(flops, med)
+            results[ci].gbps_x10 = at_rate_x10(bytes_moved, med)
+            if med > 0 && med < best_ns {
+                best_ns = med
+                best_idx = ci
+            }
+        }
+    }
+    if best_ns == std.u64.MAX {
+        best_ns = results[best_idx].median_ns
+        if best_ns == 0 && baseline_ns > 0 {
+            best_ns = baseline_ns
+            results[best_idx].median_ns = best_ns
+        }
+    }
+
+    let speedup_x100 = at_ratio_x100(baseline_ns, best_ns)
+
+    // 7. Save winning candidate to cache if requested.
+    if cache_path is .Some(cp) {
+        let entries = at_load_cache(cp)
+        let win = results[best_idx]
+        entries.insert(shape_key.clone(), CacheEntry {
+            sched: win.sched.clone()
+            label: win.label.clone()
+            best_ns
+            baseline_ns
+            max_abs: win.max_abs
+            gflops_x10: win.gflops_x10
+            gbps_x10: win.gbps_x10
+        })
+        at_save_cache(cp, entries)?
+    }
+
+    TuneReport {
+        shape_key
+        chip_id: chip.id.clone()
+        cache_hit: false
+        best_idx
+        candidates: results
+        baseline_ns
+        best_ns
+        speedup_x100
+    }
+}
+
+/// Formats a `TuneReport` as a compact multi-line human-readable table.
+pub fn format_tune_report(r: TuneReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("=== autotune ")
+    b.push_str(r.shape_key)
+    b.push_str(" (chip=")
+    b.push_str(r.chip_id)
+    if r.cache_hit {
+        b.push_str(", CACHE HIT")
+    }
+    b.push_str(") ===\n")
+    for i in 0..r.candidates.len() {
+        let c = r.candidates[i]
+        let mark = if i == r.best_idx && c.verify_ok { "* " } else { "  " }
+        b.push_str(mark)
+        b.push_str(c.label)
+        b.push_str("  ")
+        if !c.compile_ok {
+            b.push_str("COMPILE_FAIL: ")
+            b.push_str(c.error)
+        } else if !c.verify_ok {
+            b.push_str("VERIFY_FAIL: ")
+            b.push_str(c.error)
+        } else {
+            b.push_str("ok  med=")
+            b.push_u64(c.median_ns)
+            b.push_str(" ns  ")
+            b.push_u64(c.gflops_x10 / 10)
+            b.push_str(".")
+            b.push_u64(c.gflops_x10 % 10)
+            b.push_str(" GF/s  ")
+            b.push_u64(c.gbps_x10 / 10)
+            b.push_str(".")
+            b.push_u64(c.gbps_x10 % 10)
+            b.push_str(" GB/s")
+        }
+        b.push_str("\n")
+    }
+    b.push_str("baseline=")
+    b.push_u64(r.baseline_ns)
+    b.push_str(" ns, best=")
+    b.push_u64(r.best_ns)
+    b.push_str(" ns, speedup=")
+    b.push_u64(r.speedup_x100 / 100)
+    b.push_str(".")
+    let sf = r.speedup_x100 % 100
+    if sf < 10 {
+        b.push_str("0")
+    }
+    b.push_u64(sf)
+    b.push_str("x\n")
+    std.text.Builder.finish(move b)
+}

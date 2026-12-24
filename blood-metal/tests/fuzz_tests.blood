@@ -1,0 +1,332 @@
+namespace blood_metal
+
+priv fn fuzz_corpus() -> Vec<str> {
+    [
+        "",
+        "\\",
+        "// note \\   \nfn f() -> i32 { 1 }\n",
+        "@host_name(\"unterm\\",
+        "#define OPEN(x) \\\n    if (x) {\n@kernel fn k() {}\n",
+        "#line 99999999999999999999\n#if 1\n",
+        "// 🚀é\n@kernel fn k() { let dot: f32 = 1.0\n let _ = dot }\n",
+        "0o78 0o10f 0x 0b2",
+        "namespace a\nimport \"missing.blood\"\n",
+        "@kernel fn k() { let x: Option<i32> = .Some(1)\n let .Some(v) = x else { return }\n let _ = v }\n",
+        "fn f() {\n let s = \"\"\"\n'\"'\n{\n\"\"\"\n let _ = s\n}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}\r\n",
+    ]
+}
+
+priv fn fuzz_tokens() -> Vec<str> {
+    [
+        "namespace ",
+        "import \"",
+        "pub ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "for ",
+        "in ",
+        "fn ",
+        "let ",
+        "mut ",
+        "const ",
+        "if ",
+        "else ",
+        "is ",
+        "match ",
+        "return ",
+        "Option<",
+        ".Some(",
+        ".None",
+        "@kernel ",
+        "@buffer(0) ",
+        "Vec4<f32>",
+        "Device<f32>",
+        "#define ",
+        "#if ",
+        "#endif",
+        "#line ",
+        "// ",
+        "\"\"\"",
+        "\"",
+        "'\"'",
+        "\\",
+        "0o",
+        "0x",
+        "🚀é",
+        "=>",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        ";",
+        ",",
+        ".",
+        "|",
+        "\n",
+        " ",
+        "{\"jsonrpc\":\"2.0\",",
+        "\"id\":1,",
+        "\"method\":\"",
+        "\"params\":{}",
+    ]
+}
+
+priv fn fuzz_draw_input(mut t: std.Tape) -> str {
+    let mode = t.pick(5)
+    if mode == 0 {
+        let corpus = fuzz_corpus()
+        return corpus[t.pick(corpus.len())].clone()
+    }
+    if mode == 1 {
+        let corpus = fuzz_corpus()
+        let base = corpus[t.pick(corpus.len())].clone()
+        let insert = t.ascii(64)
+        let cut = base.floor_char_boundary(t.uint_span(0, base.len()))
+        let out = std.bytes.Bytes.new()
+        let head: view str = base[0..cut]
+        let tail: view str = base[cut..base.len()]
+        out.push_bytes(head)
+        out.push_str(insert)
+        out.push_bytes(tail)
+        return bytes_into_text(move out)
+    }
+    if mode == 2 {
+        let toks = fuzz_tokens()
+        let count = t.uint_span(0, 20)
+        let out = std.bytes.Bytes.new()
+        for _ in 0..count {
+            out.push_str(toks[t.pick(toks.len())])
+        }
+        return bytes_into_text(move out)
+    }
+    if mode == 3 {
+        return t.ascii(256)
+    }
+    t.utf8(256)
+}
+
+priv fn fuzz_is_valid_json(s: str) -> bool {
+    try {
+        let _ = std.json.format_pretty(s)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn fuzz_count_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn fuzz_check_lex(s: str) needs { std.r#test.Asserts } {
+    if s.len() > 4096 { return }
+    let res = lex(s)
+    assert res.tokens.len() >= 1
+    for tok in res.tokens {
+        let _ = token_lexeme(s, tok)
+    }
+}
+
+priv fn fuzz_check_preprocess(s: str) needs { std.r#test.Asserts } {
+    if s.len() > 4096 { return }
+    let pp = preprocess(s, "fuzz.blood", Options.default(), PreprocessConfig.empty())
+    if !pp.source_map.origins.is_empty() {
+        let nl_count = fuzz_count_newlines(pp.source)
+        assert pp.source_map.origins.len() == nl_count + 1
+    }
+}
+
+priv fn fuzz_check_compile(s: str) needs { std.r#test.Asserts } {
+    if s.len() > 4096 { return }
+    let opts = Options {
+        opt_level: 2,
+        bounds_check: true,
+        emit_line_directives: true,
+        auto_pipeline: true,
+        ..Options.default()
+    }
+    let res = compile(s, opts)
+    let js = format_diagnostics_json("fuzz.blood", res.preprocessed, res.source_map, res.diagnostics)
+    assert !js.is_empty()
+    assert js.starts_with("[") && js.ends_with("]")
+    assert fuzz_is_valid_json(js)
+}
+
+priv fn fuzz_check_fmt(s: str) needs { std.r#test.Asserts } {
+    if s.len() > 4096 { return }
+    let f1 = format_blood_shader(s)
+    let f2 = format_blood_shader(f1)
+    assert f1 == f2
+}
+
+priv fn fuzz_make_did_open(uri: str, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":")
+    diag_json_str(mut out, uri)
+    out.push_str(",\"languageId\":\"blood\",\"version\":1,\"text\":")
+    diag_json_str(mut out, text)
+    out.push_str("}}}")
+    bytes_into_text(move out)
+}
+
+priv fn fuzz_check_lsp(s: str) needs { std.r#test.Asserts } {
+    if s.len() > 4096 { return }
+    let raw_st = LspState.new()
+    let raw_msgs = lsp_handle_message(mut raw_st, s)
+    for m in raw_msgs {
+        assert fuzz_is_valid_json(m)
+    }
+
+    let st = LspState.new()
+    let uri = "file:///fuzz.blood"
+    let open_msgs = lsp_handle_message(mut st, fuzz_make_did_open(uri, s))
+    for m in open_msgs {
+        assert fuzz_is_valid_json(m)
+    }
+    let hover_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///fuzz.blood\"},\"position\":{\"line\":0,\"character\":0}}}"
+    let hover_msgs = lsp_handle_message(mut st, hover_req)
+    for m in hover_msgs {
+        assert fuzz_is_valid_json(m)
+    }
+    let comp_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///fuzz.blood\"},\"position\":{\"line\":0,\"character\":1}}}"
+    let comp_msgs = lsp_handle_message(mut st, comp_req)
+    for m in comp_msgs {
+        assert fuzz_is_valid_json(m)
+    }
+}
+
+priv fn fuzz_check_parse(s: str) needs { std.r#test.Asserts } {
+    if s.len() > 256 { return }
+    let parsed = parse(s)
+    let js = format_diagnostics_json("fuzz.blood", s, SourceMap.for_file("fuzz.blood"), parsed.diagnostics)
+    assert !js.is_empty()
+    assert js.starts_with("[") && js.ends_with("]")
+}
+
+priv fn fuzz_prng_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn fuzz_prng_input(mut state: u64, corpus: [str], toks: [str]) -> str {
+    let mode = fuzz_prng_next(mut state) % 4
+    if mode == 0 {
+        let base = corpus[fuzz_prng_next(mut state) % corpus.len()]
+        let tok = toks[fuzz_prng_next(mut state) % toks.len()]
+        let cut = base.floor_char_boundary(if base.len() == 0 { 0 } else { fuzz_prng_next(mut state) % (base.len() + 1) })
+        let out = std.bytes.Bytes.new()
+        let head: view str = base[0..cut]
+        let tail: view str = base[cut..base.len()]
+        out.push_bytes(head)
+        out.push_str(tok)
+        out.push_bytes(tail)
+        return bytes_into_text(move out)
+    }
+    if mode == 1 {
+        let count = fuzz_prng_next(mut state) % 24
+        let out = std.bytes.Bytes.new()
+        for _ in 0..count {
+            out.push_str(toks[fuzz_prng_next(mut state) % toks.len()])
+        }
+        return bytes_into_text(move out)
+    }
+    if mode == 2 {
+        let len = fuzz_prng_next(mut state) % 96
+        let out = std.bytes.Bytes.new()
+        for _ in 0..len {
+            let b = (fuzz_prng_next(mut state) % 97).to_u8()
+            if b == 95 { out.push_byte('\n') }
+            else if b == 96 { out.push_byte('\t') }
+            else { out.push_byte(32 + b) }
+        }
+        return bytes_into_text(move out)
+    }
+    let count = 1 + (fuzz_prng_next(mut state) % 12)
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        if fuzz_prng_next(mut state) % 3 == 0 {
+            out.push_str(corpus[fuzz_prng_next(mut state) % corpus.len()])
+        } else {
+            out.push_str(toks[fuzz_prng_next(mut state) % toks.len()])
+        }
+    }
+    bytes_into_text(move out)
+}
+
+test "fuzz_lex_and_lexeme" (seed: u64, mut t: std.Tape) {
+    let corpus = fuzz_corpus()
+    if seed < corpus.len() {
+        fuzz_check_lex(corpus[seed])
+    }
+    let s = fuzz_draw_input(mut t)
+    fuzz_check_lex(s)
+}
+
+test "fuzz_fmt_idempotent" (seed: u64, mut t: std.Tape) {
+    let corpus = fuzz_corpus()
+    if seed < corpus.len() {
+        fuzz_check_fmt(corpus[seed])
+    }
+    let s = fuzz_draw_input(mut t)
+    fuzz_check_fmt(s)
+}
+
+test "fuzz_parse_and_json_diags" (seed: u64, mut t: std.Tape) {
+    let corpus = fuzz_corpus()
+    if seed < corpus.len() {
+        fuzz_check_parse(corpus[seed])
+    }
+    let s = fuzz_draw_input(mut t)
+    fuzz_check_parse(s)
+}
+
+test "fuzz_preprocess_sourcemap" {
+    let corpus = fuzz_corpus()
+    let toks = fuzz_tokens()
+    for c in corpus {
+        fuzz_check_preprocess(c)
+    }
+    let st: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..500 {
+        fuzz_check_preprocess(fuzz_prng_input(mut st, corpus, toks))
+    }
+}
+
+test "fuzz_compile_o2_and_json_diags" {
+    let corpus = fuzz_corpus()
+    let toks = fuzz_tokens()
+    for c in corpus {
+        fuzz_check_compile(c)
+    }
+    let st: u64 = 0xD1B54A32D192ED03
+    for _ in 0..1000 {
+        fuzz_check_compile(fuzz_prng_input(mut st, corpus, toks))
+    }
+}
+
+test "fuzz_lsp_handle" {
+    let corpus = fuzz_corpus()
+    let toks = fuzz_tokens()
+    for c in corpus {
+        fuzz_check_lsp(c)
+    }
+    let st: u64 = 0x94D049BB133111EB
+    for _ in 0..250 {
+        fuzz_check_lsp(fuzz_prng_input(mut st, corpus, toks))
+    }
+}

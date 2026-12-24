@@ -1,0 +1,211 @@
+namespace blood_metal_train
+
+priv const SCH_PI: f64 = 3.1415926535897932384626433832795
+
+/// Learning-rate schedule evaluated at 0-indexed `step` in `0..total_steps`.
+@derive(Copy, Show)
+pub enum LrSchedule {
+    Constant { lr: f32 }
+    Linear { start_lr: f32, end_lr: f32 }
+    Cosine { max_lr: f32, min_lr: f32 }
+    WarmupCosine { max_lr: f32, min_lr: f32, warmup_steps: u32 }
+    StepDecay { init_lr: f32, gamma: f32, step_size: u32 }
+    Exponential { init_lr: f32, gamma: f32 }
+    OneCycle { max_lr: f32, div_factor: f32, final_div_factor: f32, pct_start: f32 }
+}
+
+priv fn sch_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn sch_progress(step: u32, total_steps: u32) -> f64 {
+    if total_steps <= 1 {
+        return 1.0
+    }
+    let last = total_steps - 1
+    if step >= last {
+        return 1.0
+    }
+    step.to_f64() / last.to_f64()
+}
+
+/// Evaluates `sched` at 0-indexed `step` in `0..total_steps`.
+///
+/// Steps `>= total_steps` clamp safely to the terminal step `total_steps - 1`, and
+/// `total_steps == 0` returns the terminal/initial rate without dividing by zero.
+pub fn LrSchedule.eval(sched: LrSchedule, step: u32, total_steps: u32) -> f32 {
+    match sched {
+        .Constant { lr } => lr
+        .Linear { start_lr, end_lr } => {
+            if total_steps == 0 {
+                return end_lr
+            }
+            if total_steps == 1 {
+                return if step == 0 { start_lr } else { end_lr }
+            }
+            let p = sch_progress(step, total_steps)
+            let s = start_lr.to_f64()
+            let e = end_lr.to_f64()
+            (s + (e - s) * p).to_f32()
+        }
+        .Cosine { max_lr, min_lr } => {
+            if total_steps == 0 {
+                return min_lr
+            }
+            if total_steps == 1 {
+                return if step == 0 { max_lr } else { min_lr }
+            }
+            let p = sch_progress(step, total_steps)
+            let hi = max_lr.to_f64()
+            let lo = min_lr.to_f64()
+            (lo + 0.5 * (hi - lo) * (1.0 + std.f64.cos(SCH_PI * p))).to_f32()
+        }
+        .WarmupCosine { max_lr, min_lr, warmup_steps } => {
+            if total_steps == 0 {
+                return min_lr
+            }
+            let hi = max_lr.to_f64()
+            let lo = min_lr.to_f64()
+            let wu = if warmup_steps < total_steps { warmup_steps } else { total_steps }
+            let clamped_step = if step >= total_steps { total_steps - 1 } else { step }
+            if wu == 0 {
+                if total_steps == 1 {
+                    return if step == 0 { max_lr } else { min_lr }
+                }
+                let p = sch_progress(clamped_step, total_steps)
+                return (lo + 0.5 * (hi - lo) * (1.0 + std.f64.cos(SCH_PI * p))).to_f32()
+            }
+            if clamped_step < wu {
+                return (hi * (clamped_step + 1).to_f64() / wu.to_f64()).to_f32()
+            }
+            let decay_steps = total_steps - wu
+            if decay_steps == 0 {
+                return min_lr
+            }
+            let p = sch_clamp_f64((clamped_step - wu + 1).to_f64() / decay_steps.to_f64(), 0.0, 1.0)
+            (lo + 0.5 * (hi - lo) * (1.0 + std.f64.cos(SCH_PI * p))).to_f32()
+        }
+        .StepDecay { init_lr, gamma, step_size } => {
+            if step_size == 0 {
+                return init_lr
+            }
+            let clamped_step = if total_steps > 0 && step >= total_steps { total_steps - 1 } else { step }
+            let k = clamped_step / step_size
+            (init_lr.to_f64() * std.f64.pow(gamma.to_f64(), k.to_f64())).to_f32()
+        }
+        .Exponential { init_lr, gamma } => {
+            let clamped_step = if total_steps > 0 && step >= total_steps { total_steps - 1 } else { step }
+            (init_lr.to_f64() * std.f64.pow(gamma.to_f64(), clamped_step.to_f64())).to_f32()
+        }
+        .OneCycle { max_lr, div_factor, final_div_factor, pct_start } => {
+            let hi = max_lr.to_f64()
+            let df = if div_factor > 0.0 { div_factor.to_f64() } else { 1.0 }
+            let fdf = if final_div_factor > 0.0 { final_div_factor.to_f64() } else { 1.0 }
+            let init_lr = hi / df
+            let min_lr = init_lr / fdf
+            if total_steps <= 1 {
+                return min_lr.to_f32()
+            }
+            let pct = sch_clamp_f64(pct_start.to_f64(), 0.0, 1.0)
+            let p = sch_progress(step, total_steps)
+            if pct > 0.0 && p <= pct {
+                let t = p / pct
+                return (init_lr + 0.5 * (hi - init_lr) * (1.0 - std.f64.cos(SCH_PI * t))).to_f32()
+            }
+            if pct < 1.0 {
+                let t = (p - pct) / (1.0 - pct)
+                return (min_lr + 0.5 * (hi - min_lr) * (1.0 + std.f64.cos(SCH_PI * t))).to_f32()
+            }
+            max_lr
+        }
+    }
+}
+
+/// String-matching mode used by `ParamGroupRule`.
+@derive(Copy, Eq, Hash, Show)
+pub enum MatchKind {
+    Exact
+    Prefix
+    Suffix
+    Contains
+}
+
+/// Pattern-based override rule for per-parameter learning rate scale, weight decay, and
+/// trainability.
+@derive(Show)
+pub struct ParamGroupRule {
+    pub pattern: str
+    pub kind: MatchKind
+    pub lr_scale: Option<f32> = .None
+    pub weight_decay: Option<f32> = .None
+    pub trainable: Option<bool> = .None
+}
+
+/// Returns `true` when `rule` matches parameter name `name`.
+pub fn ParamGroupRule.matches(rule: ParamGroupRule, name: str) -> bool {
+    match rule.kind {
+        .Exact => name == rule.pattern
+        .Prefix => name.starts_with(rule.pattern)
+        .Suffix => name.ends_with(rule.pattern)
+        .Contains => name.contains(rule.pattern)
+    }
+}
+
+/// Resolves `(effective_lr, weight_decay, trainable_override)` for parameter `name`.
+///
+/// Rules are applied in order so the last matching rule wins (`lr_scale`, `weight_decay`, and
+/// `trainable` override only when `.Some(...)`).
+pub fn resolve_param_group(
+    name: str,
+    rules: [ParamGroupRule],
+    base_lr: f32,
+    base_wd: f32,
+) -> (f32, f32, Option<bool>) {
+    let lr_scale: f32 = 1.0
+    let wd: f32 = base_wd
+    let trainable: Option<bool> = .None
+    for i in 0..rules.len() {
+        if rules[i].matches(name) {
+            if rules[i].lr_scale is .Some(s) {
+                lr_scale = s
+            }
+            if rules[i].weight_decay is .Some(w) {
+                wd = w
+            }
+            if rules[i].trainable is .Some(tr) {
+                trainable = .Some(tr)
+            }
+        }
+    }
+    (base_lr * lr_scale, wd, trainable)
+}
+
+/// Returns standard zero-weight-decay rules for `.bias`, `.norm`, and `.ln` parameter suffixes.
+pub fn default_no_decay_rules() -> Vec<ParamGroupRule> {
+    [
+        ParamGroupRule { pattern: ".bias", kind: .Suffix, lr_scale: .None, weight_decay: .Some(0.0), trainable: .None }
+        ParamGroupRule { pattern: ".norm", kind: .Suffix, lr_scale: .None, weight_decay: .Some(0.0), trainable: .None }
+        ParamGroupRule { pattern: ".ln", kind: .Suffix, lr_scale: .None, weight_decay: .Some(0.0), trainable: .None }
+    ]
+}
+
+/// Returns `0.0` weight decay for scalar/1D parameters (`rank <= 1`) or names matching
+/// `default_no_decay_rules()`, and `base_wd` otherwise.
+pub fn no_decay_for_1d(name: str, rank: u64, base_wd: f32) -> f32 {
+    if rank <= 1 {
+        return 0.0
+    }
+    let rules = default_no_decay_rules()
+    for i in 0..rules.len() {
+        if rules[i].matches(name) {
+            return 0.0
+        }
+    }
+    base_wd
+}

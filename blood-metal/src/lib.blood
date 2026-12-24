@@ -1,0 +1,272 @@
+namespace blood_metal
+
+/// Result of compiling a Blood shader source string to Metal Shading Language.
+pub struct CompileResult {
+    pub ok: bool
+    pub msl: str
+    pub preprocessed: str
+    pub reflection_json: str
+    pub layout_report: str
+    pub c_header: str
+    pub blood_header: str
+    pub min_required_gpu_family: GpuFamily
+    pub layouts: Vec<StructLayout>
+    pub diagnostics: Vec<Diagnostic>
+    pub source_map: SourceMap = SourceMap.empty()
+    pub opt_report: str = ""
+}
+
+priv fn finalize_diagnostics(raw: Vec<Diagnostic>, options: Options) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for d in raw {
+        if d.severity is .Warning {
+            if options.suppress_warnings { continue }
+            if options.warnings_as_errors {
+                out.push(Diagnostic {
+                    severity: .Error
+                    code: d.code.clone()
+                    spec_ref: d.spec_ref.clone()
+                    span: d.span
+                    message: d.message.clone()
+                    note: d.note.clone()
+                    labels: d.labels.clone()
+                })
+                continue
+            }
+        }
+        out.push(d.clone())
+    }
+    out
+}
+
+priv fn validate_options(options: Options) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    if options.rtz_fp_conversion && !options.version.at_least(.Metal4_1) {
+        diags.push(diag_error("version_required", "§1.6.3", Span.at(0), "`-fmetal-rtz-fp-conversion` requires Metal 4.1 or later"))
+    }
+    if options.enable_logging && !options.version.at_least(.Metal3_2) {
+        diags.push(diag_error("version_required", "§1.6.9", Span.at(0), "`-fmetal-enable-logging` requires Metal 3.2 or later"))
+    }
+    if options.max_threads_per_tg.is_some() && !options.version.at_least(.Metal3_0) {
+        diags.push(diag_error("version_required", "§1.6.6", Span.at(0), "`-fmax-total-threads-per-threadgroup` requires Metal 3.0 or later"))
+    }
+    if !(options.tex_write_rounding is .Native) && !options.version.at_least(.Metal2_3) {
+        diags.push(diag_error("version_required", "§1.6.7", Span.at(0), "`-ftexture-write-rounding-mode` requires Metal 2.3 or later"))
+    }
+    match options.gpu_family {
+        .Mac1 => {
+            if options.version.at_least(.Metal3_0) {
+                diags.push(diag_error("gpu_family_required", "MTLDevice.h", Span.at(0), "`MTLGPUFamilyMac1` does not support ${options.version.label()} (target `apple7+` or `mac2` for Metal 3.0–3.2)"))
+            }
+        }
+        .Mac2 => {
+            if options.version.at_least(.Metal4_0) {
+                diags.push(diag_error("gpu_family_required", "MTLDevice.h", Span.at(0), "`MTLGPUFamilyMac2` (Intel/AMD Mac, deprecated in macOS 27.0) does not support ${options.version.label()} (Metal 4 requires Apple7+ / `MTLGPUFamilyMetal4`)"))
+            }
+        }
+        .Common1 | .Common2 | .Common3 => {
+            if options.version.at_least(.Metal3_2) {
+                diags.push(diag_error("gpu_family_required", "MTLDevice.h", Span.at(0), "`${options.gpu_family.mtl_enum_name()}` does not support ${options.version.label()}"))
+            }
+        }
+        .MacCatalyst1 | .MacCatalyst2 => {
+            if options.version.at_least(.Metal4_0) {
+                diags.push(diag_error("gpu_family_required", "MTLDevice.h", Span.at(0), "`${options.gpu_family.mtl_enum_name()}` does not support ${options.version.label()} (target `apple7+`)"))
+            }
+        }
+        .Apple(n) => {
+            if n < 7 && options.version.at_least(.Metal4_0) {
+                diags.push(diag_error("gpu_family_required", "MTLDevice.h", Span.at(0), "`MTLGPUFamilyApple$n` does not support ${options.version.label()} (Metal 4 requires `apple7` / M1 / A14 or later)"))
+            }
+        }
+        _ => ()
+    }
+    diags
+}
+
+priv fn resolve_pipeline_fn_idx(cm: CheckedModule, name: str) -> Option<u64> {
+    for i in 0..cm.fn_infos.len() {
+        if cm.fn_infos[i].name == name || cm.fn_infos[i].api_name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compiles already-preprocessed shader source against MSL 4.1 (and optional §5.7 pipeline pairs).
+pub fn compile_preprocessed(src: str, options: Options, pipelines: [PipelineCheck], init_diags: Vec<Diagnostic>) -> CompileResult {
+    compile_preprocessed_mapped(src, SourceMap.empty(), options, pipelines, init_diags)
+}
+
+/// Compiles already-preprocessed shader source with a `SourceMap` for mapped diagnostics and `#line` directives.
+pub fn compile_preprocessed_mapped(src: str, move source_map: SourceMap, options: Options, pipelines: [PipelineCheck], init_diags: Vec<Diagnostic>) -> CompileResult {
+    let all_init = validate_options(options)
+    for d in init_diags { all_init.push(d.clone()) }
+    if has_errors(all_init) {
+        return CompileResult {
+            ok: false
+            msl: ""
+            preprocessed: src.clone()
+            reflection_json: ""
+            layout_report: ""
+            c_header: ""
+            blood_header: ""
+            min_required_gpu_family: .Any
+            layouts: []
+            diagnostics: finalize_diagnostics(all_init, options)
+            source_map
+        }
+    }
+    let parsed = parse(src)
+    for d in parsed.diagnostics { all_init.push(d.clone()) }
+    if has_errors(all_init) {
+        return CompileResult {
+            ok: false
+            msl: ""
+            preprocessed: src.clone()
+            reflection_json: ""
+            layout_report: ""
+            c_header: ""
+            blood_header: ""
+            min_required_gpu_family: .Any
+            layouts: []
+            diagnostics: finalize_diagnostics(all_init, options)
+            source_map
+        }
+    }
+    let checked = check_ast(move parsed.ast, move all_init, options)
+    if has_errors(checked.diagnostics) {
+        return CompileResult {
+            ok: false
+            msl: ""
+            preprocessed: src.clone()
+            reflection_json: ""
+            layout_report: format_layout_report(checked)
+            c_header: ""
+            blood_header: ""
+            min_required_gpu_family: checked.min_gpu_family
+            layouts: checked.ts.structs
+            diagnostics: finalize_diagnostics(checked.diagnostics, options)
+            source_map
+        }
+    }
+    let all_pipelines: Vec<PipelineCheck> = []
+    for pc in pipelines {
+        all_pipelines.push(pc.clone())
+    }
+    if options.auto_pipeline {
+        let auto_pcs = discover_auto_pipelines(checked)
+        for apc in auto_pcs {
+            let ap_idx = resolve_pipeline_fn_idx(checked, apc.producer)
+            let af_idx = resolve_pipeline_fn_idx(checked, apc.fragment)
+            let dup = for ep in all_pipelines {
+                let same_prod = match (resolve_pipeline_fn_idx(checked, ep.producer), ap_idx) {
+                    (.Some(a), .Some(b)) => a == b
+                    _ => ep.producer == apc.producer
+                }
+                let same_frag = match (resolve_pipeline_fn_idx(checked, ep.fragment), af_idx) {
+                    (.Some(a), .Some(b)) => a == b
+                    _ => ep.fragment == apc.fragment
+                }
+                if same_prod && same_frag { break true }
+            } else { false }
+            if !dup {
+                all_pipelines.push(apc.clone())
+            }
+        }
+    }
+    for pc in all_pipelines {
+        let pdiags = check_pipeline_link(checked, pc.producer, pc.fragment)
+        for d in pdiags {
+            checked.diagnostics.push(d.clone())
+        }
+    }
+    let diags = finalize_diagnostics(checked.diagnostics, options)
+    let ok = !has_errors(diags)
+    let opt_rep: str = ""
+    if ok {
+        let applied: Vec<str> = []
+        if options.opt_level >= 1 {
+            if options.opt_report {
+                applied = optimize_checked_with_report(mut checked)
+            } else {
+                optimize_checked(mut checked)
+            }
+            let r_applied = optimize_render_checked(mut checked)
+            if options.opt_report {
+                for item in r_applied {
+                    applied.push(item.clone())
+                }
+            }
+        }
+        if options.opt_level >= 2 {
+            let mem_applied = optimize_memory_checked(mut checked)
+            if options.opt_report {
+                for item in mem_applied {
+                    applied.push(item.clone())
+                }
+            }
+        }
+        if options.opt_report {
+            let reports = analyze_module_memory(checked, applied)
+            opt_rep = format_opt_report(reports, applied, effective_chip_spec(options))
+        }
+    }
+    let refl = emit_reflection_json(checked)
+    let report = format_layout_report(checked)
+    let c_hdr = emit_c_header(checked)
+    let b_hdr = emit_blood_header(checked)
+    let min_fam = checked.min_gpu_family
+    let layouts: Vec<StructLayout> = []
+    for si in checked.struct_order {
+        layouts.push(checked.ts.structs[si].clone())
+    }
+    let out_sm = source_map.clone()
+    let msl = if ok { emit_msl_mapped(move checked, src, move source_map) } else { "" }
+    CompileResult {
+        ok
+        msl
+        preprocessed: src.clone()
+        reflection_json: refl
+        layout_report: report
+        c_header: c_hdr
+        blood_header: b_hdr
+        min_required_gpu_family: min_fam
+        layouts
+        diagnostics: diags
+        source_map: out_sm
+        opt_report: opt_rep
+    }
+}
+
+/// Preprocesses (with `pp_cfg`), checks against MSL 4.1 and optional §5.7 pipeline pairs, and compiles to MSL.
+pub fn compile_full(src: str, file_name: str, options: Options, pp_cfg: PreprocessConfig, pipelines: [PipelineCheck]) -> CompileResult {
+    let pp = preprocess(src, file_name, options, pp_cfg)
+    compile_preprocessed_mapped(pp.source, move pp.source_map, options, pipelines, pp.diagnostics)
+}
+
+/// Preprocesses, checks against MSL 4.1 (plus optional §5.7 pipeline link pairs), and compiles to MSL.
+pub fn compile_with_pipelines(src: str, options: Options, pipelines: [PipelineCheck]) -> CompileResult {
+    compile_full(src, "<input>", options, PreprocessConfig.empty(), pipelines)
+}
+
+/// Preprocesses, checks against the MSL 4.1 specification, and compiles Blood shader source to MSL.
+pub fn compile(src: str, options: Options) -> CompileResult {
+    let empty: Vec<PipelineCheck> = []
+    compile_with_pipelines(src, options, empty)
+}
+
+/// Convenience wrapper compiling with default options (`metal3.2`).
+pub fn compile_default(src: str) -> CompileResult {
+    compile(src, Options.default())
+}
+
+/// Returns true if `res` contains a diagnostic with the given `code`.
+priv fn has_diag_code(res: CompileResult, code: str) -> bool {
+    for d in res.diagnostics {
+        if d.code == code {
+            return true
+        }
+    }
+    false
+}

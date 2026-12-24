@@ -1,0 +1,1799 @@
+namespace blood_metal
+
+priv fn c_parse_access_arg(c: Checker, arg: TypeArg) -> Option<Access> {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind {
+            .Named { name, args, .. } if args.len() == 0 => {
+                if name == "Sample" || name == "sample" || name == "access::sample" { return .Some(.Sample) }
+                if name == "Read" || name == "read" || name == "access::read" { return .Some(.Read) }
+                if name == "Write" || name == "write" || name == "access::write" { return .Some(.Write) }
+                if name == "ReadWrite" || name == "read_write" || name == "access::read_write" { return .Some(.ReadWrite) }
+                .None
+            }
+            _ => .None
+        }
+        .Int { .. } => .None
+    }
+}
+
+priv fn c_parse_coherence_arg(c: Checker, arg: TypeArg) -> Option<Coherence> {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind {
+            .Named { name, args, .. } if args.len() == 0 => {
+                if name == "CoherentDevice" || name == "memory_coherence_device" || name == "memory_coherence::memory_coherence_device" {
+                    return .Some(.Device)
+                }
+                if name == "CoherentThreadgroup" || name == "memory_coherence_threadgroup" || name == "memory_coherence::memory_coherence_threadgroup" {
+                    return .Some(.Threadgroup)
+                }
+                .None
+            }
+            _ => .None
+        }
+        .Int { .. } => .None
+    }
+}
+
+priv fn c_resolve_type_arg_scalar(mut c: Checker, arg: TypeArg, span: Span, what: str) -> Option<Scalar> {
+    match arg {
+        .Type(tid) => {
+            let resolved = c_resolve_type(mut c, tid, false)
+            match c.ts.nodes[resolved.idx] {
+                .Scalar(s) => .Some(s)
+                .Error => .None
+                _ => {
+                    c_err(mut c, "invalid_type_arg", "§2", span, "$what requires a scalar element type")
+                    .None
+                }
+            }
+        }
+        .Int { .. } => {
+            c_err(mut c, "invalid_type_arg", "§2", span, "$what expects a type argument, not an integer")
+            .None
+        }
+    }
+}
+
+priv fn c_type_arg_ident(c: Checker, arg: TypeArg) -> Option<str> {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind {
+            .Named { name, args, .. } if args.len() == 0 => .Some(name.clone())
+            _ => .None
+        }
+        .Int { .. } => .None
+    }
+}
+
+priv fn c_type_arg_int(c: Checker, arg: TypeArg) -> Option<u64> {
+    match arg {
+        .Int { value, .. } => .Some(value)
+        .Type(tid) => match c.ast.types[tid.idx].kind {
+            .Named { name, args, .. } if args.len() == 0 => c_eval_const_int_name(c, name)
+            _ => .None
+        }
+    }
+}
+
+priv fn c_resolve_tag_list(mut c: Checker, args: [TypeArg], span: Span, allow_max_levels: bool) -> Vec<str> {
+    let tags: Vec<str> = []
+    for a in args {
+        match a {
+            .Type(tid) => match c.ast.types[tid.idx].kind.clone() {
+                .Named { name, args: sub, .. } => {
+                    let tname = if name == "max_levels" && sub.len() == 1 {
+                        if !allow_max_levels {
+                            c_err(mut c, "invalid_tag", "§2.17.1", span, "`max_levels<N>` is not allowed on this ray-tracing type")
+                        }
+                        let cnt = c_type_arg_int(c, sub[0]) ?? 1
+                        "max_levels<$cnt>"
+                    } else {
+                        name
+                    }
+                    if lookup_intersection_tag(tname) is .Some(min_v) {
+                        c_require_version(mut c, min_v, "§2.17.1", span, "intersection tag `$tname`")
+                        tags.push(tname)
+                    } else {
+                        c_err(mut c, "invalid_tag", "§2.17.1", span, "unknown ray-tracing intersection tag `$tname`")
+                    }
+                }
+                _ => c_err(mut c, "invalid_tag", "§2.17.1", span, "expected intersection tag identifier")
+            }
+            .Int { .. } => c_err(mut c, "invalid_tag", "§2.17.1", span, "expected intersection tag identifier")
+        }
+    }
+    if tags.contains("user_data") && !tags.contains("intersection_function_buffer") {
+        c_err(mut c, "invalid_tag", "§2.17.1", span, "`user_data` tag may only be used together with `intersection_function_buffer`")
+    }
+    tags
+}
+
+priv fn c_resolve_execution_scope(mut c: Checker, arg: TypeArg, span: Span) -> str {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind.clone() {
+            .Named { name, args: sub, .. } => {
+                if name == "ExecutionThread" || name == "execution_thread" {
+                    return "execution_thread"
+                }
+                if name == "ExecutionSimdgroup" || name == "execution_simdgroup" {
+                    return "execution_simdgroup"
+                }
+                if (name == "ExecutionSimdgroups" || name == "execution_simdgroups") && sub.len() == 1 {
+                    let n_str = match sub[0] {
+                        .Int { value, .. } => "$value"
+                        .Type(st) => match c.ast.types[st.idx].kind {
+                            .Named { name: sn, .. } => sn.clone()
+                            _ => "1"
+                        }
+                    }
+                    return "execution_simdgroups<$n_str>"
+                }
+                c_err(mut c, "invalid_exec_scope", "§7.1", span, "unknown MPP execution scope `$name` (expected `ExecutionThread`, `ExecutionSimdgroup`, or `ExecutionSimdgroups<N>`)")
+                "execution_simdgroup"
+            }
+            _ => "execution_simdgroup"
+        }
+        _ => "execution_simdgroup"
+    }
+}
+
+priv fn c_unwrap_tensor_elem_arg(c: Checker, arg: TypeArg) -> Option<(str, AddressSpace, str)> {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind.clone() {
+            .Named { name, args: sub, .. } if sub.len() == 1 && (
+                name == "Device" || name == "ConstDevice" || name == "CoherentDevice"
+                || name == "Constant" || name == "Threadgroup" || name == "Thread"
+            ) => {
+                let space = if name == "Constant" {
+                    AddressSpace.Constant
+                } else if name == "Threadgroup" {
+                    AddressSpace.Threadgroup
+                } else if name == "Thread" {
+                    AddressSpace.Thread
+                } else {
+                    AddressSpace.Device
+                }
+                let prefix = if name == "ConstDevice" {
+                    "const device "
+                } else if name == "CoherentDevice" {
+                    "coherent(device) device "
+                } else {
+                    "${address_space_msl(space)} "
+                }
+                if c_type_arg_ident(c, sub[0]) is .Some(id) {
+                    return .Some((id, space, prefix))
+                }
+                .None
+            }
+            .Named { name, args: sub, .. } if sub.len() == 0 => {
+                .Some((name, AddressSpace.Device, ""))
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv struct TensorBlockwiseInfo {
+    msl: str
+    is_scales_plane: bool
+    has_plane_elem: bool
+    plane_space: Option<AddressSpace>
+    bfs: Vec<u64>
+    bf_count: u64
+}
+
+priv fn c_tensor_elem_explicit_space(c: Checker, arg: TypeArg) -> Option<AddressSpace> {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind.clone() {
+            .Named { name, args: sub, .. } if sub.len() == 1 => {
+                if name == "Device" || name == "ConstDevice" || name == "CoherentDevice" {
+                    .Some(.Device)
+                } else if name == "Constant" {
+                    .Some(.Constant)
+                } else if name == "Threadgroup" {
+                    .Some(.Threadgroup)
+                } else if name == "Thread" {
+                    .Some(.Thread)
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn c_tensor_space_label(sp: Option<AddressSpace>) -> str {
+    if sp is .Some(s) { address_space_msl(s) } else { "unqualified" }
+}
+
+priv fn c_describe_type_arg(c: Checker, arg: TypeArg) -> str {
+    match arg {
+        .Int { value, .. } => "$value"
+        .Type(tid) => match c.ast.types[tid.idx].kind.clone() {
+            .Unit => "()"
+            .Named { name, args, member } => {
+                let base = if args.len() == 0 { name } else { "$name<...>" }
+                if member is .Some(m) { "$base::$m" } else { base }
+            }
+            .Array { len_expr, .. } => "[_; $len_expr]"
+            .FnType { .. } => "fn(...) -> ..."
+            .DeclType(_) => "decltype(...)"
+        }
+    }
+}
+
+priv fn c_resolve_tensor_blockwise(mut c: Checker, args: [TypeArg], sp: Span) -> TensorBlockwiseInfo {
+    if c.options.deployment_os_version > 0 && c.options.deployment_os_version < 270000 {
+        c_err(mut c, "deployment_target_required", "MTLTensor.h", sp, "`tensor_blockwise` requires deployment target 27.0 or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+    }
+    if args.len() < 2 {
+        let noun = if args.len() == 1 { "argument" } else { "arguments" }
+        c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` requires `<PlaneTag, ElementType, BlockFactors...>` (got ${args.len()} type $noun)")
+    }
+    let sparts: Vec<str> = []
+    let bfs: Vec<u64> = []
+    let bf_vals: Vec<Option<u64>> = []
+    let bf_count: u64 = 0
+    let is_scales_plane = false
+    let has_plane_elem = false
+    let plane_space: Option<AddressSpace> = .None
+    for j in 0..args.len() {
+        if j == 0 {
+            let sn = c_type_arg_ident(c, args[j]) ?? ""
+            let mapped = if sn == "TensorPlaneScales" {
+                "tensor_plane_scales"
+            } else if sn == "TensorPlaneData" {
+                "tensor_plane_data"
+            } else {
+                sn.clone()
+            }
+            if mapped != "tensor_plane_scales" {
+                let got_tag = if mapped.is_empty() { c_describe_type_arg(c, args[j]) } else { mapped.clone() }
+                c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` PlaneTag must be `tensor_plane_scales` (got `$got_tag`)")
+            } else {
+                is_scales_plane = true
+            }
+            sparts.push(mapped)
+        } else if j == 1 {
+            has_plane_elem = true
+            let pe = c_resolve_tensor_elem(mut c, args[j], sp)
+            let pbare = strip_msl_qualifiers(pe.0)
+            if pbare != "metal_fp8_ue8m0_format" {
+                c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` auxiliary plane element type must be `metal_fp8_ue8m0_format` (got `$pbare`)")
+            }
+            plane_space = c_tensor_elem_explicit_space(c, args[j])
+            sparts.push(pe.0.clone())
+        } else {
+            bf_count += 1
+            match args[j] {
+                .Int { value, .. } => {
+                    bfs.push(value)
+                    bf_vals.push(.Some(value))
+                    sparts.push("$value")
+                }
+                .Type(st) => match c.ast.types[st.idx].kind {
+                    .Named { name: sn, .. } => {
+                        if c_eval_const_int_name(c, sn) is .Some(cv) {
+                            bfs.push(cv)
+                            bf_vals.push(.Some(cv))
+                        } else {
+                            bf_vals.push(.None)
+                        }
+                        sparts.push(sn.clone())
+                    }
+                    _ => {
+                        bf_vals.push(.None)
+                    }
+                }
+            }
+        }
+    }
+    if args.len() >= 2 {
+        if bf_count == 0 {
+            c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` must have rank at least 1")
+        } else {
+            if bf_vals[0] is .Some(b0) {
+                if b0 != 32 {
+                    c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` first block factor must be 32 (got $b0)")
+                }
+            }
+            for bi in 1..bf_vals.len() {
+                if bf_vals[bi] is .Some(bv) {
+                    if bv != 1 {
+                        c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` remaining block factors must be 1 (got $bv at dim $bi)")
+                    }
+                }
+            }
+        }
+    }
+    TensorBlockwiseInfo {
+        msl: "tensor_blockwise<${std.text.join(sparts, ", ")}>"
+        is_scales_plane
+        has_plane_elem
+        plane_space
+        bfs
+        bf_count
+    }
+}
+
+priv fn c_resolve_tensor_elem(mut c: Checker, arg: TypeArg, span: Span) -> (str, TyId, AddressSpace) {
+    match arg {
+        .Type(tid) => match c.ast.types[tid.idx].kind.clone() {
+            .Named { name, args: sub, .. } if sub.len() == 1 && (
+                name == "Device" || name == "ConstDevice" || name == "CoherentDevice"
+                || name == "Constant" || name == "Threadgroup" || name == "Thread"
+            ) => {
+                let space = if name == "Constant" {
+                    AddressSpace.Constant
+                } else if name == "Threadgroup" {
+                    AddressSpace.Threadgroup
+                } else if name == "Thread" {
+                    AddressSpace.Thread
+                } else {
+                    AddressSpace.Device
+                }
+                let inner_info = c_resolve_tensor_value_type(mut c, sub[0], span)
+                let prefix = if name == "ConstDevice" {
+                    "const device "
+                } else if name == "CoherentDevice" {
+                    "coherent(device) device "
+                } else {
+                    "${address_space_msl(space)} "
+                }
+                ("$prefix${inner_info.0}", inner_info.1, space)
+            }
+            _ => {
+                let inner_info = c_resolve_tensor_value_type(mut c, arg, span)
+                (inner_info.0, inner_info.1, .Device)
+            }
+        }
+        _ => ("float", c.ts.ty_error, .Device)
+    }
+}
+
+priv fn c_resolve_tensor_value_type(mut c: Checker, arg: TypeArg, span: Span) -> (str, TyId) {
+    if c_type_arg_ident(c, arg) is .Some(id) {
+        // Emit `int8_t` (`signed char`) rather than `char` because `MPPTensorOpsMatMul2dImpl.h`
+        // dispatches via `is_same_v<T, int8_t>` and `char` is a distinct C++ type from `signed char`.
+        if id == "i8" || id == "int8_t" || id == "Int8b" || id == "signed char" {
+            return ("int8_t", c.ts.ty_i8)
+        }
+        if id == "u8" || id == "uint8_t" || id == "UInt8b" || id == "Uint8b" {
+            return ("uint8_t", c.ts.ty_u8)
+        }
+        if lookup_packed_format(id) is .Some(pf) {
+            if pf.0.ends_with("_format") {
+                c_require_version(mut c, pf.1.min_version, "§2.22.2", span, "tensor format `${pf.0}`")
+                return (pf.0.clone(), c.ts.intern(.RawMsl(pf.0)))
+            }
+        }
+    }
+    match arg {
+        .Type(tid) => {
+            let t = c_resolve_type(mut c, tid, false)
+            (format_msl_type(c.ts, t), t)
+        }
+        _ => ("float", c.ts.ty_error)
+    }
+}
+
+priv fn c_resolve_type(mut c: Checker, tid: TypeExprId, is_mut_binding: bool) -> TyId {
+    let te = c.ast.types[tid.idx].clone()
+    let sp = te.span
+    match te.kind {
+        .Unit => c.ts.ty_void
+        .DeclType(expr) => {
+            let inner = c_check_expr(mut c, expr, .None)
+            let expr_msl = match c.ast.exprs[expr.idx].kind {
+                .Ident(n) => escape_msl_ident(n)
+                _ => "0"
+            }
+            c.ts.intern(.DeclType { expr_msl, inner })
+        }
+        .FnType { params, ret } => {
+            let ptys: Vec<TyId> = []
+            for pt in params {
+                ptys.push(c_resolve_type(mut c, pt, false))
+            }
+            let rty = if ret is .Some(rt) { c_resolve_type(mut c, rt, false) } else { c.ts.ty_void }
+            c.ts.intern(.FnPtr { params: ptys, ret: rty })
+        }
+        .Array { elem, len_expr, len_val } => {
+            let elem_ty = c_resolve_type(mut c, elem, false)
+            let len: u64 = if len_val is .Some(v) {
+                v
+            } else if c_eval_const_int_name(c, len_expr) is .Some(v) {
+                v
+            } else {
+                // Allow const generic parameter inside template bodies.
+                if c.active_type_params.contains(len_expr) {
+                    return c.ts.intern(.RawMsl("array<${format_msl_type(c.ts, elem_ty)}, $len_expr>"))
+                }
+                c_err(mut c, "unknown_array_len", "§2.12", sp, "array length `$len_expr` must be a compile-time unsigned integer constant")
+                1
+            }
+            if len == 0 {
+                c_err(mut c, "zero_array_len", "§2.12", sp, "array length must be greater than zero")
+            }
+            c.ts.intern(.Array { elem: elem_ty, len })
+        }
+        .Named { name, args, member } => {
+            // Check active generic type parameters first (§1.5.2, §5.1.11).
+            if args.len() == 0 && c.active_type_params.contains(name) {
+                if member is .Some(m) {
+                    return c.ts.intern(.RawMsl("typename $name::$m"))
+                }
+                return c.ts.intern(.TypeParam(name))
+            }
+
+            let base_ty = c_resolve_named_type(mut c, name, args, is_mut_binding, sp)
+            if member is .Some(m) {
+                let base_str = format_msl_type(c.ts, base_ty)
+                return c.ts.intern(.RawMsl("$base_str::$m"))
+            }
+            base_ty
+        }
+    }
+}
+
+priv fn c_resolve_named_type(mut c: Checker, name: str, args: Vec<TypeArg>, is_mut_binding: bool, sp: Span) -> TyId {
+    if name == "Self" {
+        if c.cur_self_ty is .Some(st) {
+            return st
+        }
+        c_err(mut c, "unknown_type", "", sp, "`Self` is only valid inside a member function")
+        return c.ts.ty_error
+    }
+    if name == "void" || name == "Void" || name == "Unit" {
+        return c.ts.ty_void
+    }
+    if name == "auto" {
+        return c.ts.ty_auto
+    }
+    if name == "f64" || name == "double" || name == "long_double" {
+        c_err_note(mut c, "unsupported_type", "§2.1", sp, "Metal does not support 64-bit floating-point `$name`", "use `f32`, `f16`, or `bf16` (Metal 3.1+)")
+        return c.ts.ty_error
+    }
+    if name == "str" || name == "String" {
+        c_err(mut c, "unsupported_type", "§1.5.4", sp, "Metal shaders cannot store heap-allocated strings (`$name`)")
+        return c.ts.ty_error
+    }
+    if name == "size_t" || name == "usize" {
+        return c.ts.ty_size_t
+    }
+    if name == "ptrdiff_t" || name == "isize" {
+        return c.ts.ty_ptrdiff_t
+    }
+    if name == "Sampler" || name == "sampler" {
+        return c.ts.ty_sampler
+    }
+    if name == "MemFlags" || name == "mem_flags" {
+        return c.ts.ty_mem_flags
+    }
+    if name == "MemoryOrder" || name == "memory_order" {
+        return c.ts.ty_mem_order
+    }
+    if name == "ThreadScope" || name == "thread_scope" {
+        return c.ts.ty_thread_scope
+    }
+    if name == "SimdVote" || name == "simd_vote" {
+        return c.ts.ty_simd_vote
+    }
+    if name == "QuadVote" || name == "quad_vote" {
+        return c.ts.ty_quad_vote
+    }
+    if name == "tensor_plane_data" || name == "TensorPlaneData" {
+        c_require_version(mut c, .Metal4_1, "§2.22.2.4", sp, "`tensor_plane_data`")
+        c.headers.tensor = true
+        return c.ts.intern(.RawMsl("tensor_plane_data"))
+    }
+    if name == "tensor_plane_scales" || name == "TensorPlaneScales" {
+        c_require_version(mut c, .Metal4_1, "§2.22.2.4", sp, "`tensor_plane_scales`")
+        c.headers.tensor = true
+        return c.ts.intern(.RawMsl("tensor_plane_scales"))
+    }
+    if name == "MTLResourceID" || name == "MTLPackedFloat3" || name == "MTLPackedFloat4x3"
+        || name == "MTLAccelerationStructureInstanceDescriptor"
+        || name == "MTLAccelerationStructureUserIDInstanceDescriptor"
+        || name == "MTLAccelerationStructureMotionInstanceDescriptor"
+        || name == "MTLIndirectAccelerationStructureInstanceDescriptor"
+        || name == "MTLIndirectAccelerationStructureMotionInstanceDescriptor"
+        || name == "MTLAccelerationStructureInstanceOptions"
+    {
+        c_require_version(mut c, .Metal3_1, "§6.19.6", sp, "`$name`")
+        c.headers.raytracing = true
+        return c.ts.intern(.RawMsl(name.clone()))
+    }
+    if name == "MTLIndirectCommandBufferExecutionRange" {
+        c_require_version(mut c, .Metal2_1, "§6.17", sp, "`$name`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.RawMsl(name.clone()))
+    }
+    if name == "MTLDrawPrimitivesIndirectArguments"
+        || name == "MTLDrawIndexedPrimitivesIndirectArguments"
+        || name == "MTLDrawPatchIndirectArguments"
+        || name == "MTLDispatchThreadgroupsIndirectArguments"
+        || name == "MTLDispatchThreadsIndirectArguments"
+        || name == "MTLQuadTessellationFactorsHalf"
+        || name == "MTLTriangleTessellationFactorsHalf"
+    {
+        if name == "MTLQuadTessellationFactorsHalf" || name == "MTLTriangleTessellationFactorsHalf" || name == "MTLDrawPatchIndirectArguments" {
+            c_require_gpu_cap(mut c, .Tessellation, "§6.11", sp, "`$name`")
+        }
+        return c.ts.intern(.RawMsl(name.clone()))
+    }
+    if name == "intersection_result_ref" || name == "IntersectionResultRef" {
+        c_require_version(mut c, .Metal3_2, "§2.17.5", sp, "`intersection_result_ref`")
+        c.headers.raytracing = true
+        let tags = c_resolve_tag_list(mut c, args, sp, true)
+        return c.ts.intern(.IntersectionResultRef(tags))
+    }
+    if canonical_msl_enum(name) is .Some(en) {
+        return c.ts.intern(.MslEnum(en))
+    }
+
+    // Atomics (§2.6)
+    if name == "atomic_int" { return c.ts.intern(.Atomic(.I32)) }
+    if name == "atomic_uint" { return c.ts.intern(.Atomic(.U32)) }
+    if name == "atomic_bool" {
+        c_require_version(mut c, .Metal2_4, "§2.6", sp, "`atomic_bool`")
+        return c.ts.intern(.Atomic(.Bool))
+    }
+    if name == "atomic_ulong" {
+        c_require_version(mut c, .Metal2_4, "§2.6", sp, "`atomic_ulong`")
+        return c.ts.intern(.Atomic(.U64))
+    }
+    if name == "atomic_float" {
+        c_require_version(mut c, .Metal3_0, "§2.6", sp, "`atomic_float`")
+        return c.ts.intern(.Atomic(.F32))
+    }
+
+    // SIMD-group matrix shorthands (§2.4)
+    if name == "simdgroup_float8x8" || name == "SimdgroupFloat8x8" {
+        c_require_version(mut c, .Metal2_3, "§2.4", sp, "`simdgroup_float8x8`")
+        c_require_gpu_cap(mut c, .SimdgroupMatrix, "§2.4", sp, "`simdgroup_float8x8`")
+        c.headers.simdgroup_matrix = true
+        return c.ts.intern(.SimdgroupMatrix { elem: .F32, cols: 8, rows: 8 })
+    }
+    if name == "simdgroup_half8x8" || name == "SimdgroupHalf8x8" {
+        c_require_version(mut c, .Metal2_3, "§2.4", sp, "`simdgroup_half8x8`")
+        c_require_gpu_cap(mut c, .SimdgroupMatrix, "§2.4", sp, "`simdgroup_half8x8`")
+        c.headers.simdgroup_matrix = true
+        return c.ts.intern(.SimdgroupMatrix { elem: .F16, cols: 8, rows: 8 })
+    }
+    if name == "simdgroup_bfloat8x8" || name == "SimdgroupBfloat8x8" {
+        c_require_version(mut c, .Metal3_1, "§2.4", sp, "`simdgroup_bfloat8x8`")
+        c_require_gpu_cap(mut c, .SimdgroupMatrix, "§2.4", sp, "`simdgroup_bfloat8x8`")
+        c_require_gpu_cap(mut c, .BFloat, "§2.1", sp, "`bfloat`")
+        c.headers.simdgroup_matrix = true
+        return c.ts.intern(.SimdgroupMatrix { elem: .Bf16, cols: 8, rows: 8 })
+    }
+    if name == "SimdgroupMatrix" || name == "simdgroup_matrix" {
+        c_require_version(mut c, .Metal2_3, "§2.4", sp, "`simdgroup_matrix`")
+        c_require_gpu_cap(mut c, .SimdgroupMatrix, "§2.4", sp, "`simdgroup_matrix`")
+        c.headers.simdgroup_matrix = true
+        if args.len() != 3 {
+            c_err(mut c, "arity_mismatch", "§2.4", sp, "`SimdgroupMatrix<T, C, R>` takes 3 arguments")
+            return c.ts.ty_error
+        }
+        let .Type(elem_tid) = args[0] else {
+            c_err(mut c, "invalid_simdgroup_matrix_elem", "§2.4", sp, "`SimdgroupMatrix` expects a type argument (`f16`, `bf16`, or `f32`), not an integer")
+            return c.ts.ty_error
+        }
+        let elem_resolved = c_resolve_type(mut c, elem_tid, false)
+        let sc_opt: Option<Scalar> = match c.ts.nodes[elem_resolved.idx] {
+            .Scalar(s) => .Some(s)
+            _ => .None
+        }
+        let .Some(sc) = sc_opt else {
+            if !(c.ts.nodes[elem_resolved.idx] is .Error) {
+                c_err(mut c, "invalid_simdgroup_matrix_elem", "§2.4", sp, "`SimdgroupMatrix` only supports `f16`, `bf16`, or `f32` (got `${format_msl_type(c.ts, elem_resolved)}`)")
+            }
+            return c.ts.ty_error
+        }
+        if sc is .Bf16 {
+            c_require_version(mut c, .Metal3_1, "§2.4", sp, "`simdgroup_matrix<bfloat, ...>`")
+            c_require_gpu_cap(mut c, .BFloat, "§2.4", sp, "`simdgroup_matrix<bfloat, ...>`")
+        }
+        if !(sc is .F32 | .F16 | .Bf16) {
+            c_err(mut c, "invalid_simdgroup_matrix_elem", "§2.4", sp, "`SimdgroupMatrix` only supports `f16`, `bf16`, or `f32`")
+            return c.ts.ty_error
+        }
+        let cols_opt = c_type_arg_int(c, args[1])
+        let rows_opt = c_type_arg_int(c, args[2])
+        if cols_opt is .Some(cols) && rows_opt is .Some(rows) {
+            if !(cols == 8 && rows == 8) {
+                c_err(mut c, "invalid_simdgroup_matrix_dim", "§2.4", sp, "`SimdgroupMatrix` only supports 8x8 dimensions (got ${cols}x${rows})")
+            }
+            let c_u8: u8 = if cols <= 255 { cols.to_u8() } else { 8 }
+            let r_u8: u8 = if rows <= 255 { rows.to_u8() } else { 8 }
+            return c.ts.intern(.SimdgroupMatrix { elem: sc, cols: c_u8, rows: r_u8 })
+        }
+        if cols_opt is .Some(cols) {
+            if cols != 8 {
+                c_err(mut c, "invalid_simdgroup_matrix_dim", "§2.4", sp, "`SimdgroupMatrix` only supports 8x8 dimensions (got ${cols} columns)")
+            }
+        }
+        if rows_opt is .Some(rows) {
+            if rows != 8 {
+                c_err(mut c, "invalid_simdgroup_matrix_dim", "§2.4", sp, "`SimdgroupMatrix` only supports 8x8 dimensions (got ${rows} rows)")
+            }
+        }
+        let c_val = cols_opt ?? 8
+        let r_val = rows_opt ?? 8
+        let c_u8: u8 = if c_val <= 255 { c_val.to_u8() } else { 8 }
+        let r_u8: u8 = if r_val <= 255 { r_val.to_u8() } else { 8 }
+        return c.ts.intern(.SimdgroupMatrix { elem: sc, cols: c_u8, rows: r_u8 })
+    }
+
+    // Scalars & shorthand vectors/matrices (§2.1–§2.3)
+    if args.len() == 0 {
+        if parse_scalar_name(name) is .Some(sc) {
+            if sc is .I64 | .U64 {
+                c_require_version(mut c, .Metal2_2, "§2.1", sp, "`$name` (64-bit integer)")
+            }
+            if sc is .Bf16 {
+                c_require_version(mut c, .Metal3_1, "§2.1", sp, "`bf16` (`bfloat`)")
+                c_require_gpu_cap(mut c, .BFloat, "§2.1", sp, "`bf16` (`bfloat`)")
+            }
+            return c.ts.scalar(sc)
+        }
+        if parse_vec_shorthand(name) is .Some(vi) {
+            let sc = vi.0
+            let len = vi.1
+            let packed = vi.2
+            if sc is .Bf16 {
+                c_require_version(mut c, .Metal3_1, "§2.2", sp, "`$name`")
+                c_require_gpu_cap(mut c, .BFloat, "§2.2", sp, "`$name`")
+            }
+            if packed && (sc is .I64 | .U64) {
+                c_require_version(mut c, .Metal2_3, "§2.2.3", sp, "`$name`")
+            }
+            if packed && (sc is .Bool) {
+                c_err(mut c, "packed_bool", "§2.2.3", sp, "`$name` is reserved; Metal does not support packed boolean vectors")
+                return c.ts.ty_error
+            }
+            return c.ts.intern(if packed { TyKind.PackedVec { elem: sc, len } } else { TyKind.Vec { elem: sc, len } })
+        }
+        if parse_mat_shorthand(name) is .Some(mi) {
+            return c.ts.intern(.Mat { elem: mi.0, cols: mi.1, rows: mi.2 })
+        }
+    }
+
+    // Pixel data types (§2.7, Table 2.6)
+    if lookup_pixel_type(name) is .Some(ps) {
+        let pname = ps.0
+        let spec = ps.1
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.7", sp, "`$pname<T>` takes 1 ALU type argument")
+            return c.ts.ty_error
+        }
+        let alu = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let ok = match c.ts.nodes[alu.idx] {
+            .Scalar(s) => spec.lanes == 1 && (((s is .F16) && spec.allow_half) || ((s is .F32) && spec.allow_float))
+            .Vec { elem, len } => len == spec.lanes && (((elem is .F16) && spec.allow_half) || ((elem is .F32) && spec.allow_float))
+            .Error => true
+            _ => false
+        }
+        if !ok {
+            c_err(mut c, "invalid_pixel_alu", "§2.7", sp, "invalid ALU type `${format_msl_type(c.ts, alu)}` for pixel type `$pname`")
+        }
+        return c.ts.intern(.Pixel { name: pname, alu, bytes: spec.bytes, align: spec.align })
+    }
+
+    // Address-space buffer / pointer wrappers (§2.8, §4)
+    let ptr_info: Option<(AddressSpace, RefKind)> = if name == "Device" {
+        .Some((.Device, .Ptr))
+    } else if name == "DeviceRef" {
+        .Some((.Device, .Ref))
+    } else if name == "Constant" {
+        .Some((.Constant, .Ref))
+    } else if name == "ConstantBuf" {
+        .Some((.Constant, .Ptr))
+    } else if name == "Threadgroup" {
+        .Some((.Threadgroup, .Ptr))
+    } else if name == "ThreadgroupRef" {
+        .Some((.Threadgroup, .Ref))
+    } else if name == "ThreadgroupImageblock" {
+        c_require_version(mut c, .Metal2_3, "§4.5", sp, "`threadgroup_imageblock` address space")
+        .Some((.ThreadgroupImageblock, .Ptr))
+    } else if name == "Thread" {
+        .Some((.Thread, .Ref))
+    } else if name == "ThreadPtr" {
+        .Some((.Thread, .Ptr))
+    } else if name == "ObjectData" {
+        c_require_version(mut c, .Metal3_0, "§4.7", sp, "`object_data` address space")
+        .Some((.ObjectData, .Ref))
+    } else if name == "ObjectDataPtr" {
+        c_require_version(mut c, .Metal3_0, "§4.7", sp, "`object_data` address space")
+        .Some((.ObjectData, .Ptr))
+    } else if name == "RayData" {
+        c_require_version(mut c, .Metal2_3, "§4.6", sp, "`ray_data` address space")
+        .Some((.RayData, .Ref))
+    } else if name == "Generic" {
+        c_require_version(mut c, .Metal4_1, "§4", sp, "generic address space pointer `Generic<T>`")
+        .Some((.Generic, .Ptr))
+    } else if name == "GenericRef" {
+        c_require_version(mut c, .Metal4_1, "§4", sp, "generic address space reference `GenericRef<T>`")
+        .Some((.Generic, .Ref))
+    } else {
+        .None
+    }
+    if ptr_info is .Some(pi) {
+        let space = pi.0
+        let kind = pi.1
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.8", sp, "`$name` takes exactly 1 type argument")
+            return c.ts.ty_error
+        }
+        let elem_ty = match args[0] {
+            .Type(et) => c_resolve_type(mut c, et, false)
+            .Int { .. } => {
+                c_err(mut c, "invalid_type_arg", "§2.8", sp, "`$name` expects a type argument")
+                c.ts.ty_error
+            }
+        }
+        if (space is .Constant) && is_mut_binding {
+            c_err(mut c, "mut_constant", "§4.2", sp, "cannot bind `$name` as `mut`; the `constant` address space is read-only")
+        }
+        let mutable = if space is .Constant { false } else { is_mut_binding }
+        return c.ts.intern(.Ptr { space, kind, mutable, volatile_qual: false, coherent: .Default, elem: elem_ty })
+    }
+
+    // Generic vectors (§2.2)
+    let fixed_vec: Option<(u8, bool)> = if name == "Vec2" {
+        .Some((2, false))
+    } else if name == "Vec3" {
+        .Some((3, false))
+    } else if name == "Vec4" {
+        .Some((4, false))
+    } else if name == "Packed2" {
+        .Some((2, true))
+    } else if name == "Packed3" {
+        .Some((3, true))
+    } else if name == "Packed4" {
+        .Some((4, true))
+    } else {
+        .None
+    }
+    if fixed_vec is .Some(fv) {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.2", sp, "`$name` takes 1 scalar type argument")
+            return c.ts.ty_error
+        }
+        let .Some(sc) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`$name`") else { return c.ts.ty_error }
+        if fv.1 && (sc is .Bool) {
+            c_err(mut c, "packed_bool", "§2.2.3", sp, "Metal does not support packed boolean vectors")
+            return c.ts.ty_error
+        }
+        return c.ts.intern(if fv.1 { TyKind.PackedVec { elem: sc, len: fv.0 } } else { TyKind.Vec { elem: sc, len: fv.0 } })
+    }
+    if name == "Vec" || name == "vec" || name == "simd" || name == "PackedVec" || name == "packed_vec" {
+        let packed = name == "PackedVec" || name == "packed_vec"
+        if args.len() != 2 {
+            c_err(mut c, "arity_mismatch", "§2.2", sp, "`$name<T, N>` takes a scalar type and a length")
+            return c.ts.ty_error
+        }
+        let .Some(sc) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`$name`") else { return c.ts.ty_error }
+        let len = c_type_arg_int(c, args[1]) ?? 0
+        let valid_len = if packed {
+            if len >= 2 && len <= 4 { true } else { c.options.version.at_least(.Metal4_0) && len >= 1 && len <= 32 }
+        } else {
+            len == 2 || len == 3 || len == 4 || (c.options.version.at_least(.Metal4_0) && (len == 8 || len == 16))
+        }
+        if !valid_len {
+            c_err(mut c, "invalid_vec_len", "§2.2", sp, "Metal vectors only support 2, 3, or 4 components (8/16 in Metal 4.0+ for extended/packed vectors; got $len)")
+            return c.ts.ty_error
+        }
+        if packed && (sc is .Bool) {
+            c_err(mut c, "packed_bool", "§2.2.3", sp, "Metal does not support packed boolean vectors")
+            return c.ts.ty_error
+        }
+        return c.ts.intern(if packed { TyKind.PackedVec { elem: sc, len: len.to_u8() } } else { TyKind.Vec { elem: sc, len: len.to_u8() } })
+    }
+
+    // Generic matrices (§2.3)
+    let fixed_mat: Option<(u8, u8)> = if name == "Mat2" || name == "Mat2x2" {
+        .Some((2, 2))
+    } else if name == "Mat2x3" {
+        .Some((2, 3))
+    } else if name == "Mat2x4" {
+        .Some((2, 4))
+    } else if name == "Mat3x2" {
+        .Some((3, 2))
+    } else if name == "Mat3" || name == "Mat3x3" {
+        .Some((3, 3))
+    } else if name == "Mat3x4" {
+        .Some((3, 4))
+    } else if name == "Mat4x2" {
+        .Some((4, 2))
+    } else if name == "Mat4x3" {
+        .Some((4, 3))
+    } else if name == "Mat4" || name == "Mat4x4" {
+        .Some((4, 4))
+    } else {
+        .None
+    }
+    if fixed_mat is .Some(fm) {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.3", sp, "`$name` takes 1 floating-point type argument (`f32` or `f16`)")
+            return c.ts.ty_error
+        }
+        let .Some(sc) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`$name`") else { return c.ts.ty_error }
+        if !(sc is .F32 | .F16) {
+            c_err(mut c, "invalid_mat_elem", "§2.3", sp, "Metal matrices only support `f32` (`float`) or `f16` (`half`) elements")
+            return c.ts.ty_error
+        }
+        return c.ts.intern(.Mat { elem: sc, cols: fm.0, rows: fm.1 })
+    }
+    if name == "Mat" || name == "matrix" {
+        if args.len() != 3 {
+            c_err(mut c, "arity_mismatch", "§2.3", sp, "`$name<T, C, R>` takes a float type, columns, and rows (2..=4)")
+            return c.ts.ty_error
+        }
+        let .Some(sc) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`$name`") else { return c.ts.ty_error }
+        let cols = c_type_arg_int(c, args[1]) ?? 0
+        let rows = c_type_arg_int(c, args[2]) ?? 0
+        if !(sc is .F32 | .F16) {
+            c_err(mut c, "invalid_mat_elem", "§2.3", sp, "Metal matrices only support `f32` or `f16` elements")
+            return c.ts.ty_error
+        }
+        if cols < 2 || cols > 4 || rows < 2 || rows > 4 {
+            c_err(mut c, "invalid_mat_dim", "§2.3", sp, "Metal matrix dimensions must be 2, 3, or 4 (got ${cols}x${rows})")
+            return c.ts.ty_error
+        }
+        return c.ts.intern(.Mat { elem: sc, cols: cols.to_u8(), rows: rows.to_u8() })
+    }
+
+    // Atomic<T> (§2.6)
+    if name == "Atomic" || name == "atomic" {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.6", sp, "`Atomic<T>` takes 1 scalar type argument")
+            return c.ts.ty_error
+        }
+        let .Some(sc) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`Atomic`") else { return c.ts.ty_error }
+        if sc is .F32 {
+            c_require_version(mut c, .Metal3_0, "§2.6", sp, "`Atomic<f32>`")
+            return c.ts.intern(.Atomic(.F32))
+        }
+        if sc is .Bool | .U64 {
+            c_require_version(mut c, .Metal2_4, "§2.6", sp, "`Atomic<${scalar_blood(sc)}>`")
+            return c.ts.intern(.Atomic(sc))
+        }
+        if sc is .I32 | .U32 {
+            return c.ts.intern(.Atomic(sc))
+        }
+        c_err(mut c, "invalid_atomic_type", "§2.6", sp, "Metal `Atomic` only supports `i32`, `u32`, `bool`, `u64`, and `f32` (Metal 3.0+)")
+        return c.ts.ty_error
+    }
+
+    // `Array<T, N>` and `ArrayRef<T>` (§2.12.1)
+    if name == "Array" || name == "array" || name == "metal::array" {
+        if args.len() != 2 {
+            c_err(mut c, "arity_mismatch", "§2.12.1", sp, "`Array<T, N>` takes an element type and constant length")
+            return c.ts.ty_error
+        }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let len = c_type_arg_int(c, args[1]) ?? 0
+        if len == 0 {
+            c_err(mut c, "zero_array_len", "§2.12.1", sp, "`Array` length must be greater than zero")
+        }
+        return c.ts.intern(.MetalArray { elem, len })
+    }
+    if name == "ArrayRef" || name == "array_ref" {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.12.1", sp, "`ArrayRef<T>` takes 1 type argument")
+            return c.ts.ty_error
+        }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        return c.ts.intern(.ArrayRef(elem))
+    }
+
+    // `Uniform<T>` (§2.14)
+    if name == "Uniform" || name == "uniform" {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.14", sp, "`Uniform<T>` takes 1 type argument")
+            return c.ts.ty_error
+        }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let ok = match c.ts.nodes[elem.idx] {
+            .Scalar(_) | .Vec { .. } | .Error => true
+            _ => false
+        }
+        if !ok {
+            c_err(mut c, "invalid_uniform_type", "§2.14.2", sp, "`Uniform<T>` only supports scalar or vector arithmetic/boolean types (not pointers or structs)")
+        }
+        return c.ts.intern(.Uniform(elem))
+    }
+
+    // `Option<T>` (Blood tagged optional)
+    if name == "Option" {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "", sp, "`Option<T>` takes 1 type argument")
+            return c.ts.ty_error
+        }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        match c.ts.nodes[elem.idx] {
+            .Ptr { kind: .Ref, .. } => c_err(mut c, "invalid_option_type", "", sp, "`Option<T>` cannot wrap a reference type")
+            .Void => c_err(mut c, "invalid_option_type", "", sp, "`Option<T>` cannot wrap `void` / `()`")
+            .Uniform(_) => c_err(mut c, "invalid_option_type", "§2.14.2", sp, "`Option<T>` cannot wrap `Uniform<T>`")
+            .Atomic(_) => c_err(mut c, "invalid_option_type", "§2.15", sp, "`Option<T>` cannot wrap an atomic type")
+            _ => ()
+        }
+        c_check_aggregate_field_forbidden(mut c, elem, sp, "Option")
+        c.headers.uses_option = true
+        return c.ts.intern(.Option(elem))
+    }
+
+    // `SparseColor<T>` (§6.13)
+    if name == "SparseColor" || name == "sparse_color" {
+        c_require_version(mut c, .Metal2_2, "§6.13", sp, "`sparse_color`")
+        if args.len() != 1 { return c.ts.ty_error }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        return c.ts.intern(.SparseColor(elem))
+    }
+
+    // `Imageblock<T, Layout>` & `ImageblockSlice<T, Layout>` (§2.11, §5.6)
+    if name == "Imageblock" || name == "imageblock" || name == "ImageblockSlice" || name == "imageblock_slice" {
+        let is_slice = name == "ImageblockSlice" || name == "imageblock_slice"
+        c_require_version(mut c, .Metal2_3, "§2.11", sp, "`$name`")
+        c_require_gpu_cap(mut c, .TileAndImageblock, "§2.11", sp, "`$name`")
+        if args.len() < 1 || args.len() > 2 {
+            c_err(mut c, "arity_mismatch", "§2.11", sp, "`$name` takes `<T>` or `<T, Implicit|Explicit>`")
+            return c.ts.ty_error
+        }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let explicit_lay = false
+        if args.len() == 2 {
+            let lname = c_type_arg_ident(c, args[1]) ?? ""
+            if lname == "Explicit" || lname == "imageblock_layout_explicit" {
+                explicit_lay = true
+            } else if lname == "Implicit" || lname == "imageblock_layout_implicit" {
+                explicit_lay = false
+            } else {
+                c_err(mut c, "invalid_imageblock_layout", "§5.6.4", sp, "expected `Implicit` or `Explicit` imageblock layout")
+            }
+        }
+        return c.ts.intern(if is_slice {
+            TyKind.ImageblockSlice { elem, explicit_layout: explicit_lay }
+        } else {
+            TyKind.Imageblock { struct_ty: elem, explicit_layout: explicit_lay }
+        })
+    }
+
+    // `PatchControlPoint<T>` (§5.2.2)
+    if name == "PatchControlPoint" || name == "patch_control_point" {
+        c_require_gpu_cap(mut c, .Tessellation, "§5.2.2", sp, "`patch_control_point`")
+        if args.len() != 1 { return c.ts.ty_error }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        return c.ts.intern(.PatchControlPoint(elem))
+    }
+
+    // `Interpolant<T, Perspective|NoPerspective>` (§2.18)
+    if name == "Interpolant" || name == "interpolant" {
+        c_require_version(mut c, .Metal2_3, "§2.18", sp, "`interpolant<T, P>`")
+        c_require_gpu_cap(mut c, .PullModelInterpolation, "§2.18", sp, "`interpolant<T, P>`")
+        c.headers.interpolate = true
+        if args.len() < 1 || args.len() > 2 {
+            c_err(mut c, "arity_mismatch", "§2.18", sp, "`Interpolant` takes `<T>` or `<T, Perspective|NoPerspective>`")
+            return c.ts.ty_error
+        }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let is_fp = match c.ts.nodes[elem.idx] {
+            .Scalar(s) => scalar_is_float(s)
+            .Vec { elem: s, .. } => scalar_is_float(s)
+            .Error => true
+            _ => false
+        }
+        if !is_fp {
+            c_err(mut c, "invalid_interpolant", "§2.18", sp, "`Interpolant<T, P>` requires a floating-point scalar or vector `T`")
+        }
+        let persp = true
+        if args.len() == 2 {
+            let m = c_type_arg_ident(c, args[1]) ?? ""
+            if m == "NoPerspective" || m == "no_perspective" || m == "interpolation::no_perspective" {
+                persp = false
+            } else if m == "Perspective" || m == "perspective" || m == "interpolation::perspective" {
+                persp = true
+            } else {
+                c_err(mut c, "invalid_interpolant", "§2.18", sp, "expected `Perspective` or `NoPerspective`")
+            }
+        }
+        return c.ts.intern(.Interpolant { elem, perspective: persp })
+    }
+
+    // `VertexValue<T>` (§2.19, Metal 4.0+)
+    if name == "VertexValue" || name == "vertex_value" {
+        c_require_version(mut c, .Metal4_0, "§2.19", sp, "`vertex_value<T>`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.19", sp, "`vertex_value<T>`")
+        c.headers.vertex_value = true
+        if args.len() != 1 { return c.ts.ty_error }
+        let elem = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        return c.ts.intern(.VertexValue(elem))
+    }
+
+    // `MeshGridProperties` & `Mesh<V, P, NV, NP, Topology>` (§2.20, Metal 3.0+)
+    if name == "MeshGridProperties" || name == "mesh_grid_properties" {
+        c_require_version(mut c, .Metal3_0, "§2.20.1", sp, "`mesh_grid_properties`")
+        c_require_gpu_cap(mut c, .MeshShaders, "§2.20.1", sp, "`mesh_grid_properties`")
+        c.headers.mesh = true
+        return c.ts.ty_mgp
+    }
+    if name == "Mesh" || name == "mesh" || name == "metal::mesh" {
+        c_require_version(mut c, .Metal3_0, "§2.20.2", sp, "`mesh<V, P, NV, NP, topology>`")
+        c_require_gpu_cap(mut c, .MeshShaders, "§2.20.2", sp, "`mesh`")
+        c.headers.mesh = true
+        if args.len() != 5 {
+            c_err(mut c, "arity_mismatch", "§2.20.2", sp, "`Mesh<V, P, NV, NP, Topology>` takes 5 arguments")
+            return c.ts.ty_error
+        }
+        let vty = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let pty = match args[1] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let nv = c_type_arg_int(c, args[2]) ?? 0
+        let np = c_type_arg_int(c, args[3]) ?? 0
+        if nv == 0 || nv > 256 {
+            c_err(mut c, "invalid_mesh_count", "§2.20.2", sp, "`Mesh` `max_vertices` must be in 1..=256 (got $nv)")
+        }
+        if np == 0 || np > 1024 {
+            c_err(mut c, "invalid_mesh_count", "§2.20.2", sp, "`Mesh` `max_primitives` must be in 1..=1024 (got $np)")
+        }
+        let tname = to_snake_case(c_type_arg_ident(c, args[4]) ?? "")
+        let topo = if tname == "point" || tname == "topology::point" || tname == "metal::topology::point" {
+            "point"
+        } else if tname == "line" || tname == "topology::line" || tname == "metal::topology::line" {
+            "line"
+        } else if tname == "triangle" || tname == "topology::triangle" || tname == "metal::topology::triangle" {
+            "triangle"
+        } else {
+            c_err(mut c, "invalid_mesh_topology", "§2.20.2", sp, "mesh topology must be `Point`, `Line`, or `Triangle`")
+            "triangle"
+        }
+        return c.ts.intern(.Mesh { vertex_ty: vty, prim_ty: pty, max_verts: nv, max_prims: np, topology: topo })
+    }
+
+    // `VisibleFnTable<fn(A) -> R>` (§2.15, Metal 2.3+)
+    if name == "VisibleFnTable" || name == "visible_function_table" {
+        c_require_version(mut c, .Metal2_3, "§2.15", sp, "`visible_function_table`")
+        if args.len() != 1 { return c.ts.ty_error }
+        let sig = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        match c.ts.get(sig) {
+            .FnPtr { params, ret } => return c.ts.intern(.VisibleFnTable { params, ret })
+            _ => {
+                c_err(mut c, "invalid_vft_sig", "§2.15", sp, "`VisibleFnTable` requires a function signature `fn(Args...) -> Ret`")
+                return c.ts.ty_error
+            }
+        }
+    }
+
+    // Ray-tracing types (§2.17)
+    if name == "Ray" || name == "ray" {
+        c_require_version(mut c, .Metal2_3, "§2.17.2", sp, "`ray`")
+        c_require_gpu_cap(mut c, .RayTracing, "§2.17.2", sp, "`ray`")
+        c.headers.raytracing = true
+        return c.ts.ty_ray
+    }
+    if name == "primitive_acceleration_structure" || name == "PrimitiveAccelerationStructure" {
+        c_require_version(mut c, .Metal2_3, "§2.17.7", sp, "`primitive_acceleration_structure`")
+        c.headers.raytracing = true
+        return c.ts.intern(.AccelStruct { tags: [], legacy_name: .Some("primitive_acceleration_structure") })
+    }
+    if name == "instance_acceleration_structure" || name == "InstanceAccelerationStructure" {
+        c_require_version(mut c, .Metal2_3, "§2.17.7", sp, "`instance_acceleration_structure`")
+        c.headers.raytracing = true
+        return c.ts.intern(.AccelStruct { tags: ["instancing"], legacy_name: .Some("instance_acceleration_structure") })
+    }
+    if name == "AccelerationStructure" || name == "acceleration_structure" {
+        c_require_version(mut c, .Metal2_4, "§2.17.7", sp, "templated `acceleration_structure<...>`")
+        c.headers.raytracing = true
+        let tags = c_resolve_tag_list(mut c, args, sp, true)
+        if tags.contains("triangle_data") {
+            c_err(mut c, "invalid_tag", "§2.17.1", sp, "`triangle_data` cannot be used on `acceleration_structure`")
+        }
+        return c.ts.intern(.AccelStruct { tags, legacy_name: .None })
+    }
+    if name == "IntersectionFnTable" || name == "intersection_function_table" {
+        c_require_version(mut c, .Metal2_3, "§2.17.3", sp, "`intersection_function_table`")
+        c.headers.raytracing = true
+        let tags = c_resolve_tag_list(mut c, args, sp, true)
+        return c.ts.intern(.IntersectionFnTable(tags))
+    }
+    if name == "IntersectionFnBuffer" || name == "intersection_function_buffer_arguments" {
+        c_require_version(mut c, .Metal4_0, "§6.19.8", sp, "`intersection_function_buffer_arguments`")
+        c.headers.raytracing = true
+        return c.ts.intern(.IntersectionFnBuffer)
+    }
+    if name == "Intersector" || name == "intersector" {
+        c_require_version(mut c, .Metal2_3, "§2.17.6", sp, "`intersector`")
+        c.headers.raytracing = true
+        let tags = c_resolve_tag_list(mut c, args, sp, true)
+        return c.ts.intern(.Intersector(tags))
+    }
+    if name == "IntersectionResult" || name == "intersection_result" {
+        c_require_version(mut c, .Metal2_3, "§2.17.4", sp, "`intersection_result`")
+        c.headers.raytracing = true
+        let tags = c_resolve_tag_list(mut c, args, sp, true)
+        return c.ts.intern(.IntersectionResult(tags))
+    }
+    if name == "IntersectionQuery" || name == "intersection_query" {
+        c_require_version(mut c, .Metal2_4, "§2.17.8", sp, "`intersection_query`")
+        c.headers.raytracing = true
+        let tags = c_resolve_tag_list(mut c, args, sp, true)
+        return c.ts.intern(.IntersectionQuery(tags))
+    }
+
+    // MSL / MPP type-trait helper templates
+    if name == "RemoveAddrspace" || name == "__remove_addrspace_t" {
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§7.2.1", sp, "`$name<T>` takes 1 type argument")
+            return c.ts.ty_error
+        }
+        let inner = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        return c.ts.intern(.RawMsl(format_msl_type(c.ts, inner)))
+    }
+    if name == "reduction_operation_identity" || name == "ReductionOperationIdentity" {
+        c_require_version(mut c, .Metal4_0, "§7.2.1", sp, "`reduction_operation_identity`")
+        c.headers.mpp = true
+        let inner = if args.len() >= 1 {
+            match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_f32 }
+        } else { c.ts.ty_f32 }
+        return c.ts.intern(.RawMsl("reduction_operation_identity<${format_msl_type(c.ts, inner)}>"))
+    }
+    if name == "FunctionHandle" || name == "function_handle" {
+        c_require_version(mut c, .Metal4_0, "§2.15", sp, "`function_handle`")
+        return c.ts.intern(.FunctionHandle)
+    }
+    if name == "IntersectionFunctionHandle" || name == "intersection_function_handle" {
+        c_require_version(mut c, .Metal4_0, "§2.17", sp, "`intersection_function_handle`")
+        c_require_gpu_cap(mut c, .RayTracing, "§2.17", sp, "`intersection_function_handle`")
+        c.headers.raytracing = true
+        let tags: Vec<str> = []
+        for a in args {
+            let tn = c_resolve_type_arg_msl(mut c, a, sp)
+            if lookup_intersection_tag(tn) is .Some(mv) {
+                c_require_version(mut c, mv, "§2.17.1", sp, "intersection tag `$tn`")
+            }
+            tags.push(tn)
+        }
+        return c.ts.intern(.IntersectionFnHandle { tags })
+    }
+    if name == "ExecutionThread" || name == "execution_thread"
+        || name == "ExecutionSimdgroup" || name == "execution_simdgroup"
+        || name == "ExecutionDThreads" || name == "execution_dthreads"
+        || name == "ExecutionDSimdgroups" || name == "execution_dsimdgroups"
+    {
+        c_require_version(mut c, .Metal4_0, "§7.1", sp, "`$name`")
+        c.headers.mpp = true
+        return c.ts.intern(.RawMsl(to_snake_case(name)))
+    }
+    if (name == "ExecutionThreads" || name == "execution_threads" || name == "ExecutionSimdgroups" || name == "execution_simdgroups") && args.len() == 1 {
+        c_require_version(mut c, .Metal4_0, "§7.1", sp, "`$name`")
+        c.headers.mpp = true
+        let n_s = c_resolve_type_arg_msl(mut c, args[0], sp)
+        return c.ts.intern(.RawMsl("${to_snake_case(name)}<$n_s>"))
+    }
+    if (name == "BlockColor" || name == "block_color") && args.len() == 3 {
+        c_require_version(mut c, .Metal4_1, "§6.13", sp, "`block_color`")
+        let ety = match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let w = c_type_arg_int(c, args[1]) ?? 0
+        let h = c_type_arg_int(c, args[2]) ?? 0
+        if !((w == 2 && h == 1) || (w == 1 && h == 2)) {
+            c_err(mut c, "invalid_block_read", "§6.13", sp, "`block_color<T, W, H>` only supports `(2, 1)` or `(1, 2)` (got `($w, $h)`)")
+        }
+        return c.ts.intern(.BlockColor { elem: ety, w, h })
+    }
+    if name == "tuple" || name == "pair" || name == "integer_sequence" || name == "index_sequence"
+        || name == "make_integer_sequence" || name == "make_index_sequence"
+        || name == "tuple_size" || name == "tuple_element" || name == "tuple_element_t"
+        || name == "add_const" || name == "add_const_t" || name == "add_pointer" || name == "add_pointer_t"
+        || name == "add_volatile" || name == "add_volatile_t" || name == "add_cv" || name == "add_cv_t"
+        || name == "remove_const" || name == "remove_const_t" || name == "remove_volatile" || name == "remove_volatile_t"
+        || name == "remove_cv" || name == "remove_cv_t" || name == "remove_reference" || name == "remove_reference_t"
+        || name == "remove_pointer" || name == "remove_pointer_t" || name == "remove_extent" || name == "remove_extent_t"
+        || name == "common_type" || name == "common_type_t" || name == "conditional" || name == "conditional_t"
+        || name == "enable_if" || name == "enable_if_t" || name == "decay" || name == "decay_t"
+        || name == "make_signed" || name == "make_signed_t" || name == "make_unsigned" || name == "make_unsigned_t"
+        || name == "underlying_type" || name == "underlying_type_t" || name == "is_device_coherent"
+    {
+        if name == "is_device_coherent" || name.starts_with("tuple") {
+            c_require_version(mut c, .Metal4_1, "§6", sp, "`$name`")
+            if name.starts_with("tuple") { c.headers.tuple = true }
+        } else if name == "index_sequence" || name == "make_index_sequence" || name == "add_const" || name == "add_const_t"
+            || name == "add_pointer" || name == "add_pointer_t" || name == "common_type" || name == "common_type_t"
+            || name == "remove_extent" || name == "remove_extent_t"
+        {
+            c_require_version(mut c, .Metal4_0, "§6", sp, "`$name`")
+        }
+        let parts: Vec<str> = []
+        for a in args { parts.push(c_resolve_type_arg_msl(mut c, a, sp)) }
+        return c.ts.intern(.RawMsl("$name<${std.text.join(parts, ", ")}>"))
+    }
+    if name == "nullptr_t" {
+        c_require_version(mut c, .Metal3_1, "§2.1", sp, "`nullptr_t`")
+        return c.ts.intern(.RawMsl("nullptr_t"))
+    }
+
+    if name == "numeric_limits" || name == "NumericLimits" || name == "metal::numeric_limits" {
+        let inner = if args.len() >= 1 {
+            match args[0] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_f32 }
+        } else { c.ts.ty_f32 }
+        return c.ts.intern(.RawMsl("numeric_limits<${format_msl_type(c.ts, inner)}>"))
+    }
+    if name == "is_numeric_format" || name == "IsNumericFormat" {
+        c_require_version(mut c, .Metal4_0, "§2.21", sp, "`is_numeric_format`")
+        c.headers.packed_numeric = true
+        let inner_s = if args.len() >= 1 { c_resolve_type_arg_msl(mut c, args[0], sp) } else { "float" }
+        return c.ts.intern(.RawMsl("is_numeric_format<$inner_s>"))
+    }
+    if name == "is_cooperative_tensor" || name == "IsCooperativeTensor" {
+        c_require_version(mut c, .Metal4_0, "§2.22.3", sp, "`is_cooperative_tensor`")
+        c.headers.cooperative_tensor = true
+        let inner_s = if args.len() >= 1 { c_resolve_type_arg_msl(mut c, args[0], sp) } else { "float" }
+        return c.ts.intern(.RawMsl("is_cooperative_tensor<$inner_s>"))
+    }
+    if args.len() == 0 {
+        if lookup_packed_format(name) is .Some(pf) {
+            if pf.0.ends_with("_format") {
+                c_require_version(mut c, pf.1.min_version, "§2.21", sp, "format type `${pf.0}`")
+                c.headers.packed_numeric = true
+                return c.ts.intern(.RawMsl(pf.0))
+            }
+        }
+        if name.contains("::") {
+            let parts = name.split("::")
+            if parts.len() == 2 {
+                let head = parts[0].clone()
+                let tail = parts[1].clone()
+                let en_opt: Option<str> = if canonical_msl_enum(head) is .Some(en) {
+                    .Some(en)
+                } else if c.alias_map.lookup(head) is .Some(ai) {
+                    if c.alias_resolved[ai] is .Some(rt) {
+                        match c.ts.nodes[rt.idx] { .MslEnum(en) => .Some(en.clone()), _ => .None }
+                    } else { .None }
+                } else { .None }
+                if en_opt is .Some(en) {
+                    if resolve_msl_enum_variant(en, tail) is .Some(msl) {
+                        return c.ts.intern(.RawMsl(msl))
+                    }
+                    c_err(mut c, "unknown_variant", "§2", sp, "unknown `$en` variant `$tail`")
+                    return c.ts.ty_error
+                }
+            }
+        }
+    }
+
+    // Packed numeric shorthand aliases (`packed_metal_fp4_e2m1<N>`, `PackedFp8E4m3<N>`, etc.)
+    if lookup_packed_numeric_alias(name) is .Some(pf) {
+        c_require_version(mut c, .Metal4_0, "§2.21", sp, "`$name`")
+        c_require_version(mut c, pf.1.min_version, "§2.21", sp, "packed numeric format `${pf.0}`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.21", sp, "`$name`")
+        c.headers.packed_numeric = true
+        if args.len() != 1 {
+            c_err(mut c, "arity_mismatch", "§2.21", sp, "`$name<N>` takes 1 element count argument")
+            return c.ts.ty_error
+        }
+        let count = c_type_arg_int(c, args[0]) ?? 0
+        if count < 1 || count > 32 || pf.1.step == 0 || (count % pf.1.step) != 0 {
+            c_err(mut c, "invalid_packed_count", "§2.21", sp, "`${pf.0}` count must be in 1..=32 and a multiple of ${pf.1.step} (got $count)")
+            return c.ts.ty_error
+        }
+        if pf.1.bits > 0 && count > std.u64.MAX / pf.1.bits {
+            c_err(mut c, "invalid_packed_count", "§2.21", sp, "`${pf.0}` packed size overflows `u64` (got $count)")
+            return c.ts.ty_error
+        }
+        let bytes = (count * pf.1.bits) / 8
+        return c.ts.intern(.PackedNumeric { format: pf.0, count, bytes })
+    }
+
+    // Packed numeric types (§2.21, Metal 4.0/4.1)
+    if name == "PackedNumeric" || name == "packed_numeric_type" {
+        c_require_version(mut c, .Metal4_0, "§2.21", sp, "`packed_numeric_type`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.21", sp, "`packed_numeric_type`")
+        c.headers.packed_numeric = true
+        if args.len() != 2 {
+            c_err(mut c, "arity_mismatch", "§2.21", sp, "`PackedNumeric<Format, N>` takes a format and count")
+            return c.ts.ty_error
+        }
+        let fname = c_type_arg_ident(c, args[0]) ?? ""
+        let count = c_type_arg_int(c, args[1]) ?? 0
+        if lookup_packed_format(fname) is .Some(pf) {
+            let spec = pf.1
+            c_require_version(mut c, spec.min_version, "§2.21", sp, "packed numeric format `${pf.0}`")
+            if count < 1 || count > 32 || spec.step == 0 || (count % spec.step) != 0 {
+                c_err(mut c, "invalid_packed_count", "§2.21", sp, "`${pf.0}` count must be in 1..=32 and a multiple of ${spec.step} (got $count)")
+                return c.ts.ty_error
+            }
+            if spec.bits > 0 && count > std.u64.MAX / spec.bits {
+                c_err(mut c, "invalid_packed_count", "§2.21", sp, "`${pf.0}` packed size overflows `u64` (got $count)")
+                return c.ts.ty_error
+            }
+            let bytes = (count * spec.bits) / 8
+            return c.ts.intern(.PackedNumeric { format: pf.0, count, bytes })
+        }
+        c_err(mut c, "invalid_packed_format", "§2.21", sp, "unknown packed numeric format `$fname`")
+        return c.ts.ty_error
+    }
+
+    // Extents / Dextents (§2.22.1, Metal 4.0+; MTL_TENSOR_MAX_RANK = 16 in MTLTensor.h:76)
+    if name == "Extents" || name == "extents" {
+        c_require_version(mut c, .Metal4_0, "§2.22.1", sp, "`extents`")
+        c.headers.tensor = true
+        if args.len() < 1 {
+            c_err(mut c, "arity_mismatch", "§2.22.1", sp, "`Extents<IndexType, Dims...>` requires an index type")
+            return c.ts.ty_error
+        }
+        let .Some(ix) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`Extents`") else { return c.ts.ty_error }
+        let dparts: Vec<str> = []
+        let sdims: Vec<i64> = []
+        for i in 1..args.len() {
+            match args[i] {
+                .Int { value, .. } => {
+                    dparts.push("$value")
+                    sdims.push(value.to_i64())
+                }
+                .Type(dt) => match c.ast.types[dt.idx].kind {
+                    .Named { name: dn, .. } => {
+                        if dn == "DynamicExtent" || dn == "dynamic_extent" {
+                            dparts.push("dynamic_extent")
+                            sdims.push(-1)
+                        } else if c_eval_const_int_name(c, dn) is .Some(cv) {
+                            dparts.push(dn.clone())
+                            sdims.push(cv.to_i64())
+                        } else {
+                            dparts.push(dn.clone())
+                            sdims.push(-1)
+                        }
+                    }
+                    _ => {
+                        dparts.push("dynamic_extent")
+                        sdims.push(-1)
+                    }
+                }
+            }
+        }
+        let rank = args.len() - 1
+        if rank > 16 {
+            c_err(mut c, "tensor_max_rank", "MTLTensor.h", sp, "tensor rank $rank exceeds `MTL_TENSOR_MAX_RANK` (16)")
+        }
+        return c.ts.intern(.Extents { index_ty: ix, dims_msl: std.text.join(dparts, ", "), rank, is_dynamic: false, static_dims: sdims })
+    }
+    if name == "Dextents" || name == "dextents" {
+        c_require_version(mut c, .Metal4_0, "§2.22.1", sp, "`dextents`")
+        c.headers.tensor = true
+        if args.len() != 2 {
+            c_err(mut c, "arity_mismatch", "§2.22.1", sp, "`Dextents<IndexType, Rank>` takes 2 arguments")
+            return c.ts.ty_error
+        }
+        let .Some(ix) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`Dextents`") else { return c.ts.ty_error }
+        let rank = c_type_arg_int(c, args[1]) ?? 1
+        if rank > 16 {
+            c_err(mut c, "tensor_max_rank", "MTLTensor.h", sp, "tensor rank $rank exceeds `MTL_TENSOR_MAX_RANK` (16)")
+        }
+        let sdims: Vec<i64> = []
+        for _ in 0..rank { sdims.push(-1) }
+        return c.ts.intern(.Extents { index_ty: ix, dims_msl: "$rank", rank, is_dynamic: true, static_dims: sdims })
+    }
+
+    // Standalone `TensorBlockwise<PlaneTag, Elem, Factors...>` (§2.22.2.2, Metal 4.1+)
+    if name == "TensorBlockwise" || name == "tensor_blockwise" {
+        c_require_version(mut c, .Metal4_1, "§2.22.2.2", sp, "`tensor_blockwise`")
+        c.headers.tensor = true
+        c.headers.packed_numeric = true
+        let bw = c_resolve_tensor_blockwise(mut c, args, sp)
+        return c.ts.intern(.RawMsl(bw.msl))
+    }
+
+    // `Tensor<Element, Extents, Descriptor?, Tags...>` (§2.22.2, Metal 4.0/4.1, MTLTensor.h)
+    if name == "Tensor" || name == "tensor" {
+        c_require_version(mut c, .Metal4_0, "§2.22.2", sp, "`tensor`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.22.2", sp, "`tensor`")
+        c.headers.tensor = true
+        if args.len() < 2 {
+            c_err(mut c, "arity_mismatch", "§2.22.2", sp, "`Tensor<Element, Extents, ...>` requires at least 2 type arguments")
+            return c.ts.ty_error
+        }
+        let auto_mx_scales = false
+        let auto_mx_space = AddressSpace.Device
+        let auto_mx_prefix = ""
+        let auto_mx_name = ""
+        let data_explicit_space = c_tensor_elem_explicit_space(c, args[0])
+        let einfo: (str, TyId, AddressSpace) = if c_unwrap_tensor_elem_arg(c, args[0]) is .Some(uw) {
+            let id = uw.0.clone()
+            let uw_space = uw.1
+            let uw_pfx = uw.2.clone()
+            if lookup_mx_shorthand(id) is .Some(mx) {
+                let data_msl = mx.0.clone()
+                c_require_version(mut c, .Metal4_1, "§2.22.2.2", sp, "MX tensor format `$id`")
+                if data_msl.ends_with("_format") {
+                    c.headers.packed_numeric = true
+                }
+                if c.options.deployment_os_version > 0 && c.options.deployment_os_version < 270000 {
+                    c_err(mut c, "deployment_target_required", "MTLTensor.h", sp, "MX tensor format `$id` requires deployment target 27.0 or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+                }
+                auto_mx_scales = true
+                auto_mx_space = uw_space
+                auto_mx_prefix = uw_pfx.clone()
+                auto_mx_name = id
+                let data_ty = if data_msl == "int8_t" {
+                    c.ts.ty_i8
+                } else if data_msl == "uint8_t" {
+                    c.ts.ty_u8
+                } else {
+                    c.ts.intern(.RawMsl(data_msl.clone()))
+                }
+                ("$uw_pfx$data_msl", data_ty, uw_space)
+            } else if is_nv_shorthand(id) {
+                c_err(mut c, "nvfp_not_native_plane", "MTLTensor.h", sp, "`$id` is not a native `tensor_plane_scales` format (Apple Metal restricts `tensor_plane_scales` to `Fp8Ue8m0` with block size 32); for NVFP4 use `PackedVec<u8, 8>` + `nvfp4_unpack16_f16` into `MatMul2d`, and for NVFP8 use `Tensor<Device<Fp8E4m3>, ...>` (or `Fp8E5m2`) with cooperative-tensor epilogue scaling")
+                ("float", c.ts.ty_error, AddressSpace.Device)
+            } else {
+                c_resolve_tensor_elem(mut c, args[0], sp)
+            }
+        } else {
+            c_resolve_tensor_elem(mut c, args[0], sp)
+        }
+        let ext_ty = match args[1] { .Type(et) => c_resolve_type(mut c, et, false), _ => c.ts.ty_error }
+        let ext_is_known = c.ts.nodes[ext_ty.idx] is .Extents { .. }
+        let rank: u64 = 0
+        let index_ty = Scalar.I32
+        let static_dims: Vec<i64> = []
+        if c.ts.get(ext_ty) is .Extents { rank: r, index_ty: ix, static_dims: sd, .. } {
+            rank = r
+            index_ty = ix
+            static_dims = sd
+        }
+        let ext_msl = format_msl_type(c.ts, ext_ty)
+        let elem_bare = strip_msl_qualifiers(einfo.0)
+        if elem_bare == "metal_fp8_ue8m0_format" {
+            c_err(mut c, "invalid_tensor_elem", "MTLTensor.h", sp, "`metal_fp8_ue8m0_format` is not valid as a primary tensor data plane type (use it only for `tensor_plane_scales`)")
+        }
+        if (einfo.2 is .Constant) && c.options.deployment_os_version < 270300 {
+            c_err(mut c, "deployment_target_required", "MPPTensorOps", sp, "tensors in the `constant` address space require deployment target 27.3 or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+        }
+        let elem_is_format = false
+        let elem_format_bits: u64 = 0
+        let emitted_inner_dim_err = false
+        if mtl_tensor_data_type(elem_bare) is .Some(tdi) {
+            if tdi.is_format_type {
+                elem_is_format = true
+                elem_format_bits = tdi.bits
+                if !auto_mx_scales {
+                    let min_os: u32 = if elem_bare == "int4b_format" || elem_bare == "uint4b_format" { 260400 } else { 270000 }
+                    if c.options.deployment_os_version < min_os {
+                        c_err(mut c, "deployment_target_required", "MTLTensor.h", sp, "format-type tensor `$elem_bare` requires deployment target ${format_deployment_os_version(min_os)} or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+                    }
+                }
+                if rank == 0 && ext_is_known {
+                    c_err(mut c, "invalid_tensor_rank", "MTLTensor.h", sp, "format-type tensor `$elem_bare` requires rank >= 1")
+                }
+                if static_dims.len() > 0 && static_dims[0] >= 0 && (static_dims[0] % 32) != 0 {
+                    c_err(mut c, "invalid_tensor_dim", "MTLTensor.h", sp, "format-type tensor `$elem_bare` innermost dimension must be a multiple of 32 elements (got ${static_dims[0]})")
+                    emitted_inner_dim_err = true
+                }
+            }
+        }
+        let desc = "tensor_handle"
+        if args.len() >= 3 {
+            let dn = c_type_arg_ident(c, args[2]) ?? ""
+            if dn == "TensorInline" || dn == "tensor_inline" {
+                desc = "tensor_inline"
+            } else if dn == "TensorHandle" || dn == "tensor_handle" {
+                desc = "tensor_handle"
+            } else {
+                let got = c_describe_type_arg(c, args[2])
+                c_err(mut c, "invalid_tensor_desc", "§2.22.2", sp, "expected `TensorHandle` or `TensorInline` (got `$got`)")
+            }
+        }
+        let tags: Vec<str> = []
+        let has_scales = false
+        let scale_bfs: Vec<u64> = []
+        for i in 3..args.len() {
+            match args[i] {
+                .Type(tt) => match c.ast.types[tt.idx].kind.clone() {
+                    .Named { name: tn, args: tsub, .. } => {
+                        if tn == "TensorOffset" || tn == "tensor_offset" {
+                            if desc != "tensor_handle" {
+                                c_err(mut c, "invalid_tensor_tag", "§2.22.2", sp, "`tensor_offset` can only be used with `tensor_handle`")
+                            }
+                            tags.push("tensor_offset")
+                        } else if tn == "TensorBlockwise" || tn == "tensor_blockwise" {
+                            c_require_version(mut c, .Metal4_1, "§2.22.2.2", sp, "`tensor_blockwise`")
+                            let bw = c_resolve_tensor_blockwise(mut c, tsub, sp)
+                            if bw.bf_count > 0 && ext_is_known && bw.bf_count != rank {
+                                c_err(mut c, "invalid_tensor_tag", "MTLTensor.h", sp, "`tensor_blockwise` block factor rank (${bw.bf_count}) must match tensor rank ($rank)")
+                            }
+                            if bw.is_scales_plane {
+                                let ok_elem = match c.ts.nodes[einfo.1.idx] {
+                                    .Scalar(.I8) | .Scalar(.U8) | .RawMsl(_) | .TypeParam(_) | .Auto | .Error => true
+                                    _ => einfo.0.ends_with("_format") || einfo.0.ends_with("char")
+                                }
+                                if !ok_elem {
+                                    c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_plane_scales` requires element type `i8`, `u8`, or a packed format type (not `${einfo.0}`)")
+                                }
+                                if bw.has_plane_elem && !is_type_error(einfo.1) && bw.plane_space != data_explicit_space {
+                                    c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, "`tensor_blockwise` scale plane address space (`${c_tensor_space_label(bw.plane_space)}`) must match data plane address space (`${c_tensor_space_label(data_explicit_space)}`)")
+                                }
+                                if has_scales || auto_mx_scales {
+                                    let dup_msg = if auto_mx_scales {
+                                        "duplicate `tensor_plane_scales` tag (MX shorthand `$auto_mx_name` already provides a `tensor_plane_scales` plane)"
+                                    } else {
+                                        "duplicate `tensor_plane_scales` tag on tensor"
+                                    }
+                                    c_err(mut c, "invalid_tensor_tag", "§2.22.2.2", sp, dup_msg)
+                                } else {
+                                    has_scales = true
+                                    scale_bfs = bw.bfs
+                                    tags.push(bw.msl)
+                                }
+                            } else {
+                                tags.push(bw.msl)
+                            }
+                        } else {
+                            c_err(mut c, "invalid_tensor_tag", "§2.22.2", sp, "unknown tensor tag `$tn`")
+                        }
+                    }
+                    _ => ()
+                }
+                _ => ()
+            }
+        }
+        if auto_mx_scales {
+            if ext_is_known && rank == 0 {
+                if !elem_is_format {
+                    c_err(mut c, "invalid_tensor_rank", "MTLTensor.h", sp, "MX tensor format `$auto_mx_name` requires rank >= 1")
+                }
+            } else if rank >= 1 {
+                // Omit `const ` on auto-desugared scale planes because Apple's
+                // `MPPTensorOpsMatMul2dImpl.h:9358-9359, 9402-9403` calls `__remove_addrspace_t`
+                // without stripping `const`, failing `is_same_v<scaleType, metal_fp8_ue8m0_format>`.
+                // Preserve `coherent(device)` for `CoherentDevice<Mx*>`.
+                let scale_space_prefix = if auto_mx_prefix.is_empty() {
+                    ""
+                } else if auto_mx_prefix.starts_with("coherent(device) ") {
+                    "coherent(device) ${address_space_msl(auto_mx_space)} "
+                } else {
+                    "${address_space_msl(auto_mx_space)} "
+                }
+                let mx_parts: Vec<str> = ["tensor_plane_scales", "${scale_space_prefix}metal_fp8_ue8m0_format", "32"]
+                scale_bfs.clear()
+                scale_bfs.push(32)
+                for _ in 1..rank {
+                    mx_parts.push("1")
+                    scale_bfs.push(1)
+                }
+                tags.push("tensor_blockwise<${std.text.join(mx_parts, ", ")}>")
+                has_scales = true
+            } else {
+                has_scales = true
+            }
+        }
+        if has_scales && !emitted_inner_dim_err && static_dims.len() > 0 && static_dims[0] >= 0 && (static_dims[0] % 32) != 0 {
+            c_err(mut c, "invalid_tensor_dim", "MTLTensor.h", sp, "scaled tensor innermost dimension must be a multiple of 32 elements (got ${static_dims[0]})")
+        }
+        if desc == "tensor_inline" && elem_is_format && elem_format_bits > 0 && rank >= 2 && static_dims.len() > 0 && static_dims[0] >= 0 {
+            let d0 = static_dims[0].to_u64()
+            if d0 <= std.u64.MAX / elem_format_bits {
+                let row_bytes = (d0 * elem_format_bits) / 8
+                if row_bytes % 128 != 0 {
+                    c_warn(mut c, "tensor_inline_stride_align", "MTLTensor.h", sp, "`tensor_inline` format-type tensor `$elem_bare` innermost row size is $row_bytes bytes (not a multiple of 128 bytes); pass explicit aligned strides if needed")
+                }
+            }
+        }
+        return c.ts.intern(.Tensor {
+            elem_msl: einfo.0.clone(), elem_ty: einfo.1, space: einfo.2,
+            extents_msl: ext_msl, descriptor: desc, tags, rank,
+            index_ty, has_scales, static_dims, scale_block_factors: scale_bfs
+        })
+    }
+
+    // `CooperativeTensor` (§2.22.3)
+    if name == "CooperativeTensor" || name == "cooperative_tensor" {
+        c_require_version(mut c, .Metal4_0, "§2.22.3", sp, "`cooperative_tensor`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.22.3", sp, "`cooperative_tensor`")
+        c.headers.cooperative_tensor = true
+        return c.ts.intern(.CooperativeTensor { elem_ty: c.ts.ty_auto, msl_spelling: "auto" })
+    }
+
+    // Indirect command buffers (§6.17)
+    if name == "CommandBuffer" || name == "command_buffer" {
+        c_require_version(mut c, .Metal2_1, "§6.17", sp, "`command_buffer`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.CommandBuffer)
+    }
+    if name == "RenderCommand" || name == "render_command" {
+        c_require_version(mut c, .Metal2_1, "§6.17.1", sp, "`render_command`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.RenderCommand)
+    }
+    if name == "ComputeCommand" || name == "compute_command" {
+        c_require_version(mut c, .Metal2_2, "§6.17.2", sp, "`compute_command`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.ComputeCommand)
+    }
+    if name == "RenderPipelineState" || name == "render_pipeline_state" {
+        c_require_version(mut c, .Metal2_1, "§6.17.1", sp, "`render_pipeline_state`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.RenderPipelineState)
+    }
+    if name == "ComputePipelineState" || name == "compute_pipeline_state" {
+        c_require_version(mut c, .Metal2_2, "§6.17.2", sp, "`compute_pipeline_state`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.ComputePipelineState)
+    }
+    if name == "DepthStencilState" || name == "depth_stencil_state" {
+        c_require_version(mut c, .Metal4_0, "§6.17.1", sp, "`depth_stencil_state`")
+        c.headers.command_buffer = true
+        return c.ts.intern(.DepthStencilState)
+    }
+
+    // Variable Rasterization Rate (§6.18)
+    if name == "RasterRateMapData" || name == "rasterization_rate_map_data" {
+        c_require_version(mut c, .Metal2_2, "§6.18", sp, "`rasterization_rate_map_data`")
+        c_require_gpu_cap(mut c, .VariableRasterizationRate, "§6.18", sp, "`rasterization_rate_map_data`")
+        return c.ts.intern(.RasterRateMapData)
+    }
+    if name == "RasterRateMapDecoder" || name == "rasterization_rate_map_decoder" {
+        c_require_version(mut c, .Metal2_2, "§6.18", sp, "`rasterization_rate_map_decoder`")
+        c_require_gpu_cap(mut c, .VariableRasterizationRate, "§6.18", sp, "`rasterization_rate_map_decoder`")
+        return c.ts.intern(.RasterRateMapDecoder)
+    }
+
+    // Logging (§6.20, Metal 3.2+)
+    if name == "OsLog" || name == "os_log" || name == "metal::os_log" {
+        c_require_version(mut c, .Metal3_2, "§6.20", sp, "`os_log`")
+        c.headers.logging = true
+        return c.ts.ty_os_log
+    }
+
+    // Metal Performance Primitives (§7.2, Metal 4.0+)
+    if name == "MatMul2dDesc" || name == "MatMul2dDescriptor" || name == "matmul2d_descriptor" {
+        c_require_version(mut c, .Metal4_0, "§7.2.1", sp, "`matmul2d_descriptor`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.1", sp, "`matmul2d_descriptor`")
+        c.headers.mpp = true
+        c.headers.tensor = true
+        return c.ts.intern(.MatMul2dDesc)
+    }
+    if name == "MatMul2d" || name == "matmul2d" {
+        c_require_version(mut c, .Metal4_0, "§7.2.1", sp, "`matmul2d`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.1", sp, "`matmul2d`")
+        c.headers.mpp = true
+        c.headers.tensor = true
+        if args.len() < 2 {
+            c_err(mut c, "arity_mismatch", "§7.2.1", sp, "`MatMul2d<Desc, Scope>` requires 2 arguments")
+            return c.ts.ty_error
+        }
+        let desc = c_type_arg_ident(c, args[0]) ?? ""
+        let scope = c_resolve_execution_scope(mut c, args[1], sp)
+        if (c.cur_stage is .Fragment) && scope != "execution_thread" {
+            c_err(mut c, "mpp_fragment_scope", "§7.2.1", sp, "`matmul2d` inside a `@fragment` shader only supports `execution_thread` scope (got `$scope`)")
+        }
+        return c.ts.intern(.MatMul2d { desc_expr: escape_msl_ident(desc), scope_msl: scope })
+    }
+    if name == "Conv2dDesc" || name == "Conv2dDescriptor" || name == "convolution2d_descriptor" {
+        c_require_version(mut c, .Metal4_0, "§7.2.2", sp, "`convolution2d_descriptor`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.2", sp, "`convolution2d_descriptor`")
+        c.headers.mpp = true
+        c.headers.tensor = true
+        return c.ts.intern(.Conv2dDesc)
+    }
+    if name == "Conv2d" || name == "convolution2d" {
+        c_require_version(mut c, .Metal4_0, "§7.2.2", sp, "`convolution2d`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.2", sp, "`convolution2d`")
+        c.headers.mpp = true
+        c.headers.tensor = true
+        if args.len() < 2 {
+            c_err(mut c, "arity_mismatch", "§7.2.2", sp, "`Conv2d<Desc, Scope>` requires 2 arguments")
+            return c.ts.ty_error
+        }
+        let desc = c_type_arg_ident(c, args[0]) ?? ""
+        let scope = c_resolve_execution_scope(mut c, args[1], sp)
+        if (c.cur_stage is .Fragment) && scope != "execution_thread" {
+            c_err(mut c, "mpp_fragment_scope", "§7.2.2", sp, "`convolution2d` inside a `@fragment` shader only supports `execution_thread` scope (got `$scope`)")
+        }
+        return c.ts.intern(.Conv2d { desc_expr: escape_msl_ident(desc), scope_msl: scope })
+    }
+
+    // Textures (§2.9, §2.9.1)
+    if parse_texture_kind(name) is .Some(tk) {
+        if args.len() < 1 || args.len() > 3 {
+            c_err(mut c, "arity_mismatch", "§2.9", sp, "`$name` takes 1 to 3 type arguments `<T, Access?, Coherence?>`")
+            return c.ts.ty_error
+        }
+        let .Some(sc) = c_resolve_type_arg_scalar(mut c, args[0], sp, "`$name`") else { return c.ts.ty_error }
+        if texture_is_depth(tk) {
+            if !(sc is .F32) {
+                c_err(mut c, "invalid_depth_tex_type", "§2.9", sp, "depth textures require component type `f32` (`float`)")
+            }
+        } else {
+            if !(sc is .F16 | .F32 | .I16 | .U16 | .I32 | .U32 | .U64) {
+                c_err(mut c, "invalid_tex_type", "§2.9", sp, "texture component type must be `f16`, `f32`, `i16`, `u16`, `i32`, `u32`, or `u64` (atomic)")
+            }
+        }
+        let access = texture_default_access(tk)
+        let coh = Coherence.Default
+        if args.len() >= 2 {
+            if c_parse_access_arg(c, args[1]) is .Some(a) {
+                access = a
+            } else {
+                c_err(mut c, "invalid_tex_access", "§2.9", sp, "expected texture access qualifier `Sample`, `Read`, `Write`, or `ReadWrite`")
+            }
+        }
+        if args.len() == 3 {
+            if c_parse_coherence_arg(c, args[2]) is .Some(ch) {
+                c_require_version(mut c, .Metal3_2, "§2.9", sp, "texture `memory_coherence` qualifier")
+                coh = ch
+            } else {
+                c_err(mut c, "invalid_coherence", "§2.9", sp, "expected `CoherentDevice` or `CoherentThreadgroup`")
+            }
+        }
+        if texture_is_ms(tk) && !(access is .Read) {
+            c_err(mut c, "invalid_tex_access", "§2.9", sp, "multisampled textures only support `Read` access")
+        }
+        if texture_is_depth(tk) && !(access is .Sample | .Read) {
+            c_err(mut c, "invalid_tex_access", "§2.9", sp, "depth textures only support `Sample` or `Read` access")
+        }
+        if (tk is .TexBuffer) && (access is .Sample) {
+            c_err(mut c, "invalid_tex_access", "§2.9.1", sp, "`TextureBuffer` does not support `Sample` access; use `Read`, `Write`, or `ReadWrite`")
+        }
+        if tk is .TexBuffer {
+            c_require_version(mut c, .Metal2_1, "§2.9.1", sp, "`texture_buffer`")
+        }
+        return c.ts.intern(.Texture { kind: tk, elem: sc, access, coherent: coh })
+    }
+
+    // Type aliases
+    if c.alias_map.lookup(name) is .Some(ai) {
+        if c.ast.aliases[ai].type_params.len() > 0 {
+            let tstrs: Vec<str> = []
+            for a in args {
+                match a {
+                    .Int { value, .. } => tstrs.push("$value")
+                    .Type(at) => tstrs.push(format_msl_type(c.ts, c_resolve_type(mut c, at, false)))
+                }
+            }
+            return c.ts.intern(.RawMsl("$name<${std.text.join(tstrs, ", ")}>"))
+        }
+        if c.alias_resolved[ai] is .Some(cached) {
+            return cached
+        }
+        if c.alias_visiting[ai] {
+            c_err(mut c, "cyclic_alias", "§2", sp, "cyclic type alias `$name`")
+            return c.ts.ty_error
+        }
+        c.alias_visiting[ai] = true
+        let target_tid = c.ast.aliases[ai].target
+        let res = c_resolve_type(mut c, target_tid, is_mut_binding)
+        c.alias_visiting[ai] = false
+        c.alias_resolved[ai] = .Some(res)
+        return res
+    }
+
+    // Structs (including generic struct instantiations)
+    if c.struct_map.lookup(name) is .Some(si) {
+        let sname = c.ast.structs[si].name.clone()
+        let tstrs: Vec<str> = []
+        for a in args {
+            match a {
+                .Int { value, .. } => tstrs.push("$value")
+                .Type(at) => tstrs.push(format_msl_type(c.ts, c_resolve_type(mut c, at, false)))
+            }
+        }
+        return c.ts.intern(.Struct { name: sname, decl_idx: si, type_args: tstrs })
+    }
+
+    // Unions (§2.12)
+    if c.union_map.lookup(name) is .Some(ui) {
+        let uname = c.ast.unions[ui].name.clone()
+        return c.ts.intern(.Union { name: uname, decl_idx: ui })
+    }
+
+    // Enums
+    if c.enum_map.lookup(name) is .Some(ei) {
+        let ename = c.enum_infos[ei].name.clone()
+        let under = c.enum_infos[ei].underlying
+        return c.ts.intern(.Enum { name: ename, underlying: under })
+    }
+
+    c_err(mut c, "unknown_type", "§2", sp, "unknown type `$name`")
+    c.ts.ty_error
+}

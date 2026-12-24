@@ -1,0 +1,893 @@
+namespace blood_model
+
+pub const VERSION: str = "0.1.0"
+
+priv fn cli_println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = try { std.sys.Stdio.write_out(line)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cli_print(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cli_usage() -> str {
+    """
+    blood-model $VERSION — Metal 4 GPU executor, mmap loader, autotuner, and trainer
+
+    USAGE:
+      blood-model device
+      blood-model inspect  <path>
+      blood-model compile  <preset|config> [--chip <m>] [--mode decode|prefill|train]
+                           [--batch B] [--seq T] [--kv K] [--layers L] [--persistent]
+                           [--no-msl] [-o <out.bmdl>]
+      blood-model verify   [mlp|tiny-gpt|tiny-gdn|all] [--chip <m>] [--classic]
+      blood-model train    [--preset mlp|tiny-gpt] [--steps N] [--lr F]
+                           [--lora-rank R] [--save <out.safetensors>] [--chip <m>]
+      blood-model autotune [--m M] [--n N] [--k K] [--dtype f16|f32|bf16] [--trans-b]
+                           [--warmup W] [--iters K] [--cache <path.json>] [--chip <m>]
+      blood-model bench    [--preset mlp|tiny-gpt|tiny-gdn|muse-glimmer-2l]
+                           [--warmup W] [--iters N] [--chip <m>]
+      blood-model generate <model-dir> --prompt TEXT [--tokenizer PATH] [--max-tokens N]
+                           [--temp F] [--top-k K] [--top-p P] [--kv-cap N] [--layers N]
+                           [--seed N] [--chip ID] [--add-bos] [--ignore-eos] [--non-strict]
+      blood-model tokenize <tok-path> [--text TEXT | --decode IDS]
+      blood-model probe-persistent [--grid N]
+      blood-model --help | --version
+
+    PRESETS:
+      muse-glimmer, muse-glimmer-1.5, muse-spark, qwen3-0.6b, qwen3-next,
+      gemma4-e2b, tiny-gpt, tiny-gdn
+    """
+}
+
+priv fn cli_resolve_chip(flag: Option<str>) -> blood_metal.ChipSpec needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if flag is .Some(name) {
+        if blood_metal.parse_chip_model(name) is .Some(cm) {
+            return cm.spec()
+        }
+        fail model_err("unknown --chip '$name'")
+    }
+    let dev = try { blood_metal_rt.Device.default()? } catch {
+        e => fail wrap_metal_err("default Metal device", e)
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+    let dname = dev.name()
+    if blood_metal.detect_chip_model(dname, 0) is .Some(cm) {
+        return cm.spec()
+    }
+    blood_metal.ChipModel.M3Ultra.spec()
+}
+
+priv fn cli_parse_u64(s: str, flag: str) -> u64 fails { ModelError } {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail model_err("invalid integer for $flag: '$s'")
+        std.Overflow { .. } => fail model_err("integer overflow for $flag: '$s'")
+    }
+}
+
+priv fn cli_parse_u32(s: str, flag: str, max_val: u64) -> u32 fails { ModelError } {
+    let v = cli_parse_u64(s, flag)?
+    let lim = if max_val < std.u32.MAX.to_u64() { max_val } else { std.u32.MAX.to_u64() }
+    if v > lim {
+        fail model_err("integer out of range for $flag: $v (max $lim)")
+    }
+    v.to_u32()
+}
+
+priv fn cli_parse_f32(s: str, flag: str) -> f32 fails { ModelError } {
+    let v = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail model_err("invalid float for $flag: '$s'")
+    }
+    v.to_f32()
+}
+
+priv fn cli_parse_dtype(s: str) -> blood_metal_graph.DType fails { ModelError } {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "f32" || low == "float32" { return .F32 }
+    if low == "f16" || low == "float16" { return .F16 }
+    if low == "bf16" || low == "bfloat16" { return .BF16 }
+    fail model_err("unsupported --dtype '$s' (expected f16, bf16, or f32)")
+}
+
+priv fn cli_populate_random_env(g: blood_metal_graph.Graph, seed: u64, vocab_mod: u64) -> blood_metal_graph.EvalEnv {
+    let env = blood_metal_graph.EvalEnv.new()
+    let rng = blood_metal_graph.Rng.new(seed)
+    for i in 0..g.inputs.len() {
+        let id = g.inputs[i]
+        let nd = g.nodes[id.to_u64()]
+        let n = nd.meta.shape.numel()
+        if nd.meta.dtype is .Bool {
+            let vals: Vec<f64> = Vec.with_capacity(n)
+            for _ in 0..n {
+                vals.push(if (rng.next_u64() & 1) != 0 { 1.0 } else { 0.0 })
+            }
+            env.set_tensor(id, vals)
+        } else if nd.meta.dtype.is_int() {
+            let t_dim: u64 = if nd.meta.shape.rank() >= 2 && nd.meta.shape.last() > 0 { nd.meta.shape.last() } else { if n > 0 { n } else { 1 } }
+            let vals: Vec<i32> = Vec.with_capacity(n)
+            for j in 0..n {
+                let v: i32 = if nd.name.contains("pos") {
+                    (j % t_dim).to_i32()
+                } else {
+                    (rng.next_u64() % (if vocab_mod > 0 { vocab_mod } else { 8 })).to_i32()
+                }
+                vals.push(v)
+            }
+            env.set_tensor_i32(id, vals)
+        } else {
+            let vals: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                vals.push((rng.next_normal() * 0.25).to_f32())
+            }
+            env.set_tensor_f32(id, vals)
+        }
+    }
+    for i in 0..g.params.len() {
+        let id = g.params[i]
+        let nd = g.nodes[id.to_u64()]
+        let n = nd.meta.shape.numel()
+        let is_norm = nd.name.contains("norm") && nd.meta.shape.rank() == 1
+        let vals: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            if is_norm {
+                vals.push(1.0)
+            } else {
+                vals.push((rng.next_normal() * 0.1).to_f32())
+            }
+        }
+        env.set_tensor_f32(id, vals)
+    }
+    for i in 0..g.states.len() {
+        let sd = g.states[i]
+        let n = sd.meta.shape.numel()
+        let vals: Vec<f64> = Vec.with_capacity(n)
+        for _ in 0..n {
+            vals.push(0.0)
+        }
+        env.set_state(sd.slot, vals)
+    }
+    env
+}
+
+priv fn cmd_device() needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let dev = try { blood_metal_rt.Device.default()? } catch {
+        e => fail wrap_metal_err("default Metal device", e)
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+    let name = dev.name()
+    let mib: u64 = 1024 * 1024
+    let rec_mb = dev.recommended_max_working_set_size() / mib
+    let max_buf_mb = dev.max_buffer_length() / mib
+    let cur_kb = dev.current_allocated_size() / 1024
+    let tg_mem = dev.max_threadgroup_memory()
+    let freq = dev.timestamp_frequency()
+    cli_println("device: $name")
+    cli_println("metal4: ${dev.supports_metal4()}  metal3: ${dev.supports_family(blood_metal_rt.METAL3)}")
+    cli_println("families: apple7=${dev.supports_family(blood_metal_rt.APPLE7)} apple8=${dev.supports_family(blood_metal_rt.APPLE8)} apple9=${dev.supports_family(blood_metal_rt.APPLE9)} apple10=${dev.supports_family(blood_metal_rt.APPLE10)} apple11=${dev.supports_family(blood_metal_rt.APPLE11)}")
+    cli_println("neural_accelerators: ${dev.supports_neural_accelerators()}  native_fp8: ${dev.supports_native_fp8()}")
+    cli_println("max_working_set: ${rec_mb} MiB  max_buffer: ${max_buf_mb} MiB  allocated: ${cur_kb} KiB")
+    cli_println("max_tg_memory: $tg_mem B  timestamp_freq: $freq Hz")
+    if blood_metal.detect_chip_model(name, 0) is .Some(cm) {
+        let sp = cm.spec()
+        cli_println("chip_spec: ${sp.name} (${sp.id}, gen=${sp.gpu_gen}, arch=${sp.gpu_arch}, cores=${sp.gpu_cores}, bw=${sp.dram_bw_quoted_gbps} GB/s)")
+    }
+}
+
+priv fn cmd_inspect(args: [str]) needs { std.sys.Fs, blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    if args.is_empty() {
+        fail model_err("inspect requires a <path> argument")
+    }
+    let report = inspect_path(args[0])?
+    cli_print(report)
+}
+
+priv fn cmd_compile(args: [str]) needs { std.sys.Fs, blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let target = ""
+    let chip_flag: Option<str> = .None
+    let mode_str = "decode"
+    let batch: u64 = 1
+    let seq_len: u64 = 1
+    let kv_len: u64 = 64
+    let layers: u64 = 0
+    let persistent = false
+    let compile_msl = true
+    let out_path: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--mode" && i + 1 < args.len() {
+            mode_str = args[i + 1].clone()
+            i += 2
+        } else if a == "--batch" && i + 1 < args.len() {
+            batch = cli_parse_u64(args[i + 1], "--batch")?
+            i += 2
+        } else if a == "--seq" && i + 1 < args.len() {
+            seq_len = cli_parse_u64(args[i + 1], "--seq")?
+            i += 2
+        } else if a == "--kv" && i + 1 < args.len() {
+            kv_len = cli_parse_u64(args[i + 1], "--kv")?
+            i += 2
+        } else if a == "--layers" && i + 1 < args.len() {
+            layers = cli_parse_u64(args[i + 1], "--layers")?
+            i += 2
+        } else if a == "-o" && i + 1 < args.len() {
+            out_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--persistent" {
+            persistent = true
+            i += 1
+        } else if a == "--no-msl" {
+            compile_msl = false
+            i += 1
+        } else if target.is_empty() && !a.starts_with("-") {
+            target = a.clone()
+            i += 1
+        } else {
+            fail model_err("unknown or incomplete flag for compile: '$a'")
+        }
+    }
+    if target.is_empty() {
+        fail model_err("compile requires a <preset|config> argument")
+    }
+    if batch == 0 {
+        fail model_err("--batch must be >= 1")
+    }
+    if seq_len == 0 {
+        fail model_err("--seq must be >= 1")
+    }
+    let chip = cli_resolve_chip(chip_flag)?
+    let mode: blood_metal_graph.CompileMode = if mode_str == "decode" {
+        .InferenceDecode
+    } else if mode_str == "prefill" {
+        .InferencePrefill
+    } else if mode_str == "train" {
+        .TrainStep
+    } else {
+        fail model_err("unknown --mode '$mode_str' (expected decode, prefill, or train)")
+    }
+    let g = if target == "mlp" {
+        blood_metal_graph.build_mlp_graph(batch, 64, 128, 32, mode is .TrainStep)
+    } else {
+        let cfg = match load_preset_config(target) {
+            .Some(c) => c
+            .None => load_model_config(target)?
+        }
+        blood_metal_graph.build_causal_lm_graph(cfg, batch, seq_len, kv_len, mode, layers)
+    }
+    let opts = if mode is .TrainStep {
+        blood_metal_graph.CompileOptions.train()
+    } else if mode is .InferencePrefill {
+        blood_metal_graph.CompileOptions.infer_prefill()
+    } else {
+        blood_metal_graph.CompileOptions.infer_decode()
+    }
+    opts.compile_msl = compile_msl
+    opts.opt.enable_persistent = persistent
+    let plan = try { blood_metal_graph.compile_graph(g, chip, opts)? } catch {
+        e => fail wrap_graph_err("compile '$target'", e)
+    }
+    cli_print(blood_metal_graph.format_compile_report(plan))
+    if out_path is .Some(op) {
+        let bundle = blood_metal_graph.export_bmdl(plan, "blood-model-$VERSION")
+        save_bmdl_file(op, bundle)?
+        cli_println("wrote bmdl artifact: $op")
+    }
+}
+
+priv fn cli_run_one_verify(
+    label: str,
+    g: blood_metal_graph.Graph,
+    vocab_mod: u64,
+    chip: blood_metal.ChipSpec,
+    opts: blood_metal_graph.CompileOptions,
+    prefer_metal4: bool,
+) -> bool needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let plan = try { blood_metal_graph.compile_graph(g, chip, opts)? } catch {
+        e => fail wrap_graph_err("compile $label", e)
+    }
+    let env = cli_populate_random_env(plan.graph, 0x5EED_0001, vocab_mod)
+    let (ok, metrics, gpu_ns) = verify_gpu_vs_cpu(plan, env, .F32, prefer_metal4)?
+    let status = if ok { "PASS" } else { "FAIL" }
+    cli_println("[$status] $label  gpu=${gpu_ns} ns  outputs=${metrics.len()}")
+    for i in 0..metrics.len() {
+        cli_println("  out[$i]: ${blood_metal_graph.format_diff_metrics(metrics[i])}")
+    }
+    ok
+}
+
+priv fn cmd_verify(args: [str]) -> u8 needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let which = "all"
+    let chip_flag: Option<str> = .None
+    let prefer_m4 = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--classic" {
+            prefer_m4 = false
+            i += 1
+        } else if !a.starts_with("-") {
+            which = a.clone()
+            i += 1
+        } else {
+            fail model_err("unknown flag for verify: '$a'")
+        }
+    }
+    if which != "all" && which != "mlp" && which != "tiny-gpt" && which != "tiny-gdn" {
+        fail model_err("unknown verify preset '$which' (expected mlp, tiny-gpt, tiny-gdn, or all)")
+    }
+    let chip = cli_resolve_chip(chip_flag)?
+    let all_ok = true
+    if which == "all" || which == "mlp" {
+        let g = blood_metal_graph.build_mlp_graph(4, 16, 32, 8, false)
+        if !cli_run_one_verify("mlp", g, 8, chip, blood_metal_graph.CompileOptions.infer_decode(), prefer_m4)? { all_ok = false }
+    }
+    if which == "all" || which == "tiny-gpt" {
+        let cfg = blood_metal_graph.ModelConfig.tiny_gpt(1, 32, 4, 64)
+        let g = blood_metal_graph.build_causal_lm_graph(cfg, 1, 4, 0, .InferencePrefill, 1)
+        if !cli_run_one_verify("tiny-gpt", g, 64, chip, blood_metal_graph.CompileOptions.infer_prefill(), prefer_m4)? { all_ok = false }
+    }
+    if which == "all" || which == "tiny-gdn" {
+        let cfg = blood_metal_graph.ModelConfig.tiny_hybrid_gdn(2, 32, 4, 64)
+        let g = blood_metal_graph.build_causal_lm_graph(cfg, 1, 2, 0, .InferencePrefill, 2)
+        if !cli_run_one_verify("tiny-gdn", g, 64, chip, blood_metal_graph.CompileOptions.infer_prefill(), prefer_m4)? { all_ok = false }
+    }
+    if all_ok { 0 } else { 1 }
+}
+
+priv fn cmd_train(args: [str]) needs { std.sys.Fs, blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let preset = "mlp"
+    let steps: u32 = 10
+    let lr: f32 = 0.05
+    let lora_rank: u32 = 0
+    let save_path: Option<str> = .None
+    let chip_flag: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" && i + 1 < args.len() {
+            preset = args[i + 1].clone()
+            i += 2
+        } else if a == "--steps" && i + 1 < args.len() {
+            steps = cli_parse_u32(args[i + 1], "--steps", 1_000_000_000)?
+            i += 2
+        } else if a == "--lr" && i + 1 < args.len() {
+            lr = cli_parse_f32(args[i + 1], "--lr")?
+            i += 2
+        } else if a == "--lora-rank" && i + 1 < args.len() {
+            lora_rank = cli_parse_u32(args[i + 1], "--lora-rank", 1_000_000)?
+            i += 2
+        } else if a == "--save" && i + 1 < args.len() {
+            save_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail model_err("unknown or incomplete flag for train: '$a'")
+        }
+    }
+    if preset != "mlp" && preset != "tiny-gpt" {
+        fail model_err("unknown train --preset '$preset' (expected mlp or tiny-gpt)")
+    }
+    if !std.f32.is_finite(lr) || lr < 0.0 {
+        fail model_err("invalid --lr $lr (must be finite and >= 0)")
+    }
+    let chip = cli_resolve_chip(chip_flag)?
+    let fwd = if preset == "tiny-gpt" {
+        let cfg = blood_metal_graph.ModelConfig.tiny_gpt(1, 32, 4, 32)
+        blood_metal_graph.build_causal_lm_graph(cfg, 1, 4, 0, .TrainStep, 1)
+    } else {
+        blood_metal_graph.build_mlp_graph(8, 16, 32, 4, true)
+    }
+    let lora_added: u64 = 0
+    if lora_rank > 0 {
+        let lcfg = blood_metal_graph.LoraConfig {
+            rank: lora_rank
+            alpha: (lora_rank * 2).to_f32()
+            target_suffixes: ["w1", "w2", "q_proj.weight", "v_proj.weight"]
+            freeze_base: true
+        }
+        let (lg, cnt) = blood_metal_graph.inject_lora(fwd, lcfg)
+        fwd = lg
+        lora_added = cnt
+    }
+    let loss = fwd.outputs[0]
+    let tcfg = blood_metal_graph.TrainConfig {
+        optimizer: .AdamW { lr, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+        step: 1
+        grad_clip_norm: 0.0
+        grad_scale: 1.0
+        enable_remat: true
+        write_back_outputs: true
+    }
+    let empty_init: Map<str, Vec<f32>> = Map.new()
+    let tr = GpuTrainer.new(fwd, loss, tcfg, blood_metal_graph.OptConfig.default_train(), chip, empty_init)?
+    defer { GpuTrainer.release(move tr) }
+
+    let rng = blood_metal_graph.Rng.new(42)
+    let f32_ins: Vec<Vec<f32>> = []
+    let i32_ins: Map<u64, Vec<i32>> = Map.new()
+    if preset == "tiny-gpt" {
+        i32_ins.insert(0, [1, 2, 3, 4])
+        i32_ins.insert(1, [0, 1, 2, 3])
+        i32_ins.insert(2, [2, 3, 4, 5])
+    } else {
+        let x: Vec<f32> = Vec.with_capacity(8 * 16)
+        for _ in 0u64..(8 * 16) {
+            x.push((rng.next_normal() * 0.5).to_f32())
+        }
+        f32_ins.push(x)
+        i32_ins.insert(1, [0, 1, 2, 3, 0, 1, 2, 3])
+    }
+
+    cli_println("training preset=$preset steps=$steps lr=$lr lora_rank=$lora_rank (adapters=$lora_added) remat=${tr.train_plan.remat_recomputed}")
+    for _ in 0..steps {
+        let m = tr.step(f32_ins, i32_ins)?
+        cli_println("  step ${m.step}: loss=${m.loss}  gpu=${m.gpu_ns} ns")
+    }
+    if save_path is .Some(sp) {
+        tr.save_checkpoint(sp)?
+        cli_println("saved checkpoint: $sp")
+    }
+    if !tr.session.plan.graph.params.is_empty() {
+        let p0 = tr.session.plan.graph.nodes[tr.session.plan.graph.params[0].to_u64()].name
+        if !p0.is_empty() {
+            let pv = tr.read_param(p0)?
+            let p0_val: f32 = if pv.is_empty() { 0.0 } else { pv[0] }
+            cli_println("param '$p0' [0]=$p0_val (len=${pv.len()})")
+        }
+    }
+}
+
+priv fn cmd_autotune(args: [str]) needs { std.sys.Fs, blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let m: u64 = 16
+    let n: u64 = 256
+    let k: u64 = 256
+    let dt_str = "f16"
+    let trans_b = true
+    let warmup: u32 = 2
+    let iters: u32 = 8
+    let cache_path: Option<str> = .None
+    let chip_flag: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--m" && i + 1 < args.len() {
+            m = cli_parse_u64(args[i + 1], "--m")?
+            i += 2
+        } else if a == "--n" && i + 1 < args.len() {
+            n = cli_parse_u64(args[i + 1], "--n")?
+            i += 2
+        } else if a == "--k" && i + 1 < args.len() {
+            k = cli_parse_u64(args[i + 1], "--k")?
+            i += 2
+        } else if a == "--dtype" && i + 1 < args.len() {
+            dt_str = args[i + 1].clone()
+            i += 2
+        } else if a == "--trans-b" {
+            trans_b = true
+            i += 1
+        } else if a == "--no-trans-b" {
+            trans_b = false
+            i += 1
+        } else if a == "--warmup" && i + 1 < args.len() {
+            warmup = cli_parse_u32(args[i + 1], "--warmup", 1_000_000_000)?
+            i += 2
+        } else if a == "--iters" && i + 1 < args.len() {
+            iters = cli_parse_u32(args[i + 1], "--iters", 1_000_000_000)?
+            i += 2
+        } else if a == "--cache" && i + 1 < args.len() {
+            cache_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail model_err("unknown or incomplete flag for autotune: '$a'")
+        }
+    }
+    let chip = cli_resolve_chip(chip_flag)?
+    let dt = cli_parse_dtype(dt_str)?
+    let rep = autotune_matmul(m, n, k, dt, trans_b, chip, warmup, iters, cache_path)?
+    cli_print(format_tune_report(rep))
+}
+
+priv fn cmd_bench(args: [str]) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let preset = "mlp"
+    let warmup: u32 = 3
+    let iters: u32 = 20
+    let chip_flag: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" && i + 1 < args.len() {
+            preset = args[i + 1].clone()
+            i += 2
+        } else if a == "--warmup" && i + 1 < args.len() {
+            warmup = cli_parse_u32(args[i + 1], "--warmup", 1_000_000_000)?
+            i += 2
+        } else if a == "--iters" && i + 1 < args.len() {
+            iters = cli_parse_u32(args[i + 1], "--iters", 1_000_000_000)?
+            i += 2
+        } else if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail model_err("unknown or incomplete flag for bench: '$a'")
+        }
+    }
+    let chip = cli_resolve_chip(chip_flag)?
+    let g = if preset == "tiny-gpt" {
+        let cfg = blood_metal_graph.ModelConfig.tiny_gpt(2, 128, 4, 512)
+        blood_metal_graph.build_causal_lm_graph(cfg, 1, 1, 64, .InferenceDecode, 2)
+    } else if preset == "tiny-gdn" {
+        let cfg = blood_metal_graph.ModelConfig.tiny_hybrid_gdn(2, 128, 4, 512)
+        blood_metal_graph.build_causal_lm_graph(cfg, 1, 1, 64, .InferenceDecode, 2)
+    } else if preset == "muse-glimmer-2l" {
+        let cfg = blood_metal_graph.ModelConfig.muse_glimmer_1_5_30b()
+        blood_metal_graph.build_causal_lm_graph(cfg, 1, 1, 64, .InferenceDecode, 2)
+    } else if preset == "mlp" {
+        blood_metal_graph.build_mlp_graph(16, 256, 1024, 256, false)
+    } else {
+        fail model_err("unknown bench --preset '$preset' (expected mlp, tiny-gpt, tiny-gdn, or muse-glimmer-2l)")
+    }
+    let plan = try { blood_metal_graph.compile_graph(g, chip, blood_metal_graph.CompileOptions.infer_decode())? } catch {
+        e => fail wrap_graph_err("compile bench '$preset'", e)
+    }
+    let sess = GpuSession.new(plan, true)?
+    defer { GpuSession.release(move sess) }
+    for ii in 0..sess.plan.graph.inputs.len() {
+        let iid = sess.plan.graph.inputs[ii]
+        if sess.plan.graph.dtype_of(iid) is .F32 {
+            let n_el = sess.plan.graph.shape_of(iid).numel()
+            let zeros: Vec<f32> = Vec.with_capacity(n_el)
+            for _ in 0..n_el { zeros.push(0.0) }
+            sess.write_input_f32(ii, zeros)?
+        }
+    }
+    let st_ring = SnapshotRing.new(2)
+    if !sess.state_bufs.is_empty() {
+        let init_snap = sess.snapshot_states()?
+        st_ring.push(0, init_snap)
+    }
+    let st = sess.bench(warmup, iters)?
+    if st_ring.get_by_tag(0) is .Some(saved) {
+        let _ = sess.read_state_f32(0)?
+        sess.restore_states(saved)?
+    }
+    cli_println("bench $preset (metal4=${sess.use_metal4}, counter_heap=${st.used_counter_heap}, warmup=${st.warmup}, iters=${st.iters}):")
+    cli_println("  min=${st.min_ns} ns  median=${st.median_ns} ns  mean=${st.mean_ns} ns  max=${st.max_ns} ns")
+}
+
+priv fn cmd_generate(args: [str]) needs { std.sys.Fs, blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let model_dir = ""
+    let prompt: Option<str> = .None
+    let tok_path: Option<str> = .None
+    let scfg = SampleConfig {}
+    let kv_cap: u64 = 128
+    let layers: u64 = 0
+    let chip_flag: Option<str> = .None
+    let strict = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--prompt" && i + 1 < args.len() {
+            prompt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--tokenizer" && i + 1 < args.len() {
+            tok_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--max-tokens" && i + 1 < args.len() {
+            scfg.max_new_tokens = cli_parse_u32(args[i + 1], "--max-tokens", 1_000_000)?
+            i += 2
+        } else if a == "--temp" && i + 1 < args.len() {
+            scfg.temperature = cli_parse_f32(args[i + 1], "--temp")?
+            i += 2
+        } else if a == "--top-k" && i + 1 < args.len() {
+            scfg.top_k = cli_parse_u32(args[i + 1], "--top-k", 100_000_000)?
+            i += 2
+        } else if a == "--top-p" && i + 1 < args.len() {
+            scfg.top_p = cli_parse_f32(args[i + 1], "--top-p")?
+            i += 2
+        } else if a == "--kv-cap" && i + 1 < args.len() {
+            kv_cap = cli_parse_u64(args[i + 1], "--kv-cap")?
+            i += 2
+        } else if a == "--layers" && i + 1 < args.len() {
+            layers = cli_parse_u64(args[i + 1], "--layers")?
+            i += 2
+        } else if a == "--seed" && i + 1 < args.len() {
+            scfg.seed = cli_parse_u64(args[i + 1], "--seed")?
+            i += 2
+        } else if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--add-bos" {
+            scfg.add_bos = true
+            i += 1
+        } else if a == "--ignore-eos" {
+            scfg.ignore_eos = true
+            i += 1
+        } else if a == "--non-strict" {
+            strict = false
+            i += 1
+        } else if model_dir.is_empty() && !a.starts_with("-") {
+            model_dir = a.clone()
+            i += 1
+        } else {
+            fail model_err("unknown or incomplete flag for generate: '$a'")
+        }
+    }
+    if model_dir.is_empty() {
+        fail model_err("generate requires a <model-dir> argument")
+    }
+    let .Some(prompt_text) = prompt else {
+        fail model_err("generate requires --prompt TEXT")
+    }
+    if !std.f32.is_finite(scfg.temperature) || scfg.temperature < 0.0 {
+        fail model_err("invalid --temp ${scfg.temperature} (must be finite and >= 0)")
+    }
+    if !std.f32.is_finite(scfg.top_p) || scfg.top_p <= 0.0 || scfg.top_p > 1.0 {
+        fail model_err("invalid --top-p ${scfg.top_p} (must be in (0, 1])")
+    }
+    if kv_cap == 0 || kv_cap > 1_048_576 {
+        fail model_err("invalid --kv-cap $kv_cap (must be in 1..=1048576)")
+    }
+    let chip = cli_resolve_chip(chip_flag)?
+    let res = generate_text(model_dir, prompt_text, tok_path, scfg, chip, kv_cap, layers, strict)?
+    cli_println(format_weight_load_report(res.load_report))
+    cli_println("prompt_tokens (${res.prompt_tokens.len()}): ${std.text.show(res.prompt_tokens)}")
+    cli_println("generated_tokens (${res.generated_tokens.len()}): ${std.text.show(res.generated_tokens)}")
+    cli_println("timing: prefill=${res.prefill_ns} ns  decode=${res.decode_ns} ns")
+    cli_println(res.text)
+}
+
+priv fn cmd_tokenize(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { ModelError } {
+    let tok_path = ""
+    let text_opt: Option<str> = .None
+    let decode_opt: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--text" && i + 1 < args.len() {
+            text_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--decode" && i + 1 < args.len() {
+            decode_opt = .Some(args[i + 1].clone())
+            i += 2
+        } else if tok_path.is_empty() && !a.starts_with("-") {
+            tok_path = a.clone()
+            i += 1
+        } else {
+            fail model_err("unknown or incomplete flag for tokenize: '$a'")
+        }
+    }
+    if tok_path.is_empty() {
+        fail model_err("tokenize requires a <tok-path> argument")
+    }
+    if text_opt.is_some() && decode_opt.is_some() {
+        fail model_err("tokenize accepts only one of --text or --decode")
+    }
+    let tok = load_tokenizer_from_path(tok_path)?
+    cli_println(blood_metal_graph.format_tokenizer_summary(tok))
+    if text_opt is .Some(txt) {
+        let ids = tok.encode(txt, false, false)
+        let pieces: Vec<str> = Vec.with_capacity(ids.len())
+        for j in 0..ids.len() {
+            pieces.push(tok.token_str(ids[j]) ?? "<oob>")
+        }
+        let rt = tok.decode(ids, false)
+        cli_println("count: ${ids.len()}")
+        cli_println("ids: ${std.text.show(ids)}")
+        cli_println("pieces: ${std.text.show(pieces)}")
+        cli_println("roundtrip: $rt")
+    } else if decode_opt is .Some(csv) {
+        let parts = csv.split(",")
+        let ids: Vec<i32> = []
+        for j in 0..parts.len() {
+            let p = parts[j].trim()
+            if p.is_empty() {
+                fail model_err("empty token id segment in --decode '$csv'")
+            }
+            let v = try { std.num.parse_i64(p)? } catch {
+                std.Malformed { .. } => fail model_err("invalid token id '$p' in --decode")
+                std.Overflow { .. } => fail model_err("token id overflow '$p' in --decode")
+            }
+            if v < 0 || v > 2_147_483_647 {
+                fail model_err("token id out of range (must be >= 0): $v")
+            }
+            ids.push(v.to_i32())
+        }
+        let decoded = tok.decode(ids, false)
+        cli_println("count: ${ids.len()}")
+        cli_println("decoded: $decoded")
+    }
+}
+
+priv fn cli_probe_abs(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn cmd_probe_persistent(args: [str]) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { ModelError } {
+    let grid_n: u32 = 4
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--grid" && i + 1 < args.len() {
+            grid_n = cli_parse_u32(args[i + 1], "--grid", 1024)?
+            i += 2
+        } else {
+            fail model_err("unknown or incomplete flag for probe-persistent: '$a'")
+        }
+    }
+    if grid_n == 0 {
+        fail model_err("--grid must be >= 1")
+    }
+
+    // 1. Compile MSL 4.1 `@persistent` shell via `blood_metal.compile`.
+    let em_p = blood_metal_graph.emit_persistent_megakernel_shell("probe_pers", 4, 2, 1_000_000)
+    let m5 = blood_metal.ChipModel.M5.spec()
+    let popts = blood_metal.Options.default()
+        .with_version(.Metal4_1)
+        .with_chip(m5.model)
+        .with_gpu_family(m5.family)
+        .with_deployment_os(blood_metal.default_deployment_os_version(.Metal4_1))
+    let pres = blood_metal.compile(em_p.source, popts)
+    cli_println("persistent_msl41_compile: ok=${pres.ok} bytes=${pres.msl.len()}")
+    if !pres.ok {
+        let msg = if pres.diagnostics.is_empty() { "unknown error" } else { pres.diagnostics[0].message }
+        fail model_err("persistent shell blood_metal.compile failed: $msg")
+    }
+
+    // 2. Query `recommended_persistent_threadgroups` on the live Metal device.
+    let dev = try { blood_metal_rt.Device.default()? } catch {
+        e => fail wrap_metal_err("default Metal device", e)
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+    cli_println("device: ${dev.name()}")
+    let probe_res: Result<u64, blood_metal_rt.MetalError> = try {
+        let lib = blood_metal_rt.Library.from_source(dev, pres.msl, 0x40001)?
+        defer { blood_metal_rt.Library.release(move lib) }
+        let func = lib.function("probe_pers")?
+        defer { blood_metal_rt.Function.release(move func) }
+        let desc = blood_metal_rt.ComputePipelineDesc.new()
+        desc.optimize_for_persistent_kernel = true
+        desc.label = "probe_pers"
+        let pso = blood_metal_rt.ComputePipeline.new_with_desc(dev, func, desc)?
+        defer { blood_metal_rt.ComputePipeline.release(move pso) }
+        pso.recommended_persistent_threadgroups(128, 1, 1)
+    }
+    match probe_res {
+        .Ok(rec) => cli_println("recommended_persistent_threadgroups: $rec")
+        .Err(e) => cli_println("recommended_persistent_threadgroups: 0 (driver note: ${e.message})")
+    }
+
+    // 3. Execute emulated task-graph shell across op_kind 1..7 with Acquire/Release events.
+    // Arena layout (each slot = 4 f32):
+    //   0: x = [1, 2, 3, 4], 4: w = [0.5, 1.0, 1.5, 2.0]
+    //   8: copy(x), 12: add(copy, w), 16: mul(add, w), 20: scale(mul, 2.0)
+    //   24: silu(scale), 28: rmsnorm(silu, w, eps=0), 32: fill(7.25)
+    let no_ev: u32 = 0xFFFF_FFFF
+    let tasks: Vec<blood_metal_graph.PersistentTaskWord> = [
+        blood_metal_graph.PersistentTaskWord { op_kind: 1, a_off: 0, b_off: 0, out_off: 8, n: 4, param0: 0, wait_ev: no_ev, wait_thr: 0, sig_ev: 0 },
+        blood_metal_graph.PersistentTaskWord { op_kind: 2, a_off: 8, b_off: 4, out_off: 12, n: 4, param0: 0, wait_ev: 0, wait_thr: 1, sig_ev: 1 },
+        blood_metal_graph.PersistentTaskWord { op_kind: 3, a_off: 12, b_off: 4, out_off: 16, n: 4, param0: 0, wait_ev: 1, wait_thr: 1, sig_ev: 2 },
+        blood_metal_graph.PersistentTaskWord { op_kind: 4, a_off: 16, b_off: 0, out_off: 20, n: 4, param0: blood_metal_graph.f32_to_bits(2.0), wait_ev: 2, wait_thr: 1, sig_ev: 3 },
+        blood_metal_graph.PersistentTaskWord { op_kind: 5, a_off: 20, b_off: 0, out_off: 24, n: 4, param0: 0, wait_ev: 3, wait_thr: 1, sig_ev: 4 },
+        blood_metal_graph.PersistentTaskWord { op_kind: 6, a_off: 24, b_off: 4, out_off: 28, n: 4, param0: blood_metal_graph.f32_to_bits(1.0e-5), wait_ev: 4, wait_thr: 1, sig_ev: 5 },
+        blood_metal_graph.PersistentTaskWord { op_kind: 7, a_off: 0, b_off: 0, out_off: 32, n: 4, param0: blood_metal_graph.f32_to_bits(7.25), wait_ev: 5, wait_thr: 1, sig_ev: no_ev },
+    ]
+    let arena: Vec<f32> = Vec.with_capacity(36)
+    for _ in 0u64..36 { arena.push(0.0) }
+    arena[0] = 1.0
+    arena[1] = 2.0
+    arena[2] = 3.0
+    arena[3] = 4.0
+    arena[4] = 0.5
+    arena[5] = 1.0
+    arena[6] = 1.5
+    arena[7] = 2.0
+
+    let grids: Vec<u32> = if grid_n == 1 { [1] } else { [1, grid_n] }
+    for gi in 0..grids.len() {
+        let gsz = grids[gi]
+        let (out, cur, to) = run_task_graph_emulated(tasks, 6, arena, gsz, 1_000_000)?
+        if to != 0 {
+            fail model_err("emu grid=$gsz unexpected watchdog timeouts=$to")
+        }
+        let ok = cli_probe_abs(out[8], 1.0) < 1.0e-5
+            && cli_probe_abs(out[12], 1.5) < 1.0e-5
+            && cli_probe_abs(out[16], 0.75) < 1.0e-5
+            && cli_probe_abs(out[20], 1.5) < 1.0e-5
+            && cli_probe_abs(out[32], 7.25) < 1.0e-5
+            && std.f32.is_finite(out[24])
+            && std.f32.is_finite(out[28])
+        cli_println("emu_task_graph grid=$gsz: ok=$ok cursor=$cur timeouts=$to fill=${out[32]} rms0=${out[28]}")
+        if !ok {
+            fail model_err("emu grid=$gsz arithmetic verification failed")
+        }
+    }
+
+    // 4. Watchdog timeout test: unsatisfied event 0 with max_spins = 100.
+    let stuck: Vec<blood_metal_graph.PersistentTaskWord> = [
+        blood_metal_graph.PersistentTaskWord { op_kind: 7, a_off: 0, b_off: 0, out_off: 0, n: 4, param0: blood_metal_graph.f32_to_bits(9.0), wait_ev: 0, wait_thr: 1, sig_ev: no_ev },
+    ]
+    let small: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let (_, wcur, wto) = run_task_graph_emulated(stuck, 1, small, 1, 100)?
+    cli_println("emu_watchdog grid=1 max_spins=100: cursor=$wcur timeouts=$wto")
+    if wto != 1 {
+        fail model_err("emu watchdog expected timeouts=1, got $wto")
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, blood_metal_rt.MetalSys } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        cli_print(cli_usage())
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        cli_println("blood-model $VERSION")
+        return 0
+    }
+    let sub = args[0]
+    let rest = args[1..]
+    try {
+        if sub == "device" {
+            cmd_device()?
+            0
+        } else if sub == "inspect" {
+            cmd_inspect(rest)?
+            0
+        } else if sub == "compile" {
+            cmd_compile(rest)?
+            0
+        } else if sub == "verify" {
+            cmd_verify(rest)?
+        } else if sub == "train" {
+            cmd_train(rest)?
+            0
+        } else if sub == "autotune" {
+            cmd_autotune(rest)?
+            0
+        } else if sub == "bench" {
+            cmd_bench(rest)?
+            0
+        } else if sub == "generate" {
+            cmd_generate(rest)?
+            0
+        } else if sub == "tokenize" {
+            cmd_tokenize(rest)?
+            0
+        } else if sub == "probe-persistent" {
+            cmd_probe_persistent(rest)?
+            0
+        } else {
+            std.sys.Stdio.eprintln("error: unknown subcommand '$sub' (run with --help)")
+            2
+        }
+    } catch {
+        ModelError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        }
+    }
+}
+
+/// CLI entry point for `blood-model`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { blood_metal_rt.MetalSys } {
+        run_cli(args)
+    }
+}

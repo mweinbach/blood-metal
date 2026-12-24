@@ -1,0 +1,1185 @@
+namespace blood_metal_graph
+
+// Activation arena allocation, threadgroup slab coloring, and Verification Layer 3.
+
+/// Backing storage class of a tensor `BufferSlot`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SlotKind {
+    Arena
+    Dedicated
+    ExternalInput
+    ExternalParam
+    State
+    ExternalOutput
+}
+
+/// Physical buffer assignment and liveness interval `[first_step, last_step]` of one tensor output.
+///
+/// Size is 40 bytes (<= 64 B), so `@derive(Copy)` avoids `large_copy_struct` warnings.
+@derive(Copy, Eq, Show)
+pub struct BufferSlot {
+    pub node_id: NodeId
+    pub aux_idx: u8
+    pub kind: SlotKind
+    pub offset: u64
+    pub size: u64
+    pub first_step: u32
+    pub last_step: u32
+    pub dedicated_idx: u32
+    pub state_slot: u32
+}
+
+/// Static activation-arena and dedicated-buffer plan returned by `plan_arena`.
+///
+/// `savings_x100` reports integer percentage memory saved over `naive_peak_bytes` (`0..=100`,
+/// i.e. `((naive_peak_bytes - total_arena_bytes) * 100) / naive_peak_bytes`).
+pub struct ArenaPlan {
+    pub total_arena_bytes: u64
+    pub naive_peak_bytes: u64
+    pub savings_x100: u64
+    pub alignment: u64
+    pub slots: Vec<BufferSlot>
+    pub dedicated_sizes: Vec<u64>
+    pub key_to_slot: Map<u64, u32>
+    pub zero_offset_forced_count: u32
+}
+
+/// One threadgroup-memory allocation spanning `[birth_barrier, death_barrier]`.
+@derive(Eq, Show)
+pub struct TgInterval {
+    pub name: str
+    pub bytes: u32
+    pub birth_barrier: u32
+    pub death_barrier: u32
+}
+
+/// 16-byte-aligned threadgroup-memory slab offsets produced by `allocate_tg_slab`.
+@derive(Eq, Show)
+pub struct TgSlabPlan {
+    pub total_bytes: u32
+    pub offsets: Vec<u32>
+}
+
+priv fn slot_key(id: NodeId, aux: u8) -> u64 {
+    (id.idx.to_u64() << 8) | aux.to_u64()
+}
+
+priv fn ar_is_pow2(x: u64) -> bool {
+    x > 0 && (x & (x - 1)) == 0
+}
+
+priv fn ar_norm_alignment(alignment: u64) -> u64 {
+    if alignment == 0 { return 256 }
+    if alignment <= 16 { return 16 }
+    if ar_is_pow2(alignment) { return alignment }
+    let p: u64 = 16
+    while p < alignment && p < (1u64 << 63) {
+        p <<= 1
+    }
+    p
+}
+
+priv fn ar_max_aligned(align: u64) -> u64 {
+    if align <= 1 { return std.u64.MAX }
+    std.u64.MAX - (std.u64.MAX % align)
+}
+
+priv fn ar_align_up(x: u64, align: u64) -> u64 {
+    if x == 0 || align <= 1 { return x }
+    let rem = x % align
+    if rem == 0 {
+        x
+    } else if x > std.u64.MAX - (align - rem) {
+        ar_max_aligned(align)
+    } else {
+        x + (align - rem)
+    }
+}
+
+priv fn ar_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn ar_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+priv fn ar_resolve_slot(g: Graph, id: NodeId) -> (NodeId, u8) {
+    let cur = id
+    let aux: u8 = 0
+    let guard: u64 = 0
+    let limit = g.nodes.len() + 1
+    while cur.is_some() && cur.to_u64() < g.nodes.len() && guard < limit {
+        guard += 1
+        match g.nodes[cur.to_u64()].op {
+            .TupleGet { index } => {
+                aux = index
+                if g.nodes[cur.to_u64()].inputs.len() == 1 {
+                    cur = g.nodes[cur.to_u64()].inputs[0]
+                } else {
+                    break
+                }
+            }
+            .RematBegin { .. } | .RematEnd { .. } => {
+                if g.nodes[cur.to_u64()].inputs.len() == 1 {
+                    cur = g.nodes[cur.to_u64()].inputs[0]
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    (cur, aux)
+}
+
+priv fn ar_barrier_prefix(barriers: [bool], num_groups: u64) -> Vec<u32> {
+    let pref: Vec<u32> = Vec.with_capacity(num_groups + 1)
+    let acc: u32 = 0
+    pref.push(0)
+    for i in 0..num_groups {
+        if i < barriers.len() && barriers[i] {
+            acc += 1
+        }
+        pref.push(acc)
+    }
+    pref
+}
+
+priv fn ar_unwrap_view_slot(g: Graph, id: NodeId) -> (NodeId, u8) {
+    let cur = id
+    let aux: u8 = 0
+    let guard: u64 = 0
+    let limit = g.nodes.len() + 1
+    while cur.is_some() && cur.to_u64() < g.nodes.len() && guard < limit {
+        guard += 1
+        let nd = g.nodes[cur.to_u64()]
+        match nd.op {
+            .TupleGet { index } => {
+                aux = index
+                if nd.inputs.len() >= 1 { cur = nd.inputs[0] } else { break }
+            }
+            .RematBegin { .. } | .RematEnd { .. } | .Reshape | .Transpose { .. }
+                | .Slice { .. } | .BroadcastTo | .Detach => {
+                if nd.inputs.len() >= 1 { cur = nd.inputs[0] } else { break }
+            }
+            _ => break
+        }
+    }
+    (cur, aux)
+}
+
+priv fn ar_kv_state_slot(g: Graph, id: NodeId) -> Option<u32> {
+    let cur = id
+    let seen: Set<u32> = Set.new()
+    while cur.is_some() && cur.to_u64() < g.nodes.len() && seen.insert(cur.idx) {
+        let (prod, _) = ar_resolve_slot(g, cur)
+        if prod.is_none() || prod.to_u64() >= g.nodes.len() { return .None }
+        match g.nodes[prod.to_u64()].op {
+            .StateRead { state_slot } => return .Some(state_slot)
+            .KVCacheUpdate { .. } => {
+                if g.nodes[prod.to_u64()].inputs.len() >= 1 {
+                    cur = g.nodes[prod.to_u64()].inputs[0]
+                } else {
+                    return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn ar_collect_mpp_scaled_keys(g: Graph, plan: FusionPlan) -> Set<u64> {
+    let keys: Set<u64> = Set.new()
+    for gi in 0..plan.groups.len() {
+        let is_mpp = plan.groups[gi].schedule.backend is .MppMatMul2d
+        let gnodes = plan.groups[gi].nodes
+        for mi in 0..gnodes.len() {
+            let nid = gnodes[mi]
+            if nid.is_none() || nid.to_u64() >= g.nodes.len() { continue }
+            let nd = g.nodes[nid.to_u64()]
+            let needs_mark = match nd.op {
+                .LinearQ(attr) => is_mpp && (attr.has_scales || !attr.quant.is_none())
+                .GroupedMatMulQ { quant, .. } => !quant.is_none()
+                _ => false
+            }
+            if needs_mark {
+                for ji in 0..nd.inputs.len() {
+                    let (pid, aux) = ar_resolve_slot(g, nd.inputs[ji])
+                    if pid.is_some() { keys.insert(slot_key(pid, aux)) }
+                    let (vid, vaux) = ar_unwrap_view_slot(g, nd.inputs[ji])
+                    if vid.is_some() { keys.insert(slot_key(vid, vaux)) }
+                }
+            }
+        }
+    }
+    keys
+}
+
+priv fn ar_build_persistent_group_adj(pp: PersistentPlan, ng: u64) -> Vec<Vec<u32>> {
+    let adj: Vec<Vec<u32>> = Vec.with_capacity(ng)
+    for _ in 0..ng { adj.push([]) }
+    if !pp.enabled { return adj }
+    let ev_waiters: Map<u32, Vec<u32>> = Map.new()
+    for ti in 0..pp.tasks.len() {
+        let t = pp.tasks[ti]
+        if t.group_id.to_u64() >= ng { continue }
+        for wi in 0..t.wait_events.len() {
+            let eid = t.wait_events[wi]
+            let prev = ev_waiters.lookup(eid) ?? []
+            if !prev.contains(t.group_id) {
+                prev.push(t.group_id)
+                ev_waiters.insert(eid, move prev)
+            }
+        }
+    }
+    for ti in 0..pp.tasks.len() {
+        let t = pp.tasks[ti]
+        if t.group_id.to_u64() >= ng { continue }
+        for si in 0..t.signal_events.len() {
+            let eid = t.signal_events[si]
+            if ev_waiters.get_view(eid) is .Some(ws) {
+                for wi in 0..ws.len() {
+                    let dst = ws[wi]
+                    if !adj[t.group_id.to_u64()].contains(dst) {
+                        adj[t.group_id.to_u64()].push(dst)
+                    }
+                }
+            }
+        }
+    }
+    adj
+}
+
+priv fn ar_group_reaches(adj: Vec<Vec<u32>>, src: u32, dst: u32) -> bool {
+    if src == dst { return false }
+    if src.to_u64() >= adj.len() || dst.to_u64() >= adj.len() { return false }
+    let seen: Set<u32> = Set.new()
+    let q: Vec<u32> = [src]
+    seen.insert(src)
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head]
+        head += 1
+        let nxt_list = adj[cur.to_u64()]
+        for i in 0..nxt_list.len() {
+            let nxt = nxt_list[i]
+            if nxt == dst { return true }
+            if seen.insert(nxt) { q.push(nxt) }
+        }
+    }
+    false
+}
+
+priv fn ar_slots_conflict(
+    a: BufferSlot,
+    b: BufferSlot,
+    bpref: [u32],
+    has_barriers: bool,
+    pers_enabled: bool,
+    pers_adj: Vec<Vec<u32>>,
+) -> bool {
+    if a.first_step <= b.last_step && b.first_step <= a.last_step {
+        return true
+    }
+    if pers_enabled {
+        if a.last_step < b.first_step {
+            return !ar_group_reaches(pers_adj, a.last_step, b.first_step)
+        }
+        return !ar_group_reaches(pers_adj, b.last_step, a.first_step)
+    }
+    if !has_barriers { return true }
+    let blen = bpref.len()
+    if a.first_step.to_u64() >= blen || a.last_step.to_u64() >= blen
+        || b.first_step.to_u64() >= blen || b.last_step.to_u64() >= blen
+    {
+        return true
+    }
+    if a.last_step < b.first_step {
+        return bpref[b.first_step.to_u64()] <= bpref[a.last_step.to_u64()]
+    }
+    bpref[a.first_step.to_u64()] <= bpref[b.last_step.to_u64()]
+}
+
+priv fn ar_sort_arena_indices(mut idxs: Vec<u64>, slots: [BufferSlot], align: u64) {
+    let n = idxs.len()
+    if n < 2 { return }
+    // Deterministic heapsort: sort by (aligned_size desc, first_step asc, node_id.idx asc, aux_idx asc).
+    // Max-heap places the *worst* (smallest size / latest step) element at the top.
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ar_arena_comes_before(slots[idxs[swap_i]], slots[idxs[child]], align) {
+                swap_i = child
+            }
+            if child + 1 < n && ar_arena_comes_before(slots[idxs[swap_i]], slots[idxs[child + 1]], align) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tmp = idxs[root]
+            idxs[root] = idxs[swap_i]
+            idxs[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = idxs[end]
+        idxs[end] = idxs[0]
+        idxs[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ar_arena_comes_before(slots[idxs[swap_i]], slots[idxs[child]], align) {
+                swap_i = child
+            }
+            if child + 1 < end && ar_arena_comes_before(slots[idxs[swap_i]], slots[idxs[child + 1]], align) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let t2 = idxs[root]
+            idxs[root] = idxs[swap_i]
+            idxs[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn ar_arena_comes_before(a: BufferSlot, b: BufferSlot, align: u64) -> bool {
+    let sa = ar_align_up(a.size, align)
+    let sb = ar_align_up(b.size, align)
+    if sa != sb { return sa > sb }
+    if a.first_step != b.first_step { return a.first_step < b.first_step }
+    if a.node_id.idx != b.node_id.idx { return a.node_id.idx < b.node_id.idx }
+    a.aux_idx < b.aux_idx
+}
+
+priv fn ar_sort_ranges(mut ranges: Vec<(u64, u64)>) {
+    let n = ranges.len()
+    if n < 2 { return }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < n && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tmp = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = ranges[end]
+        ranges[end] = ranges[0]
+        ranges[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < end && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let t2 = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn ar_best_fit_offset(occupied: Vec<(u64, u64)>, sz: u64, align: u64) -> u64 {
+    if sz == 0 || occupied.is_empty() { return 0 }
+    let sorted = occupied.clone()
+    ar_sort_ranges(mut sorted)
+    let cand: u64 = 0
+    let found = false
+    let best_off: u64 = 0
+    let best_gap: u64 = std.u64.MAX
+    for i in 0..sorted.len() {
+        let po = sorted[i].0
+        let pe = sorted[i].1
+        if cand <= po && (po - cand) >= sz {
+            let gap = po - cand
+            if !found || gap < best_gap {
+                found = true
+                best_gap = gap
+                best_off = cand
+            }
+        }
+        let next = ar_align_up(pe, align)
+        if next >= pe && next > cand { cand = next } else if pe == std.u64.MAX { cand = ar_max_aligned(align) }
+    }
+    if found { best_off } else { cand }
+}
+
+priv fn ar_meta_needs_zero_offset(g: Graph, id: NodeId, aux: u8) -> bool {
+    if id.is_none() || id.to_u64() >= g.nodes.len() { return false }
+    let nd = g.nodes[id.to_u64()]
+    if aux == 0 {
+        nd.meta.needs_zero_offset
+    } else {
+        let ai = (aux - 1).to_u64()
+        if ai < nd.aux_metas.len() { nd.aux_metas[ai].needs_zero_offset } else { false }
+    }
+}
+
+/// Computes static buffer slots and best-fit size-sorted interval-graph arena coloring for `plan`.
+///
+/// Defaults `alignment` to `256` bytes when `alignment == 0`. Forces `SlotKind.Dedicated` at
+/// offset `0` for every tensor with `meta.needs_zero_offset` (`AGXG15X` scaled `MTLTensor`
+/// quirk) or consumed as a scaled/quantized `MppMatMul2d` operand. Includes auxiliary output
+/// slots `1..` of multi-output nodes, and prevents reusing arena bytes across concurrent groups
+/// without an intervening barrier.
+pub fn plan_arena(g: Graph, plan: FusionPlan, alignment: u64) -> ArenaPlan {
+    let align: u64 = ar_norm_alignment(alignment)
+    let n = g.nodes.len()
+    let ng = plan.groups.len()
+    let last_group: u32 = if ng == 0 { 0 } else { (ng - 1).to_u32() }
+
+    let output_keys: Set<u64> = Set.new()
+    for i in 0..g.outputs.len() {
+        let (pid, aux) = ar_resolve_slot(g, g.outputs[i])
+        if pid.is_some() { output_keys.insert(slot_key(pid, aux)) }
+    }
+
+    // Track tensors touched as operands of a scaled/quantized MPP `matmul2d` or `GroupedMatMulQ`
+    // (including through view ops).
+    let mpp_scaled_keys = ar_collect_mpp_scaled_keys(g, plan)
+
+    // Track nodes materialized to device memory (group boundaries + externals/states/outputs);
+    // fused intra-group intermediates (e.g. ChunkedLmHead logits) stay register-resident.
+    let materialized: Set<u32> = Set.new()
+    for gi in 0..ng {
+        for j in 0..plan.groups[gi].ext_outputs.len() {
+            materialized.insert(plan.groups[gi].ext_outputs[j].idx)
+        }
+        for j in 0..plan.groups[gi].ext_inputs.len() {
+            let (pid, _) = ar_resolve_slot(g, plan.groups[gi].ext_inputs[j])
+            if pid.is_some() { materialized.insert(pid.idx) }
+        }
+    }
+    for i in 0..g.outputs.len() {
+        let (pid, _) = ar_resolve_slot(g, g.outputs[i])
+        if pid.is_some() { materialized.insert(pid.idx) }
+    }
+
+    let slots: Vec<BufferSlot> = []
+    let key_to_slot: Map<u64, u32> = Map.new()
+
+    // Register primary (`aux = 0`) and auxiliary (`aux = 1..`) outputs for materialized nodes.
+    for i in 0..n {
+        let nd = g.nodes[i]
+        let op = nd.op
+        if op is .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. } { continue }
+        let is_ext_or_state = op is .Input | .Param | .StateRead { .. } | .StateWrite { .. }
+        if !is_ext_or_state && !materialized.contains(nd.id.idx) { continue }
+        if (op is .ConstScalar { .. }) && !output_keys.contains(slot_key(nd.id, 0)) { continue }
+
+        let total_outs = 1 + nd.aux_metas.len()
+        for oi in 0..total_outs {
+            let aux = oi.to_u8()
+            let k = slot_key(nd.id, aux)
+            let sz: u64 = if aux == 0 { nd.meta.byte_size() } else { nd.aux_metas[oi - 1].byte_size() }
+            let kind: SlotKind = match op {
+                .Input => .ExternalInput
+                .Param => .ExternalParam
+                .StateRead { .. } | .StateWrite { .. } => .State
+                _ => if output_keys.contains(k) { .ExternalOutput } else { .Arena }
+            }
+            let sslot: u32 = match op {
+                .StateRead { state_slot } => state_slot
+                .StateWrite { state_slot } => state_slot
+                _ => NO_NODE_IDX
+            }
+            let (fs, ls): (u32, u32) = if kind is .ExternalInput | .ExternalParam | .State {
+                (0, last_group)
+            } else {
+                (NO_NODE_IDX, 0)
+            }
+            let si = slots.len().to_u32()
+            key_to_slot.insert(k, si)
+            slots.push(BufferSlot {
+                node_id: nd.id
+                aux_idx: aux
+                kind
+                offset: 0
+                size: sz
+                first_step: fs
+                last_step: ls
+                dedicated_idx: NO_NODE_IDX
+                state_slot: sslot
+            })
+        }
+    }
+
+    // Compute exact liveness `[first_step, last_step]` across `plan.groups`.
+    for step_u64 in 0..ng {
+        let step = step_u64.to_u32()
+        let gnodes = plan.groups[step_u64].nodes
+        for mi in 0..gnodes.len() {
+            let nid = gnodes[mi]
+            let nd = g.nodes[nid.to_u64()]
+            let total_outs = 1 + nd.aux_metas.len()
+            for oi in 0..total_outs {
+                let k = slot_key(nid, oi.to_u8())
+                if key_to_slot.lookup(k) is .Some(si) {
+                    let s = si.to_u64()
+                    if slots[s].first_step == NO_NODE_IDX || step < slots[s].first_step {
+                        slots[s].first_step = step
+                    }
+                    if step > slots[s].last_step {
+                        slots[s].last_step = step
+                    }
+                }
+            }
+            for ji in 0..nd.inputs.len() {
+                let (pid, aux) = ar_resolve_slot(g, nd.inputs[ji])
+                let k = slot_key(pid, aux)
+                if key_to_slot.lookup(k) is .Some(si) {
+                    let s = si.to_u64()
+                    if slots[s].first_step == NO_NODE_IDX {
+                        slots[s].first_step = step
+                    }
+                    if step > slots[s].last_step {
+                        slots[s].last_step = step
+                    }
+                }
+            }
+        }
+    }
+
+    // Extend graph outputs to the end of execution and drop unreferenced arena slots.
+    let dedicated_sizes: Vec<u64> = []
+    let zero_offset_forced: u32 = 0
+    let arena_indices: Vec<u64> = []
+    let naive_peak: u64 = 0
+
+    for si in 0..slots.len() {
+        let sl = slots[si]
+        if sl.kind is .ExternalOutput {
+            if sl.first_step == NO_NODE_IDX { slots[si].first_step = 0 }
+            slots[si].last_step = last_group
+            continue
+        }
+        if !(sl.kind is .Arena) { continue }
+        if sl.first_step == NO_NODE_IDX {
+            slots[si].size = 0
+            slots[si].offset = 0
+            slots[si].first_step = 0
+            slots[si].last_step = 0
+            if ar_meta_needs_zero_offset(g, sl.node_id, sl.aux_idx) {
+                slots[si].kind = .Dedicated
+                slots[si].dedicated_idx = dedicated_sizes.len().to_u32()
+                dedicated_sizes.push(0)
+            }
+            continue
+        }
+        let k = slot_key(sl.node_id, sl.aux_idx)
+        let force_zero = ar_meta_needs_zero_offset(g, sl.node_id, sl.aux_idx) || mpp_scaled_keys.contains(k)
+        if force_zero {
+            let didx = dedicated_sizes.len().to_u32()
+            dedicated_sizes.push(sl.size)
+            slots[si].kind = .Dedicated
+            slots[si].offset = 0
+            slots[si].dedicated_idx = didx
+            zero_offset_forced += 1
+        } else {
+            naive_peak = ar_sat_add(naive_peak, ar_align_up(sl.size, align))
+            arena_indices.push(si)
+        }
+    }
+
+    // Best-fit size-sorted interval coloring respecting barriers and persistent task reachability.
+    ar_sort_arena_indices(mut arena_indices, slots, align)
+    let has_barriers = plan.barriers_after_group.len() == ng
+    let bpref = ar_barrier_prefix(plan.barriers_after_group, ng)
+    let pers_enabled = plan.persistent.enabled
+    let pers_adj = ar_build_persistent_group_adj(plan.persistent, ng)
+    let placed: Vec<u64> = Vec.with_capacity(arena_indices.len())
+    let total_arena: u64 = 0
+
+    for ai in 0..arena_indices.len() {
+        let si = arena_indices[ai]
+        let sz = ar_align_up(slots[si].size, align)
+        if sz == 0 {
+            slots[si].offset = 0
+            continue
+        }
+        let occupied: Vec<(u64, u64)> = []
+        for pi in 0..placed.len() {
+            let p_idx = placed[pi]
+            if ar_slots_conflict(slots[si], slots[p_idx], bpref, has_barriers, pers_enabled, pers_adj) {
+                let po = slots[p_idx].offset
+                let pe = ar_sat_add(po, ar_align_up(slots[p_idx].size, align))
+                occupied.push((po, pe))
+            }
+        }
+        let off = ar_best_fit_offset(occupied, sz, align)
+        slots[si].offset = off
+        let end = ar_sat_add(off, sz)
+        if end > total_arena { total_arena = end }
+        placed.push(si)
+    }
+
+    // Alias `TupleGet` and `RematBegin`/`RematEnd` proxies to their producer slot in `key_to_slot`.
+    for i in 0..n {
+        if g.nodes[i].op is .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. } {
+            let (pid, aux) = ar_resolve_slot(g, g.nodes[i].id)
+            if key_to_slot.lookup(slot_key(pid, aux)) is .Some(si) {
+                key_to_slot.insert(slot_key(g.nodes[i].id, 0), si)
+            }
+        }
+    }
+
+    let savings_x100: u64 = if naive_peak > 0 && naive_peak >= total_arena {
+        let saved = naive_peak - total_arena
+        if saved <= std.u64.MAX / 100 { (saved * 100) / naive_peak } else { saved / (naive_peak / 100) }
+    } else {
+        0
+    }
+
+    ArenaPlan {
+        total_arena_bytes: total_arena
+        naive_peak_bytes: naive_peak
+        savings_x100
+        alignment: align
+        slots
+        dedicated_sizes
+        key_to_slot
+        zero_offset_forced_count: zero_offset_forced
+    }
+}
+
+/// Allocates 16-byte-aligned offsets in a shared threadgroup-memory slab via best-fit
+/// size-sorted interval coloring, failing if the total exceeds `max_bytes`.
+pub fn allocate_tg_slab(intervals: [TgInterval], max_bytes: u32) -> TgSlabPlan fails { GraphError } {
+    let n = intervals.len()
+    let offsets: Vec<u32> = Vec.with_capacity(n)
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if intervals[i].birth_barrier > intervals[i].death_barrier {
+            fail graph_err(
+                "tg_slab",
+                "interval '${intervals[i].name}' has birth_barrier (${intervals[i].birth_barrier}) > death_barrier (${intervals[i].death_barrier})",
+            )
+        }
+        offsets.push(0)
+        idxs.push(i)
+    }
+
+    // Heapsort by aligned byte size descending, then birth_barrier ascending.
+    if n >= 2 {
+        let start = n / 2
+        while start > 0 {
+            start -= 1
+            let root = start
+            while root * 2 + 1 < n {
+                let child = root * 2 + 1
+                let swap_i = root
+                let a = intervals[idxs[swap_i]]
+                let b = intervals[idxs[child]]
+                let sa = ar_align_up(a.bytes.to_u64(), 16)
+                let sb = ar_align_up(b.bytes.to_u64(), 16)
+                if sa > sb || (sa == sb && a.birth_barrier < b.birth_barrier) { swap_i = child }
+                if child + 1 < n {
+                    let c = intervals[idxs[swap_i]]
+                    let d = intervals[idxs[child + 1]]
+                    let sc = ar_align_up(c.bytes.to_u64(), 16)
+                    let sd = ar_align_up(d.bytes.to_u64(), 16)
+                    if sc > sd || (sc == sd && c.birth_barrier < d.birth_barrier) { swap_i = child + 1 }
+                }
+                if swap_i == root { break }
+                let tmp = idxs[root]
+                idxs[root] = idxs[swap_i]
+                idxs[swap_i] = tmp
+                root = swap_i
+            }
+        }
+        let end = n - 1
+        while end > 0 {
+            let tmp = idxs[end]
+            idxs[end] = idxs[0]
+            idxs[0] = tmp
+            let root: u64 = 0
+            while root * 2 + 1 < end {
+                let child = root * 2 + 1
+                let swap_i = root
+                let a = intervals[idxs[swap_i]]
+                let b = intervals[idxs[child]]
+                let sa = ar_align_up(a.bytes.to_u64(), 16)
+                let sb = ar_align_up(b.bytes.to_u64(), 16)
+                if sa > sb || (sa == sb && a.birth_barrier < b.birth_barrier) { swap_i = child }
+                if child + 1 < end {
+                    let c = intervals[idxs[swap_i]]
+                    let d = intervals[idxs[child + 1]]
+                    let sc = ar_align_up(c.bytes.to_u64(), 16)
+                    let sd = ar_align_up(d.bytes.to_u64(), 16)
+                    if sc > sd || (sc == sd && c.birth_barrier < d.birth_barrier) { swap_i = child + 1 }
+                }
+                if swap_i == root { break }
+                let t2 = idxs[root]
+                idxs[root] = idxs[swap_i]
+                idxs[swap_i] = t2
+                root = swap_i
+            }
+            end -= 1
+        }
+    }
+
+    let placed: Vec<u64> = Vec.with_capacity(n)
+    let total: u64 = 0
+    for i in 0..n {
+        let cur = idxs[i]
+        let sz = ar_align_up(intervals[cur].bytes.to_u64(), 16)
+        if sz == 0 {
+            offsets[cur] = 0
+            continue
+        }
+        let occupied: Vec<(u64, u64)> = []
+        for pi in 0..placed.len() {
+            let p = placed[pi]
+            if intervals[cur].birth_barrier <= intervals[p].death_barrier
+                && intervals[p].birth_barrier <= intervals[cur].death_barrier
+            {
+                let po = offsets[p].to_u64()
+                let pe = po + ar_align_up(intervals[p].bytes.to_u64(), 16)
+                occupied.push((po, pe))
+            }
+        }
+        let off = ar_best_fit_offset(occupied, sz, 16)
+        let end = ar_sat_add(off, sz)
+        if end > max_bytes.to_u64() {
+            fail graph_err("tg_slab_overflow", "threadgroup slab requires $end bytes, exceeding max $max_bytes bytes")
+        }
+        offsets[cur] = off.to_u32()
+        if end > total { total = end }
+        placed.push(cur)
+    }
+
+    TgSlabPlan { total_bytes: total.to_u32(), offsets }
+}
+
+/// Verification Layer 3: checks hardware limits, `needs_zero_offset` isolation, arena
+/// non-overlap, group topological order and RAW/WAR/WAW barrier dominance, persistent
+/// task-graph acyclicity and event-threshold conservation, and tile-domain invariants.
+pub fn verify_schedule_layer3(
+    g: Graph,
+    plan: FusionPlan,
+    arena: ArenaPlan,
+    chip: blood_metal.ChipSpec,
+) -> Vec<GraphError> {
+    let errs: Vec<GraphError> = []
+    let ng = plan.groups.len()
+
+    // 1 & 6. Per-group hardware limits and tiled-domain invariants.
+    for i in 0..ng {
+        let grp = plan.groups[i]
+        let s = grp.schedule
+        if grp.id.to_u64() != i {
+            errs.push(graph_err("group_id", "group at index $i has mismatched id ${grp.id}"))
+        }
+        if s.static_tg_bytes.to_u64() > chip.tg_mem_max_per_tg_bytes {
+            errs.push(graph_err("tg_mem_limit", "group '${grp.name}' static_tg_bytes ${s.static_tg_bytes} > ${chip.tg_mem_max_per_tg_bytes}"))
+        }
+        if chip.max_regs_per_thread_32b > 0 && s.est_regs_32b > chip.max_regs_per_thread_32b {
+            errs.push(graph_err("reg_limit", "group '${grp.name}' est_regs_32b ${s.est_regs_32b} > ${chip.max_regs_per_thread_32b}"))
+        }
+        let tg_threads = ar_sat_mul(ar_sat_mul(s.tg_x.to_u64(), s.tg_y.to_u64()), s.tg_z.to_u64())
+        if s.tg_x == 0 || s.tg_y == 0 || s.tg_z == 0 || tg_threads > chip.max_threads_per_tg.to_u64() {
+            errs.push(graph_err("tg_size_limit", "group '${grp.name}' tg size ${s.tg_x}x${s.tg_y}x${s.tg_z} ($tg_threads) exceeds ${chip.max_threads_per_tg}"))
+        } else {
+            let res = chip.max_concurrent_tgs_per_core(tg_threads, s.static_tg_bytes.to_u64(), s.est_regs_32b.to_u64())
+            if res == 0 {
+                errs.push(graph_err("occupancy", "group '${grp.name}' has 0 resident threadgroups per core on ${chip.id}"))
+            }
+        }
+        if s.use_persistent && chip.gpu_gen < 17 {
+            errs.push(graph_err("persistent_gen", "group '${grp.name}' sets use_persistent on gpu_gen=${chip.gpu_gen} (< 17)"))
+        }
+        if (s.backend is .MppMatMul2d) && chip.gpu_gen < 15 {
+            errs.push(graph_err("mpp_gen", "group '${grp.name}' uses MppMatMul2d on gpu_gen=${chip.gpu_gen} (< 15)"))
+        }
+        if s.bm_rows < 1 {
+            errs.push(graph_err("tile_domain", "group '${grp.name}' has bm_rows < 1"))
+        }
+        if s.split_k < 1 {
+            errs.push(graph_err("tile_domain", "group '${grp.name}' has split_k < 1"))
+        }
+        if grp.kind is .LinearMatMul | .BatchMatMul | .FlashAttn | .LinearAttnMixer | .MoeBlock {
+            if s.tile_m == 0 || s.tile_n == 0 || s.tile_k == 0 {
+                errs.push(graph_err("tile_domain", "group '${grp.name}' requires tile_m/n/k > 0, got ${s.tile_m}x${s.tile_n}x${s.tile_k}"))
+            }
+        }
+        if grp.kind is .LinearAttnMixer {
+            if s.tile_v == 0 || s.chunk_c == 0 {
+                errs.push(graph_err("tile_domain", "group '${grp.name}' requires tile_v > 0 and chunk_c > 0"))
+            }
+        }
+        for mi in 0..grp.nodes.len() {
+            let nid = grp.nodes[mi]
+            if nid.is_some() && nid.to_u64() < g.nodes.len() {
+                let nr = g.nodes[nid.to_u64()].remat_region
+                if nr != grp.remat_region {
+                    errs.push(graph_err("remat_group", "group '${grp.name}' mixes remat_region $nr with group region ${grp.remat_region}"))
+                }
+            }
+        }
+    }
+
+    // 2. Independently recompute `mpp_scaled_keys`, liveness `[first_step, last_step]`,
+    //    alignment, slot uniqueness, dedicated-index uniqueness, sizes, and zero-offset isolation.
+    let align_ok = ar_is_pow2(arena.alignment)
+    if !align_ok {
+        errs.push(graph_err("arena_align", "arena alignment ${arena.alignment} must be a positive power of 2"))
+    }
+    let mpp_scaled_keys = ar_collect_mpp_scaled_keys(g, plan)
+    let last_group: u32 = if ng == 0 { 0 } else { (ng - 1).to_u32() }
+    let exp_first: Map<u64, u32> = Map.new()
+    let exp_last: Map<u64, u32> = Map.new()
+    for step_u64 in 0..ng {
+        let step = step_u64.to_u32()
+        let gnodes = plan.groups[step_u64].nodes
+        for mi in 0..gnodes.len() {
+            let nid = gnodes[mi]
+            if nid.is_none() || nid.to_u64() >= g.nodes.len() { continue }
+            let nd = g.nodes[nid.to_u64()]
+            let total_outs = 1 + nd.aux_metas.len()
+            for oi in 0..total_outs {
+                let k = slot_key(nid, oi.to_u8())
+                let prev_f = exp_first.lookup(k) ?? NO_NODE_IDX
+                if prev_f == NO_NODE_IDX || step < prev_f { exp_first.insert(k, step) }
+                let prev_l = exp_last.lookup(k) ?? 0
+                if prev_f == NO_NODE_IDX || step > prev_l { exp_last.insert(k, step) }
+            }
+            for ji in 0..nd.inputs.len() {
+                let (pid, aux) = ar_resolve_slot(g, nd.inputs[ji])
+                if pid.is_none() { continue }
+                let k = slot_key(pid, aux)
+                let prev_f = exp_first.lookup(k) ?? NO_NODE_IDX
+                if prev_f == NO_NODE_IDX { exp_first.insert(k, step) }
+                let prev_l = exp_last.lookup(k) ?? 0
+                if prev_f == NO_NODE_IDX || step > prev_l { exp_last.insert(k, step) }
+            }
+        }
+    }
+    for i in 0..g.outputs.len() {
+        let (pid, aux) = ar_resolve_slot(g, g.outputs[i])
+        if pid.is_some() {
+            let k = slot_key(pid, aux)
+            if exp_first.lookup(k).is_none() { exp_first.insert(k, 0) }
+            exp_last.insert(k, last_group)
+        }
+    }
+
+    let seen_slots: Set<u64> = Set.new()
+    let seen_ded: Set<u32> = Set.new()
+    for i in 0..arena.slots.len() {
+        let sl = arena.slots[i]
+        let sk = slot_key(sl.node_id, sl.aux_idx)
+        if !seen_slots.insert(sk) {
+            errs.push(graph_err("dup_slot", "duplicate BufferSlot for %${sl.node_id.idx}:${sl.aux_idx}"))
+        }
+        if sl.kind is .Dedicated {
+            if sl.offset != 0 {
+                errs.push(graph_err("zero_offset", "dedicated slot for %${sl.node_id.idx}:${sl.aux_idx} has nonzero offset ${sl.offset}"))
+            }
+            if sl.dedicated_idx.to_u64() >= arena.dedicated_sizes.len() {
+                errs.push(graph_err("dedicated_idx", "dedicated slot for %${sl.node_id.idx}:${sl.aux_idx} has out-of-bounds index ${sl.dedicated_idx}"))
+            } else {
+                if !seen_ded.insert(sl.dedicated_idx) {
+                    errs.push(graph_err("dedicated_idx", "duplicate dedicated_idx ${sl.dedicated_idx}"))
+                }
+                let dsz = arena.dedicated_sizes[sl.dedicated_idx.to_u64()]
+                if dsz < sl.size {
+                    errs.push(graph_err("dedicated_size", "dedicated_sizes[${sl.dedicated_idx}] ($dsz) < slot size (${sl.size})"))
+                }
+            }
+        }
+        let needs_zero = ar_meta_needs_zero_offset(g, sl.node_id, sl.aux_idx) || mpp_scaled_keys.contains(sk)
+        if needs_zero {
+            if sl.kind is .Arena {
+                errs.push(graph_err("zero_offset", "tensor %${sl.node_id.idx}:${sl.aux_idx} requires zero offset and must not reside in Arena"))
+            } else if sl.offset != 0 {
+                errs.push(graph_err("zero_offset", "tensor %${sl.node_id.idx}:${sl.aux_idx} requires offset == 0, got ${sl.offset}"))
+            }
+        }
+        if sl.node_id.is_some() && sl.node_id.to_u64() < g.nodes.len() {
+            let nd = g.nodes[sl.node_id.to_u64()]
+            let meta_bytes: Option<u64> = if sl.aux_idx == 0 {
+                .Some(nd.meta.byte_size())
+            } else {
+                let ai = (sl.aux_idx - 1).to_u64()
+                if ai < nd.aux_metas.len() { .Some(nd.aux_metas[ai].byte_size()) } else { .None }
+            }
+            if meta_bytes is .Some(req_bytes) {
+                let is_dead_arena = (sl.kind is .Arena | .Dedicated) && sl.size == 0 && exp_first.lookup(sk).is_none()
+                if !is_dead_arena && sl.size < req_bytes {
+                    errs.push(graph_err("slot_size", "slot %${sl.node_id.idx}:${sl.aux_idx} size ${sl.size} < required $req_bytes"))
+                }
+            }
+        }
+    }
+
+    // 3. Pairwise byte-range overlap check for concurrently live `Arena` slots.
+    let has_barriers = plan.barriers_after_group.len() == ng
+    let bpref = ar_barrier_prefix(plan.barriers_after_group, ng)
+    let pers_enabled = plan.persistent.enabled
+    let pers_adj = ar_build_persistent_group_adj(plan.persistent, ng)
+    let arena_slots: Vec<BufferSlot> = []
+    for i in 0..arena.slots.len() {
+        let sl = arena.slots[i]
+        if (sl.kind is .Arena) && sl.size > 0 {
+            if align_ok && (sl.offset % arena.alignment) != 0 {
+                errs.push(graph_err("arena_align", "arena slot %${sl.node_id.idx}:${sl.aux_idx} offset ${sl.offset} not aligned to ${arena.alignment}"))
+            }
+            if sl.first_step > sl.last_step {
+                errs.push(graph_err("arena_interval", "arena slot %${sl.node_id.idx}:${sl.aux_idx} has first_step (${sl.first_step}) > last_step (${sl.last_step})"))
+            }
+            if sl.offset > std.u64.MAX - sl.size {
+                errs.push(graph_err("arena_bounds", "arena slot %${sl.node_id.idx}:${sl.aux_idx} offset+size overflow"))
+            } else {
+                let end = sl.offset + sl.size
+                if end > arena.total_arena_bytes {
+                    errs.push(graph_err("arena_bounds", "arena slot %${sl.node_id.idx}:${sl.aux_idx} [${sl.offset}, $end) exceeds total ${arena.total_arena_bytes}"))
+                }
+            }
+            let sk = slot_key(sl.node_id, sl.aux_idx)
+            let eff_f = sl.first_step
+            let eff_l = sl.last_step
+            if exp_first.lookup(sk) is .Some(ef) {
+                if sl.first_step > ef {
+                    errs.push(graph_err("arena_liveness", "arena slot %${sl.node_id.idx}:${sl.aux_idx} first_step ${sl.first_step} > actual $ef"))
+                    eff_f = ef
+                }
+            }
+            if exp_last.lookup(sk) is .Some(el) {
+                if sl.last_step < el {
+                    errs.push(graph_err("arena_liveness", "arena slot %${sl.node_id.idx}:${sl.aux_idx} last_step ${sl.last_step} < actual $el"))
+                    eff_l = el
+                }
+            }
+            arena_slots.push(BufferSlot {
+                node_id: sl.node_id
+                aux_idx: sl.aux_idx
+                kind: sl.kind
+                offset: sl.offset
+                size: sl.size
+                first_step: eff_f
+                last_step: eff_l
+                dedicated_idx: sl.dedicated_idx
+                state_slot: sl.state_slot
+            })
+        }
+    }
+    for i in 0..arena_slots.len() {
+        let a = arena_slots[i]
+        let a_ov = a.offset > std.u64.MAX - a.size
+        let a_end = ar_sat_add(a.offset, a.size)
+        for j in (i + 1)..arena_slots.len() {
+            let b = arena_slots[j]
+            let b_ov = b.offset > std.u64.MAX - b.size
+            let b_end = ar_sat_add(b.offset, b.size)
+            if a_ov || b_ov || (a.offset < b_end && b.offset < a_end) {
+                if ar_slots_conflict(a, b, bpref, has_barriers, pers_enabled, pers_adj) {
+                    errs.push(graph_err(
+                        "arena_overlap",
+                        "arena slots %${a.node_id.idx}:${a.aux_idx} [${a.offset}, $a_end) [${a.first_step}..${a.last_step}] and %${b.node_id.idx}:${b.aux_idx} [${b.offset}, $b_end) [${b.first_step}..${b.last_step}] overlap",
+                    ))
+                }
+            }
+        }
+    }
+
+    // 4. Group topological order and RAW/WAR/WAW barrier dominance.
+    if !has_barriers {
+        errs.push(graph_err("barrier_len", "barriers_after_group len ${plan.barriers_after_group.len()} != group count $ng"))
+    } else {
+        let node_pos: Map<u32, u64> = Map.new()
+        for gi in 0..ng {
+            for mi in 0..plan.groups[gi].nodes.len() {
+                node_pos.insert(plan.groups[gi].nodes[mi].idx, gi)
+            }
+        }
+        let last_state_write: Map<u32, u64> = Map.new()
+        let last_state_read: Map<u32, u64> = Map.new()
+        for cg in 0..ng {
+            let grp = plan.groups[cg]
+            for mi in 0..grp.nodes.len() {
+                let nid = grp.nodes[mi]
+                let nd = g.nodes[nid.to_u64()]
+                for ji in 0..nd.inputs.len() {
+                    let (prod, _) = ar_resolve_slot(g, nd.inputs[ji])
+                    if node_pos.lookup(prod.idx) is .Some(pg) {
+                        if pg > cg {
+                            errs.push(graph_err("schedule_order", "group $cg consumes %${prod.idx} produced by later group $pg"))
+                        } else if pg < cg && bpref[cg] <= bpref[pg] {
+                            errs.push(graph_err("missing_barrier", "missing barrier between producer group $pg and consumer group $cg for %${prod.idx}"))
+                        }
+                    }
+                    if g.nodes[prod.to_u64()].op is .StateRead { state_slot } {
+                        if last_state_write.lookup(state_slot) is .Some(wg) {
+                            if wg < cg && bpref[cg] <= bpref[wg] {
+                                errs.push(graph_err("missing_barrier", "missing RAW barrier on state $state_slot between group $wg and $cg"))
+                            }
+                        }
+                        last_state_read.insert(state_slot, cg)
+                    }
+                }
+                match nd.op {
+                    .StateWrite { state_slot } => {
+                        if last_state_write.lookup(state_slot) is .Some(wg) {
+                            if wg < cg && bpref[cg] <= bpref[wg] {
+                                errs.push(graph_err("missing_barrier", "missing WAW barrier on state $state_slot between group $wg and $cg"))
+                            }
+                        }
+                        if last_state_read.lookup(state_slot) is .Some(rg) {
+                            if rg < cg && bpref[cg] <= bpref[rg] {
+                                errs.push(graph_err("missing_barrier", "missing WAR barrier on state $state_slot between group $rg and $cg"))
+                            }
+                        }
+                        last_state_write.insert(state_slot, cg)
+                    }
+                    .KVCacheUpdate { .. } => {
+                        if ar_kv_state_slot(g, nid) is .Some(state_slot) {
+                            if last_state_write.lookup(state_slot) is .Some(wg) {
+                                if wg < cg && bpref[cg] <= bpref[wg] {
+                                    errs.push(graph_err("missing_barrier", "missing WAW barrier on state $state_slot between group $wg and $cg"))
+                                }
+                            }
+                            if last_state_read.lookup(state_slot) is .Some(rg) {
+                                if rg < cg && bpref[cg] <= bpref[rg] {
+                                    errs.push(graph_err("missing_barrier", "missing WAR barrier on state $state_slot between group $rg and $cg"))
+                                }
+                            }
+                            last_state_write.insert(state_slot, cg)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+
+    // 5. Persistent megakernel checks: Apple10+ gate, event conservation, and Kahn acyclicity.
+    let pp = plan.persistent
+    if pp.enabled {
+        if chip.gpu_gen < 17 {
+            errs.push(graph_err("persistent_gen", "persistent plan enabled on gpu_gen=${chip.gpu_gen} (requires >= 17)"))
+        }
+        let ne = pp.events.len()
+        let nt = pp.tasks.len()
+        let ev_idx: Map<u32, u64> = Map.new()
+        let ev_signalers: Vec<Vec<u64>> = Vec.with_capacity(ne)
+        let ev_waiters: Vec<Vec<u64>> = Vec.with_capacity(ne)
+        for ei in 0..ne {
+            let eid = pp.events[ei].id
+            if ev_idx.contains(eid) {
+                errs.push(graph_err("persistent_event", "duplicate persistent event id $eid"))
+            } else {
+                ev_idx.insert(eid, ei)
+            }
+            ev_signalers.push([])
+            ev_waiters.push([])
+        }
+
+        let task_ids: Set<u32> = Set.new()
+        let seen_groups: Set<u32> = Set.new()
+        for ti in 0..nt {
+            let t = pp.tasks[ti]
+            if !task_ids.insert(t.id) {
+                errs.push(graph_err("persistent_task", "duplicate persistent task id ${t.id}"))
+            }
+            if t.group_id.to_u64() >= ng {
+                errs.push(graph_err("persistent_task", "persistent task ${t.id} references out-of-range group ${t.group_id}"))
+            } else if !seen_groups.insert(t.group_id) {
+                errs.push(graph_err("persistent_task", "duplicate persistent task covering group ${t.group_id}"))
+            }
+            for wi in 0..t.wait_events.len() {
+                let eid = t.wait_events[wi]
+                if ev_idx.lookup(eid) is .Some(ei) {
+                    ev_waiters[ei].push(ti)
+                } else {
+                    errs.push(graph_err("persistent_event", "task ${t.id} waits on nonexistent event $eid"))
+                }
+            }
+            for si in 0..t.signal_events.len() {
+                let eid = t.signal_events[si]
+                if ev_idx.lookup(eid) is .Some(ei) {
+                    ev_signalers[ei].push(ti)
+                } else {
+                    errs.push(graph_err("persistent_event", "task ${t.id} signals nonexistent event $eid"))
+                }
+            }
+        }
+        if seen_groups.len() != ng {
+            errs.push(graph_err("persistent_task", "persistent plan covers ${seen_groups.len()} of $ng groups"))
+        }
+
+        let adj: Vec<Vec<u64>> = Vec.with_capacity(nt)
+        let indeg: Vec<u32> = Vec.with_capacity(nt)
+        for _ in 0..nt {
+            adj.push([])
+            indeg.push(0)
+        }
+        for ei in 0..ne {
+            let ev = pp.events[ei]
+            let sig_count = ev_signalers[ei].len().to_u32()
+            if sig_count != ev.threshold {
+                errs.push(graph_err("persistent_event", "event ${ev.id} threshold ${ev.threshold} != signaler count $sig_count"))
+            }
+            for si in 0..ev_signalers[ei].len() {
+                let u = ev_signalers[ei][si]
+                for wi in 0..ev_waiters[ei].len() {
+                    let v = ev_waiters[ei][wi]
+                    adj[u].push(v)
+                    indeg[v] += 1
+                }
+            }
+        }
+
+        let queue: Vec<u64> = Vec.with_capacity(nt)
+        for ti in 0..nt {
+            if indeg[ti] == 0 { queue.push(ti) }
+        }
+        let head: u64 = 0
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1
+            for j in 0..adj[u].len() {
+                let v = adj[u][j]
+                if indeg[v] > 0 {
+                    indeg[v] -= 1
+                    if indeg[v] == 0 { queue.push(v) }
+                }
+            }
+        }
+        if queue.len() != nt {
+            errs.push(graph_err("persistent_cycle", "persistent task graph contains a cycle (sorted ${queue.len()} of $nt tasks)"))
+        }
+    }
+
+    errs
+}

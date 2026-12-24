@@ -1,0 +1,2345 @@
+namespace blood_metal
+
+/// On-chip TBDR tile-memory budget and memoryless DRAM bandwidth savings report for a render pass.
+@derive(Eq, Show)
+pub struct TileBudgetReport {
+    pub ok: bool
+    pub error: str
+    pub formats: Vec<str>
+    pub deprecated_formats: Vec<str>
+    pub sample_count: u64
+    pub color_bytes_per_sample: u64
+    pub depth_bytes_per_sample: u64
+    pub imageblock_sample_bytes_est: u64
+    pub bytes_per_pixel_msaa: u64
+    pub tile_mem_budget_bytes: u64
+    pub fits_32x32: bool
+    pub fits_32x16: bool
+    pub fits_16x16: bool
+    pub recommended_tile_w: u64
+    pub recommended_tile_h: u64
+    pub dram_saved_mb_1440p_x10: u64
+    pub dram_saved_mb_4k_x10: u64
+}
+
+/// Static TBDR stage, tile-memory, varying-layout, and performance-finding summary for one render entry point.
+@derive(Eq, Show)
+pub struct StageRenderReport {
+    pub fn_idx: u64
+    pub fn_name: str
+    pub api_name: str
+    pub stage: Stage
+    pub render_path: str
+    pub early_fragment_tests: bool
+    pub breaks_hsr: bool
+    pub hsr_break_reason: str
+    pub per_sample_shading: bool
+    pub color_attachment_count: u64
+    pub est_tile_bytes_per_sample: u64
+    pub msaa4x_fits_32kb: bool
+    pub msaa4x_fits_chip_tile: bool
+    pub uses_framebuffer_fetch: bool
+    pub uses_imageblock: bool
+    pub uses_raster_order_groups: bool
+    pub rog_count: u64
+    pub uses_barycentrics: bool
+    pub uses_vrr: bool
+    pub uses_neural_mpp: bool
+    pub f16_ops: u64
+    pub f32_ops: u64
+    pub tex_sample_count: u64
+    pub tex_read_count: u64
+    pub nonuniform_implicit_lod_count: u64
+    pub supports_memoryless_depth: bool
+    pub recommended_color_load: str
+    pub recommended_color_store: str
+    pub varying_bytes: u64
+    pub varying_padding_bytes: u64
+    pub varying_f32_count: u64
+    pub varying_f16_count: u64
+    pub varying_field_count: u64
+    pub mesh_max_vertices: u64
+    pub mesh_max_primitives: u64
+    pub mesh_payload_bytes: u64
+    pub uses_vertex_amplification: bool
+    pub uses_simd_compaction: bool
+    pub uses_icb: bool
+    pub findings: Vec<MemAccessFinding>
+}
+
+/// Emits on-demand `[[maybe_unused]] static inline` MSL fast-rendering helpers using only `<metal_stdlib>`.
+///
+/// Edge-case contracts:
+/// - `_bm_f32_to_ufp` / `pack_rg11b10f`: negative values and NaN clamp to `0`; `+inf` and overflow saturate to max finite (`0x7BF` = 65024, `0x3DF` = 64512) with round-to-nearest-even.
+/// - `_bm_visbuf_pack`: masks and truncates to 24:8 bits (`cluster_id & 0x00FFFFFF`, `prim_id & 0xFF`).
+/// - `_bm_morton2d_encode`: masks each coordinate to its low 16 bits (`x & 0xFFFF`, `y & 0xFFFF`).
+/// - `_bm_sphere_outside_plane`, `_bm_aabb_outside_plane`, `_bm_cone_backface_culled`: expect normalized unit-length `plane.xyz` / `axis_cutoff.xyz`; non-finite inputs conservatively return `false` (do not cull).
+pub fn e_emit_render_helpers(h: RequiredHeaders) -> str {
+    if !h.render_oct && !h.render_hdr_pack && !h.render_visbuf && !h.render_cull && !h.render_locality && !h.render_simd_compact {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\n')
+
+    if h.render_oct || h.render_visbuf || h.render_cull {
+        out.push_str("[[maybe_unused]] static inline bool _bm_is_finite_f32(float x) {\n")
+        out.push_str("    return (as_type<uint>(x) & 0x7FFFFFFFu) < 0x7F800000u;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float _bm_subnorm_to_f32(float x) {\n")
+        out.push_str("    uint u = as_type<uint>(x);\n")
+        out.push_str("    uint m = u & 0x007FFFFFu;\n")
+        out.push_str("    return ((u & 0x80000000u) != 0u) ? -float(m) : float(m);\n")
+        out.push_str("}\n")
+    }
+
+    if h.render_oct {
+        out.push_str("[[maybe_unused]] static inline float2 _bm_oct_sign_not_zero(float2 v) {\n")
+        out.push_str("    return float2(v.x >= 0.0f ? 1.0f : -1.0f, v.y >= 0.0f ? 1.0f : -1.0f);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float2 _bm_oct_enc_f32(float3 n) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(n.x) || !_bm_is_finite_f32(n.y) || !_bm_is_finite_f32(n.z)) return float2(0.0f, 0.0f);\n")
+        out.push_str("    uint bx = as_type<uint>(n.x) & 0x7FFFFFFFu;\n")
+        out.push_str("    uint by = as_type<uint>(n.y) & 0x7FFFFFFFu;\n")
+        out.push_str("    uint bz = as_type<uint>(n.z) & 0x7FFFFFFFu;\n")
+        out.push_str("    uint max_b = max(max(bx, by), bz);\n")
+        out.push_str("    if (max_b == 0u) return float2(0.0f, 0.0f);\n")
+        out.push_str("    uint max_exp = max_b >> 23u;\n")
+        out.push_str("    if (max_exp >= 252u) {\n")
+        out.push_str("        n *= 0.25f;\n")
+        out.push_str("    } else if (max_exp == 0u) {\n")
+        out.push_str("        n = float3(_bm_subnorm_to_f32(n.x), _bm_subnorm_to_f32(n.y), _bm_subnorm_to_f32(n.z));\n")
+        out.push_str("    } else if (max_exp < 32u) {\n")
+        out.push_str("        n *= as_type<float>(191u << 23u);\n")
+        out.push_str("    }\n")
+        out.push_str("    float l1 = fabs(n.x) + fabs(n.y) + fabs(n.z);\n")
+        out.push_str("    uint bl1 = as_type<uint>(l1) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (bl1 < 0x00800000u || bl1 >= 0x7F800000u) return float2(0.0f, 0.0f);\n")
+        out.push_str("    float inv = 1.0f / l1;\n")
+        out.push_str("    if (!_bm_is_finite_f32(inv)) return float2(0.0f, 0.0f);\n")
+        out.push_str("    float2 p = n.xy * inv;\n")
+        out.push_str("    if (n.z < 0.0f) p = (1.0f - fabs(p.yx)) * _bm_oct_sign_not_zero(p);\n")
+        out.push_str("    return clamp(p, float2(-1.0f), float2(1.0f));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float3 _bm_oct_dec_f32(float2 e) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(e.x) || !_bm_is_finite_f32(e.y)) return float3(0.0f, 0.0f, 1.0f);\n")
+        out.push_str("    float2 c = clamp(e, float2(-1.0f), float2(1.0f));\n")
+        out.push_str("    float3 v = float3(c.x, c.y, 1.0f - fabs(c.x) - fabs(c.y));\n")
+        out.push_str("    if (v.z < 0.0f) v.xy = (1.0f - fabs(v.yx)) * _bm_oct_sign_not_zero(v.xy);\n")
+        out.push_str("    float l2 = dot(v, v);\n")
+        out.push_str("    uint bl2 = as_type<uint>(l2) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (bl2 < 0x00800000u || bl2 >= 0x7F800000u) return float3(0.0f, 0.0f, 1.0f);\n")
+        out.push_str("    return v * rsqrt(l2);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline half2 _bm_oct_encode_f16(float3 n) {\n")
+        out.push_str("    return half2(_bm_oct_enc_f32(n));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float3 _bm_oct_decode_f16(half2 e) {\n")
+        out.push_str("    return _bm_oct_dec_f32(float2(e));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_oct_encode_snorm16x2(float3 n) {\n")
+        out.push_str("    return pack_float_to_snorm2x16(_bm_oct_enc_f32(n));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float3 _bm_oct_decode_snorm16x2(uint p) {\n")
+        out.push_str("    return _bm_oct_dec_f32(unpack_snorm2x16_to_float(p));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline ushort _bm_oct_encode_unorm8x2(float3 n) {\n")
+        out.push_str("    float2 u = clamp((_bm_oct_enc_f32(n) * 0.5f) + 0.5f, float2(0.0f), float2(1.0f));\n")
+        out.push_str("    uint qx = uint(clamp(rint(u.x * 255.0f), 0.0f, 255.0f));\n")
+        out.push_str("    uint qy = uint(clamp(rint(u.y * 255.0f), 0.0f, 255.0f));\n")
+        out.push_str("    return ushort((qx & 0xFFu) | ((qy & 0xFFu) << 8u));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float3 _bm_oct_decode_unorm8x2(ushort p) {\n")
+        out.push_str("    uint raw = uint(p);\n")
+        out.push_str("    float2 u = float2(float(raw & 0xFFu), float((raw >> 8u) & 0xFFu));\n")
+        out.push_str("    return _bm_oct_dec_f32(u * (2.0f / 255.0f) - 1.0f);\n")
+        out.push_str("}\n")
+    }
+
+    if h.render_hdr_pack {
+        // `_bm_f32_to_ufp` maps negative/NaN to 0 and saturates +inf/overflow to max finite (`0x7BF` / `0x3DF`).
+        out.push_str("[[maybe_unused]] static inline uint _bm_f32_to_ufp(float x, uint mbits) {\n")
+        out.push_str("    uint bits = as_type<uint>(x);\n")
+        out.push_str("    if ((bits & 0x80000000u) != 0u || bits > 0x7F800000u) return 0u;\n")
+        out.push_str("    uint max_fin = (0x1Eu << mbits) | ((1u << mbits) - 1u);\n")
+        out.push_str("    if (bits == 0x7F800000u) return max_fin;\n")
+        out.push_str("    int exp = int(bits >> 23u) - 112;\n")
+        out.push_str("    uint mant32 = bits & 0x007FFFFFu;\n")
+        out.push_str("    if (exp >= 31) return max_fin;\n")
+        out.push_str("    if (exp <= 0) {\n")
+        out.push_str("        if (exp < -int(mbits)) return 0u;\n")
+        out.push_str("        uint full = mant32 | 0x00800000u;\n")
+        out.push_str("        uint shift = uint(24 - int(mbits) - exp);\n")
+        out.push_str("        uint half_bit = 1u << (shift - 1u);\n")
+        out.push_str("        uint q = full >> shift;\n")
+        out.push_str("        uint rem = full & ((1u << shift) - 1u);\n")
+        out.push_str("        if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) q += 1u;\n")
+        out.push_str("        return q;\n")
+        out.push_str("    }\n")
+        out.push_str("    uint shift = 23u - mbits;\n")
+        out.push_str("    uint half_bit = 1u << (shift - 1u);\n")
+        out.push_str("    uint q = mant32 >> shift;\n")
+        out.push_str("    uint rem = mant32 & ((1u << shift) - 1u);\n")
+        out.push_str("    if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) q += 1u;\n")
+        out.push_str("    uint e = uint(exp);\n")
+        out.push_str("    if (q >= (1u << mbits)) {\n")
+        out.push_str("        q = 0u;\n")
+        out.push_str("        e += 1u;\n")
+        out.push_str("        if (e >= 31u) return max_fin;\n")
+        out.push_str("    }\n")
+        out.push_str("    return (e << mbits) | q;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float _bm_ufp_to_f32(uint v, uint mbits) {\n")
+        out.push_str("    uint e = (v >> mbits) & 0x1Fu;\n")
+        out.push_str("    uint m = v & ((1u << mbits) - 1u);\n")
+        out.push_str("    if (e == 0u) {\n")
+        out.push_str("        if (m == 0u) return 0.0f;\n")
+        out.push_str("        return float(m) * as_type<float>((113u - mbits) << 23u);\n")
+        out.push_str("    }\n")
+        out.push_str("    if (e == 31u) return as_type<float>((m == 0u) ? 0x7F800000u : 0x7FC00000u);\n")
+        out.push_str("    return as_type<float>(((e + 112u) << 23u) | (m << (23u - mbits)));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_pack_rg11b10f(float3 v) {\n")
+        out.push_str("    return _bm_f32_to_ufp(v.x, 6u) | (_bm_f32_to_ufp(v.y, 6u) << 11u) | (_bm_f32_to_ufp(v.z, 5u) << 22u);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float3 _bm_unpack_rg11b10f(uint p) {\n")
+        out.push_str("    return float3(_bm_ufp_to_f32(p & 0x7FFu, 6u), _bm_ufp_to_f32((p >> 11u) & 0x7FFu, 6u), _bm_ufp_to_f32((p >> 22u) & 0x3FFu, 5u));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float _bm_sanitize_rgb9e5(float x) {\n")
+        out.push_str("    uint bits = as_type<uint>(x);\n")
+        out.push_str("    if ((bits & 0x80000000u) != 0u || bits > 0x7F800000u) return 0.0f;\n")
+        out.push_str("    if (bits == 0x7F800000u) return 65408.0f;\n")
+        out.push_str("    return min(x, 65408.0f);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_pack_rgb9e5(float3 v) {\n")
+        out.push_str("    float r = _bm_sanitize_rgb9e5(v.x);\n")
+        out.push_str("    float g = _bm_sanitize_rgb9e5(v.y);\n")
+        out.push_str("    float b = _bm_sanitize_rgb9e5(v.z);\n")
+        out.push_str("    float max_c = max(r, max(g, b));\n")
+        out.push_str("    uint mb = as_type<uint>(max_c);\n")
+        out.push_str("    int exp_shared = max(-16, int(mb >> 23u) - 127) + 16;\n")
+        out.push_str("    float inv_scale = as_type<float>(uint(151 - exp_shared) << 23u);\n")
+        out.push_str("    uint max_m = uint(floor(max_c * inv_scale + 0.5f));\n")
+        out.push_str("    if (max_m == 512u && exp_shared < 31) {\n")
+        out.push_str("        exp_shared += 1;\n")
+        out.push_str("        inv_scale = as_type<float>(uint(151 - exp_shared) << 23u);\n")
+        out.push_str("    }\n")
+        out.push_str("    uint rm = min(uint(floor(r * inv_scale + 0.5f)), 511u);\n")
+        out.push_str("    uint gm = min(uint(floor(g * inv_scale + 0.5f)), 511u);\n")
+        out.push_str("    uint bm = min(uint(floor(b * inv_scale + 0.5f)), 511u);\n")
+        out.push_str("    return rm | (gm << 9u) | (bm << 18u) | (uint(exp_shared) << 27u);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float3 _bm_unpack_rgb9e5(uint p) {\n")
+        out.push_str("    uint exp_shared = (p >> 27u) & 0x1Fu;\n")
+        out.push_str("    float scale = as_type<float>((103u + exp_shared) << 23u);\n")
+        out.push_str("    return float3(float(p & 0x1FFu), float((p >> 9u) & 0x1FFu), float((p >> 18u) & 0x1FFu)) * scale;\n")
+        out.push_str("}\n")
+    }
+
+    if h.render_visbuf {
+        // `_bm_visbuf_pack` truncates to 24:8 bits (`cluster_id & 0x00FFFFFF`, `prim_id & 0xFF`).
+        out.push_str("[[maybe_unused]] static inline uint _bm_visbuf_pack(uint cluster_id, uint prim_id) {\n")
+        out.push_str("    return ((cluster_id & 0x00FFFFFFu) << 8u) | (prim_id & 0xFFu);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_visbuf_cluster(uint id) {\n")
+        out.push_str("    return id >> 8u;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_visbuf_prim(uint id) {\n")
+        out.push_str("    return id & 0xFFu;\n")
+        out.push_str("}\n")
+        // Unprojected homogeneous 3x3 clip-space cofactors with exact power-of-two rescaling (handles w == 0 and extreme scales).
+        out.push_str("[[maybe_unused]] static inline float3 _bm_barycentric_persp_uv(float4 c0, float4 c1, float4 c2, float2 ndc) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(c0.x) || !_bm_is_finite_f32(c0.y) || !_bm_is_finite_f32(c0.w)\n")
+        out.push_str("        || !_bm_is_finite_f32(c1.x) || !_bm_is_finite_f32(c1.y) || !_bm_is_finite_f32(c1.w)\n")
+        out.push_str("        || !_bm_is_finite_f32(c2.x) || !_bm_is_finite_f32(c2.y) || !_bm_is_finite_f32(c2.w)\n")
+        out.push_str("        || !_bm_is_finite_f32(ndc.x) || !_bm_is_finite_f32(ndc.y)) {\n")
+        out.push_str("        return float3(1.0f, 0.0f, 0.0f);\n")
+        out.push_str("    }\n")
+        out.push_str("    uint m0 = max(max(as_type<uint>(c0.x) & 0x7FFFFFFFu, as_type<uint>(c0.y) & 0x7FFFFFFFu), as_type<uint>(c0.w) & 0x7FFFFFFFu);\n")
+        out.push_str("    uint m1 = max(max(as_type<uint>(c1.x) & 0x7FFFFFFFu, as_type<uint>(c1.y) & 0x7FFFFFFFu), as_type<uint>(c1.w) & 0x7FFFFFFFu);\n")
+        out.push_str("    uint m2 = max(max(as_type<uint>(c2.x) & 0x7FFFFFFFu, as_type<uint>(c2.y) & 0x7FFFFFFFu), as_type<uint>(c2.w) & 0x7FFFFFFFu);\n")
+        out.push_str("    uint max_bits = max(max(m0, m1), m2);\n")
+        out.push_str("    if (max_bits == 0u) return float3(1.0f, 0.0f, 0.0f);\n")
+        out.push_str("    float3 a0 = float3(c0.x, c0.y, c0.w);\n")
+        out.push_str("    float3 a1 = float3(c1.x, c1.y, c1.w);\n")
+        out.push_str("    float3 a2 = float3(c2.x, c2.y, c2.w);\n")
+        out.push_str("    int exp = int(max_bits >> 23u);\n")
+        out.push_str("    if (exp == 0) {\n")
+        out.push_str("        a0 = float3(_bm_subnorm_to_f32(c0.x), _bm_subnorm_to_f32(c0.y), _bm_subnorm_to_f32(c0.w));\n")
+        out.push_str("        a1 = float3(_bm_subnorm_to_f32(c1.x), _bm_subnorm_to_f32(c1.y), _bm_subnorm_to_f32(c1.w));\n")
+        out.push_str("        a2 = float3(_bm_subnorm_to_f32(c2.x), _bm_subnorm_to_f32(c2.y), _bm_subnorm_to_f32(c2.w));\n")
+        out.push_str("        uint nexp = as_type<uint>(float(max_bits)) >> 23u;\n")
+        out.push_str("        float nsc = as_type<float>((254u - nexp) << 23u);\n")
+        out.push_str("        a0 *= nsc;\n")
+        out.push_str("        a1 *= nsc;\n")
+        out.push_str("        a2 *= nsc;\n")
+        out.push_str("    } else {\n")
+        out.push_str("        float sc = as_type<float>(uint(clamp(254 - exp, 1, 254)) << 23u);\n")
+        out.push_str("        a0 *= sc;\n")
+        out.push_str("        a1 *= sc;\n")
+        out.push_str("        a2 *= sc;\n")
+        out.push_str("    }\n")
+        out.push_str("    float3 p = float3(ndc.x, ndc.y, 1.0f);\n")
+        out.push_str("    uint p_exp = max(as_type<uint>(ndc.x) & 0x7FFFFFFFu, as_type<uint>(ndc.y) & 0x7FFFFFFFu) >> 23u;\n")
+        out.push_str("    if (p_exp >= 200u) {\n")
+        out.push_str("        p *= as_type<float>(uint(clamp(254 - int(p_exp), 1, 254)) << 23u);\n")
+        out.push_str("    }\n")
+        out.push_str("    float3 e0 = cross(a1, a2);\n")
+        out.push_str("    float3 e1 = cross(a2, a0);\n")
+        out.push_str("    float3 e2 = cross(a0, a1);\n")
+        out.push_str("    float w0 = dot(e0, p);\n")
+        out.push_str("    float w1 = dot(e1, p);\n")
+        out.push_str("    float w2 = dot(e2, p);\n")
+        out.push_str("    float sum = w0 + w1 + w2;\n")
+        out.push_str("    uint bsum = as_type<uint>(sum) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (bsum < 0x00800000u || bsum >= 0x7F800000u) return float3(1.0f, 0.0f, 0.0f);\n")
+        out.push_str("    float3 res = float3(w0, w1, w2) * (1.0f / sum);\n")
+        out.push_str("    if (!_bm_is_finite_f32(res.x) || !_bm_is_finite_f32(res.y) || !_bm_is_finite_f32(res.z)) return float3(1.0f, 0.0f, 0.0f);\n")
+        out.push_str("    return res;\n")
+        out.push_str("}\n")
+    }
+
+    if h.render_cull {
+        // Culling helpers expect unit-length plane normals (`plane.xyz`) and cone axes (`axis_cutoff.xyz`).
+        out.push_str("[[maybe_unused]] static inline bool _bm_sphere_outside_plane(float4 center_radius, float4 plane) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(center_radius.x) || !_bm_is_finite_f32(center_radius.y) || !_bm_is_finite_f32(center_radius.z) || !_bm_is_finite_f32(center_radius.w)\n")
+        out.push_str("        || !_bm_is_finite_f32(plane.x) || !_bm_is_finite_f32(plane.y) || !_bm_is_finite_f32(plane.z) || !_bm_is_finite_f32(plane.w)) {\n")
+        out.push_str("        return false;\n")
+        out.push_str("    }\n")
+        out.push_str("    float d = dot(center_radius.xyz, plane.xyz) + plane.w;\n")
+        out.push_str("    if (!_bm_is_finite_f32(d)) return false;\n")
+        out.push_str("    return d < -center_radius.w;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline bool _bm_aabb_outside_plane(float3 bmin, float3 bmax, float4 plane) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(bmin.x) || !_bm_is_finite_f32(bmin.y) || !_bm_is_finite_f32(bmin.z)\n")
+        out.push_str("        || !_bm_is_finite_f32(bmax.x) || !_bm_is_finite_f32(bmax.y) || !_bm_is_finite_f32(bmax.z)\n")
+        out.push_str("        || !_bm_is_finite_f32(plane.x) || !_bm_is_finite_f32(plane.y) || !_bm_is_finite_f32(plane.z) || !_bm_is_finite_f32(plane.w)) {\n")
+        out.push_str("        return false;\n")
+        out.push_str("    }\n")
+        out.push_str("    float3 p = select(bmin, bmax, plane.xyz >= float3(0.0f));\n")
+        out.push_str("    float d = dot(p, plane.xyz) + plane.w;\n")
+        out.push_str("    if (!_bm_is_finite_f32(d)) return false;\n")
+        out.push_str("    return d < 0.0f;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline bool _bm_cone_backface_culled(float3 center, float4 axis_cutoff, float3 cam_pos) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(center.x) || !_bm_is_finite_f32(center.y) || !_bm_is_finite_f32(center.z)\n")
+        out.push_str("        || !_bm_is_finite_f32(axis_cutoff.x) || !_bm_is_finite_f32(axis_cutoff.y) || !_bm_is_finite_f32(axis_cutoff.z) || !_bm_is_finite_f32(axis_cutoff.w)\n")
+        out.push_str("        || !_bm_is_finite_f32(cam_pos.x) || !_bm_is_finite_f32(cam_pos.y) || !_bm_is_finite_f32(cam_pos.z)) {\n")
+        out.push_str("        return false;\n")
+        out.push_str("    }\n")
+        out.push_str("    uint cb = max(max(as_type<uint>(center.x) & 0x7FFFFFFFu, as_type<uint>(center.y) & 0x7FFFFFFFu), as_type<uint>(center.z) & 0x7FFFFFFFu);\n")
+        out.push_str("    uint kb = max(max(as_type<uint>(cam_pos.x) & 0x7FFFFFFFu, as_type<uint>(cam_pos.y) & 0x7FFFFFFFu), as_type<uint>(cam_pos.z) & 0x7FFFFFFFu);\n")
+        out.push_str("    if ((max(cb, kb) >> 23u) >= 250u) {\n")
+        out.push_str("        center *= 0.25f;\n")
+        out.push_str("        cam_pos *= 0.25f;\n")
+        out.push_str("    }\n")
+        out.push_str("    float3 d = center - cam_pos;\n")
+        out.push_str("    uint db = max(max(as_type<uint>(d.x) & 0x7FFFFFFFu, as_type<uint>(d.y) & 0x7FFFFFFFu), as_type<uint>(d.z) & 0x7FFFFFFFu);\n")
+        out.push_str("    if (db == 0u || db >= 0x7F800000u) return false;\n")
+        out.push_str("    uint dexp = db >> 23u;\n")
+        out.push_str("    if (dexp == 0u) {\n")
+        out.push_str("        d = float3(_bm_subnorm_to_f32(d.x), _bm_subnorm_to_f32(d.y), _bm_subnorm_to_f32(d.z));\n")
+        out.push_str("    } else if (dexp > 180u || dexp < 70u) {\n")
+        out.push_str("        d *= as_type<float>(uint(clamp(254 - int(dexp), 1, 254)) << 23u);\n")
+        out.push_str("    }\n")
+        out.push_str("    float l2 = dot(d, d);\n")
+        out.push_str("    uint bl2 = as_type<uint>(l2) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (bl2 < 0x00800000u || bl2 >= 0x7F800000u) return false;\n")
+        out.push_str("    float dp = dot(d * rsqrt(l2), axis_cutoff.xyz);\n")
+        out.push_str("    if (!_bm_is_finite_f32(dp)) return false;\n")
+        out.push_str("    return dp >= axis_cutoff.w;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float _bm_hiz_mip_level(float4 uv_min_max, float2 hiz_size) {\n")
+        out.push_str("    if (!_bm_is_finite_f32(hiz_size.x) || !_bm_is_finite_f32(hiz_size.y)) return 0.0f;\n")
+        out.push_str("    if (hiz_size.x <= 0.0f || hiz_size.y <= 0.0f) return 0.0f;\n")
+        out.push_str("    float coarsest = max(ceil(log2(max(max(hiz_size.x, hiz_size.y), 1.0f))), 0.0f);\n")
+        out.push_str("    if (!_bm_is_finite_f32(uv_min_max.x) || !_bm_is_finite_f32(uv_min_max.y)\n")
+        out.push_str("        || !_bm_is_finite_f32(uv_min_max.z) || !_bm_is_finite_f32(uv_min_max.w)) {\n")
+        out.push_str("        return coarsest;\n")
+        out.push_str("    }\n")
+        out.push_str("    float2 span = uv_min_max.zw - uv_min_max.xy;\n")
+        out.push_str("    if (!_bm_is_finite_f32(span.x) || !_bm_is_finite_f32(span.y)) return coarsest;\n")
+        out.push_str("    float2 sz = span * hiz_size;\n")
+        out.push_str("    if (!_bm_is_finite_f32(sz.x) || !_bm_is_finite_f32(sz.y)) return coarsest;\n")
+        out.push_str("    float m = max(max(sz.x, sz.y), 1.0f);\n")
+        out.push_str("    if (!_bm_is_finite_f32(m)) return coarsest;\n")
+        out.push_str("    if (m <= 1.0f) return 0.0f;\n")
+        out.push_str("    float mip = ceil(log2(m));\n")
+        out.push_str("    if (!_bm_is_finite_f32(mip)) return coarsest;\n")
+        out.push_str("    return max(mip, 0.0f);\n")
+        out.push_str("}\n")
+    }
+
+    if h.render_locality {
+        // `_bm_morton2d_encode` masks `x` and `y` to their low 16 bits (`0x0000FFFF`).
+        out.push_str("[[maybe_unused]] static inline uint _bm_part1by1(uint x) {\n")
+        out.push_str("    x &= 0x0000FFFFu;\n")
+        out.push_str("    x = (x ^ (x << 8u)) & 0x00FF00FFu;\n")
+        out.push_str("    x = (x ^ (x << 4u)) & 0x0F0F0F0Fu;\n")
+        out.push_str("    x = (x ^ (x << 2u)) & 0x33333333u;\n")
+        out.push_str("    x = (x ^ (x << 1u)) & 0x55555555u;\n")
+        out.push_str("    return x;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_compact1by1(uint x) {\n")
+        out.push_str("    x &= 0x55555555u;\n")
+        out.push_str("    x = (x ^ (x >> 1u)) & 0x33333333u;\n")
+        out.push_str("    x = (x ^ (x >> 2u)) & 0x0F0F0F0Fu;\n")
+        out.push_str("    x = (x ^ (x >> 4u)) & 0x00FF00FFu;\n")
+        out.push_str("    x = (x ^ (x >> 8u)) & 0x0000FFFFu;\n")
+        out.push_str("    return x;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_morton2d_encode(uint x, uint y) {\n")
+        out.push_str("    return _bm_part1by1(x) | (_bm_part1by1(y) << 1u);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint2 _bm_morton2d_decode(uint code) {\n")
+        out.push_str("    return uint2(_bm_compact1by1(code), _bm_compact1by1(code >> 1u));\n")
+        out.push_str("}\n")
+    }
+
+    if h.render_simd_compact {
+        out.push_str("[[maybe_unused]] static inline uint _bm_simd_compact_rank(bool active) {\n")
+        out.push_str("    return simd_prefix_exclusive_sum(active ? 1u : 0u);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uint _bm_simd_compact_count(bool active) {\n")
+        out.push_str("    return simd_sum(active ? 1u : 0u);\n")
+        out.push_str("}\n")
+    }
+
+    bytes_into_text(move out)
+}
+
+priv fn r_tile_budget_err(error: str, sample_count: u64, budget: u64) -> TileBudgetReport {
+    TileBudgetReport {
+        ok: false
+        error: error.clone()
+        formats: []
+        deprecated_formats: []
+        sample_count
+        color_bytes_per_sample: 0
+        depth_bytes_per_sample: 0
+        imageblock_sample_bytes_est: 0
+        bytes_per_pixel_msaa: 0
+        tile_mem_budget_bytes: budget
+        fits_32x32: false
+        fits_32x16: false
+        fits_16x16: false
+        recommended_tile_w: 0
+        recommended_tile_h: 0
+        dram_saved_mb_1440p_x10: 0
+        dram_saved_mb_4k_x10: 0
+    }
+}
+
+/// Computes an estimated Apple Silicon TBDR tile-memory budget and memoryless DRAM savings for a set of attachments.
+pub fn compute_tile_budget(fmt_names: [str], sample_count: u64, chip: ChipSpec) -> TileBudgetReport {
+    let budget = chip.tile_mem_max_bytes
+    if sample_count != 1 && sample_count != 2 && sample_count != 4 && sample_count != 8 {
+        return r_tile_budget_err("invalid MSAA sample count $sample_count (expected 1, 2, 4, or 8)", sample_count, budget)
+    }
+    if fmt_names.len() == 0 {
+        return r_tile_budget_err("at least one pixel format is required", sample_count, budget)
+    }
+
+    let formats: Vec<str> = []
+    let deprecated_formats: Vec<str> = []
+    let color_bps: u64 = 0
+    let depth_bps: u64 = 0
+    for raw_name in fmt_names {
+        let .Some(pf) = lookup_mtl_pixel_format(raw_name) else {
+            return r_tile_budget_err("unknown MTLPixelFormat `$raw_name`", sample_count, budget)
+        }
+        if pf.is_compressed {
+            return r_tile_budget_err("compressed format `${pf.name}` cannot be used as a render-target attachment", sample_count, budget)
+        }
+        if pf.raw == 261 || pf.raw == 262 {
+            return r_tile_budget_err("stencil-view-only format `${pf.name}` cannot be used as a render-target attachment (use `MTLPixelFormatDepth32Float_Stencil8` or `MTLPixelFormatStencil8`)", sample_count, budget)
+        }
+        if pf.raw == 263 || pf.bytes_per_block == 0 {
+            return r_tile_budget_err("unspecialized format `${pf.name}` has no fixed tile-memory footprint", sample_count, budget)
+        }
+        if sample_count > 1 && !pf.supports_msaa {
+            if pf.raw == 255 {
+                return r_tile_budget_err("format `${pf.name}` does not support ${sample_count}x MSAA and is never supported on Apple Silicon (MTLDevice.h:553 `isDepth24Stencil8PixelFormatSupported`; use `MTLPixelFormatDepth32Float_Stencil8`)", sample_count, budget)
+            }
+            if pf.raw == 53 || pf.raw == 54 || pf.raw == 103 || pf.raw == 104 || pf.raw == 123 || pf.raw == 124 || pf.raw == 125 {
+                return r_tile_budget_err("format `${pf.name}` does not unconditionally support ${sample_count}x MSAA on the Apple Silicon baseline (requires `MTLDevice.supports32BitMSAA`, MTLDevice.h:588)", sample_count, budget)
+            }
+            return r_tile_budget_err("format `${pf.name}` does not support ${sample_count}x MSAA", sample_count, budget)
+        }
+        formats.push(pf.name.clone())
+        if pf.deprecated_macos_27 {
+            deprecated_formats.push(pf.name.clone())
+        }
+        if pf.is_depth || pf.is_stencil {
+            depth_bps = om_sat_add(depth_bps, pf.bytes_per_block)
+        } else {
+            color_bps = om_sat_add(color_bps, pf.bytes_per_block)
+        }
+    }
+
+    // Estimated: Metal headers do not hardcode imageblock sample alignment; align color payload up to 16 bytes.
+    let ib_est: u64 = if color_bps > 0 { align_up(color_bps, 16) } else { 0 }
+    let bpp_msaa = om_sat_mul(ib_est, sample_count)
+    let fits_32x32 = bpp_msaa <= budget / 1024
+    let fits_32x16 = bpp_msaa <= budget / 512
+    let fits_16x16 = bpp_msaa <= budget / 256
+    let rec_w: u64 = if fits_32x32 { 32 } else if fits_32x16 { 32 } else if fits_16x16 { 16 } else { 0 }
+    let rec_h: u64 = if fits_32x32 { 32 } else if fits_32x16 { 16 } else if fits_16x16 { 16 } else { 0 }
+
+    // Naive 2-pass DRAM write + read saved when kept memoryless with DontCare/DontCare (MiB * 10, rounded to nearest):
+    // 1440p: 2 * 2560 * 1440 * 10 / 1048576 = 1125 / 16
+    // 4K:    2 * 3840 * 2160 * 10 / 1048576 = 10125 / 64
+    let total_bps = om_sat_add(color_bps, depth_bps)
+    let bpp_total = om_sat_mul(total_bps, sample_count)
+    let saved_1440p_x10 = (om_sat_mul(bpp_total, 1125) + 8) / 16
+    let saved_4k_x10 = (om_sat_mul(bpp_total, 10125) + 32) / 64
+
+    TileBudgetReport {
+        ok: true
+        error: ""
+        formats
+        deprecated_formats
+        sample_count
+        color_bytes_per_sample: color_bps
+        depth_bytes_per_sample: depth_bps
+        imageblock_sample_bytes_est: ib_est
+        bytes_per_pixel_msaa: bpp_msaa
+        tile_mem_budget_bytes: budget
+        fits_32x32
+        fits_32x16
+        fits_16x16
+        recommended_tile_w: rec_w
+        recommended_tile_h: rec_h
+        dram_saved_mb_1440p_x10: saved_1440p_x10
+        dram_saved_mb_4k_x10: saved_4k_x10
+    }
+}
+
+priv struct RenderScan {
+    is_fragment: bool
+    loop_depth: u64
+    nonuniform_depth: u64
+    tex_ops_seen: u64
+    uniform_names: Set<str>
+    f16_ops: u64
+    f32_ops: u64
+    tex_sample_count: u64
+    tex_read_count: u64
+    nonuniform_implicit_lod_count: u64
+    first_nonuniform_lod_span: Option<Span>
+    saw_discard: bool
+    first_discard_span: Option<Span>
+    has_late_discard_after_tex: bool
+    late_discard_span: Option<Span>
+    has_tex_dim_in_loop: bool
+    tex_dim_loop_span: Option<Span>
+    has_atomic: bool
+    first_atomic_span: Option<Span>
+    has_tex_write: bool
+    uses_simd_compaction: bool
+    uses_icb: bool
+    uses_rt: bool
+    uses_neural_mpp: bool
+    uses_visbuf_helper: bool
+    uses_interp_at_sample: bool
+    interp_at_sample_span: Option<Span>
+    intersector_unhinted_span: Option<Span>
+    intersector_hinted: Set<str>
+}
+
+priv fn r_unwrap_ty(ts: TypeStore, ty: TyId) -> TyId {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 64 && cur.idx < ts.nodes.len() {
+        match ts.nodes[cur.idx] {
+            .Uniform(inner) => {
+                cur = inner
+                steps += 1
+            }
+            .Ptr { elem, .. } => {
+                cur = elem
+                steps += 1
+            }
+            .DeclType { inner, .. } => {
+                cur = inner
+                steps += 1
+            }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn r_note_type_features(ts: TypeStore, ty: TyId, mut st: RenderScan, depth: u64) {
+    if depth > 16 || ty.idx >= ts.nodes.len() { return }
+    match ts.nodes[ty.idx] {
+        .CommandBuffer | .RenderCommand => { st.uses_icb = true }
+        .Intersector(_) | .IntersectionQuery(_) => { st.uses_rt = true }
+        .MatMul2d { .. } | .MatMul2dDesc | .Conv2d { .. } | .Conv2dDesc => { st.uses_neural_mpp = true }
+        .Uniform(inner) | .Ptr { elem: inner, .. } | .Option(inner) | .Array { elem: inner, .. } | .MetalArray { elem: inner, .. } | .ArrayRef(inner) => {
+            r_note_type_features(ts, inner, mut st, depth + 1)
+        }
+        _ => ()
+    }
+}
+
+priv fn r_note_type_expr_features(ast: Ast, tid: TypeExprId, mut st: RenderScan, depth: u64) {
+    if depth > 16 || tid.idx >= ast.types.len() { return }
+    match ast.types[tid.idx].kind.clone() {
+        .Named { name, args, .. } => {
+            if name == "CommandBuffer" || name == "command_buffer" || name == "RenderCommand" || name == "render_command" {
+                st.uses_icb = true
+            } else if name == "Intersector" || name == "intersector" || name == "IntersectionQuery" || name == "intersection_query" {
+                st.uses_rt = true
+            } else if name == "MatMul2d" || name == "matmul2d" || name == "MatMul2dDesc" || name == "MatMul2dDescriptor" || name == "matmul2d_descriptor"
+                || name == "Conv2d" || name == "convolution2d" || name == "Conv2dDesc" || name == "Conv2dDescriptor" || name == "convolution2d_descriptor"
+            {
+                st.uses_neural_mpp = true
+            }
+            for a in args {
+                if a is .Type(sub) {
+                    r_note_type_expr_features(ast, sub, mut st, depth + 1)
+                }
+            }
+        }
+        .Array { elem, .. } => r_note_type_expr_features(ast, elem, mut st, depth + 1)
+        _ => ()
+    }
+}
+
+priv fn r_count_fp_lanes(ts: TypeStore, ty: TyId, mut st: RenderScan) {
+    let cur = om_unwrap_uniform(ts, ty)
+    if cur.idx >= ts.nodes.len() { return }
+    match ts.nodes[cur.idx] {
+        .Scalar(.F16) => { st.f16_ops = om_sat_add(st.f16_ops, 1) }
+        .Scalar(.F32) => { st.f32_ops = om_sat_add(st.f32_ops, 1) }
+        .Vec { elem: .F16, len } | .PackedVec { elem: .F16, len } => { st.f16_ops = om_sat_add(st.f16_ops, len.to_u64()) }
+        .Vec { elem: .F32, len } | .PackedVec { elem: .F32, len } => { st.f32_ops = om_sat_add(st.f32_ops, len.to_u64()) }
+        .Mat { elem: .F16, cols, rows } => { st.f16_ops = om_sat_add(st.f16_ops, cols.to_u64() * rows.to_u64()) }
+        .Mat { elem: .F32, cols, rows } => { st.f32_ops = om_sat_add(st.f32_ops, cols.to_u64() * rows.to_u64()) }
+        _ => ()
+    }
+}
+
+priv fn r_strip_call_prefix(s: str) -> str {
+    if s.starts_with("::metal::") {
+        let sub: view str = s[9..]
+        return sub.to_owned()
+    }
+    if s.starts_with("metal::") {
+        let sub: view str = s[7..]
+        return sub.to_owned()
+    }
+    if s.starts_with("_bm_") {
+        let sub: view str = s[4..]
+        return sub.to_owned()
+    }
+    s.clone()
+}
+
+priv fn r_call_bare_name(cm: CheckedModule, eid: ExprId, callee: ExprId) -> str {
+    if eid.idx < cm.expr_notes.len() {
+        match cm.expr_notes[eid.idx] {
+            .StaticCall { callee_msl, .. } | .GenericCall { callee_msl, .. } => {
+                return r_strip_call_prefix(callee_msl)
+            }
+            .AtomicCall { msl_name, .. } => return r_strip_call_prefix(msl_name)
+            _ => ()
+        }
+    }
+    if callee.idx >= cm.ast.exprs.len() { return "" }
+    match cm.ast.exprs[callee.idx].kind {
+        .Ident { name } => name.clone()
+        .Path { parts } => {
+            if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
+        }
+        _ => ""
+    }
+}
+
+priv fn r_is_explicit_lod_name(name: str) -> bool {
+    name == "level" || name == "gradient2d" || name == "gradient3d" || name == "gradientcube"
+}
+
+priv fn r_expr_is_explicit_lod(cm: CheckedModule, eid: ExprId) -> bool {
+    if eid.idx < cm.ast.exprs.len() {
+        if cm.ast.exprs[eid.idx].kind is .Call { callee, .. } {
+            if r_is_explicit_lod_name(r_call_bare_name(cm, eid, callee)) {
+                return true
+            }
+        }
+    }
+    if eid.idx < cm.expr_tys.len() {
+        let ty = r_unwrap_ty(cm.ts, cm.expr_tys[eid.idx])
+        if ty.idx < cm.ts.nodes.len() {
+            if cm.ts.nodes[ty.idx] is .RawMsl { spelling } {
+                return r_is_explicit_lod_name(r_strip_call_prefix(spelling))
+            }
+        }
+    }
+    false
+}
+
+priv fn r_expr_is_uniform_rec(cm: CheckedModule, eid: ExprId, uniform_names: Set<str>, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= cm.ast.exprs.len() { return false }
+    if eid.idx < cm.expr_tys.len() {
+        let tid = cm.expr_tys[eid.idx]
+        if tid.idx < cm.ts.nodes.len() && cm.ts.nodes[tid.idx] is .Uniform(_) {
+            return true
+        }
+    }
+    match cm.ast.exprs[eid.idx].kind {
+        .BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .Unit => true
+        .Ident { name } => uniform_names.contains(name)
+        .Unary { expr, .. } => r_expr_is_uniform_rec(cm, expr, uniform_names, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            r_expr_is_uniform_rec(cm, lhs, uniform_names, depth + 1)
+                && r_expr_is_uniform_rec(cm, rhs, uniform_names, depth + 1)
+        }
+        .Field { receiver, .. } => r_expr_is_uniform_rec(cm, receiver, uniform_names, depth + 1)
+        .Index { receiver, indices } => {
+            if !r_expr_is_uniform_rec(cm, receiver, uniform_names, depth + 1) {
+                return false
+            }
+            for ix in indices {
+                if !r_expr_is_uniform_rec(cm, ix, uniform_names, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .Call { callee, args, .. } => {
+            let bare = r_call_bare_name(cm, eid, callee)
+            if bare == "is_function_constant_defined" || bare == "make_uniform"
+                || bare == "simd_any" || bare == "simd_all" || bare == "quad_any" || bare == "quad_all"
+                || bare == "simd_broadcast_first" || bare == "quad_broadcast_first"
+                || bare == "simd_compact_count" || bare == "simd_sum"
+            {
+                return true
+            }
+            if (bare == "simd_broadcast" || bare == "quad_broadcast") && args.len() >= 2 {
+                return r_expr_is_uniform_rec(cm, args[1].expr, uniform_names, depth + 1)
+            }
+            if args.len() > 0 && bare == "static_cast" {
+                return r_expr_is_uniform_rec(cm, args[0].expr, uniform_names, depth + 1)
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn r_expr_has_nu_loop_ctrl(cm: CheckedModule, eid: ExprId, uniform_names: Set<str>, in_nu_depth: u64, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= cm.ast.exprs.len() { return false }
+    match cm.ast.exprs[eid.idx].kind {
+        .Block(bid) => r_block_has_nu_loop_ctrl(cm, bid, uniform_names, in_nu_depth, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            let nu = in_nu_depth > 0 || !r_expr_is_uniform_rec(cm, cond, uniform_names, 0)
+            let nd: u64 = if nu { in_nu_depth + 1 } else { 0 }
+            if r_block_has_nu_loop_ctrl(cm, then_block, uniform_names, nd, depth + 1) { return true }
+            if else_expr is .Some(ee) {
+                return r_expr_has_nu_loop_ctrl(cm, ee, uniform_names, nd, depth + 1)
+            }
+            false
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let nu = in_nu_depth > 0 || !r_expr_is_uniform_rec(cm, cond, uniform_names, 0)
+            let nd: u64 = if nu { in_nu_depth + 1 } else { 0 }
+            r_expr_has_nu_loop_ctrl(cm, then_expr, uniform_names, nd, depth + 1)
+                || r_expr_has_nu_loop_ctrl(cm, else_expr, uniform_names, nd, depth + 1)
+        }
+        .Match { scrutinee, arms } => {
+            let arm_nu = in_nu_depth > 0 || !r_expr_is_uniform_rec(cm, scrutinee, uniform_names, 0)
+            for arm in arms {
+                if arm.guard is .Some(g) && !r_expr_is_uniform_rec(cm, g, uniform_names, 0) {
+                    arm_nu = true
+                }
+                let nd: u64 = if arm_nu { in_nu_depth + 1 } else { 0 }
+                if r_expr_has_nu_loop_ctrl(cm, arm.body, uniform_names, nd, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn r_block_has_nu_loop_ctrl(cm: CheckedModule, bid: BlockId, uniform_names: Set<str>, in_nu_depth: u64, depth: u64) -> bool {
+    if depth > 64 || bid.idx >= cm.ast.blocks.len() { return false }
+    let blk = cm.ast.blocks[bid.idx].clone()
+    let u = unif_clone_set(uniform_names)
+    for sid in blk.stmts {
+        if sid.idx >= cm.ast.stmts.len() { continue }
+        match cm.ast.stmts[sid.idx].kind {
+            .Break { .. } => {
+                if in_nu_depth > 0 { return true }
+            }
+            .Continue { args } => {
+                if in_nu_depth > 0 { return true }
+                for a in args {
+                    if !r_expr_is_uniform_rec(cm, a, u, 0) { return true }
+                }
+            }
+            .Expr { expr, .. } => {
+                if r_expr_has_nu_loop_ctrl(cm, expr, u, in_nu_depth, depth + 1) { return true }
+            }
+            .Let { name, init, .. } => {
+                let init_u = if init is .Some(ie) {
+                    if r_expr_has_nu_loop_ctrl(cm, ie, u, in_nu_depth, depth + 1) { return true }
+                    r_expr_is_uniform_rec(cm, ie, u, 0)
+                } else {
+                    false
+                }
+                if name != "_" {
+                    unif_set_var(mut u, name, in_nu_depth == 0 && init_u)
+                }
+            }
+            .Assign { op, target, value, .. } => {
+                if r_expr_has_nu_loop_ctrl(cm, value, u, in_nu_depth, depth + 1) { return true }
+                if target.idx < cm.ast.exprs.len() {
+                    if cm.ast.exprs[target.idx].kind is .Ident { name } {
+                        let val_u = r_expr_is_uniform_rec(cm, value, u, 0)
+                        let next_u = if in_nu_depth > 0 { false } else if op is .Assign { val_u } else { u.contains(name) && val_u }
+                        unif_set_var(mut u, name, next_u)
+                    }
+                }
+            }
+            .Return { value } => {
+                if in_nu_depth > 0 { return true }
+                if value is .Some(ve) && r_expr_has_nu_loop_ctrl(cm, ve, u, in_nu_depth, depth + 1) { return true }
+            }
+            .LetElse { pattern, init, else_block } => {
+                let init_u = r_expr_is_uniform_rec(cm, init, u, 0)
+                let nu = in_nu_depth > 0 || !init_u
+                let nd: u64 = if nu { in_nu_depth + 1 } else { 0 }
+                if r_block_has_nu_loop_ctrl(cm, else_block, u, nd, depth + 1) { return true }
+                let bnames: Vec<str> = []
+                pat_collect_bindings(pattern, mut bnames)
+                for bn in bnames {
+                    unif_set_var(mut u, bn, in_nu_depth == 0 && init_u)
+                }
+            }
+            _ => ()
+        }
+    }
+    if blk.tail is .Some(te) {
+        return r_expr_has_nu_loop_ctrl(cm, te, u, in_nu_depth, depth + 1)
+    }
+    false
+}
+
+priv fn r_restore_uniform(mut u: Set<str>, saved: [(str, bool)]) {
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        unif_set_var(mut u, saved[i].0, saved[i].1)
+    }
+}
+
+priv fn r_intersect_set(a: Set<str>, b: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for k in a.items_view() {
+        if b.contains(k) {
+            let _ = out.insert(k.clone())
+        }
+    }
+    out
+}
+
+priv fn r_receiver_key(cm: CheckedModule, recv: ExprId) -> str {
+    if recv.idx >= cm.ast.exprs.len() { return "<expr>@${recv.idx}" }
+    match cm.ast.exprs[recv.idx].kind {
+        .Ident { name } => name.clone()
+        .Field { receiver, name } => "${r_receiver_key(cm, receiver)}.$name"
+        .Unary { expr, .. } => r_receiver_key(cm, expr)
+        _ => "<expr>@${recv.idx}"
+    }
+}
+
+priv fn r_tex_kind_has_implicit_lod(k: TextureKind) -> bool {
+    !(k is .Tex1d | .Tex1dArray | .Tex2dMs | .Tex2dMsArray | .Depth2dMs | .Depth2dMsArray | .TexBuffer)
+}
+
+priv fn r_scan_expr(cm: CheckedModule, eid: ExprId, mut st: RenderScan, depth: u64) {
+    if depth > 256 || eid.idx >= cm.ast.exprs.len() { return }
+    let span = cm.ast.exprs[eid.idx].span
+    let ety = cm.expr_tys[eid.idx]
+    r_note_type_features(cm.ts, ety, mut st, 0)
+
+    match cm.ast.exprs[eid.idx].kind.clone() {
+        .Unary { op, expr } => {
+            r_scan_expr(cm, expr, mut st, depth + 1)
+            if op is .Neg {
+                r_count_fp_lanes(cm.ts, ety, mut st)
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            r_scan_expr(cm, lhs, mut st, depth + 1)
+            r_scan_expr(cm, rhs, mut st, depth + 1)
+            if op is .Add | .Sub | .Mul | .Div | .Rem {
+                r_count_fp_lanes(cm.ts, ety, mut st)
+            }
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            r_scan_expr(cm, cond, mut st, depth + 1)
+            let is_nu = !r_expr_is_uniform_rec(cm, cond, st.uniform_names, 0)
+            let before_tex = st.tex_ops_seen
+            if is_nu { st.nonuniform_depth += 1 }
+            r_scan_expr(cm, then_expr, mut st, depth + 1)
+            let then_tex = st.tex_ops_seen
+            st.tex_ops_seen = before_tex
+            r_scan_expr(cm, else_expr, mut st, depth + 1)
+            if is_nu { st.nonuniform_depth -= 1 }
+            if then_tex > st.tex_ops_seen { st.tex_ops_seen = then_tex }
+        }
+        .Call { callee, args, .. } => {
+            for a in args {
+                r_scan_expr(cm, a.expr, mut st, depth + 1)
+            }
+            let bare = r_call_bare_name(cm, eid, callee)
+            if bare == "discard_fragment" {
+                st.saw_discard = true
+                if st.first_discard_span.is_none() { st.first_discard_span = .Some(span) }
+                if st.is_fragment && st.tex_ops_seen > 0 {
+                    st.has_late_discard_after_tex = true
+                    if st.late_discard_span.is_none() { st.late_discard_span = .Some(span) }
+                }
+            }
+            if bare == "simd_compact_rank" || bare == "simd_compact_count"
+                || bare == "simd_prefix_exclusive_sum" || bare == "simd_prefix_inclusive_sum"
+                || bare == "simd_ballot" || bare == "simd_sum"
+            {
+                st.uses_simd_compaction = true
+            }
+            if bare == "visbuf_pack" || bare == "visbuf_cluster" || bare == "visbuf_prim" || bare == "barycentric_persp_uv" {
+                st.uses_visbuf_helper = true
+            }
+            if bare == "render_command" || bare == "RenderCommand" || bare == "copy_command" {
+                st.uses_icb = true
+            }
+            if bare == "matmul2d_descriptor" || bare == "MatMul2dDescriptor"
+                || bare == "convolution2d_descriptor" || bare == "Conv2dDescriptor"
+                || bare == "reduce_rows" || bare == "reduce_columns" || bare == "is_iterator_compatible"
+            {
+                st.uses_neural_mpp = true
+            }
+            if bare.starts_with("atomic_") && bare != "atomic_thread_fence" && bare != "atomic_load" && bare != "atomic_load_explicit" {
+                st.has_atomic = true
+                if st.first_atomic_span.is_none() { st.first_atomic_span = .Some(span) }
+            }
+            if lookup_std_fn(bare) is .Some(sk) {
+                match sk {
+                    .FloatUnary | .FloatBinary | .FloatTernary
+                    | .FloatOrIntUnary | .FloatOrIntBinary | .FloatOrIntTernary
+                    | .Cross | .Normalize | .Reflect | .Refract | .Faceforward | .FragDeriv => {
+                        r_count_fp_lanes(cm.ts, ety, mut st)
+                    }
+                    .Dot | .Length | .Distance => {
+                        if args.len() > 0 && args[0].expr.idx < cm.expr_tys.len() {
+                            r_count_fp_lanes(cm.ts, cm.expr_tys[args[0].expr.idx], mut st)
+                        } else {
+                            r_count_fp_lanes(cm.ts, ety, mut st)
+                        }
+                    }
+                    .AtomicStore | .AtomicFetchOp | .AtomicModify64 | .AtomicCasWeak => {
+                        st.has_atomic = true
+                        if st.first_atomic_span.is_none() { st.first_atomic_span = .Some(span) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        .MethodCall { receiver, method, args, .. } => {
+            r_scan_expr(cm, receiver, mut st, depth + 1)
+            for a in args {
+                r_scan_expr(cm, a.expr, mut st, depth + 1)
+            }
+            let rty = if receiver.idx < cm.expr_tys.len() {
+                r_unwrap_ty(cm.ts, cm.expr_tys[receiver.idx])
+            } else {
+                cm.ts.ty_error
+            }
+            if rty.idx < cm.ts.nodes.len() {
+                match cm.ts.nodes[rty.idx] {
+                    .Texture { kind, .. } => {
+                        let is_sample = method == "sample" || method == "sample_compare"
+                            || method == "sparse_sample" || method == "sparse_sample_compare"
+                        let is_lod_query = method == "calculate_clamped_lod" || method == "calculate_unclamped_lod"
+                        let is_gather = method == "gather" || method == "gather_compare"
+                            || method == "sparse_gather" || method == "sparse_gather_compare"
+                        let is_read = method == "read" || method == "block_read"
+                            || method == "sparse_read" || method == "sparse_block_read"
+                        if is_sample || is_gather {
+                            st.tex_sample_count = om_sat_add(st.tex_sample_count, 1)
+                            st.tex_ops_seen = om_sat_add(st.tex_ops_seen, 1)
+                            if is_sample && st.is_fragment && st.nonuniform_depth > 0 && r_tex_kind_has_implicit_lod(kind) {
+                                let has_lod = for a in args {
+                                    if r_expr_is_explicit_lod(cm, a.expr) {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !has_lod {
+                                    st.nonuniform_implicit_lod_count = om_sat_add(st.nonuniform_implicit_lod_count, 1)
+                                    if st.first_nonuniform_lod_span.is_none() {
+                                        st.first_nonuniform_lod_span = .Some(span)
+                                    }
+                                }
+                            }
+                        } else if is_lod_query {
+                            if st.is_fragment && st.nonuniform_depth > 0 && r_tex_kind_has_implicit_lod(kind) {
+                                st.nonuniform_implicit_lod_count = om_sat_add(st.nonuniform_implicit_lod_count, 1)
+                                if st.first_nonuniform_lod_span.is_none() {
+                                    st.first_nonuniform_lod_span = .Some(span)
+                                }
+                            }
+                        } else if is_read {
+                            st.tex_read_count = om_sat_add(st.tex_read_count, 1)
+                            st.tex_ops_seen = om_sat_add(st.tex_ops_seen, 1)
+                        } else if method == "write" {
+                            st.has_tex_write = true
+                        } else if method == "get_width" || method == "get_height" || method == "get_depth"
+                            || method == "get_array_size" || method == "get_num_mip_levels" || method == "get_num_samples"
+                        {
+                            if st.loop_depth > 0 {
+                                st.has_tex_dim_in_loop = true
+                                if st.tex_dim_loop_span.is_none() {
+                                    st.tex_dim_loop_span = .Some(span)
+                                }
+                            }
+                        }
+                    }
+                    .Interpolant { .. } => {
+                        if method == "interpolate_at_sample" {
+                            st.uses_interp_at_sample = true
+                            if st.interp_at_sample_span.is_none() {
+                                st.interp_at_sample_span = .Some(span)
+                            }
+                        }
+                    }
+                    .Intersector(_) => {
+                        st.uses_rt = true
+                        let key = r_receiver_key(cm, receiver)
+                        if method == "intersect" || method == "reset" {
+                            if !st.intersector_hinted.contains(key) && st.intersector_unhinted_span.is_none() {
+                                st.intersector_unhinted_span = .Some(span)
+                            }
+                        } else if method == "assume_geometry_type" || method == "force_opacity" || method == "accept_any_intersection" {
+                            let _ = st.intersector_hinted.insert(key)
+                        }
+                    }
+                    .IntersectionQuery(_) => {
+                        st.uses_rt = true
+                        if method == "reset" {
+                            for a in args {
+                                if a.expr.idx < cm.expr_tys.len() {
+                                    let aty = r_unwrap_ty(cm.ts, cm.expr_tys[a.expr.idx])
+                                    if aty.idx < cm.ts.nodes.len() && cm.ts.nodes[aty.idx] is .Intersector(_) {
+                                        let akey = r_receiver_key(cm, a.expr)
+                                        if !st.intersector_hinted.contains(akey) && st.intersector_unhinted_span.is_none() {
+                                            st.intersector_unhinted_span = .Some(span)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .CommandBuffer | .RenderCommand => {
+                        st.uses_icb = true
+                    }
+                    .MatMul2d { .. } | .MatMul2dDesc | .Conv2d { .. } | .Conv2dDesc => {
+                        st.uses_neural_mpp = true
+                    }
+                    _ => ()
+                }
+            }
+        }
+        .Field { receiver, .. } => r_scan_expr(cm, receiver, mut st, depth + 1)
+        .Index { receiver, indices } => {
+            r_scan_expr(cm, receiver, mut st, depth + 1)
+            for idx in indices { r_scan_expr(cm, idx, mut st, depth + 1) }
+        }
+        .Tuple { elems } | .ArrayLit { elems } => {
+            for el in elems { r_scan_expr(cm, el, mut st, depth + 1) }
+        }
+        .ArrayRepeat { value, .. } => r_scan_expr(cm, value, mut st, depth + 1)
+        .StructLit { fields, rest, .. } => {
+            for f in fields { r_scan_expr(cm, f.expr, mut st, depth + 1) }
+            if rest is .Some(re) { r_scan_expr(cm, re, mut st, depth + 1) }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields { r_scan_expr(cm, f.expr, mut st, depth + 1) }
+        }
+        .Block(bid) => r_scan_block(cm, bid, mut st, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            r_scan_expr(cm, cond, mut st, depth + 1)
+            let is_nu = !r_expr_is_uniform_rec(cm, cond, st.uniform_names, 0)
+            let before_tex = st.tex_ops_seen
+            let saved_hints = unif_clone_set(st.intersector_hinted)
+            if is_nu { st.nonuniform_depth += 1 }
+            r_scan_block(cm, then_block, mut st, depth + 1)
+            let max_tex = st.tex_ops_seen
+            if else_expr is .Some(ee) {
+                let then_hints = unif_clone_set(st.intersector_hinted)
+                st.intersector_hinted = saved_hints
+                st.tex_ops_seen = before_tex
+                r_scan_expr(cm, ee, mut st, depth + 1)
+                if st.tex_ops_seen > max_tex { max_tex = st.tex_ops_seen }
+                st.intersector_hinted = r_intersect_set(then_hints, st.intersector_hinted)
+            } else {
+                st.intersector_hinted = saved_hints
+            }
+            if is_nu { st.nonuniform_depth -= 1 }
+            st.tex_ops_seen = max_tex
+        }
+        .Match { scrutinee, arms } => {
+            r_scan_expr(cm, scrutinee, mut st, depth + 1)
+            let arm_nu = !r_expr_is_uniform_rec(cm, scrutinee, st.uniform_names, 0)
+            let before_tex = st.tex_ops_seen
+            let max_tex = before_tex
+            let saved_hints = unif_clone_set(st.intersector_hinted)
+            for arm in arms {
+                st.tex_ops_seen = before_tex
+                st.intersector_hinted = unif_clone_set(saved_hints)
+                let bnames: Vec<str> = []
+                pat_collect_bindings(arm.pattern, mut bnames)
+                let bsaved: Vec<(str, bool)> = []
+                for bn in bnames {
+                    bsaved.push((bn.clone(), st.uniform_names.contains(bn)))
+                    unif_set_var(mut st.uniform_names, bn, !arm_nu && st.nonuniform_depth == 0)
+                }
+                if arm.guard is .Some(g) {
+                    let added_g = arm_nu
+                    if added_g { st.nonuniform_depth += 1 }
+                    r_scan_expr(cm, g, mut st, depth + 1)
+                    if !r_expr_is_uniform_rec(cm, g, st.uniform_names, 0) {
+                        arm_nu = true
+                    }
+                    if added_g { st.nonuniform_depth -= 1 }
+                }
+                let added_b = arm_nu
+                if added_b { st.nonuniform_depth += 1 }
+                r_scan_expr(cm, arm.body, mut st, depth + 1)
+                if added_b { st.nonuniform_depth -= 1 }
+                r_restore_uniform(mut st.uniform_names, bsaved)
+                if st.tex_ops_seen > max_tex { max_tex = st.tex_ops_seen }
+            }
+            st.intersector_hinted = saved_hints
+            st.tex_ops_seen = max_tex
+        }
+        .Loop { bindings, body } => {
+            let bsaved: Vec<(str, bool)> = []
+            let any_init_nu = false
+            for b in bindings {
+                r_scan_expr(cm, b.init, mut st, depth + 1)
+                let init_u = r_expr_is_uniform_rec(cm, b.init, st.uniform_names, 0)
+                if !init_u { any_init_nu = true }
+                bsaved.push((b.name.clone(), st.uniform_names.contains(b.name)))
+                unif_set_var(mut st.uniform_names, b.name, init_u && st.nonuniform_depth == 0)
+            }
+            let loop_nu = any_init_nu || r_block_has_nu_loop_ctrl(cm, body, st.uniform_names, 0, 0)
+            if loop_nu {
+                for b in bindings {
+                    unif_set_var(mut st.uniform_names, b.name, false)
+                }
+            }
+            st.loop_depth += 1
+            if loop_nu { st.nonuniform_depth += 1 }
+            r_scan_block(cm, body, mut st, depth + 1)
+            if loop_nu { st.nonuniform_depth -= 1 }
+            st.loop_depth -= 1
+            r_restore_uniform(mut st.uniform_names, bsaved)
+        }
+        .Lambda { params, body, .. } => {
+            let psaved: Vec<(str, bool)> = []
+            for lp in params {
+                psaved.push((lp.name.clone(), st.uniform_names.contains(lp.name)))
+                unif_set_var(mut st.uniform_names, lp.name, false)
+            }
+            r_scan_expr(cm, body, mut st, depth + 1)
+            r_restore_uniform(mut st.uniform_names, psaved)
+        }
+        _ => ()
+    }
+}
+
+priv fn r_scan_block(cm: CheckedModule, bid: BlockId, mut st: RenderScan, depth: u64) {
+    if depth > 256 || bid.idx >= cm.ast.blocks.len() { return }
+    let blk = cm.ast.blocks[bid.idx].clone()
+    let let_saved: Vec<(str, bool)> = []
+    for sid in blk.stmts {
+        if sid.idx >= cm.ast.stmts.len() { continue }
+        let sty = cm.stmt_tys[sid.idx]
+        r_note_type_features(cm.ts, sty, mut st, 0)
+        match cm.ast.stmts[sid.idx].kind.clone() {
+            .Let { name, ty, init, .. } => {
+                if ty is .Some(te) {
+                    r_note_type_expr_features(cm.ast, te, mut st, 0)
+                }
+                let init_u = if init is .Some(ie) {
+                    r_scan_expr(cm, ie, mut st, depth + 1)
+                    r_expr_is_uniform_rec(cm, ie, st.uniform_names, 0)
+                } else {
+                    false
+                }
+                if name != "_" {
+                    let_saved.push((name.clone(), st.uniform_names.contains(name)))
+                    let is_u_ty = sty.idx < cm.ts.nodes.len() && cm.ts.nodes[sty.idx] is .Uniform(_)
+                    unif_set_var(mut st.uniform_names, name, is_u_ty || (init_u && st.nonuniform_depth == 0))
+                }
+            }
+            .Assign { op, target, value, .. } => {
+                r_scan_expr(cm, target, mut st, depth + 1)
+                r_scan_expr(cm, value, mut st, depth + 1)
+                if op is .Add | .Sub | .Mul | .Div | .Rem {
+                    if target.idx < cm.expr_tys.len() {
+                        r_count_fp_lanes(cm.ts, cm.expr_tys[target.idx], mut st)
+                    }
+                }
+                if target.idx < cm.ast.exprs.len() {
+                    if cm.ast.exprs[target.idx].kind is .Ident { name } {
+                        let val_u = r_expr_is_uniform_rec(cm, value, st.uniform_names, 0)
+                        let next_u = if st.nonuniform_depth > 0 {
+                            false
+                        } else if op is .Assign {
+                            val_u
+                        } else {
+                            st.uniform_names.contains(name) && val_u
+                        }
+                        unif_set_var(mut st.uniform_names, name, next_u)
+                    }
+                }
+            }
+            .Expr { expr, .. } => r_scan_expr(cm, expr, mut st, depth + 1)
+            .Return { value } | .Break { value } => {
+                if value is .Some(ve) { r_scan_expr(cm, ve, mut st, depth + 1) }
+            }
+            .Continue { args } => {
+                for a in args { r_scan_expr(cm, a, mut st, depth + 1) }
+            }
+            .While { cond, body } => {
+                r_scan_expr(cm, cond, mut st, depth + 1)
+                let is_nu = !r_expr_is_uniform_rec(cm, cond, st.uniform_names, 0)
+                let saved_hints = unif_clone_set(st.intersector_hinted)
+                st.loop_depth += 1
+                if is_nu { st.nonuniform_depth += 1 }
+                r_scan_block(cm, body, mut st, depth + 1)
+                if is_nu { st.nonuniform_depth -= 1 }
+                st.loop_depth -= 1
+                st.intersector_hinted = saved_hints
+            }
+            .DoWhile { body, cond } => {
+                let is_nu = !r_expr_is_uniform_rec(cm, cond, st.uniform_names, 0)
+                st.loop_depth += 1
+                if is_nu { st.nonuniform_depth += 1 }
+                r_scan_block(cm, body, mut st, depth + 1)
+                r_scan_expr(cm, cond, mut st, depth + 1)
+                if is_nu { st.nonuniform_depth -= 1 }
+                st.loop_depth -= 1
+            }
+            .For { var, start, end, body, .. } => {
+                r_scan_expr(cm, start, mut st, depth + 1)
+                r_scan_expr(cm, end, mut st, depth + 1)
+                let is_nu = !r_expr_is_uniform_rec(cm, start, st.uniform_names, 0)
+                    || !r_expr_is_uniform_rec(cm, end, st.uniform_names, 0)
+                let prev_var = st.uniform_names.contains(var)
+                let saved_hints = unif_clone_set(st.intersector_hinted)
+                unif_set_var(mut st.uniform_names, var, !is_nu && st.nonuniform_depth == 0)
+                st.loop_depth += 1
+                if is_nu { st.nonuniform_depth += 1 }
+                r_scan_block(cm, body, mut st, depth + 1)
+                if is_nu { st.nonuniform_depth -= 1 }
+                st.loop_depth -= 1
+                unif_set_var(mut st.uniform_names, var, prev_var)
+                st.intersector_hinted = saved_hints
+            }
+            .ForEach { var, iter, body } => {
+                r_scan_expr(cm, iter, mut st, depth + 1)
+                let is_nu = !r_expr_is_uniform_rec(cm, iter, st.uniform_names, 0)
+                let prev_var = st.uniform_names.contains(var)
+                let saved_hints = unif_clone_set(st.intersector_hinted)
+                unif_set_var(mut st.uniform_names, var, !is_nu && st.nonuniform_depth == 0)
+                st.loop_depth += 1
+                if is_nu { st.nonuniform_depth += 1 }
+                r_scan_block(cm, body, mut st, depth + 1)
+                if is_nu { st.nonuniform_depth -= 1 }
+                st.loop_depth -= 1
+                unif_set_var(mut st.uniform_names, var, prev_var)
+                st.intersector_hinted = saved_hints
+            }
+            .LetElse { pattern, init, else_block } => {
+                r_scan_expr(cm, init, mut st, depth + 1)
+                let init_u = r_expr_is_uniform_rec(cm, init, st.uniform_names, 0)
+                let is_nu = !init_u
+                let before_tex = st.tex_ops_seen
+                let saved_hints = unif_clone_set(st.intersector_hinted)
+                if is_nu { st.nonuniform_depth += 1 }
+                r_scan_block(cm, else_block, mut st, depth + 1)
+                if is_nu { st.nonuniform_depth -= 1 }
+                st.intersector_hinted = saved_hints
+                if before_tex > st.tex_ops_seen { st.tex_ops_seen = before_tex }
+                let bnames: Vec<str> = []
+                pat_collect_bindings(pattern, mut bnames)
+                for bn in bnames {
+                    let_saved.push((bn.clone(), st.uniform_names.contains(bn)))
+                    unif_set_var(mut st.uniform_names, bn, init_u && st.nonuniform_depth == 0)
+                }
+            }
+            .StaticAssert { .. } | .Pragma { .. } => ()
+        }
+    }
+    if blk.tail is .Some(te) {
+        r_scan_expr(cm, te, mut st, depth + 1)
+    }
+    r_restore_uniform(mut st.uniform_names, let_saved)
+}
+
+@derive(Copy)
+priv struct VaryingStats {
+    bytes: u64
+    padding_bytes: u64
+    interior_padding: u64
+    f32_count: u64
+    f16_count: u64
+    field_count: u64
+}
+
+priv fn r_count_ty_f32_f16(cm: CheckedModule, ty: TyId, mult: u64, mut vs: VaryingStats, depth: u64) {
+    if depth > 16 || ty.idx >= cm.ts.nodes.len() { return }
+    match cm.ts.nodes[ty.idx] {
+        .Scalar(.F32) => { vs.f32_count = om_sat_add(vs.f32_count, mult) }
+        .Scalar(.F16) => { vs.f16_count = om_sat_add(vs.f16_count, mult) }
+        .Vec { elem: .F32, len } | .PackedVec { elem: .F32, len } => {
+            vs.f32_count = om_sat_add(vs.f32_count, om_sat_mul(mult, len.to_u64()))
+        }
+        .Vec { elem: .F16, len } | .PackedVec { elem: .F16, len } => {
+            vs.f16_count = om_sat_add(vs.f16_count, om_sat_mul(mult, len.to_u64()))
+        }
+        .Mat { elem: .F32, cols, rows } => {
+            vs.f32_count = om_sat_add(vs.f32_count, om_sat_mul(mult, cols.to_u64() * rows.to_u64()))
+        }
+        .Mat { elem: .F16, cols, rows } => {
+            vs.f16_count = om_sat_add(vs.f16_count, om_sat_mul(mult, cols.to_u64() * rows.to_u64()))
+        }
+        .Array { elem, len } | .MetalArray { elem, len } => {
+            r_count_ty_f32_f16(cm, elem, om_sat_mul(mult, len), mut vs, depth + 1)
+        }
+        .Interpolant { elem, .. } | .VertexValue(elem) | .Uniform(elem) => {
+            r_count_ty_f32_f16(cm, elem, mult, mut vs, depth + 1)
+        }
+        .Struct { decl_idx, .. } => {
+            if decl_idx < cm.struct_field_tys.len() {
+                for fty in cm.struct_field_tys[decl_idx] {
+                    r_count_ty_f32_f16(cm, fty, mult, mut vs, depth + 1)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn r_measure_varying_struct(cm: CheckedModule, ty: TyId) -> VaryingStats {
+    let vs = VaryingStats { bytes: 0, padding_bytes: 0, interior_padding: 0, f32_count: 0, f16_count: 0, field_count: 0 }
+    if ty.idx >= cm.ts.nodes.len() { return vs }
+    if cm.ts.nodes[ty.idx] is .Struct { decl_idx, .. } {
+        if decl_idx >= cm.ts.structs.len() || decl_idx >= cm.ast.structs.len() || decl_idx >= cm.struct_field_tys.len() {
+            return vs
+        }
+        let sl = cm.ts.structs[decl_idx].clone()
+        let ftys = cm.struct_field_tys[decl_idx].clone()
+        vs.bytes = sl.size
+        vs.field_count = sl.fields.len()
+        let sum_fields: u64 = 0
+        let prev_end: u64 = 0
+        for i in 0..sl.fields.len() {
+            let f_off = sl.fields[i].offset
+            let f_sz = sl.fields[i].size
+            if i > 0 && f_off > prev_end {
+                vs.interior_padding = om_sat_add(vs.interior_padding, f_off - prev_end)
+            }
+            sum_fields = om_sat_add(sum_fields, f_sz)
+            prev_end = om_sat_add(f_off, f_sz)
+            if i < ftys.len() {
+                r_count_ty_f32_f16(cm, ftys[i], 1, mut vs, 0)
+            }
+        }
+        if sl.size > sum_fields {
+            vs.padding_bytes = sl.size - sum_fields
+        }
+    }
+    vs
+}
+
+priv fn r_record_color_slot(mut slots: Vec<(u64, u64)>, idx: u64, bytes: u64) {
+    for i in 0..slots.len() {
+        if slots[i].0 == idx {
+            if bytes > slots[i].1 {
+                slots[i] = (idx, bytes)
+            }
+            return
+        }
+    }
+    slots.push((idx, bytes))
+}
+
+priv fn r_collect_struct_field_rogs(cm: CheckedModule, ty: TyId, mut rogs: Set<str>) {
+    if ty.idx >= cm.ts.nodes.len() { return }
+    if cm.ts.nodes[ty.idx] is .Struct { decl_idx, .. } {
+        if decl_idx >= cm.ast.structs.len() { return }
+        for fd in cm.ast.structs[decl_idx].fields {
+            if find_attr(fd.attrs, "raster_order_group") is .Some(ai) {
+                let tag = if fd.attrs[ai].args.len() == 1 {
+                    match fd.attrs[ai].args[0] {
+                        .Int { value, .. } => std.text.show(value)
+                        .Ident { name, .. } => name.clone()
+                        _ => "field_${fd.name}"
+                    }
+                } else {
+                    "field_${fd.name}"
+                }
+                let _ = rogs.insert(tag)
+            }
+        }
+    }
+}
+
+priv fn r_color_slot_bytes(ts: TypeStore, tid: TyId) -> u64 {
+    if mtl_pixel_format_for_type(format_msl_type(ts, tid)) is .Some(pf) {
+        if pf.bytes_per_block > 0 { return pf.bytes_per_block }
+    }
+    if type_layout(ts, tid) is .Some(l) { l.size } else { 0 }
+}
+
+priv fn r_collect_frag_tile_metrics(cm: CheckedModule, info: FnInfo) -> (u64, u64, u64) {
+    let slots: Vec<(u64, u64)> = []
+    let ib_raw: u64 = 0
+    for p in info.params {
+        match p.binding {
+            .Color { index, .. } => {
+                r_record_color_slot(mut slots, index, r_color_slot_bytes(cm.ts, p.ty))
+            }
+            .ImageblockData { .. } => {
+                let sz = if type_layout(cm.ts, p.ty) is .Some(l) { l.size } else { 0 }
+                if sz > ib_raw { ib_raw = sz }
+            }
+            _ => ()
+        }
+    }
+    if info.ret_ty != cm.ts.ty_void && info.ret_ty.idx < cm.ts.nodes.len() {
+        if cm.ts.nodes[info.ret_ty.idx] is .Struct { decl_idx, .. } {
+            if decl_idx < cm.ast.structs.len() && decl_idx < cm.struct_field_tys.len() {
+                let sd = cm.ast.structs[decl_idx].clone()
+                for i in 0..sd.fields.len() {
+                    if i >= cm.struct_field_tys[decl_idx].len() { break }
+                    let fty = cm.struct_field_tys[decl_idx][i]
+                    if has_attr(sd.fields[i].attrs, "imageblock_data") {
+                        let sz = if type_layout(cm.ts, fty) is .Some(l) { l.size } else { 0 }
+                        if sz > ib_raw { ib_raw = sz }
+                    } else if has_attr(sd.fields[i].attrs, "depth") || has_attr(sd.fields[i].attrs, "stencil") || has_attr(sd.fields[i].attrs, "sample_mask") {
+                        continue
+                    } else {
+                        let cidx = rr_attr_u64(sd.fields[i].attrs, "color") ?? 0
+                        r_record_color_slot(mut slots, cidx, r_color_slot_bytes(cm.ts, fty))
+                    }
+                }
+            }
+        } else {
+            let sz = r_color_slot_bytes(cm.ts, info.ret_ty)
+            if sz > 0 {
+                r_record_color_slot(mut slots, 0, sz)
+            }
+        }
+    }
+    let color_raw: u64 = 0
+    for s in slots {
+        color_raw = om_sat_add(color_raw, s.1)
+    }
+    (slots.len(), color_raw, ib_raw)
+}
+
+/// Analyzes a single render-relevant entry point at index `fi` against `chip`.
+///
+/// Returns `.None` for helpers, generic/bodyless functions, `visible`/`stitchable` functions,
+/// and compute `.Kernel` functions that are neither tile shaders nor ICB encoders nor ray-query kernels.
+pub fn analyze_fn_render(cm: CheckedModule, fi: u64, chip: ChipSpec) -> Option<StageRenderReport> {
+    if !om_side_tables_ok(cm) || fi >= cm.fn_infos.len() || fi >= cm.ast.fns.len() {
+        return .None
+    }
+    let info = cm.fn_infos[fi].clone()
+    if info.stage is .Helper | .Visible | .Stitchable {
+        return .None
+    }
+    let fd = cm.ast.fns[fi].clone()
+    if fd.type_params.len() > 0 || fd.owner_type_params.len() > 0 {
+        return .None
+    }
+    let .Some(body_id) = fd.body else {
+        return .None
+    }
+
+    let uniform_names: Set<str> = Set.new()
+    for ci in cm.const_infos {
+        if !(ci.kind is .GlobalBuiltin { .. }) {
+            let _ = uniform_names.insert(ci.name.clone())
+        }
+    }
+    let st = RenderScan {
+        is_fragment: info.stage is .Fragment
+        loop_depth: 0
+        nonuniform_depth: 0
+        tex_ops_seen: 0
+        uniform_names
+        f16_ops: 0
+        f32_ops: 0
+        tex_sample_count: 0
+        tex_read_count: 0
+        nonuniform_implicit_lod_count: 0
+        first_nonuniform_lod_span: .None
+        saw_discard: false
+        first_discard_span: .None
+        has_late_discard_after_tex: false
+        late_discard_span: .None
+        has_tex_dim_in_loop: false
+        tex_dim_loop_span: .None
+        has_atomic: false
+        first_atomic_span: .None
+        has_tex_write: false
+        uses_simd_compaction: false
+        uses_icb: false
+        uses_rt: false
+        uses_neural_mpp: false
+        uses_visbuf_helper: false
+        uses_interp_at_sample: false
+        interp_at_sample_span: .None
+        intersector_unhinted_span: .None
+        intersector_hinted: Set.new()
+    }
+
+    for p in info.params {
+        r_note_type_features(cm.ts, p.ty, mut st, 0)
+        let p_unif = p.ty.idx < cm.ts.nodes.len() && (cm.ts.nodes[p.ty.idx] is .Uniform(_) | .Ptr { space: .Constant, .. })
+        unif_set_var(mut st.uniform_names, p.name, p_unif)
+    }
+    for pd in fd.params {
+        r_note_type_expr_features(cm.ast, pd.ty, mut st, 0)
+    }
+
+    r_scan_block(cm, body_id, mut st, 0)
+
+    let is_tile = fn_is_tile_shader(cm, info)
+    if (info.stage is .Kernel) && !is_tile && !st.uses_icb && !st.uses_rt {
+        return .None
+    }
+
+    let early_z = false
+    let breaks_hsr = false
+    let hsr_reason = ""
+    let per_sample = false
+    let per_sample_span = info.span
+    let color_count: u64 = 0
+    let est_tile_bps: u64 = 0
+    let uses_fbf = false
+    let uses_ib = false
+    let rog_count: u64 = 0
+    let uses_bary = false
+    let uses_vrr = fn_uses_vrr(cm, info)
+    let uses_amp = fn_uses_amplification(info)
+    let supports_memless_depth = false
+    let rec_load = "dont_care"
+    let rec_store = "dont_care"
+    let vstats = VaryingStats { bytes: 0, padding_bytes: 0, interior_padding: 0, f32_count: 0, f16_count: 0, field_count: 0 }
+    let mesh_max_v: u64 = 0
+    let mesh_max_p: u64 = 0
+    let mesh_payload: u64 = 0
+    let render_path = "vertex_transform"
+    let findings: Vec<MemAccessFinding> = []
+
+    match info.stage {
+        .Fragment => {
+            let fs = fn_frag_raster_summary(cm, info)
+            early_z = fs.early_fragment_tests
+            uses_fbf = fs.color_inputs.len() > 0
+            let ib_info = fn_find_imageblock_info(cm, info)
+            uses_ib = fs.reads_imageblock_data || fs.writes_imageblock_data || ib_info.is_some()
+            uses_bary = fs.uses_barycentrics
+
+            let rog_set: Set<str> = Set.new()
+            for rg in fs.raster_order_groups {
+                let _ = rog_set.insert(rg.clone())
+            }
+            for pi in 0..info.params.len() {
+                let p = info.params[pi].clone()
+                if p.binding is .ImageblockData { .. } {
+                    r_collect_struct_field_rogs(cm, p.ty, mut rog_set)
+                }
+                if p.binding is .Builtin { name } && name == "sample_id" {
+                    per_sample = true
+                    if pi < fd.params.len() { per_sample_span = fd.params[pi].span }
+                }
+                if pi < fd.params.len() && (has_attr(fd.params[pi].attrs, "sample_perspective") || has_attr(fd.params[pi].attrs, "sample_no_perspective")) {
+                    per_sample = true
+                    per_sample_span = fd.params[pi].span
+                }
+                if p.binding is .StageIn {
+                    vstats = r_measure_varying_struct(cm, p.ty)
+                    if p.ty.idx < cm.ts.nodes.len() && cm.ts.nodes[p.ty.idx] is .Struct { decl_idx, .. } && decl_idx < cm.ast.structs.len() {
+                        for sfd in cm.ast.structs[decl_idx].fields {
+                            if has_attr(sfd.attrs, "sample_id") || has_attr(sfd.attrs, "sample_perspective") || has_attr(sfd.attrs, "sample_no_perspective") {
+                                per_sample = true
+                                per_sample_span = sfd.span
+                            }
+                        }
+                    }
+                }
+            }
+            if info.ret_ty != cm.ts.ty_void && cm.ts.nodes[info.ret_ty.idx] is .Struct { decl_idx, .. } {
+                if decl_idx < cm.ast.structs.len() && decl_idx < cm.struct_field_tys.len() {
+                    let sd = cm.ast.structs[decl_idx].clone()
+                    for i in 0..sd.fields.len() {
+                        if i < cm.struct_field_tys[decl_idx].len() && has_attr(sd.fields[i].attrs, "imageblock_data") {
+                            r_collect_struct_field_rogs(cm, cm.struct_field_tys[decl_idx][i], mut rog_set)
+                        }
+                    }
+                }
+            }
+            if st.uses_interp_at_sample {
+                per_sample = true
+                if st.interp_at_sample_span is .Some(sp) { per_sample_span = sp }
+            }
+            rog_count = rog_set.len()
+
+            let tm = r_collect_frag_tile_metrics(cm, info)
+            color_count = tm.0
+            let color_raw = tm.1
+            let ib_raw = tm.2
+            if ib_info is .Some(ibi) && ibi.size > ib_raw {
+                ib_raw = ibi.size
+            }
+            let raw_bps = if ib_raw > color_raw { ib_raw } else { color_raw }
+            est_tile_bps = if raw_bps > 0 { align_up(raw_bps, 16) } else { 0 }
+
+            let hsr_reasons: Vec<str> = []
+            let does_discard = fs.uses_discard || st.saw_discard
+            if does_discard {
+                hsr_reasons.push("discard_fragment")
+                findings.push(MemAccessFinding {
+                    code: "frag_breaks_hsr_discard"
+                    severity: "warning"
+                    message: "fragment shader calls `discard_fragment()`, which disables Apple TBDR hidden-surface removal (HSR) and forces late-Z evaluation"
+                    suggestion: "split alpha-cutout geometry into a separate pass after opaque draws, or run a depth prepass before shading"
+                    span: st.first_discard_span ?? info.span
+                })
+            }
+            if fs.depth_output is .Some(dm) {
+                hsr_reasons.push("depth_write")
+                let sug = if dm == "any" {
+                    "avoid writing depth in the fragment shader when possible, or qualify it with `@depth(greater)` / `@depth(less)` for conservative depth testing"
+                } else {
+                    "avoid writing depth in the fragment shader on opaque geometry so TBDR HSR can reject occluded fragments before shading"
+                }
+                findings.push(MemAccessFinding {
+                    code: "frag_breaks_hsr_depth_write"
+                    severity: "warning"
+                    message: "fragment shader writes depth (`depth($dm)`), which breaks TBDR hidden-surface removal (HSR)"
+                    suggestion: sug
+                    span: info.span
+                })
+            }
+            if fs.writes_sample_mask {
+                hsr_reasons.push("sample_mask_write")
+                findings.push(MemAccessFinding {
+                    code: "frag_breaks_hsr_sample_mask"
+                    severity: "warning"
+                    message: "fragment shader writes `@sample_mask`, which disables TBDR HSR and early-Z depth updates"
+                    suggestion: "restrict `@sample_mask` (alpha-to-coverage/custom coverage) to dedicated cutout or decal passes after opaque HSR draws"
+                    span: info.span
+                })
+            }
+            if fs.writes_stencil {
+                hsr_reasons.push("stencil_write")
+            }
+            if hsr_reasons.len() > 0 {
+                breaks_hsr = true
+                hsr_reason = std.text.join(hsr_reasons, ", ")
+            }
+
+            if (info.writes_memory || st.has_atomic || st.has_tex_write)
+                && !early_z
+                && !fs.depth_output.is_some()
+                && !fs.writes_stencil
+                && !does_discard
+            {
+                findings.push(MemAccessFinding {
+                    code: "frag_side_effect_missing_early_z"
+                    severity: "warning"
+                    message: "fragment shader performs device memory, atomic, or texture writes without `@early_fragment_tests`"
+                    suggestion: "add `@early_fragment_tests` so occluded fragments do not execute or trigger side effects"
+                    span: st.first_atomic_span ?? info.span
+                })
+            }
+            if st.has_late_discard_after_tex {
+                findings.push(MemAccessFinding {
+                    code: "frag_late_discard_after_tex"
+                    severity: "warning"
+                    message: "fragment shader calls `discard_fragment()` after one or more texture fetches, wasting bandwidth on discarded pixels"
+                    suggestion: "evaluate geometric/attribute discard predicates and alpha-only fetches before sampling material textures (albedo/normal/roughness)"
+                    span: st.late_discard_span ?? info.span
+                })
+            }
+            if per_sample {
+                findings.push(MemAccessFinding {
+                    code: "frag_per_sample_shading_rate"
+                    severity: "warning"
+                    message: "fragment shader executes at per-sample rate (`@sample_id`, `@sample_*` interpolation, or `interpolate_at_sample`), multiplying shading cost by the MSAA sample count"
+                    suggestion: "switch varyings to `center_perspective` / `centroid_perspective` and reserve per-sample shading for sub-pixel effects that require it"
+                    span: per_sample_span
+                })
+            }
+            if st.nonuniform_implicit_lod_count > 0 {
+                findings.push(MemAccessFinding {
+                    code: "frag_nonuniform_implicit_lod"
+                    severity: "warning"
+                    message: "found ${st.nonuniform_implicit_lod_count} texture sample(s) using implicit mip LOD inside potentially non-uniform control flow (MSL §6.13)"
+                    suggestion: "supply explicit `level(...)` or `gradient2d(...)` / `gradient3d(...)` / `gradientcube(...)` computed in uniform control flow, or hoist the sample"
+                    span: st.first_nonuniform_lod_span ?? info.span
+                })
+            }
+            if st.f32_ops >= 12 && st.f16_ops * 2 < st.f32_ops {
+                findings.push(MemAccessFinding {
+                    code: "frag_f32_heavy_shading"
+                    severity: "hint"
+                    message: "fragment shader is FP32-heavy (${st.f32_ops} FP32 ops vs ${st.f16_ops} FP16 ops); ${chip.name} delivers 2x FP16 ALU throughput with half the register pressure"
+                    suggestion: "keep positions/depth in `f32` and narrow colors, normals, roughness, and lighting intermediates to `f16` / `Vec4<f16>`"
+                    span: info.span
+                })
+            }
+            if rog_count > 1 {
+                findings.push(MemAccessFinding {
+                    code: "frag_multiple_rogs"
+                    severity: "warning"
+                    message: "fragment shader references $rog_count distinct raster order groups, serializing overlapping pixel execution across multiple critical sections"
+                    suggestion: "consolidate independent raster order groups into a single ROG when ordering is shared, or eliminate ROGs on non-overlapping passes"
+                    span: info.span
+                })
+            }
+
+            render_path = if uses_fbf || uses_ib {
+                "tbdr_tile_deferred"
+            } else if st.uses_visbuf_helper || (uses_bary && !uses_fbf) {
+                "visibility_buffer"
+            } else if st.uses_neural_mpp {
+                "neural_fragment"
+            } else if does_discard {
+                "forward_alpha_test"
+            } else if fs.depth_output.is_some() {
+                "forward_depth_write"
+            } else if (info.writes_memory || st.has_atomic || st.has_tex_write) && !early_z {
+                "forward_late_z_side_effect"
+            } else if fs.writes_sample_mask || fs.writes_stencil {
+                "forward_late_z_mask"
+            } else {
+                "forward_early_z"
+            }
+
+            supports_memless_depth = color_count > 0 || uses_ib
+            rec_load = if uses_ib {
+                "dont_care"
+            } else if uses_fbf {
+                "load (or dont_care if memoryless)"
+            } else if color_count > 0 {
+                "clear"
+            } else {
+                "dont_care"
+            }
+            rec_store = if color_count > 0 { "store" } else { "dont_care" }
+        }
+        .Vertex => {
+            let vs = fn_vertex_raster_summary(cm, info)
+            uses_amp = vs.uses_vertex_amplification
+            vstats = r_measure_varying_struct(cm, info.ret_ty)
+            render_path = if vs.is_post_tessellation {
+                "tessellation"
+            } else if vs.uses_vertex_amplification {
+                "vertex_amplified"
+            } else {
+                "vertex_transform"
+            }
+        }
+        .Mesh => {
+            if fn_find_mesh_info(cm, info) is .Some(mi) {
+                mesh_max_v = mi.max_vertices
+                mesh_max_p = mi.max_primitives
+                if mesh_max_v > 64 || mesh_max_p > 126 {
+                    findings.push(MemAccessFinding {
+                        code: "mesh_oversized_meshlet"
+                        severity: "warning"
+                        message: "mesh shader declares `max_vertices=$mesh_max_v, max_primitives=$mesh_max_p`, exceeding the recommended 64-vertex / 126-primitive meshlet sweet spot"
+                        suggestion: "partition meshlets to <= 64 vertices and <= 126 primitives to improve culling granularity and Apple Silicon occupancy"
+                        span: info.span
+                    })
+                }
+            }
+            for p in info.params {
+                if p.ty.idx < cm.ts.nodes.len() && cm.ts.nodes[p.ty.idx] is .Mesh { vertex_ty, prim_ty, .. } {
+                    vstats = r_measure_varying_struct(cm, vertex_ty)
+                    if prim_ty != cm.ts.ty_void {
+                        let pstats = r_measure_varying_struct(cm, prim_ty)
+                        vstats.bytes = om_sat_add(vstats.bytes, pstats.bytes)
+                        vstats.padding_bytes = om_sat_add(vstats.padding_bytes, pstats.padding_bytes)
+                        vstats.interior_padding = om_sat_add(vstats.interior_padding, pstats.interior_padding)
+                        vstats.f32_count = om_sat_add(vstats.f32_count, pstats.f32_count)
+                        vstats.f16_count = om_sat_add(vstats.f16_count, pstats.f16_count)
+                        vstats.field_count = om_sat_add(vstats.field_count, pstats.field_count)
+                    }
+                    break
+                }
+            }
+            mesh_payload = fn_payload_layout(cm, info).size
+            if mesh_payload > 4096 {
+                findings.push(MemAccessFinding {
+                    code: "mesh_oversized_payload"
+                    severity: "warning"
+                    message: "mesh shader receives a $mesh_payload-byte object payload (> 4096 bytes), increasing on-chip payload traffic and reducing concurrency"
+                    suggestion: "compact the `@payload` struct to <= 4096 bytes using packed meshlet IDs (`u16`/`u32`) and `simd_compact_rank`"
+                    span: info.span
+                })
+            }
+            render_path = "mesh_pipeline"
+        }
+        .Object => {
+            mesh_payload = fn_payload_layout(cm, info).size
+            if mesh_payload > 4096 {
+                findings.push(MemAccessFinding {
+                    code: "mesh_oversized_payload"
+                    severity: "warning"
+                    message: "object shader passes a $mesh_payload-byte `@payload` (> 4096 bytes), increasing on-chip payload traffic and reducing concurrency"
+                    suggestion: "compact the `@payload` struct to <= 4096 bytes using packed meshlet IDs (`u16`/`u32`) and `simd_compact_rank`"
+                    span: info.span
+                })
+            }
+            if st.has_atomic && !st.uses_simd_compaction {
+                findings.push(MemAccessFinding {
+                    code: "object_atomic_without_simd_compact"
+                    severity: "warning"
+                    message: "object shader issues atomic operations without SIMD-group compaction, causing up to ${std.text.show(chip.simd_width)}x contention per SIMD-group"
+                    suggestion: "compact surviving meshlets with `simd_compact_rank` / `simd_compact_count` (or `simd_prefix_exclusive_sum`) and issue one atomic on `simd_is_first()`"
+                    span: st.first_atomic_span ?? info.span
+                })
+            }
+            render_path = "object_cull"
+        }
+        .Kernel => {
+            if is_tile {
+                uses_ib = true
+                supports_memless_depth = true
+                if fn_find_imageblock_info(cm, info) is .Some(ibi) && ibi.size > 0 {
+                    est_tile_bps = align_up(ibi.size, 16)
+                }
+                render_path = "tile_shader"
+            } else if st.uses_icb {
+                render_path = "icb_encoder"
+            } else {
+                render_path = "ray_query"
+            }
+        }
+        .Intersection => {
+            render_path = "ray_query"
+        }
+        _ => return .None
+    }
+
+    if st.has_tex_dim_in_loop {
+        let stage_lbl = if info.stage is .Fragment { "fragment shader" } else { "shader" }
+        findings.push(MemAccessFinding {
+            code: "frag_tex_dim_in_loop"
+            severity: "hint"
+            message: "$stage_lbl calls texture dimension query (`get_width`/`get_height`/`get_depth`/`get_array_size`/`get_num_mip_levels`/`get_num_samples`) inside a loop"
+            suggestion: "hoist invariant texture dimension queries outside the loop or pass them in a `Constant` uniform buffer"
+            span: st.tex_dim_loop_span ?? info.span
+        })
+    }
+
+    if vstats.bytes > 64 {
+        findings.push(MemAccessFinding {
+            code: "stage_varying_oversized"
+            severity: "warning"
+            message: "stage varying struct is ${vstats.bytes} bytes (> 64 bytes, ${vstats.field_count} fields), inflating TBDR parameter-buffer traffic between tiling and fragment stages"
+            suggestion: "pack normals with `oct_encode_snorm16x2` / `oct_encode_f16`, narrow attributes to `f16`, or use a visibility buffer with `barycentric_persp_uv`"
+            span: info.span
+        })
+    }
+    if vstats.padding_bytes >= 16 || (vstats.padding_bytes >= 8 && vstats.interior_padding > 0 && vstats.padding_bytes * 4 >= vstats.bytes) {
+        findings.push(MemAccessFinding {
+            code: "stage_varying_padding_waste"
+            severity: "hint"
+            message: "stage varying struct wastes ${vstats.padding_bytes} of ${vstats.bytes} bytes on alignment padding"
+            suggestion: "reorder fields from largest alignment to smallest and pack scalars/vectors into `Vec4`/`f16` slots to eliminate padding"
+            span: info.span
+        })
+    }
+
+    // 4x MSAA at 16x16 tile = 1024 samples/tile.
+    let fits_32kb = est_tile_bps <= 32
+    let chip_limit_bps = chip.tile_mem_max_bytes / 1024
+    let fits_chip = est_tile_bps <= chip_limit_bps
+    if est_tile_bps > 0 && !fits_chip {
+        let chip_kb = chip.tile_mem_max_bytes / 1024
+        findings.push(MemAccessFinding {
+            code: "tile_memory_pressure"
+            severity: "warning"
+            message: "estimated tile footprint is $est_tile_bps B/sample (16B-aligned estimate), exceeding 4x MSAA 16x16 budget for ${chip.name} ($chip_kb KB, max $chip_limit_bps B/sample)"
+            suggestion: "pack color/G-buffer attachments using `rg11b10f`, `rgb10a2`, `rgba8unorm`, or octahedral normals to stay <= $chip_limit_bps B/sample for 4x MSAA on ${chip.name}"
+            span: info.span
+        })
+    }
+
+    if st.intersector_unhinted_span is .Some(sp) {
+        findings.push(MemAccessFinding {
+            code: "rt_intersector_missing_hints"
+            severity: "hint"
+            message: "`Intersector` is used in `intersect(...)` / `reset(...)` without prior `assume_geometry_type`, `force_opacity`, or `accept_any_intersection` specialization hints"
+            suggestion: "call `assume_geometry_type(geometry_type::triangle)`, `force_opacity(forced_opacity::opaque)`, or `accept_any_intersection(true)` before `intersect(...)` when applicable to strip unused traversal branches"
+            span: sp
+        })
+    }
+
+    .Some(StageRenderReport {
+        fn_idx: fi
+        fn_name: info.name
+        api_name: info.api_name
+        stage: info.stage
+        render_path
+        early_fragment_tests: early_z
+        breaks_hsr
+        hsr_break_reason: hsr_reason
+        per_sample_shading: per_sample
+        color_attachment_count: color_count
+        est_tile_bytes_per_sample: est_tile_bps
+        msaa4x_fits_32kb: fits_32kb
+        msaa4x_fits_chip_tile: fits_chip
+        uses_framebuffer_fetch: uses_fbf
+        uses_imageblock: uses_ib
+        uses_raster_order_groups: rog_count > 0
+        rog_count
+        uses_barycentrics: uses_bary
+        uses_vrr
+        uses_neural_mpp: st.uses_neural_mpp
+        f16_ops: st.f16_ops
+        f32_ops: st.f32_ops
+        tex_sample_count: st.tex_sample_count
+        tex_read_count: st.tex_read_count
+        nonuniform_implicit_lod_count: st.nonuniform_implicit_lod_count
+        supports_memoryless_depth: supports_memless_depth
+        recommended_color_load: rec_load
+        recommended_color_store: rec_store
+        varying_bytes: vstats.bytes
+        varying_padding_bytes: vstats.padding_bytes
+        varying_f32_count: vstats.f32_count
+        varying_f16_count: vstats.f16_count
+        varying_field_count: vstats.field_count
+        mesh_max_vertices: mesh_max_v
+        mesh_max_primitives: mesh_max_p
+        mesh_payload_bytes: mesh_payload
+        uses_vertex_amplification: uses_amp
+        uses_simd_compaction: st.uses_simd_compaction
+        uses_icb: st.uses_icb
+        findings
+    })
+}
+
+/// Analyzes every render-relevant entry point in `cm` against `effective_chip_spec(cm.options)`.
+pub fn analyze_module_render(cm: CheckedModule) -> Vec<StageRenderReport> {
+    let out: Vec<StageRenderReport> = []
+    if !om_side_tables_ok(cm) { return out }
+    let chip = effective_chip_spec(cm.options)
+    for fi in 0..cm.fn_infos.len() {
+        if analyze_fn_render(cm, fi, chip) is .Some(rep) {
+            out.push(move rep)
+        }
+    }
+    out
+}
+
+priv fn r_emit_render_perf_fields(r: StageRenderReport, mut out: std.bytes.Bytes) {
+    out.push_str("\"render_path\":")
+    diag_json_str(mut out, r.render_path)
+    out.push_str(",\"early_fragment_tests\":")
+    q_push_bool(mut out, r.early_fragment_tests)
+    out.push_str(",\"breaks_hsr\":")
+    q_push_bool(mut out, r.breaks_hsr)
+    out.push_str(",\"hsr_break_reason\":")
+    diag_json_str(mut out, r.hsr_break_reason)
+    out.push_str(",\"per_sample_shading\":")
+    q_push_bool(mut out, r.per_sample_shading)
+    out.push_str(",\"color_attachment_count\":")
+    out.push_u64(r.color_attachment_count)
+    out.push_str(",\"est_tile_bytes_per_sample\":")
+    out.push_u64(r.est_tile_bytes_per_sample)
+    out.push_str(",\"msaa4x_fits_32kb\":")
+    q_push_bool(mut out, r.msaa4x_fits_32kb)
+    out.push_str(",\"msaa4x_fits_chip_tile\":")
+    q_push_bool(mut out, r.msaa4x_fits_chip_tile)
+    out.push_str(",\"uses_framebuffer_fetch\":")
+    q_push_bool(mut out, r.uses_framebuffer_fetch)
+    out.push_str(",\"uses_imageblock\":")
+    q_push_bool(mut out, r.uses_imageblock)
+    out.push_str(",\"uses_raster_order_groups\":")
+    q_push_bool(mut out, r.uses_raster_order_groups)
+    out.push_str(",\"uses_barycentrics\":")
+    q_push_bool(mut out, r.uses_barycentrics)
+    out.push_str(",\"uses_vrr\":")
+    q_push_bool(mut out, r.uses_vrr)
+    out.push_str(",\"uses_neural_mpp\":")
+    q_push_bool(mut out, r.uses_neural_mpp)
+    out.push_str(",\"varying_bytes\":")
+    out.push_u64(r.varying_bytes)
+    out.push_str(",\"varying_padding_bytes\":")
+    out.push_u64(r.varying_padding_bytes)
+    out.push_str(",\"supports_memoryless_depth\":")
+    q_push_bool(mut out, r.supports_memoryless_depth)
+    out.push_str(",\"recommended_color_load\":")
+    diag_json_str(mut out, r.recommended_color_load)
+    out.push_str(",\"recommended_color_store\":")
+    diag_json_str(mut out, r.recommended_color_store)
+}
+
+/// Appends the standalone `{...}` RFC 8259 JSON object summarizing render-stage TBDR metrics (no leading key or comma).
+pub fn emit_render_perf_json(r: StageRenderReport, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    r_emit_render_perf_fields(r, mut out)
+    out.push_byte('}')
+}
+
+priv fn r_emit_chip_summary_json(chip: ChipSpec, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    diag_json_str(mut out, chip.id)
+    out.push_str(",\"name\":")
+    diag_json_str(mut out, chip.name)
+    out.push_str(",\"family\":")
+    diag_json_str(mut out, chip.family.canonical_name())
+    out.push_str(",\"gpu_gen\":")
+    out.push_u64(chip.gpu_gen.to_u64())
+    out.push_str(",\"tile_mem_max_bytes\":")
+    out.push_u64(chip.tile_mem_max_bytes)
+    out.push_byte('}')
+}
+
+/// Formats render-stage TBDR analysis reports as human-readable text.
+pub fn format_render_reports_text(reports: [StageRenderReport], chip: ChipSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Render TBDR Analysis for ${chip.name} (${chip.id}, G${std.text.show(chip.gpu_gen)}, tile mem max: ${chip.tile_mem_max_bytes / 1024} KB)\n")
+    if reports.len() == 0 {
+        out.push_str("No render entry points analyzed.\n")
+        return bytes_into_text(move out)
+    }
+    for r in reports {
+        out.push_str("\n[${stage_name(r.stage)}] ${r.fn_name}")
+        if r.api_name != r.fn_name && r.api_name.len() > 0 {
+            out.push_str(" (api: ${r.api_name})")
+        }
+        out.push_str("  path=${r.render_path}\n")
+        if r.stage is .Fragment {
+            let hsr_s = if r.breaks_hsr { "BROKEN (${r.hsr_break_reason})" } else { "preserved" }
+            out.push_str("  HSR: $hsr_s | early_fragment_tests=${r_tf(r.early_fragment_tests)} | per_sample=${r_tf(r.per_sample_shading)}\n")
+            out.push_str("  Tile (estimated): ${r.color_attachment_count} color attachment(s), ${r.est_tile_bytes_per_sample} B/sample | 4x MSAA fits 32KB=${r_tf(r.msaa4x_fits_32kb)}, chip=${r_tf(r.msaa4x_fits_chip_tile)}\n")
+            out.push_str("  Pass actions: color load=${r.recommended_color_load}, store=${r.recommended_color_store} | memoryless_depth=${r_tf(r.supports_memoryless_depth)}\n")
+            out.push_str("  Features: fbf=${r_tf(r.uses_framebuffer_fetch)}, imageblock=${r_tf(r.uses_imageblock)}, rogs=${r.rog_count}, barycentrics=${r_tf(r.uses_barycentrics)}, vrr=${r_tf(r.uses_vrr)}, neural_mpp=${r_tf(r.uses_neural_mpp)}\n")
+            out.push_str("  ALU/Tex: ${r.f16_ops} FP16 ops, ${r.f32_ops} FP32 ops | ${r.tex_sample_count} sample(s), ${r.tex_read_count} read(s), ${r.nonuniform_implicit_lod_count} non-uniform implicit LOD\n")
+        } else if r.stage is .Kernel {
+            out.push_str("  Features: imageblock=${r_tf(r.uses_imageblock)}, icb=${r_tf(r.uses_icb)}, simd_compact=${r_tf(r.uses_simd_compaction)}, neural_mpp=${r_tf(r.uses_neural_mpp)}\n")
+            if r.est_tile_bytes_per_sample > 0 {
+                out.push_str("  Tile (estimated): ${r.est_tile_bytes_per_sample} B/sample | 4x MSAA fits 32KB=${r_tf(r.msaa4x_fits_32kb)}, chip=${r_tf(r.msaa4x_fits_chip_tile)}\n")
+            }
+        } else if r.stage is .Mesh || r.stage is .Object {
+            out.push_str("  Mesh: max_verts=${r.mesh_max_vertices}, max_prims=${r.mesh_max_primitives}, payload=${r.mesh_payload_bytes} B | simd_compact=${r_tf(r.uses_simd_compaction)}, amp=${r_tf(r.uses_vertex_amplification)}\n")
+        } else if r.stage is .Vertex {
+            out.push_str("  Vertex: amp=${r_tf(r.uses_vertex_amplification)}, vrr=${r_tf(r.uses_vrr)}\n")
+        }
+        if r.varying_bytes > 0 || r.varying_field_count > 0 {
+            out.push_str("  Varyings: ${r.varying_bytes} B (${r.varying_padding_bytes} B padding, ${r.varying_field_count} fields, ${r.varying_f32_count} f32 / ${r.varying_f16_count} f16)\n")
+        }
+        if r.findings.len() > 0 {
+            out.push_str("  Findings:\n")
+            for f in r.findings {
+                out.push_str("    - [${f.severity}] ${f.code}: ${f.message}\n")
+                out.push_str("      suggestion: ${f.suggestion}\n")
+            }
+        }
+    }
+    out.push_str("\nNote: Tile bytes/sample are estimated (16-byte aligned; Metal headers do not hardcode imageblock alignment).\n")
+    bytes_into_text(move out)
+}
+
+/// Formats render-stage TBDR analysis reports as RFC 8259 JSON.
+pub fn format_render_reports_json(reports: [StageRenderReport], chip: ChipSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"chip\":")
+    r_emit_chip_summary_json(chip, mut out)
+    out.push_str(",\"stages\":[")
+    for ri in 0..reports.len() {
+        if ri > 0 { out.push_byte(',') }
+        let r = reports[ri].clone()
+        out.push_str("{\"fn_idx\":")
+        out.push_u64(r.fn_idx)
+        out.push_str(",\"fn_name\":")
+        diag_json_str(mut out, r.fn_name)
+        out.push_str(",\"api_name\":")
+        diag_json_str(mut out, r.api_name)
+        out.push_str(",\"stage\":")
+        diag_json_str(mut out, stage_name(r.stage))
+        out.push_byte(',')
+        r_emit_render_perf_fields(r, mut out)
+        out.push_str(",\"rog_count\":")
+        out.push_u64(r.rog_count)
+        out.push_str(",\"f16_ops\":")
+        out.push_u64(r.f16_ops)
+        out.push_str(",\"f32_ops\":")
+        out.push_u64(r.f32_ops)
+        out.push_str(",\"tex_sample_count\":")
+        out.push_u64(r.tex_sample_count)
+        out.push_str(",\"tex_read_count\":")
+        out.push_u64(r.tex_read_count)
+        out.push_str(",\"nonuniform_implicit_lod_count\":")
+        out.push_u64(r.nonuniform_implicit_lod_count)
+        out.push_str(",\"varying_f32_count\":")
+        out.push_u64(r.varying_f32_count)
+        out.push_str(",\"varying_f16_count\":")
+        out.push_u64(r.varying_f16_count)
+        out.push_str(",\"varying_field_count\":")
+        out.push_u64(r.varying_field_count)
+        out.push_str(",\"mesh_max_vertices\":")
+        out.push_u64(r.mesh_max_vertices)
+        out.push_str(",\"mesh_max_primitives\":")
+        out.push_u64(r.mesh_max_primitives)
+        out.push_str(",\"mesh_payload_bytes\":")
+        out.push_u64(r.mesh_payload_bytes)
+        out.push_str(",\"uses_vertex_amplification\":")
+        q_push_bool(mut out, r.uses_vertex_amplification)
+        out.push_str(",\"uses_simd_compaction\":")
+        q_push_bool(mut out, r.uses_simd_compaction)
+        out.push_str(",\"uses_icb\":")
+        q_push_bool(mut out, r.uses_icb)
+        out.push_str(",\"findings\":[")
+        for fi in 0..r.findings.len() {
+            if fi > 0 { out.push_byte(',') }
+            out.push_str("{\"code\":")
+            diag_json_str(mut out, r.findings[fi].code)
+            out.push_str(",\"severity\":")
+            diag_json_str(mut out, r.findings[fi].severity)
+            out.push_str(",\"message\":")
+            diag_json_str(mut out, r.findings[fi].message)
+            out.push_str(",\"suggestion\":")
+            diag_json_str(mut out, r.findings[fi].suggestion)
+            out.push_str(",\"span\":{\"start\":")
+            out.push_u64(r.findings[fi].span.start)
+            out.push_str(",\"end\":")
+            out.push_u64(r.findings[fi].span.end)
+            out.push_str("}}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    bytes_into_text(move out)
+}
+
+/// Formats a `TileBudgetReport` as human-readable text.
+pub fn format_tile_budget_text(r: TileBudgetReport, chip: ChipSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    if !r.ok {
+        out.push_str("error: ${r.error}\n")
+        return bytes_into_text(move out)
+    }
+    out.push_str("Tile Budget for ${chip.name} (${chip.id}, G${std.text.show(chip.gpu_gen)}, budget: ${r.tile_mem_budget_bytes / 1024} KB)\n")
+    out.push_str("  Formats (${r.formats.len()}): ")
+    for i in 0..r.formats.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(r.formats[i])
+    }
+    out.push_byte('\n')
+    out.push_str("  Sample count: ${r.sample_count}x MSAA\n")
+    out.push_str("  Color bytes/sample: ${r.color_bytes_per_sample} B | Depth/stencil bytes/sample: ${r.depth_bytes_per_sample} B (dedicated depth tile buffer)\n")
+    out.push_str("  Estimated imageblock bytes/sample (16B-aligned): ${r.imageblock_sample_bytes_est} B | Color bytes/pixel (${r.sample_count}x): ${r.bytes_per_pixel_msaa} B\n")
+    out.push_str("  Fits: 32x32=${r_tf(r.fits_32x32)}, 32x16=${r_tf(r.fits_32x16)}, 16x16=${r_tf(r.fits_16x16)}\n")
+    if r.recommended_tile_w > 0 {
+        out.push_str("  Recommended tile size: ${r.recommended_tile_w}x${r.recommended_tile_h}\n")
+    } else {
+        out.push_str("  Recommended tile size: exceeds 16x16 budget (reduce attachments, pack formats, or lower MSAA)\n")
+    }
+    out.push_str("  Estimated DRAM saved (memoryless + DontCare/DontCare): ${om_fmt_x10(r.dram_saved_mb_1440p_x10)} MiB @ 1440p, ${om_fmt_x10(r.dram_saved_mb_4k_x10)} MiB @ 4K\n")
+    if r.deprecated_formats.len() > 0 {
+        out.push_str("  Warning: deprecated in macOS 27.0+: ")
+        for i in 0..r.deprecated_formats.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(r.deprecated_formats[i])
+        }
+        out.push_str(" (prefer MTLPixelFormatDepth32Float_Stencil8 / MTLPixelFormatStencil8)\n")
+        if r.deprecated_formats.contains("MTLPixelFormatDepth24Unorm_Stencil8") {
+            out.push_str("  Warning: MTLPixelFormatDepth24Unorm_Stencil8 is also never supported on Apple Silicon (MTLDevice.h:553, isDepth24Stencil8PixelFormatSupported)\n")
+        }
+    }
+    out.push_str("\nNote: Imageblock sample size is Estimated (Metal headers do not hardcode alignment). Depth32Float_Stencil8/X32_Stencil8 use 8 B aligned (5 B logical).\n")
+    bytes_into_text(move out)
+}
+
+/// Formats a `TileBudgetReport` as RFC 8259 JSON.
+pub fn format_tile_budget_json(r: TileBudgetReport, chip: ChipSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    q_push_bool(mut out, r.ok)
+    out.push_str(",\"error\":")
+    diag_json_str(mut out, r.error)
+    out.push_str(",\"chip\":")
+    r_emit_chip_summary_json(chip, mut out)
+    out.push_str(",\"formats\":[")
+    for i in 0..r.formats.len() {
+        if i > 0 { out.push_byte(',') }
+        diag_json_str(mut out, r.formats[i])
+    }
+    out.push_str("],\"deprecated_formats\":[")
+    for i in 0..r.deprecated_formats.len() {
+        if i > 0 { out.push_byte(',') }
+        diag_json_str(mut out, r.deprecated_formats[i])
+    }
+    out.push_str("],\"sample_count\":")
+    out.push_u64(r.sample_count)
+    out.push_str(",\"color_bytes_per_sample\":")
+    out.push_u64(r.color_bytes_per_sample)
+    out.push_str(",\"depth_bytes_per_sample\":")
+    out.push_u64(r.depth_bytes_per_sample)
+    out.push_str(",\"imageblock_sample_bytes_est\":")
+    out.push_u64(r.imageblock_sample_bytes_est)
+    out.push_str(",\"bytes_per_pixel_msaa\":")
+    out.push_u64(r.bytes_per_pixel_msaa)
+    out.push_str(",\"tile_mem_budget_bytes\":")
+    out.push_u64(r.tile_mem_budget_bytes)
+    out.push_str(",\"fits_32x32\":")
+    q_push_bool(mut out, r.fits_32x32)
+    out.push_str(",\"fits_32x16\":")
+    q_push_bool(mut out, r.fits_32x16)
+    out.push_str(",\"fits_16x16\":")
+    q_push_bool(mut out, r.fits_16x16)
+    out.push_str(",\"recommended_tile_w\":")
+    out.push_u64(r.recommended_tile_w)
+    out.push_str(",\"recommended_tile_h\":")
+    out.push_u64(r.recommended_tile_h)
+    out.push_str(",\"dram_saved_mb_1440p_x10\":")
+    out.push_u64(r.dram_saved_mb_1440p_x10)
+    out.push_str(",\"dram_saved_mb_4k_x10\":")
+    out.push_u64(r.dram_saved_mb_4k_x10)
+    out.push_str(",\"imageblock_alignment_note\":\"Estimated: color bytes per sample aligned up to 16 bytes; Metal headers do not hardcode imageblock alignment.\"}")
+    bytes_into_text(move out)
+}
+
+priv fn r_pf_kind_label(f: MtlPixelFormatInfo) -> str {
+    if f.raw == 263 { return "unspec" }
+    if f.is_compressed { return "compressed" }
+    if f.is_depth && f.is_stencil { return "depth+sten" }
+    if f.is_depth { return "depth" }
+    if f.is_stencil { return "stencil" }
+    "color"
+}
+
+priv fn r_yn(v: bool) -> str {
+    if v { "Y" } else { "N" }
+}
+
+priv fn r_tf(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Formats all `MTLPixelFormat` database entries as an aligned ASCII table.
+pub fn format_pixel_formats_table() -> str {
+    let fmts = all_mtl_pixel_formats()
+    let out = std.bytes.Bytes.new()
+    out.push_str("Metal Pixel Formats (${fmts.len()} entries, MacOSX27.3.sdk MTLPixelFormat.h)\n\n")
+    q_push_left(mut out, "ID", 24)
+    q_push_left(mut out, "MTLPixelFormat", 37)
+    q_push_right(mut out, "Raw", 3)
+    out.push_str("  ")
+    q_push_right(mut out, "B", 2)
+    out.push_str("  ")
+    q_push_left(mut out, "Blk", 5)
+    q_push_left(mut out, "Kind", 11)
+    q_push_left(mut out, "HDR", 4)
+    q_push_left(mut out, "sRGB", 5)
+    q_push_left(mut out, "Ren", 4)
+    q_push_left(mut out, "Filt", 5)
+    q_push_left(mut out, "MSAA", 5)
+    q_push_left(mut out, "MinOS", 8)
+    out.push_str("Status\n")
+    for _ in 0..128 {
+        out.push_byte('-')
+    }
+    out.push_byte('\n')
+
+    for i in 0..fmts.len() {
+        let f = fmts[i].clone()
+        q_push_left(mut out, f.id, 24)
+        q_push_left(mut out, f.name, 37)
+        q_push_right(mut out, std.text.show(f.raw), 3)
+        out.push_str("  ")
+        q_push_right(mut out, std.text.show(f.bytes_per_block), 2)
+        out.push_str("  ")
+        q_push_left(mut out, "${f.block_w}x${f.block_h}", 5)
+        q_push_left(mut out, r_pf_kind_label(f), 11)
+        q_push_left(mut out, r_yn(f.is_hdr), 4)
+        q_push_left(mut out, r_yn(f.is_srgb), 5)
+        q_push_left(mut out, r_yn(f.is_color_renderable), 4)
+        q_push_left(mut out, r_yn(f.is_filterable), 5)
+        q_push_left(mut out, r_yn(f.supports_msaa), 5)
+        q_push_left(mut out, format_deployment_os_version(f.min_macos_os), 8)
+        out.push_str(if f.deprecated_macos_27 { "deprecated_macos_27" } else { "ok" })
+        out.push_byte('\n')
+    }
+    out.push_str("\nNote: Flags reflect the unconditional Apple Silicon (Apple7+) baseline. 32-bit float filtering requires MTLDevice.supports32BitFloatFiltering (MTLDevice.h:581), 32-bit int MSAA / 32-bit float resolve require MTLDevice.supports32BitMSAA (MTLDevice.h:588), and Depth24Unorm_Stencil8 is never supported on Apple Silicon (MTLDevice.h:553, isDepth24Stencil8PixelFormatSupported). Depth32Float_Stencil8 and X32_Stencil8 list 8 B aligned (5 B logical).\n")
+    bytes_into_text(move out)
+}
+
+/// Formats all `MTLPixelFormat` database entries as RFC 8259 JSON.
+pub fn format_pixel_formats_json() -> str {
+    let fmts = all_mtl_pixel_formats()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"count\":")
+    out.push_u64(fmts.len())
+    out.push_str(",\"formats\":[")
+    for i in 0..fmts.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = fmts[i].clone()
+        out.push_str("{\"name\":")
+        diag_json_str(mut out, f.name)
+        out.push_str(",\"id\":")
+        diag_json_str(mut out, f.id)
+        out.push_str(",\"raw\":")
+        out.push_u64(f.raw)
+        out.push_str(",\"bytes_per_block\":")
+        out.push_u64(f.bytes_per_block)
+        out.push_str(",\"block_w\":")
+        out.push_u64(f.block_w)
+        out.push_str(",\"block_h\":")
+        out.push_u64(f.block_h)
+        out.push_str(",\"is_depth\":")
+        q_push_bool(mut out, f.is_depth)
+        out.push_str(",\"is_stencil\":")
+        q_push_bool(mut out, f.is_stencil)
+        out.push_str(",\"is_compressed\":")
+        q_push_bool(mut out, f.is_compressed)
+        out.push_str(",\"is_hdr\":")
+        q_push_bool(mut out, f.is_hdr)
+        out.push_str(",\"is_srgb\":")
+        q_push_bool(mut out, f.is_srgb)
+        out.push_str(",\"is_color_renderable\":")
+        q_push_bool(mut out, f.is_color_renderable)
+        out.push_str(",\"is_filterable\":")
+        q_push_bool(mut out, f.is_filterable)
+        out.push_str(",\"supports_msaa\":")
+        q_push_bool(mut out, f.supports_msaa)
+        out.push_str(",\"deprecated_macos_27\":")
+        q_push_bool(mut out, f.deprecated_macos_27)
+        out.push_str(",\"min_macos_os\":")
+        out.push_u64(f.min_macos_os.to_u64())
+        out.push_str(",\"min_macos_os_str\":")
+        diag_json_str(mut out, format_deployment_os_version(f.min_macos_os))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_into_text(move out)
+}

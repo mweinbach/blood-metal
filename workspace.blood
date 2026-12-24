@@ -1,0 +1,3 @@
+Workspace {
+    members: ["blood-metal", "blood-metal-rt", "blood-metal-graph", "blood-model", "blood-metal-train"]
+}

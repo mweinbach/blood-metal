@@ -1,0 +1,295 @@
+namespace shaders.raster_pipeline_full
+
+// Comprehensive MSL 4.1 rasterization surface:
+// - Classic vertex + fragment with @stage_in @attribute, @invariant @position, @clip_distance [f32; 4],
+//   @point_size, @barycentric_coord @center_no_perspective, @front_facing, @primitive_id, @flat,
+//   dfdx/dfdy/fwidth, get_num_samples, get_sample_position
+// - Depth/stencil/sample_mask output + discard_fragment()
+// - @early_fragment_tests + @sample_mask @post_depth_coverage + @raster_order_group(0)
+// - Dual-source blending (@color(0) @index(0/1)) & programmable blending (@color(0) input)
+// - Vertex amplification (@amplification_id/@amplification_count), @render_target_array_index, @viewport_array_index
+// - Void-returning side-effecting @vertex shader (rasterizationEnabled = false)
+// - Built-in indirect draw & tessellation factor structs (MTLQuad/TriangleTessellationFactorsHalf, MTLDraw*, MTLDispatch*)
+// - Triangle post-tessellation @patch(triangle, 3) vertex shader + fragment shader
+// - Mesh<V, Void, ...> without per-primitive payload
+// - VRR RasterRateMapDecoder (1-arg & 2-arg layer_index) + Metal 3.1/4.0 render_command state & mesh draw
+
+#if !defined(__HAVE_DUAL_SOURCE_BLENDING__) || !defined(__HAVE_POSITION_INVARIANCE__) || !defined(__HAVE_RENDER_COMMAND_MESH__) || !defined(__HAVE_RENDER_COMMAND_DEPTH_BIAS__)
+#error "Expected raster __HAVE_* macros for Metal 4.1"
+#endif
+
+pub struct RasterVertex {
+    @attribute(0) pub pos: Vec2<f32>
+    @attribute(1) pub color: Vec4<f32>
+    @attribute(2) pub tag: u32
+}
+
+pub struct RasterUniforms {
+    pub clip_x: f32
+}
+
+pub struct RasterVertOut {
+    @invariant @position pub clip_pos: Vec4<f32>
+    pub color: Vec4<f32>
+    pub uv: Vec2<f32>
+    @flat pub tag: u32
+    @point_size pub pt_size: f32
+    @clip_distance pub clip: [f32; 4]
+}
+
+pub struct RasterFragIn {
+    @position pub clip_pos: Vec4<f32>
+    pub color: Vec4<f32>
+    pub uv: Vec2<f32>
+    @flat pub tag: u32
+}
+
+@vertex
+pub fn raster_vert(
+    @stage_in v: RasterVertex,
+    @buffer(1) u: Constant<RasterUniforms>,
+) -> RasterVertOut {
+    let uv = Vec2<f32>(v.pos.x * 0.5 + 0.5, 0.5 - v.pos.y * 0.5)
+    RasterVertOut {
+        clip_pos: Vec4<f32>(v.pos.x, v.pos.y, 0.25, 1.0)
+        color: v.color
+        uv
+        tag: v.tag
+        pt_size: 1.0
+        clip: [v.pos.x - u.clip_x, 1.0, 1.0, 1.0]
+    }
+}
+
+@fragment
+pub fn raster_frag(
+    @stage_in input: RasterFragIn,
+    @barycentric_coord @center_no_perspective bary: Vec3<f32>,
+    @front_facing is_front: bool,
+    @primitive_id prim_id: u32,
+) -> Vec4<f32> {
+    let dx = dfdx(input.uv.x)
+    let dy = dfdy(input.uv.y)
+    let fw = fwidth(input.uv.x)
+    let ns = get_num_samples()
+    let sp = get_sample_position(0u)
+    let bary_sum = bary.x + bary.y + bary.z
+    let ok_ns = (ns >= 1u && sp.x >= 0.0 && bary_sum > 0.99 && bary_sum < 1.01) ? 1.0 : 0.0
+    let front_scale = is_front ? 1.0 : 0.25
+    let deriv_ok = (dx >= 0.0 && dy >= -100.0 && fw >= 0.0) ? 1.0 : 0.5
+    let tag_ok = (input.tag == 7u && prim_id <= 1u) ? 1.0 : 0.0
+    Vec4<f32>(input.color.rgb * front_scale * ok_ns * deriv_ok * tag_ok, 1.0)
+}
+
+pub struct DepthStencilOut {
+    @color(0) pub color: Vec4<f32>
+    @depth(greater) pub depth: f32
+    @stencil pub stencil: u32
+    @sample_mask pub mask: u32
+}
+
+@fragment
+pub fn depth_stencil_frag(@stage_in input: RasterFragIn) -> DepthStencilOut {
+    if input.uv.x < 0.05 {
+        discard_fragment()
+    }
+    DepthStencilOut {
+        color: Vec4<f32>(input.uv.x, input.uv.y, 0.5, 1.0)
+        depth: 0.75
+        stencil: 0x0Fu
+        mask: 0x1u
+    }
+}
+
+@fragment
+@early_fragment_tests
+pub fn early_pdc_frag(
+    @sample_mask @post_depth_coverage cov_mask: u32,
+    @sample_id sid: u32,
+    @buffer(0) @raster_order_group(0) mut log_buf: Device<u32>,
+) -> Vec4<f32> {
+    log_buf[0] = cov_mask | (sid << 16u)
+    Vec4<f32>(0.25, 0.5, 0.75, 1.0)
+}
+
+pub struct DualSourceOut {
+    @color(0) @index(0) pub src0: Vec4<f32>
+    @color(0) @index(1) pub src1: Vec4<f32>
+}
+
+@fragment
+pub fn dual_source_frag(@stage_in input: RasterFragIn) -> DualSourceOut {
+    DualSourceOut {
+        src0: Vec4<f32>(input.color.rgb, 1.0)
+        src1: Vec4<f32>(0.5, 0.25, 0.75, 1.0)
+    }
+}
+
+@fragment
+pub fn fetch_blend_frag(@color(0) dst: Vec4<f16>) -> Vec4<f16> {
+    mix(dst, Vec4<f16>(0.0f16, 1.0f16, 0.0f16, 1.0f16), 0.5f16)
+}
+
+pub struct AmpVertOut {
+    @position pub clip_pos: Vec4<f32>
+    @render_target_array_index pub layer: u16
+    @viewport_array_index pub viewport: u16
+}
+
+@vertex
+pub fn amp_vert(
+    @vertex_id vid: u32,
+    @amplification_id amp_id: u16,
+    @amplification_count amp_count: u16,
+) -> AmpVertOut {
+    let shift = (amp_count > 1u16) ? (amp_id.to_f32() * 0.25) : 0.0
+    let x = ((vid == 1u) ? 1.0 : -1.0) + shift
+    let y = (vid == 2u) ? 1.0 : -1.0
+    AmpVertOut {
+        clip_pos: Vec4<f32>(x, y, 0.0, 1.0)
+        layer: amp_id
+        viewport: amp_id
+    }
+}
+
+@vertex
+pub fn void_side_effect_vert(
+    @vertex_id vid: u32,
+    @buffer(0) mut out: Device<f32>,
+) {
+    out[vid] = vid.to_f32() * 2.0 + 1.0
+}
+
+@kernel
+pub fn write_tess_and_indirect(
+    @buffer(0) mut quad_tf: Device<MTLQuadTessellationFactorsHalf>,
+    @buffer(1) mut tri_tf: Device<MTLTriangleTessellationFactorsHalf>,
+    @buffer(2) mut draw_prim: Device<MTLDrawPrimitivesIndirectArguments>,
+    @buffer(3) mut draw_idx: Device<MTLDrawIndexedPrimitivesIndirectArguments>,
+    @buffer(4) mut draw_patch: Device<MTLDrawPatchIndirectArguments>,
+    @buffer(5) mut disp_tg: Device<MTLDispatchThreadgroupsIndirectArguments>,
+    @thread_position_in_grid tid: u32,
+) {
+    if tid != 0u {
+        return
+    }
+    quad_tf[0].edgeTessellationFactor[0] = 4.0f16
+    quad_tf[0].edgeTessellationFactor[1] = 4.0f16
+    quad_tf[0].edgeTessellationFactor[2] = 4.0f16
+    quad_tf[0].edgeTessellationFactor[3] = 4.0f16
+    quad_tf[0].insideTessellationFactor[0] = 4.0f16
+    quad_tf[0].insideTessellationFactor[1] = 4.0f16
+
+    tri_tf[0].edgeTessellationFactor[0] = 3.0f16
+    tri_tf[0].edgeTessellationFactor[1] = 3.0f16
+    tri_tf[0].edgeTessellationFactor[2] = 3.0f16
+    tri_tf[0].insideTessellationFactor = 3.0f16
+
+    draw_prim[0].vertexCount = 6u
+    draw_prim[0].instanceCount = 1u
+    draw_prim[0].vertexStart = 0u
+    draw_prim[0].baseInstance = 0u
+
+    draw_idx[0].indexCount = 6u
+    draw_idx[0].instanceCount = 1u
+    draw_idx[0].indexStart = 0u
+    draw_idx[0].baseVertex = 0u
+    draw_idx[0].baseInstance = 0u
+
+    draw_patch[0].patchCount = 1u
+    draw_patch[0].instanceCount = 1u
+    draw_patch[0].patchStart = 0u
+    draw_patch[0].baseInstance = 0u
+
+    disp_tg[0].threadgroupsPerGrid[0] = 2u
+    disp_tg[0].threadgroupsPerGrid[1] = 1u
+    disp_tg[0].threadgroupsPerGrid[2] = 1u
+}
+
+pub struct TriControlPoint {
+    @attribute(0) pub pos: Vec2<f32>
+}
+
+pub struct TriPatchIn {
+    pub control_points: PatchControlPoint<TriControlPoint>
+}
+
+pub struct TriTessOut {
+    @position pub clip_pos: Vec4<f32>
+    pub weights: Vec3<f32>
+}
+
+@patch(triangle, 3)
+@vertex
+pub fn tri_tess_vert(
+    @stage_in patch: TriPatchIn,
+    @position_in_patch bary: Vec3<f32>,
+) -> TriTessOut {
+    let p = patch.control_points[0].pos * bary.x
+        + patch.control_points[1].pos * bary.y
+        + patch.control_points[2].pos * bary.z
+    TriTessOut {
+        clip_pos: Vec4<f32>(p.x, p.y, 0.0, 1.0)
+        weights: bary
+    }
+}
+
+@fragment
+pub fn tri_tess_frag(@stage_in input: TriTessOut) -> Vec4<f32> {
+    Vec4<f32>(input.weights, 1.0)
+}
+
+pub struct SimpleMeshVert {
+    @position pub clip_pos: Vec4<f32>
+    pub tint: Vec3<f32>
+}
+
+@mesh
+@required_threads_per_threadgroup(1, 1, 1)
+pub fn simple_mesh_no_prim(
+    mut out: Mesh<SimpleMeshVert, Void, 3, 1, Triangle>,
+    @thread_index_in_threadgroup tid: u32,
+) {
+    if tid == 0u {
+        out.set_primitive_count(1u)
+        out.set_vertex(0u, SimpleMeshVert { clip_pos: Vec4<f32>(0.0, 0.8, 0.0, 1.0), tint: Vec3<f32>(1.0, 0.0, 0.0) })
+        out.set_vertex(1u, SimpleMeshVert { clip_pos: Vec4<f32>(0.8, -0.8, 0.0, 1.0), tint: Vec3<f32>(0.0, 1.0, 0.0) })
+        out.set_vertex(2u, SimpleMeshVert { clip_pos: Vec4<f32>(-0.8, -0.8, 0.0, 1.0), tint: Vec3<f32>(0.0, 0.0, 1.0) })
+        out.set_index(0u, 0)
+        out.set_index(1u, 1)
+        out.set_index(2u, 2)
+    }
+}
+
+@fragment
+pub fn simple_mesh_frag(@stage_in input: SimpleMeshVert) -> Vec4<f32> {
+    Vec4<f32>(input.tint, 1.0)
+}
+
+pub struct RasterIcbArgs {
+    @id(0) pub cb: CommandBuffer
+    @id(1) pub rpso: RenderPipelineState
+}
+
+@kernel
+pub fn vrr_and_icb_raster(
+    @buffer(0) icb: Constant<RasterIcbArgs>,
+    @buffer(1) vbuf: Device<f32>,
+    @buffer(2) vrr: Constant<RasterRateMapData>,
+    @buffer(3) mut out: Device<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let dec = RasterRateMapDecoder(vrr)
+    let p0 = dec.map_screen_to_physical_coordinates(Vec2<f32>(0.5, 0.5))
+    let p1 = dec.map_screen_to_physical_coordinates(Vec2<f32>(0.5, 0.5), 1u)
+    out[tid] = Vec4<f32>(p0.x, p0.y, p1.x, p1.y)
+
+    let rcmd = RenderCommand(icb.cb, tid)
+    rcmd.set_render_pipeline_state(icb.rpso)
+    rcmd.set_cull_mode(.Back)
+    rcmd.set_front_facing_winding(.CounterClockwise)
+    rcmd.set_triangle_fill_mode(.Fill)
+    rcmd.set_depth_bias(0.01, 1.0, 0.0)
+    rcmd.set_depth_clip_mode(.Clip)
+    rcmd.set_vertex_buffer(vbuf, 48u64, 0u)
+    rcmd.draw_mesh_threadgroups(Vec3<u32>(1u, 1u, 1u), Vec3<u32>(1u, 1u, 1u), Vec3<u32>(1u, 1u, 1u))
+}

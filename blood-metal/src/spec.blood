@@ -1,0 +1,891 @@
+namespace blood_metal
+
+/// Metal function stage qualifier (MSL §5.1).
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Helper
+    Vertex
+    Fragment
+    Kernel
+    Visible
+    Stitchable
+    Object
+    Mesh
+    Intersection
+}
+
+pub fn stage_name(s: Stage) -> str {
+    match s {
+        .Helper => "helper"
+        .Vertex => "vertex"
+        .Fragment => "fragment"
+        .Kernel => "kernel"
+        .Visible => "visible"
+        .Stitchable => "stitchable"
+        .Object => "object"
+        .Mesh => "mesh"
+        .Intersection => "intersection"
+    }
+}
+
+pub fn stage_is_entry(s: Stage) -> bool {
+    s is .Vertex | .Fragment | .Kernel | .Object | .Mesh
+}
+
+pub fn stage_is_qualified(s: Stage) -> bool {
+    !(s is .Helper)
+}
+
+/// Allowed type shape for a Metal built-in stage input attribute (MSL Tables 5.2–5.13).
+@derive(Copy, Eq, Show)
+pub enum BuiltinShape {
+    Bool
+    U32
+    U16OrU32
+    U8OrU16OrU32
+    U16OrU32Vec12
+    U16OrU32Vec123
+    F32
+    F32Vec2
+    F32Vec3
+    F32Vec4
+    F32Vec123
+    F32Vec23
+    Mat4x3
+    ConstDevicePtrOrRef
+    U16OrU32OrArrayRef
+}
+
+/// Specification entry for a built-in stage input attribute.
+@derive(Copy, Eq, Show)
+pub struct BuiltinSpec {
+    pub shape: BuiltinShape
+    pub min_version: LanguageVersion
+    pub allow_vertex: bool
+    pub allow_patch_vertex: bool
+    pub allow_fragment: bool
+    pub allow_kernel: bool
+    pub allow_object: bool
+    pub allow_mesh: bool
+    pub allow_intersection: bool
+    pub deprecated_in_3: bool
+}
+
+/// Looks up a Metal built-in input attribute from MSL Tables 5.2–5.13.
+pub fn lookup_builtin_input(name: str) -> Option<BuiltinSpec> {
+    if name == "vertex_id" || name == "base_vertex" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: true, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "instance_id" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32OrArrayRef, min_version: .Metal2_0,
+            allow_vertex: true, allow_patch_vertex: true, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "base_instance" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: true, allow_patch_vertex: true, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "amplification_count" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_2,
+            allow_vertex: true, allow_patch_vertex: true, allow_fragment: true,
+            allow_kernel: false, allow_object: true, allow_mesh: true, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "amplification_id" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_2,
+            allow_vertex: true, allow_patch_vertex: true, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: true, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "patch_id" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: true, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "position_in_patch" {
+        return .Some(BuiltinSpec {
+            shape: .F32Vec23, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: true, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "position" {
+        return .Some(BuiltinSpec {
+            shape: .F32Vec4, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "front_facing" {
+        return .Some(BuiltinSpec {
+            shape: .Bool, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "point_coord" {
+        return .Some(BuiltinSpec {
+            shape: .F32Vec2, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "barycentric_coord" {
+        return .Some(BuiltinSpec {
+            shape: .F32Vec123, min_version: .Metal2_2,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "primitive_id" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_2,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "sample_id" || name == "sample_mask" || name == "viewport_array_index" {
+        return .Some(BuiltinSpec {
+            shape: .U32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "render_target_array_index" {
+        return .Some(BuiltinSpec {
+            shape: .U8OrU16OrU32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: true, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "pixel_position_in_tile" || name == "pixels_per_tile" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32Vec12, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "tile_index" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "thread_position_in_grid"
+        || name == "threads_per_grid"
+        || name == "thread_position_in_threadgroup"
+        || name == "threads_per_threadgroup"
+        || name == "dispatch_threads_per_threadgroup"
+        || name == "threadgroup_position_in_grid"
+        || name == "threadgroups_per_grid"
+        || name == "grid_origin"
+        || name == "grid_size"
+    {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32Vec123, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: true, allow_object: true, allow_mesh: true, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "thread_index_in_threadgroup"
+        || name == "simdgroup_index_in_threadgroup"
+        || name == "simdgroups_per_threadgroup"
+        || name == "dispatch_simdgroups_per_threadgroup"
+        || name == "quadgroup_index_in_threadgroup"
+        || name == "quadgroups_per_threadgroup"
+        || name == "dispatch_quadgroups_per_threadgroup"
+    {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: true, allow_object: true, allow_mesh: true, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "thread_index_in_simdgroup"
+        || name == "threads_per_simdgroup"
+        || name == "thread_index_in_quadgroup"
+    {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: true,
+            allow_kernel: true, allow_object: true, allow_mesh: true, allow_intersection: false, deprecated_in_3: false
+        })
+    }
+    if name == "thread_execution_width" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: true, allow_object: false, allow_mesh: false, allow_intersection: false, deprecated_in_3: true
+        })
+    }
+    // Table 5.10: Intersection function input attributes (§5.2.3.7)
+    if name == "origin" || name == "direction" || name == "world_space_origin" || name == "world_space_direction" {
+        return .Some(BuiltinSpec {
+            shape: .F32Vec3, min_version: .Metal2_3,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "min_distance" || name == "max_distance" || name == "distance" {
+        return .Some(BuiltinSpec {
+            shape: .F32, min_version: .Metal2_3,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "time" || name == "motion_start_time" || name == "motion_end_time" {
+        return .Some(BuiltinSpec {
+            shape: .F32, min_version: .Metal2_4,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "curve_parameter" {
+        return .Some(BuiltinSpec {
+            shape: .F32, min_version: .Metal3_1,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "opaque" {
+        return .Some(BuiltinSpec {
+            shape: .Bool, min_version: .Metal2_3,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "geometry_id" || name == "instance_intersection_function_table_offset" || name == "geometry_intersection_function_table_offset" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_3,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "key_frame_count" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal2_4,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "user_instance_id" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32OrArrayRef, min_version: .Metal2_4,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "object_to_world_transform" || name == "world_to_object_transform" {
+        return .Some(BuiltinSpec {
+            shape: .Mat4x3, min_version: .Metal2_4,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "primitive_data" {
+        return .Some(BuiltinSpec {
+            shape: .ConstDevicePtrOrRef, min_version: .Metal3_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "function_id" {
+        return .Some(BuiltinSpec {
+            shape: .U16OrU32, min_version: .Metal4_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    if name == "user_data_buffer" {
+        return .Some(BuiltinSpec {
+            shape: .ConstDevicePtrOrRef, min_version: .Metal4_0,
+            allow_vertex: false, allow_patch_vertex: false, allow_fragment: false,
+            allow_kernel: false, allow_object: false, allow_mesh: false, allow_intersection: true, deprecated_in_3: false
+        })
+    }
+    .None
+}
+
+pub fn builtin_shape_matches(ts: TypeStore, ty: TyId, shape: BuiltinShape) -> bool {
+    match ts.nodes[ty.idx] {
+        .Scalar(s) => match shape {
+            .Bool => s is .Bool
+            .U32 => s is .U32
+            .U16OrU32 | .U16OrU32OrArrayRef => s is .U16 | .U32
+            .U8OrU16OrU32 => s is .U8 | .U16 | .U32
+            .U16OrU32Vec123 => s is .U16 | .U32
+            .F32 => s is .F32
+            .F32Vec123 => s is .F32
+            _ => false
+        }
+        .Vec { elem, len } => match shape {
+            .U16OrU32Vec12 => (elem is .U16 | .U32) && len == 2
+            .U16OrU32Vec123 => (elem is .U16 | .U32) && (len == 2 || len == 3)
+            .F32Vec2 => (elem is .F32) && len == 2
+            .F32Vec3 => (elem is .F32) && len == 3
+            .F32Vec4 => (elem is .F32) && len == 4
+            .F32Vec123 => (elem is .F32) && (len == 2 || len == 3)
+            .F32Vec23 => (elem is .F32) && (len == 2 || len == 3)
+            _ => false
+        }
+        .Mat { elem, cols, rows } => match shape {
+            .Mat4x3 => (elem is .F32) && cols == 4 && rows == 3
+            _ => false
+        }
+        .Ptr { space, mutable, .. } => match shape {
+            .ConstDevicePtrOrRef => (space is .Device) && !mutable
+            _ => false
+        }
+        .ArrayRef(elem) => match shape {
+            .U16OrU32OrArrayRef => elem == ts.ty_u32
+            _ => false
+        }
+        _ => false
+    }
+}
+
+pub fn builtin_shape_desc(shape: BuiltinShape) -> str {
+    match shape {
+        .Bool => "`bool`"
+        .U32 => "`u32`"
+        .U16OrU32 => "`u16` or `u32`"
+        .U16OrU32OrArrayRef => "`u16`, `u32`, or `ArrayRef<u32>`"
+        .U8OrU16OrU32 => "`u8`, `u16`, or `u32`"
+        .U16OrU32Vec12 => "`Vec2<u16>` or `Vec2<u32>`"
+        .U16OrU32Vec123 => "`u16`/`u32` scalar or 2/3-component vector"
+        .F32 => "`f32`"
+        .F32Vec2 => "`Vec2<f32>`"
+        .F32Vec3 => "`Vec3<f32>`"
+        .F32Vec4 => "`Vec4<f32>`"
+        .F32Vec123 => "`f32`, `Vec2<f32>`, or `Vec3<f32>`"
+        .F32Vec23 => "`Vec2<f32>` or `Vec3<f32>`"
+        .Mat4x3 => "`Mat4x3<f32>`"
+        .ConstDevicePtrOrRef => "read-only `Device<T>` or `DeviceRef<T>`"
+    }
+}
+
+/// Returns true if `name` is a sampling/interpolation attribute (MSL §5.4).
+pub fn is_interp_attr(name: str) -> bool {
+    name == "center_perspective"
+        || name == "center_no_perspective"
+        || name == "centroid_perspective"
+        || name == "centroid_no_perspective"
+        || name == "sample_perspective"
+        || name == "sample_no_perspective"
+        || name == "flat"
+}
+
+/// Resolves a `MemFlags` Blood variant name to its MSL Table 6.13 enumerator.
+pub fn resolve_mem_flag(name: str) -> Option<str> {
+    if name == "None" || name == "mem_none" { return .Some("mem_flags::mem_none") }
+    if name == "Device" || name == "mem_device" { return .Some("mem_flags::mem_device") }
+    if name == "Threadgroup" || name == "mem_threadgroup" { return .Some("mem_flags::mem_threadgroup") }
+    if name == "Texture" || name == "mem_texture" { return .Some("mem_flags::mem_texture") }
+    if name == "ThreadgroupImageblock" || name == "mem_threadgroup_imageblock" { return .Some("mem_flags::mem_threadgroup_imageblock") }
+    if name == "ObjectData" || name == "mem_object_data" { return .Some("mem_flags::mem_object_data") }
+    .None
+}
+
+/// Resolves a `MemoryOrder` Blood variant name to its MSL Table 6.26 enumerator and min version.
+pub fn resolve_memory_order(name: str) -> Option<(str, LanguageVersion)> {
+    if name == "Relaxed" || name == "memory_order_relaxed" { return .Some(("memory_order_relaxed", .Metal2_0)) }
+    if name == "Acquire" || name == "memory_order_acquire" { return .Some(("memory_order_acquire", .Metal4_1)) }
+    if name == "Release" || name == "memory_order_release" { return .Some(("memory_order_release", .Metal4_1)) }
+    if name == "AcqRel" || name == "memory_order_acq_rel" { return .Some(("memory_order_acq_rel", .Metal4_1)) }
+    if name == "SeqCst" || name == "memory_order_seq_cst" { return .Some(("memory_order_seq_cst", .Metal3_2)) }
+    .None
+}
+
+/// Resolves a `ThreadScope` Blood variant name to its MSL §6.16.2 enumerator.
+pub fn resolve_thread_scope(name: str) -> Option<str> {
+    if name == "Thread" || name == "thread_scope_thread" { return .Some("thread_scope_thread") }
+    if name == "Simdgroup" || name == "thread_scope_simdgroup" { return .Some("thread_scope_simdgroup") }
+    if name == "Threadgroup" || name == "thread_scope_threadgroup" { return .Some("thread_scope_threadgroup") }
+    if name == "Device" || name == "thread_scope_device" { return .Some("thread_scope_device") }
+    .None
+}
+
+/// Maps a sampler state key/value pair from MSL Table 2.7 to MSL `enum::value`.
+pub fn resolve_sampler_option(key: str, val: str) -> Option<(str, LanguageVersion)> {
+    if key == "coord" {
+        if val == "Normalized" || val == "normalized" { return .Some(("coord::normalized", .Metal2_0)) }
+        if val == "Pixel" || val == "pixel" { return .Some(("coord::pixel", .Metal2_0)) }
+        return .None
+    }
+    if key == "address" || key == "s_address" || key == "t_address" || key == "r_address" {
+        if val == "Repeat" || val == "repeat" { return .Some(("${key}::repeat", .Metal2_0)) }
+        if val == "MirroredRepeat" || val == "mirrored_repeat" { return .Some(("${key}::mirrored_repeat", .Metal2_0)) }
+        if val == "ClampToEdge" || val == "clamp_to_edge" { return .Some(("${key}::clamp_to_edge", .Metal2_0)) }
+        if val == "ClampToZero" || val == "clamp_to_zero" { return .Some(("${key}::clamp_to_zero", .Metal2_0)) }
+        if val == "ClampToBorder" || val == "clamp_to_border" { return .Some(("${key}::clamp_to_border", .Metal2_0)) }
+        return .None
+    }
+    if key == "border_color" {
+        if val == "TransparentBlack" || val == "transparent_black" { return .Some(("border_color::transparent_black", .Metal2_0)) }
+        if val == "OpaqueBlack" || val == "opaque_black" { return .Some(("border_color::opaque_black", .Metal2_0)) }
+        if val == "OpaqueWhite" || val == "opaque_white" { return .Some(("border_color::opaque_white", .Metal2_0)) }
+        return .None
+    }
+    if key == "filter" || key == "mag_filter" || key == "min_filter" {
+        if val == "Nearest" || val == "nearest" { return .Some(("${key}::nearest", .Metal2_0)) }
+        if val == "Linear" || val == "linear" { return .Some(("${key}::linear", .Metal2_0)) }
+        if val == "Bicubic" || val == "bicubic" { return .Some(("${key}::bicubic", .Metal2_0)) }
+        return .None
+    }
+    if key == "mip_filter" {
+        if val == "None" || val == "none" { return .Some(("mip_filter::none", .Metal2_0)) }
+        if val == "Nearest" || val == "nearest" { return .Some(("mip_filter::nearest", .Metal2_0)) }
+        if val == "Linear" || val == "linear" { return .Some(("mip_filter::linear", .Metal2_0)) }
+        return .None
+    }
+    if key == "compare_func" {
+        if val == "Never" || val == "never" { return .Some(("compare_func::never", .Metal2_0)) }
+        if val == "Less" || val == "less" { return .Some(("compare_func::less", .Metal2_0)) }
+        if val == "LessEqual" || val == "less_equal" { return .Some(("compare_func::less_equal", .Metal2_0)) }
+        if val == "Greater" || val == "greater" { return .Some(("compare_func::greater", .Metal2_0)) }
+        if val == "GreaterEqual" || val == "greater_equal" { return .Some(("compare_func::greater_equal", .Metal2_0)) }
+        if val == "Equal" || val == "equal" { return .Some(("compare_func::equal", .Metal2_0)) }
+        if val == "NotEqual" || val == "not_equal" { return .Some(("compare_func::not_equal", .Metal2_0)) }
+        if val == "Always" || val == "always" { return .Some(("compare_func::always", .Metal2_0)) }
+        return .None
+    }
+    if key == "reduction" || key == "reduction_mode" {
+        if val == "WeightedAverage" || val == "weighted_average" { return .Some(("reduction::weighted_average", .Metal2_3)) }
+        if val == "Minimum" || val == "minimum" { return .Some(("reduction::minimum", .Metal2_3)) }
+        if val == "Maximum" || val == "maximum" { return .Some(("reduction::maximum", .Metal2_3)) }
+        return .None
+    }
+    .None
+}
+
+/// Built-in math constants (MSL Tables 6.5–6.7).
+pub fn lookup_math_const(name: str) -> Option<Scalar> {
+    if name == "M_E_F" || name == "M_LOG2E_F" || name == "M_LOG10E_F" || name == "M_LN2_F"
+        || name == "M_LN10_F" || name == "M_PI_F" || name == "M_PI_2_F" || name == "M_PI_4_F"
+        || name == "M_1_PI_F" || name == "M_2_PI_F" || name == "M_2_SQRTPI_F"
+        || name == "M_SQRT2_F" || name == "M_SQRT1_2_F" || name == "MAXFLOAT" || name == "HUGE_VALF" || name == "INFINITY" || name == "NAN"
+        || name == "FLT_MIN" || name == "FLT_MAX" || name == "FLT_EPSILON"
+    {
+        return .Some(.F32)
+    }
+    if name == "M_E_H" || name == "M_LOG2E_H" || name == "M_LOG10E_H" || name == "M_LN2_H"
+        || name == "M_LN10_H" || name == "M_PI_H" || name == "M_PI_2_H" || name == "M_PI_4_H"
+        || name == "M_1_PI_H" || name == "M_2_PI_H" || name == "M_2_SQRTPI_H"
+        || name == "M_SQRT2_H" || name == "M_SQRT1_2_H" || name == "MAXHALF" || name == "HUGE_VALH"
+        || name == "HALF_MIN" || name == "HALF_MAX" || name == "HALF_EPSILON"
+    {
+        return .Some(.F16)
+    }
+    if name == "M_E_BF" || name == "M_LOG2E_BF" || name == "M_LOG10E_BF" || name == "M_LN2_BF"
+        || name == "M_LN10_BF" || name == "M_PI_BF" || name == "M_PI_2_BF" || name == "M_PI_4_BF"
+        || name == "M_1_PI_BF" || name == "M_2_PI_BF" || name == "M_2_SQRTPI_BF"
+        || name == "M_SQRT2_BF" || name == "M_SQRT1_2_BF" || name == "HUGE_VALBF"
+    {
+        return .Some(.Bf16)
+    }
+    .None
+}
+
+/// Category of an MSL standard library function (MSL Chapters 2, 6, and 7).
+@derive(Copy, Eq, Show)
+pub enum StdFnKind {
+    FloatUnary        // T -> T (float/vec of float)
+    FloatBinary       // (T, T) -> T
+    FloatTernary      // (T, T, T) -> T
+    FloatOrIntUnary   // T -> T (numeric)
+    FloatOrIntBinary  // (T, T) -> T
+    FloatOrIntTernary // (T, T, T) -> T
+    IntUnary          // T -> T (int)
+    IntBinary         // (T, T) -> T
+    IntTernary        // (T, T, T) -> T
+    IntQuaternary     // (T, T, u32, u32) -> T
+    AbsDiff           // (T, T) -> unsigned T
+    Deinterleave      // (u16|u32|u64) -> vec2<u8|u16|u32> (MSL 4.1)
+    Interleave        // (u8|u16|u32, ...) -> u16|u32|u64 (MSL 4.1)
+    Ilogb             // (T) -> i32 / intN
+    FloatOutRef       // frexp/modf/sincos(x, mut out) -> T
+    RelVecUnary       // T -> bool or boolN
+    RelVecBinary      // (T, T) -> bool or boolN
+    RelAnyAll         // bool/boolN -> bool
+    Select            // (T, T, bool/boolN) -> T
+    Dot               // (vecN<F>, vecN<F>) -> F
+    Cross             // (vec3<F>, vec3<F>) -> vec3<F>
+    Length            // (vecN<F>) -> F
+    Distance          // (vecN<F>, vecN<F>) -> F
+    Normalize         // (vecN<F>) -> vecN<F>
+    Reflect           // (vecN<F>, vecN<F>) -> vecN<F>
+    Refract           // (vecN<F>, vecN<F>, F) -> vecN<F>
+    Faceforward       // (vecN<F>, vecN<F>, vecN<F>) -> vecN<F>
+    Determinant       // (matNxN<F>) -> F
+    Transpose         // (matCxR<F>) -> matRxC<F>
+    MakeFilledMatrix  // make_filled_matrix<T, C, R>(val) (Metal 2.3+)
+    SimdgroupMatVoid  // simdgroup_load/store/multiply/multiply_accumulate
+    SimdgroupMatFill  // make_filled_simdgroup_matrix<T, C, R>(val)
+    Barrier           // threadgroup_barrier / simdgroup_barrier
+    YieldSimdgroup    // yield_simdgroup(uint) (Metal 4.1+)
+    CriticalSection   // critical_section(pred, body) (Metal 4.1+)
+    SimdReduce        // T -> T
+    SimdShuffle       // (T, u16/u32) -> T
+    SimdShuffleFill   // (T, T, u16, u16?) -> T
+    SimdBoolPred      // (bool) -> bool
+    SimdIsFirst       // () -> bool
+    SimdIsHelper      // () -> bool (fragment only)
+    SimdVoteFn        // simd_ballot / simd_active_threads_mask
+    QuadVoteFn        // quad_ballot / quad_active_threads_mask
+    FragDeriv         // T -> T (fragment only: dfdx, dfdy, fwidth)
+    FragDiscard       // () -> void (fragment only)
+    FragNumSamples    // () -> u32
+    FragSamplePos     // (u32) -> Vec2<f32>
+    PackToU32         // vec -> u32
+    PackToU32V4       // vec -> u32 (Metal 4.0+)
+    PackToU16         // vec -> u16
+    UnpackToF32Vec4   // u32 -> Vec4<f32>
+    UnpackToF32Vec4V4 // u32 -> Vec4<f32> (Metal 4.0+)
+    UnpackToF32Vec2   // u32 -> Vec2<f32>
+    UnpackToF16Vec4   // u32 -> Vec4<f16>
+    UnpackToF16Vec4V4 // u32 -> Vec4<f16> (Metal 4.0+)
+    UnpackToF16Vec2   // u32 -> Vec2<f16>
+    UnpackToF32Vec3   // u16 -> Vec3<f32>
+    UnpackToF16Vec3   // u16 -> Vec3<f16>
+    AtomicLoad
+    AtomicStore
+    AtomicFetchOp     // fetch_add/sub/min/max/and/or/xor/exchange
+    AtomicModify64    // atomic_min_explicit / atomic_max_explicit -> void (2.4+)
+    AtomicCasWeak
+    AtomicFence
+    AtomicNotify      // atomic_notify_{one,all}_simdgroup (Metal 4.1+)
+    AtomicWait        // atomic_wait[_explicit]_simdgroup (Metal 4.1+)
+    AtomicWaitVal     // atomic_wait_value[_explicit]_simdgroup (Metal 4.1+)
+    AtomicWaitPred    // atomic_wait_with_predicate_explicit_simdgroup (Metal 4.1+)
+    MakeUniform       // make_uniform(x)
+    MakeArrayRef      // make_array_ref(ptr, n)
+    AsConst           // as_const(x) (Metal 4.0+)
+    MetalMove         // metal_move(x) -> metal::move(x)
+    TupleGet          // get<I>(x) -> metal::get<I>(x) (Metal 4.1+)
+    AssertCall        // assert(cond) (<metal_assert>)
+    CopyCmd           // copy_command(dst, src) (<metal_command_buffer>, Metal 2.3+)
+    IsFnConstDefined
+    AsType
+    StaticCast
+    SizeOf
+    AlignOf
+    PlacementNew      // placement_new<T>(ptr) (MSL 4.1)
+    SampleLod         // level / bias / min_lod_clamp / gradient2d / gradient3d / gradientcube
+    NullCheck         // is_null_texture / is_null_acceleration_structure / ...
+    CurveEval         // bezier* / bspline* / hermite* / catmull_rom* (<metal_curves>, MSL 3.1)
+    PackedNumPack     // pack<Format, ...>(v) (MSL 4.1)
+    PackedNumUnpack   // unpack<T>(x) (MSL 4.1)
+    QuantHelper       // on-demand quantization/microscaling inline helpers
+    RenderHelper      // on-demand fast-rendering inline helpers
+    MppReduce         // reduce_rows / reduce_columns (MSL 4.0)
+    MppBoolFn         // is_iterator_compatible (MSL 4.0)
+    MatMul2dDescCtor
+    Conv2dDescCtor
+    RayCtor
+    RenderCmdCtor
+    ComputeCmdCtor
+    VrrDecoderCtor
+    OsLogCtor
+}
+
+/// Looks up an MSL standard library function by name (supports `fast::` / `precise::` via caller).
+pub fn lookup_std_fn(name: str) -> Option<StdFnKind> {
+    // §6.3 Common & §6.4 Integer
+    if name == "clamp" || name == "max3" || name == "min3" || name == "median3" { return .Some(.FloatOrIntTernary) }
+    if name == "min" || name == "max" { return .Some(.FloatOrIntBinary) }
+    if name == "abs" { return .Some(.FloatOrIntUnary) }
+    if name == "mix" || name == "smoothstep" || name == "fma" || name == "fmax3" || name == "fmin3" || name == "fmedian3" {
+        return .Some(.FloatTernary)
+    }
+    if name == "saturate" || name == "sign" { return .Some(.FloatUnary) }
+    if name == "step" { return .Some(.FloatBinary) }
+    if name == "clz" || name == "ctz" || name == "popcount" || name == "reverse_bits" { return .Some(.IntUnary) }
+    if name == "absdiff" { return .Some(.AbsDiff) }
+    if name == "addsat" || name == "hadd" || name == "rhadd" || name == "subsat"
+        || name == "mul24" || name == "mulhi" || name == "rotate"
+    {
+        return .Some(.IntBinary)
+    }
+    if name == "mad24" || name == "madhi" || name == "madsat" || name == "extract_bits" {
+        return .Some(.IntTernary)
+    }
+    if name == "insert_bits" { return .Some(.IntQuaternary) }
+    if name == "deinterleave" { return .Some(.Deinterleave) }
+    if name == "interleave" { return .Some(.Interleave) }
+
+    // §6.5 Relational
+    if name == "isfinite" || name == "isinf" || name == "isnan" || name == "isnormal" || name == "signbit" || name == "not" {
+        return .Some(.RelVecUnary)
+    }
+    if name == "isordered" || name == "isunordered" { return .Some(.RelVecBinary) }
+    if name == "all" || name == "any" { return .Some(.RelAnyAll) }
+    if name == "select" { return .Some(.Select) }
+
+    // §6.6 Math
+    if name == "acos" || name == "acosh" || name == "acospi"
+        || name == "asin" || name == "asinh" || name == "asinpi"
+        || name == "atan" || name == "atanh" || name == "atanpi"
+        || name == "ceil" || name == "cos" || name == "cosh" || name == "cospi"
+        || name == "exp" || name == "exp2" || name == "exp10"
+        || name == "fabs" || name == "floor" || name == "fract"
+        || name == "log" || name == "log2" || name == "log10"
+        || name == "rint" || name == "round" || name == "rsqrt"
+        || name == "sin" || name == "sinh" || name == "sinpi"
+        || name == "sqrt" || name == "tan" || name == "tanh" || name == "tanpi"
+        || name == "trunc"
+    {
+        return .Some(.FloatUnary)
+    }
+    if name == "atan2" || name == "atan2pi" || name == "copysign" || name == "divide"
+        || name == "fdim" || name == "fmax" || name == "fmin" || name == "fmod"
+        || name == "ldexp" || name == "nextafter" || name == "pow" || name == "powr"
+    {
+        return .Some(.FloatBinary)
+    }
+    if name == "ilogb" { return .Some(.Ilogb) }
+    if name == "frexp" || name == "modf" || name == "sincos" { return .Some(.FloatOutRef) }
+
+    // §6.7 Matrix
+    if name == "determinant" { return .Some(.Determinant) }
+    if name == "transpose" { return .Some(.Transpose) }
+    if name == "make_filled_matrix" { return .Some(.MakeFilledMatrix) }
+
+    // §6.8 SIMD-group matrix
+    if name == "simdgroup_load" || name == "simdgroup_store"
+        || name == "simdgroup_multiply" || name == "simdgroup_multiply_accumulate"
+    {
+        return .Some(.SimdgroupMatVoid)
+    }
+    if name == "make_filled_simdgroup_matrix" { return .Some(.SimdgroupMatFill) }
+
+    // §6.9 Geometric
+    if name == "dot" { return .Some(.Dot) }
+    if name == "cross" { return .Some(.Cross) }
+    if name == "length" || name == "length_squared" { return .Some(.Length) }
+    if name == "distance" || name == "distance_squared" { return .Some(.Distance) }
+    if name == "normalize" { return .Some(.Normalize) }
+    if name == "reflect" { return .Some(.Reflect) }
+    if name == "refract" { return .Some(.Refract) }
+    if name == "faceforward" { return .Some(.Faceforward) }
+
+    // §6.10 Sync & SIMD/Quad-group (Tables 6.14–6.18)
+    if name == "threadgroup_barrier" || name == "simdgroup_barrier" { return .Some(.Barrier) }
+    if name == "yield_simdgroup" { return .Some(.YieldSimdgroup) }
+    if name == "critical_section" { return .Some(.CriticalSection) }
+    if name == "simd_sum" || name == "simd_product" || name == "simd_min" || name == "simd_max"
+        || name == "simd_and" || name == "simd_or" || name == "simd_xor"
+        || name == "simd_prefix_inclusive_sum" || name == "simd_prefix_exclusive_sum"
+        || name == "simd_prefix_inclusive_product" || name == "simd_prefix_exclusive_product"
+        || name == "simd_broadcast_first"
+        || name == "quad_sum" || name == "quad_product" || name == "quad_min" || name == "quad_max"
+        || name == "quad_and" || name == "quad_or" || name == "quad_xor"
+        || name == "quad_prefix_inclusive_sum" || name == "quad_prefix_exclusive_sum"
+        || name == "quad_prefix_inclusive_product" || name == "quad_prefix_exclusive_product"
+        || name == "quad_broadcast_first"
+    {
+        return .Some(.SimdReduce)
+    }
+    if name == "simd_shuffle" || name == "simd_shuffle_down" || name == "simd_shuffle_up"
+        || name == "simd_shuffle_rotate_down" || name == "simd_shuffle_rotate_up"
+        || name == "simd_shuffle_xor" || name == "simd_broadcast"
+        || name == "quad_shuffle" || name == "quad_shuffle_down" || name == "quad_shuffle_up"
+        || name == "quad_shuffle_rotate_down" || name == "quad_shuffle_rotate_up"
+        || name == "quad_shuffle_xor" || name == "quad_broadcast"
+    {
+        return .Some(.SimdShuffle)
+    }
+    if name == "simd_shuffle_and_fill_down" || name == "simd_shuffle_and_fill_up"
+        || name == "quad_shuffle_and_fill_down" || name == "quad_shuffle_and_fill_up"
+    {
+        return .Some(.SimdShuffleFill)
+    }
+    if name == "simd_any" || name == "simd_all" || name == "quad_any" || name == "quad_all" {
+        return .Some(.SimdBoolPred)
+    }
+    if name == "simd_is_first" || name == "quad_is_first" { return .Some(.SimdIsFirst) }
+    if name == "simd_is_helper_thread" || name == "quad_is_helper_thread" { return .Some(.SimdIsHelper) }
+    if name == "simd_ballot" || name == "simd_active_threads_mask" { return .Some(.SimdVoteFn) }
+    if name == "quad_ballot" || name == "quad_active_threads_mask" { return .Some(.QuadVoteFn) }
+
+    // §6.11 Fragment-only
+    if name == "dfdx" || name == "dfdy" || name == "fwidth" { return .Some(.FragDeriv) }
+    if name == "discard_fragment" { return .Some(.FragDiscard) }
+    if name == "get_num_samples" { return .Some(.FragNumSamples) }
+    if name == "get_sample_position" { return .Some(.FragSamplePos) }
+
+    // §6.15 Pack & unpack
+    if name == "pack_float_to_unorm4x8" || name == "pack_float_to_snorm4x8"
+        || name == "pack_half_to_unorm4x8" || name == "pack_half_to_snorm4x8"
+        || name == "pack_float_to_srgb_unorm4x8" || name == "pack_half_to_srgb_unorm4x8"
+        || name == "pack_float_to_unorm2x16" || name == "pack_float_to_snorm2x16"
+        || name == "pack_half_to_unorm2x16" || name == "pack_half_to_snorm2x16"
+        || name == "pack_float_to_unorm10a2" || name == "pack_half_to_unorm10a2"
+    {
+        return .Some(.PackToU32)
+    }
+    if name == "pack_float_to_snorm10a2" || name == "pack_half_to_snorm10a2" {
+        return .Some(.PackToU32V4)
+    }
+    if name == "pack_float_to_unorm565" || name == "pack_half_to_unorm565" {
+        return .Some(.PackToU16)
+    }
+    if name == "unpack_unorm4x8_to_float" || name == "unpack_snorm4x8_to_float"
+        || name == "unpack_unorm4x8_srgb_to_float" || name == "unpack_unorm10a2_to_float"
+    {
+        return .Some(.UnpackToF32Vec4)
+    }
+    if name == "unpack_snorm10a2_to_float" { return .Some(.UnpackToF32Vec4V4) }
+    if name == "unpack_unorm4x8_to_half" || name == "unpack_snorm4x8_to_half"
+        || name == "unpack_unorm4x8_srgb_to_half" || name == "unpack_unorm10a2_to_half"
+    {
+        return .Some(.UnpackToF16Vec4)
+    }
+    if name == "unpack_snorm10a2_to_half" { return .Some(.UnpackToF16Vec4V4) }
+    if name == "unpack_unorm2x16_to_float" || name == "unpack_snorm2x16_to_float" { return .Some(.UnpackToF32Vec2) }
+    if name == "unpack_unorm2x16_to_half" || name == "unpack_snorm2x16_to_half" { return .Some(.UnpackToF16Vec2) }
+    if name == "unpack_unorm565_to_float" { return .Some(.UnpackToF32Vec3) }
+    if name == "unpack_unorm565_to_half" { return .Some(.UnpackToF16Vec3) }
+
+    // §6.16 Atomics
+    if name == "atomic_load" || name == "atomic_load_explicit" { return .Some(.AtomicLoad) }
+    if name == "atomic_store" || name == "atomic_store_explicit" { return .Some(.AtomicStore) }
+    if name == "atomic_exchange" || name == "atomic_exchange_explicit"
+        || name == "atomic_fetch_add" || name == "atomic_fetch_add_explicit"
+        || name == "atomic_fetch_sub" || name == "atomic_fetch_sub_explicit"
+        || name == "atomic_fetch_min" || name == "atomic_fetch_min_explicit"
+        || name == "atomic_fetch_max" || name == "atomic_fetch_max_explicit"
+        || name == "atomic_fetch_and" || name == "atomic_fetch_and_explicit"
+        || name == "atomic_fetch_or" || name == "atomic_fetch_or_explicit"
+        || name == "atomic_fetch_xor" || name == "atomic_fetch_xor_explicit"
+    {
+        return .Some(.AtomicFetchOp)
+    }
+    if name == "atomic_min" || name == "atomic_min_explicit" || name == "atomic_max" || name == "atomic_max_explicit" {
+        return .Some(.AtomicModify64)
+    }
+    if name == "atomic_compare_exchange_weak_explicit" { return .Some(.AtomicCasWeak) }
+    if name == "atomic_thread_fence" { return .Some(.AtomicFence) }
+    if name == "atomic_notify_one_simdgroup" || name == "atomic_notify_all_simdgroup" { return .Some(.AtomicNotify) }
+    if name == "atomic_wait_simdgroup" || name == "atomic_wait_explicit_simdgroup" { return .Some(.AtomicWait) }
+    if name == "atomic_wait_value_simdgroup" || name == "atomic_wait_value_explicit_simdgroup" { return .Some(.AtomicWaitVal) }
+    if name == "atomic_wait_with_predicate_explicit_simdgroup" { return .Some(.AtomicWaitPred) }
+    if name == "make_uniform" { return .Some(.MakeUniform) }
+    if name == "make_array_ref" { return .Some(.MakeArrayRef) }
+    if name == "as_const" { return .Some(.AsConst) }
+    if name == "metal_move" { return .Some(.MetalMove) }
+    if name == "get" { return .Some(.TupleGet) }
+    if name == "assert" { return .Some(.AssertCall) }
+    if name == "copy_command" { return .Some(.CopyCmd) }
+
+    // §5.8.1, §2.23, §2.5, §6.2, §6.13, §2.15, §2.17
+    if name == "is_function_constant_defined" { return .Some(.IsFnConstDefined) }
+    if name == "as_type" { return .Some(.AsType) }
+    if name == "static_cast" { return .Some(.StaticCast) }
+    if name == "size_of" || name == "sizeof" { return .Some(.SizeOf) }
+    if name == "align_of" || name == "alignof" { return .Some(.AlignOf) }
+    if name == "placement_new" { return .Some(.PlacementNew) }
+    if name == "level" || name == "bias" || name == "min_lod_clamp"
+        || name == "gradient2d" || name == "gradient3d" || name == "gradientcube"
+    {
+        return .Some(.SampleLod)
+    }
+    if name == "is_null_texture" || name == "is_null_acceleration_structure"
+        || name == "is_null_instance_acceleration_structure"
+        || name == "is_null_primitive_acceleration_structure"
+        || name == "is_null_intersection_function_table" || name == "is_null_visible_function_table"
+        || name == "is_null_tensor" || name == "is_null_function_handle"
+    {
+        return .Some(.NullCheck)
+    }
+
+    // §6.19.7 Curve utility functions (<metal_curves>, Metal 3.1+, Table 6.35)
+    if name == "bezier" || name == "bezier_derivative" || name == "bezier_second_derivative"
+        || name == "bspline" || name == "bspline_derivative" || name == "bspline_second_derivative"
+        || name == "hermite" || name == "hermite_derivative" || name == "hermite_second_derivative"
+        || name == "catmull_rom" || name == "catmull_rom_derivative" || name == "catmull_rom_second_derivative"
+    {
+        return .Some(.CurveEval)
+    }
+
+    // §2.21 Packed numeric
+    if name == "pack" { return .Some(.PackedNumPack) }
+    if name == "unpack" { return .Some(.PackedNumUnpack) }
+
+    // Quantization & microscaling inline helpers
+    if name == "ue8m0_to_f32" || name == "ue8m0_to_f16" || name == "f32_to_ue8m0" || name == "mx_shared_exp_ue8m0"
+        || name == "unpack_int2x4" || name == "unpack_uint2x4" || name == "pack_int2x4" || name == "pack_uint2x4"
+        || name == "fp8_e4m3_to_f16" || name == "fp8_e4m3_to_f32" || name == "f32_to_fp8_e4m3"
+        || name == "fp8_e5m2_to_f32" || name == "f32_to_fp8_e5m2"
+        || name == "nvfp4_unpack16_f16" || name == "nvfp4_unpack16_f32"
+        || name == "nvfp4_pack16_f16" || name == "nvfp4_pack16_f32" || name == "nvfp4_compute_scale_e4m3"
+        || name == "mxfp4_unpack16_f16" || name == "mxfp4_unpack16_f32" || name == "mxfp4_pack16_f16"
+        || name == "mxfp8_e4m3_unpack8_f16" || name == "mxfp8_e5m2_unpack8_f16"
+    {
+        return .Some(.QuantHelper)
+    }
+
+    // Fast-rendering inline helpers
+    if name == "oct_encode_f16" || name == "oct_decode_f16"
+        || name == "oct_encode_snorm16x2" || name == "oct_decode_snorm16x2"
+        || name == "oct_encode_unorm8x2" || name == "oct_decode_unorm8x2"
+        || name == "pack_rg11b10f" || name == "unpack_rg11b10f"
+        || name == "pack_rgb9e5" || name == "unpack_rgb9e5"
+        || name == "visbuf_pack" || name == "visbuf_cluster" || name == "visbuf_prim" || name == "barycentric_persp_uv"
+        || name == "sphere_outside_plane" || name == "aabb_outside_plane"
+        || name == "cone_backface_culled" || name == "hiz_mip_level"
+        || name == "morton2d_encode" || name == "morton2d_decode"
+        || name == "simd_compact_rank" || name == "simd_compact_count"
+    {
+        return .Some(.RenderHelper)
+    }
+
+    // §7 Metal Performance Primitives & object constructors
+    if name == "reduce_rows" || name == "reduce_columns" { return .Some(.MppReduce) }
+    if name == "is_iterator_compatible" { return .Some(.MppBoolFn) }
+    if name == "matmul2d_descriptor" || name == "MatMul2dDescriptor" { return .Some(.MatMul2dDescCtor) }
+    if name == "convolution2d_descriptor" || name == "Conv2dDescriptor" { return .Some(.Conv2dDescCtor) }
+    if name == "ray" || name == "Ray" { return .Some(.RayCtor) }
+    if name == "render_command" || name == "RenderCommand" { return .Some(.RenderCmdCtor) }
+    if name == "compute_command" || name == "ComputeCommand" { return .Some(.ComputeCmdCtor) }
+    if name == "rasterization_rate_map_decoder" || name == "RasterRateMapDecoder" { return .Some(.VrrDecoderCtor) }
+    if name == "os_log" || name == "OsLog" { return .Some(.OsLogCtor) }
+
+    .None
+}
+
+/// Escapes identifiers that collide with C++17 or MSL reserved keywords.
+pub fn escape_msl_ident(name: str) -> str {
+    if name == "alignas" || name == "alignof" || name == "asm" || name == "auto"
+        || name == "case" || name == "catch" || name == "class" || name == "const_cast"
+        || name == "constexpr" || name == "decltype" || name == "default" || name == "delete"
+        || name == "do" || name == "double" || name == "dynamic_cast" || name == "explicit"
+        || name == "export" || name == "extern" || name == "final" || name == "friend"
+        || name == "goto" || name == "inline" || name == "mutable" || name == "namespace"
+        || name == "new" || name == "noexcept" || name == "nullptr" || name == "operator"
+        || name == "override" || name == "private" || name == "protected" || name == "public"
+        || name == "register" || name == "reinterpret_cast" || name == "signed" || name == "sizeof"
+        || name == "static" || name == "static_assert" || name == "static_cast" || name == "switch"
+        || name == "template" || name == "this" || name == "thread_local" || name == "throw"
+        || name == "try" || name == "typedef" || name == "typeid" || name == "typename"
+        || name == "union" || name == "unsigned" || name == "using" || name == "virtual"
+        || name == "volatile" || name == "device" || name == "constant" || name == "thread"
+        || name == "threadgroup" || name == "kernel" || name == "vertex" || name == "fragment"
+    {
+        return "_bm_$name"
+    }
+    name.clone()
+}

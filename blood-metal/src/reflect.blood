@@ -1,0 +1,683 @@
+namespace blood_metal
+
+priv fn j_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c == 8 {
+            b.push_str("\\b")
+        } else if c == 12 {
+            b.push_str("\\f")
+        } else if c < 32 {
+            b.push_str("\\u00")
+            b.push_byte(diag_hex_digit(c / 16))
+            b.push_byte(diag_hex_digit(c % 16))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn collect_header_names(h: RequiredHeaders) -> Vec<str> {
+    let out: Vec<str> = ["<metal_stdlib>"]
+    if h.simdgroup_matrix { out.push("<metal_simdgroup_matrix>") }
+    if h.raytracing { out.push("<metal_raytracing>") }
+    if h.curves { out.push("<metal_curves>") }
+    if h.mesh { out.push("<metal_mesh>") }
+    if h.interpolate { out.push("<metal_interpolate>") }
+    if h.vertex_value { out.push("<metal_vertex_value>") }
+    if h.packed_numeric || h.quant_fp8_scale || h.quant_nvfp4 || h.quant_mxfp { out.push("<metal_packed_numeric>") }
+    if h.tensor || h.mpp { out.push("<metal_tensor>") }
+    if h.cooperative_tensor { out.push("<metal_cooperative_tensor>") }
+    if h.logging { out.push("<metal_logging>") }
+    if h.command_buffer { out.push("<metal_command_buffer>") }
+    if h.mpp { out.push("<MetalPerformancePrimitives/MetalPerformancePrimitives.h>") }
+    if h.tuple { out.push("<metal_tuple>") }
+    if h.assert_hdr { out.push("<metal_assert>") }
+    out
+}
+
+/// Emits JSON reflection metadata (MSL version, headers, structs/unions with byte layouts
+/// and argument-buffer `@id` slots, function constants, entry points, and instantiations).
+pub fn emit_reflection_json(cm: CheckedModule) -> str {
+    let has_chip = !(cm.options.chip is .Any)
+    let empty_applied: Vec<str> = []
+    let reports: Vec<KernelMemReport> = if has_chip {
+        analyze_module_memory(cm, empty_applied)
+    } else {
+        []
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    if has_chip {
+        let spec = effective_chip_spec(cm.options)
+        b.push_str("  \"target_chip\": {\"id\": ")
+        j_str(mut b, spec.id)
+        b.push_str(", \"name\": ")
+        j_str(mut b, spec.name)
+        b.push_str(", \"gpu_cores\": ")
+        b.push_u64(spec.gpu_cores.to_u64())
+        b.push_str(", \"gpu_gen\": ")
+        b.push_u64(spec.gpu_gen.to_u64())
+        b.push_str(", \"die_count\": ")
+        b.push_str(std.text.show(spec.die_count))
+        b.push_str(", \"dram_bw_gbps_x10\": ")
+        b.push_str(std.text.show(spec.dram_bw_gbps_x10))
+        b.push_str(", \"dram_bw_quoted_gbps\": ")
+        b.push_u64(spec.dram_bw_quoted_gbps)
+        b.push_str(", \"gpu_l2_bytes\": ")
+        b.push_str(std.text.show(spec.gpu_l2_bytes))
+        b.push_str(", \"slc_bytes\": ")
+        b.push_u64(spec.slc_bytes)
+        b.push_str(", \"reg_file_bytes_per_core\": ")
+        b.push_str(std.text.show(spec.reg_file_bytes_per_core))
+        b.push_str(", \"dram_ridge_fp32_x10\": ")
+        b.push_u64(spec.dram_ridge_fp32_x10())
+        b.push_str(", \"has_dynamic_caching\": ")
+        b.push_str(if spec.has_dynamic_caching { "true" } else { "false" })
+        b.push_str(", \"has_neural_accelerators\": ")
+        b.push_str(if spec.has_neural_accelerators { "true" } else { "false" })
+        b.push_str(", \"has_native_fp8\": ")
+        b.push_str(if spec.has_native_fp8 { "true" } else { "false" })
+        b.push_str("},\n")
+    }
+    b.push_str("  \"language_version\": ")
+    j_str(mut b, cm.options.version.std_flag())
+    b.push_str(",\n  \"metal_version_code\": ")
+    b.push_u64(cm.options.version.code().to_u64())
+    let mtl_lv = mtl_language_version(cm.options.version)
+    b.push_str(",\n  \"mtl_language_version\": {\"name\": ")
+    j_str(mut b, mtl_lv.0)
+    b.push_str(", \"raw_value\": ")
+    b.push_u64(mtl_lv.1)
+    b.push_str("},\n  \"gpu_family\": {\"name\": ")
+    j_str(mut b, cm.options.gpu_family.canonical_name())
+    b.push_str(", \"mtl_enum\": ")
+    j_str(mut b, cm.options.gpu_family.mtl_enum_name())
+    if cm.options.gpu_family.raw_value() is .Some(grv) {
+        b.push_str(", \"raw_value\": ")
+        b.push_u64(grv)
+    } else {
+        b.push_str(", \"raw_value\": null")
+    }
+    b.push_str(", \"forward_compatible\": ")
+    b.push_str(if cm.options.gpu_family.is_forward_compatible() { "true" } else { "false" })
+    b.push_str(", \"deprecated\": ")
+    b.push_str(if cm.options.gpu_family.is_deprecated() { "true" } else { "false" })
+    b.push_str(", \"has_neural_accelerators\": ")
+    b.push_str(if cm.options.gpu_family.has_neural_accelerators() { "true" } else { "false" })
+    b.push_str(", \"has_native_fp8\": ")
+    b.push_str(if cm.options.gpu_family.has_native_fp8() { "true" } else { "false" })
+    b.push_str("},\n  \"min_required_gpu_family\": {\"name\": ")
+    j_str(mut b, cm.min_gpu_family.canonical_name())
+    b.push_str(", \"mtl_enum\": ")
+    j_str(mut b, cm.min_gpu_family.mtl_enum_name())
+    if cm.min_gpu_family.raw_value() is .Some(mrv) {
+        b.push_str(", \"raw_value\": ")
+        b.push_u64(mrv)
+    } else {
+        b.push_str(", \"raw_value\": null")
+    }
+    b.push_str("},\n  \"deployment_os_version\": ")
+    j_str(mut b, format_deployment_os_version(cm.options.deployment_os_version))
+    b.push_str(",\n  \"deployment_os_version_code\": ")
+    b.push_u64(cm.options.deployment_os_version.to_u64())
+
+    let arch_s = cm.options.arch.as_str()
+    let mtl_mm = mtl_math_mode(cm.options.math_mode)
+    let mtl_fp = mtl_math_fp_functions(cm.options.fp32_functions)
+    let mtl_rm = mtl_fp_conv_rounding(cm.options.rtz_fp_conversion)
+    b.push_str(",\n  \"compile_options\": {")
+    b.push_str("\"platform\": ")
+    j_str(mut b, platform_str(cm.options.platform))
+    b.push_str(", \"gpu_family\": ")
+    j_str(mut b, cm.options.gpu_family.canonical_name())
+    if !arch_s.is_empty() {
+        b.push_str(", \"arch\": ")
+        j_str(mut b, arch_s)
+    }
+    b.push_str(", \"deployment_os_version\": ")
+    j_str(mut b, format_deployment_os_version(cm.options.deployment_os_version))
+    b.push_str(", \"math_mode\": ")
+    j_str(mut b, math_mode_str(cm.options.math_mode))
+    b.push_str(", \"mtl_math_mode\": {\"name\": ")
+    j_str(mut b, mtl_mm.0)
+    b.push_str(", \"raw_value\": ")
+    b.push_u64(mtl_mm.1)
+    b.push_str("}, \"fp32_functions\": ")
+    j_str(mut b, fp32_functions_str(cm.options.fp32_functions))
+    b.push_str(", \"mtl_math_floating_point_functions\": {\"name\": ")
+    j_str(mut b, mtl_fp.0)
+    b.push_str(", \"raw_value\": ")
+    b.push_u64(mtl_fp.1)
+    b.push_str("}, \"rtz_fp_conversion\": ")
+    b.push_str(if cm.options.rtz_fp_conversion { "true" } else { "false" })
+    b.push_str(", \"mtl_fp_conversion_rounding_mode\": {\"name\": ")
+    j_str(mut b, mtl_rm.0)
+    b.push_str(", \"raw_value\": ")
+    b.push_u64(mtl_rm.1)
+    b.push_str("}, \"preserve_invariance\": ")
+    b.push_str(if cm.options.preserve_invariance { "true" } else { "false" })
+    b.push_str(", \"enable_logging\": ")
+    b.push_str(if cm.options.enable_logging { "true" } else { "false" })
+    if cm.options.max_threads_per_tg is .Some(mt) {
+        b.push_str(", \"max_total_threads_per_threadgroup\": ")
+        b.push_u64(mt)
+    }
+    b.push_str(", \"texture_write_rounding_mode\": ")
+    j_str(mut b, tex_write_rounding_str(cm.options.tex_write_rounding))
+    let rflags = cm.options.recommended_metal_flags()
+    b.push_str(", \"recommended_metal_flags\": [")
+    for fi in 0..rflags.len() {
+        if fi > 0 { b.push_str(", ") }
+        j_str(mut b, rflags[fi])
+    }
+    b.push_str("]}")
+
+    let hdrs = collect_header_names(cm.headers)
+    b.push_str(",\n  \"headers\": [")
+    for hi in 0..hdrs.len() {
+        if hi > 0 { b.push_str(", ") }
+        j_str(mut b, hdrs[hi])
+    }
+    b.push_str("],\n  \"structs\": [")
+
+    for i in 0..cm.struct_order.len() {
+        let si = cm.struct_order[i]
+        let sl = cm.ts.structs[si].clone()
+        if i > 0 { b.push_byte(',') }
+        b.push_str("\n    {\"name\": ")
+        j_str(mut b, sl.name)
+        b.push_str(", \"size\": ")
+        b.push_u64(sl.size)
+        b.push_str(", \"align\": ")
+        b.push_u64(sl.align)
+        b.push_str(", \"is_arg_buffer\": ")
+        b.push_str(if sl.is_arg_buffer { "true" } else { "false" })
+        b.push_str(", \"fields\": [")
+        for fi in 0..sl.fields.len() {
+            let f = sl.fields[fi].clone()
+            if fi > 0 { b.push_str(", ") }
+            b.push_str("{\"name\": ")
+            j_str(mut b, f.name)
+            b.push_str(", \"type\": ")
+            j_str(mut b, f.msl_type)
+            b.push_str(", \"offset\": ")
+            b.push_u64(f.offset)
+            b.push_str(", \"size\": ")
+            b.push_u64(f.size)
+            b.push_str(", \"align\": ")
+            b.push_u64(f.align)
+            if fi < cm.struct_field_tys[si].len() {
+                let fdt = mtl_data_type(cm.ts, cm.struct_field_tys[si][fi])
+                b.push_str(", \"mtl_data_type\": ")
+                j_str(mut b, fdt.0)
+                b.push_str(", \"mtl_data_type_raw\": ")
+                b.push_u64(fdt.1)
+            }
+            if f.arg_id is .Some(aid) {
+                b.push_str(", \"arg_id\": ")
+                b.push_u64(aid)
+            }
+            b.push_byte('}')
+        }
+        b.push_str("]}")
+    }
+    if cm.struct_order.len() > 0 { b.push_str("\n  ") }
+    b.push_str("],\n  \"unions\": [")
+
+    for ui in 0..cm.ts.unions.len() {
+        let ul = cm.ts.unions[ui].clone()
+        if ui > 0 { b.push_byte(',') }
+        b.push_str("\n    {\"name\": ")
+        j_str(mut b, ul.name)
+        b.push_str(", \"size\": ")
+        b.push_u64(ul.size)
+        b.push_str(", \"align\": ")
+        b.push_u64(ul.align)
+        b.push_str(", \"fields\": [")
+        for fi in 0..ul.fields.len() {
+            let f = ul.fields[fi].clone()
+            if fi > 0 { b.push_str(", ") }
+            b.push_str("{\"name\": ")
+            j_str(mut b, f.name)
+            b.push_str(", \"type\": ")
+            j_str(mut b, f.msl_type)
+            b.push_str(", \"size\": ")
+            b.push_u64(f.size)
+            b.push_str(", \"align\": ")
+            b.push_u64(f.align)
+            b.push_byte('}')
+        }
+        b.push_str("]}")
+    }
+    if cm.ts.unions.len() > 0 { b.push_str("\n  ") }
+    b.push_str("],\n  \"function_constants\": [")
+
+    let fc_written: u64 = 0
+    for ci in 0..cm.const_infos.len() {
+        let info = cm.const_infos[ci].clone()
+        if info.kind is .FnConst { index } {
+            if fc_written > 0 { b.push_byte(',') }
+            fc_written += 1
+            b.push_str("\n    {\"name\": ")
+            j_str(mut b, info.name)
+            b.push_str(", \"index\": ")
+            b.push_u64(index)
+            b.push_str(", \"type\": ")
+            j_str(mut b, format_msl_type(cm.ts, info.ty))
+            let fcdt = mtl_data_type(cm.ts, info.ty)
+            b.push_str(", \"mtl_data_type\": ")
+            j_str(mut b, fcdt.0)
+            b.push_str(", \"mtl_data_type_raw\": ")
+            b.push_u64(fcdt.1)
+            b.push_byte('}')
+        }
+    }
+    if fc_written > 0 { b.push_str("\n  ") }
+    b.push_str("],\n  \"functions\": [")
+
+    let fn_written: u64 = 0
+    for fi in 0..cm.fn_infos.len() {
+        let info = cm.fn_infos[fi].clone()
+        if !stage_is_qualified(info.stage) { continue }
+        if fn_written > 0 { b.push_byte(',') }
+        fn_written += 1
+        b.push_str("\n    {\"name\": ")
+        j_str(mut b, info.name)
+        b.push_str(", \"api_name\": ")
+        j_str(mut b, info.api_name)
+        b.push_str(", \"stage\": ")
+        j_str(mut b, stage_name(info.stage))
+        if mtl_function_type(info.stage) is .Some(mft) {
+            b.push_str(", \"mtl_function_type\": {\"name\": ")
+            j_str(mut b, mft.0)
+            b.push_str(", \"raw_value\": ")
+            b.push_u64(mft.1)
+            b.push_byte('}')
+        }
+        let max_buf: u64 = 0
+        let max_tex: u64 = 0
+        let max_smp: u64 = 0
+        for p in info.params {
+            if p.binding is .Resource { kind, index, index_expr: .None, .. } {
+                match kind {
+                    .Buffer => if index + 1 > max_buf { max_buf = index + 1 }
+                    .Texture => if index + 1 > max_tex { max_tex = index + 1 }
+                    .Sampler => if index + 1 > max_smp { max_smp = index + 1 }
+                    .Threadgroup => ()
+                }
+            }
+        }
+        b.push_str(", \"mtl4_argument_table\": {\"max_buffer_bind_count\": ")
+        b.push_u64(max_buf)
+        b.push_str(", \"max_texture_bind_count\": ")
+        b.push_u64(max_tex)
+        b.push_str(", \"max_sampler_state_bind_count\": ")
+        b.push_u64(max_smp)
+        b.push_byte('}')
+        b.push_str(", \"return_type\": ")
+        j_str(mut b, format_msl_type(cm.ts, info.ret_ty))
+        b.push_str(", \"early_fragment_tests\": ")
+        b.push_str(if info.early_fragment_tests { "true" } else { "false" })
+        b.push_str(", \"static_threadgroup_memory_bytes\": ")
+        b.push_u64(info.static_tg_mem_bytes)
+        if info.max_threads_per_tg is .Some(mt) {
+            b.push_str(", \"max_total_threads_per_threadgroup\": ")
+            b.push_u64(mt)
+        }
+        if info.req_threads_per_tg.len() > 0 {
+            b.push_str(", \"required_threads_per_threadgroup\": [")
+            for ri in 0..info.req_threads_per_tg.len() {
+                if ri > 0 { b.push_str(", ") }
+                b.push_u64(info.req_threads_per_tg[ri])
+            }
+            b.push_byte(']')
+        }
+        if info.persistent {
+            b.push_str(", \"persistent\": true")
+        }
+        if info.forward_progress_usage is .Some(fp) {
+            let mfp = mtl_forward_progress_usage(.Some(fp.clone()))
+            b.push_str(", \"forward_progress_usage\": ")
+            j_str(mut b, fp)
+            b.push_str(", \"mtl_forward_progress_usage\": {\"name\": ")
+            j_str(mut b, mfp.0)
+            b.push_str(", \"raw_value\": ")
+            b.push_u64(mfp.1)
+            b.push_byte('}')
+        }
+        if info.contention_relief is .Some(cr) {
+            let mcr = mtl_contention_relief(.Some(cr.clone()))
+            b.push_str(", \"contention_relief\": ")
+            j_str(mut b, cr)
+            b.push_str(", \"mtl_contention_relief\": {\"name\": ")
+            j_str(mut b, mcr.0)
+            b.push_str(", \"raw_value\": ")
+            b.push_u64(mcr.1)
+            b.push_byte('}')
+        }
+        if info.user_annotation is .Some(ua) {
+            b.push_str(", \"user_annotation\": ")
+            j_str(mut b, ua)
+        }
+        b.push_str(", \"bindings\": [")
+        let bw: u64 = 0
+        for p in info.params {
+            match p.binding {
+                .Resource { kind, index, index_expr, explicit } => {
+                    if bw > 0 { b.push_str(", ") }
+                    bw += 1
+                    b.push_str("{\"name\": ")
+                    j_str(mut b, p.name)
+                    b.push_str(", \"kind\": ")
+                    j_str(mut b, binding_kind_attr(kind))
+                    if index_expr is .Some(ie) {
+                        b.push_str(", \"index_expr\": ")
+                        j_str(mut b, ie)
+                    } else {
+                        b.push_str(", \"index\": ")
+                        b.push_u64(index)
+                    }
+                    b.push_str(", \"explicit\": ")
+                    b.push_str(if explicit { "true" } else { "false" })
+                    b.push_str(", \"mutable\": ")
+                    b.push_str(if p.is_mut { "true" } else { "false" })
+                    b.push_str(", \"type\": ")
+                    j_str(mut b, format_msl_type(cm.ts, p.ty))
+                    let mbt = mtl_binding_type(cm.ts, p.ty, kind)
+                    let mdt = mtl_data_type(cm.ts, p.ty)
+                    let b_space = match cm.ts.nodes[p.ty.idx] {
+                        .Ptr { space, .. } => space
+                        .Tensor { space, .. } => space
+                        _ => AddressSpace.Device
+                    }
+                    let b_tex_acc: Option<Access> = match cm.ts.nodes[p.ty.idx] {
+                        .Texture { access, .. } => .Some(access)
+                        _ => .None
+                    }
+                    let mba = mtl_binding_access(p.is_mut, b_space, b_tex_acc)
+                    b.push_str(", \"mtl_binding_type\": ")
+                    j_str(mut b, mbt.0)
+                    b.push_str(", \"mtl_binding_type_raw\": ")
+                    b.push_u64(mbt.1)
+                    b.push_str(", \"mtl_data_type\": ")
+                    j_str(mut b, mdt.0)
+                    b.push_str(", \"mtl_data_type_raw\": ")
+                    b.push_u64(mdt.1)
+                    b.push_str(", \"mtl_binding_access\": ")
+                    j_str(mut b, mba.0)
+                    b.push_str(", \"mtl_binding_access_raw\": ")
+                    b.push_u64(mba.1)
+                    if cm.ts.get(p.ty) is .Texture { kind: tk, .. } {
+                        let mtt = mtl_texture_type(tk)
+                        b.push_str(", \"mtl_texture_type\": ")
+                        j_str(mut b, mtt.0)
+                        b.push_str(", \"mtl_texture_type_raw\": ")
+                        b.push_u64(mtt.1)
+                    }
+                    if cm.ts.get(p.ty) is .Tensor { elem_msl, space: tspace, descriptor: tdesc, rank, index_ty, has_scales, static_dims, scale_block_factors, .. } {
+                        let ix_dt = mtl_data_type_scalar(index_ty)
+                        b.push_str(", \"tensor\": {\"address_space\": ")
+                        j_str(mut b, address_space_msl(tspace))
+                        b.push_str(", \"descriptor\": ")
+                        j_str(mut b, tdesc)
+                        b.push_str(", \"rank\": ")
+                        b.push_u64(rank)
+                        b.push_str(", \"mtl_index_type\": ")
+                        j_str(mut b, ix_dt.0)
+                        b.push_str(", \"mtl_index_type_raw\": ")
+                        b.push_u64(ix_dt.1)
+                        b.push_str(", \"dimensions\": [")
+                        for di in 0..rank {
+                            if di > 0 { b.push_str(", ") }
+                            let dv: i64 = if di < static_dims.len() { static_dims[di] } else { -1 }
+                            b.push_i64(dv)
+                        }
+                        b.push_byte(']')
+                        if mtl_tensor_data_type(elem_msl) is .Some(tdi) {
+                            let base_min_inner: u64 = if tdi.is_format_type { 32 } else { 1 }
+                            let min_inner: u64 = if has_scales && base_min_inner < 32 { 32 } else { base_min_inner }
+                            let min_stride: u64 = if tdi.is_format_type { 128 } else { if tdi.bits >= 8 { tdi.bits / 8 } else { 1 } }
+                            b.push_str(", \"mtl_data_type\": ")
+                            j_str(mut b, tdi.objc_name)
+                            b.push_str(", \"mtl_data_type_raw\": ")
+                            b.push_u64(tdi.raw_value)
+                            b.push_str(", \"bits\": ")
+                            b.push_u64(tdi.bits)
+                            b.push_str(", \"is_format_type\": ")
+                            b.push_str(if tdi.is_format_type { "true" } else { "false" })
+                            b.push_str(", \"min_inner_dim_multiple\": ")
+                            b.push_u64(min_inner)
+                            b.push_str(", \"min_stride_align_bytes\": ")
+                            b.push_u64(min_stride)
+                        }
+                        let qid = infer_tensor_quant_id(elem_msl, has_scales)
+                        b.push_str(", \"quantization\": ")
+                        j_str(mut b, qid)
+                        if has_chip {
+                            let qm = quant_hw_mapping(qid, effective_chip_spec(cm.options))
+                            b.push_str(", \"hw_backend\": ")
+                            j_str(mut b, qm.backend)
+                            b.push_str(", \"native_tensor_op\": ")
+                            b.push_str(if qm.is_native_tensor_op { "true" } else { "false" })
+                        }
+                        b.push_str(", \"auxiliary_planes\": [")
+                        if has_scales {
+                            b.push_str("{\"plane_type\": \"MTLTensorPlaneTypeScales\", \"plane_type_raw\": 1, \"mtl_data_type\": \"MTLTensorDataTypeMetalFloat8UE8M0\", \"mtl_data_type_raw\": 145, \"block_factors\": [")
+                            for bi in 0..scale_block_factors.len() {
+                                if bi > 0 { b.push_str(", ") }
+                                b.push_u64(scale_block_factors[bi])
+                            }
+                            b.push_str("]}")
+                        }
+                        b.push_str("]}")
+                    }
+                    if p.fn_const_guard is .Some(fc) {
+                        b.push_str(", \"function_constant\": ")
+                        j_str(mut b, fc)
+                    }
+                    b.push_byte('}')
+                }
+                .StageIn => {
+                    if bw > 0 { b.push_str(", ") }
+                    bw += 1
+                    b.push_str("{\"name\": ")
+                    j_str(mut b, p.name)
+                    b.push_str(", \"kind\": \"stage_in\", \"type\": ")
+                    j_str(mut b, format_msl_type(cm.ts, p.ty))
+                    b.push_byte('}')
+                }
+                .Builtin { name } => {
+                    if bw > 0 { b.push_str(", ") }
+                    bw += 1
+                    b.push_str("{\"name\": ")
+                    j_str(mut b, p.name)
+                    b.push_str(", \"kind\": \"builtin\", \"attribute\": ")
+                    j_str(mut b, name)
+                    b.push_str(", \"type\": ")
+                    j_str(mut b, format_msl_type(cm.ts, p.ty))
+                    b.push_byte('}')
+                }
+                .Color { index, .. } => {
+                    if bw > 0 { b.push_str(", ") }
+                    bw += 1
+                    b.push_str("{\"name\": ")
+                    j_str(mut b, p.name)
+                    b.push_str(", \"kind\": \"color\", \"index\": ")
+                    b.push_u64(index)
+                    b.push_str(", \"type\": ")
+                    j_str(mut b, format_msl_type(cm.ts, p.ty))
+                    b.push_byte('}')
+                }
+                .ImageblockData { master } => {
+                    if bw > 0 { b.push_str(", ") }
+                    bw += 1
+                    b.push_str("{\"name\": ")
+                    j_str(mut b, p.name)
+                    b.push_str(", \"kind\": \"imageblock_data\", \"mtl_binding_type\": \"MTLBindingTypeImageblockData\", \"mtl_binding_type_raw\": 16")
+                    if master is .Some(m) {
+                        b.push_str(", \"master\": ")
+                        j_str(mut b, m)
+                    }
+                    b.push_str(", \"type\": ")
+                    j_str(mut b, format_msl_type(cm.ts, p.ty))
+                    b.push_byte('}')
+                }
+                .Payload => {
+                    if bw > 0 { b.push_str(", ") }
+                    bw += 1
+                    b.push_str("{\"name\": ")
+                    j_str(mut b, p.name)
+                    b.push_str(", \"kind\": \"payload\", \"mtl_binding_type\": \"MTLBindingTypeObjectPayload\", \"mtl_binding_type_raw\": 34, \"type\": ")
+                    j_str(mut b, format_msl_type(cm.ts, p.ty))
+                    b.push_byte('}')
+                }
+                _ => ()
+            }
+        }
+        b.push_byte(']')
+        emit_raster_fn_json(mut b, cm, info)
+        if analyze_fn_render(cm, fi, effective_chip_spec(cm.options)) is .Some(rr) {
+            b.push_str(", \"render_perf\": ")
+            emit_render_perf_json(rr, mut b)
+        }
+        if has_chip {
+            for r in reports {
+                if r.api_name == info.api_name {
+                    b.push_str(", \"tuning\": {\"recommended_tg_1d\": ")
+                    b.push_str(std.text.show(r.recommended_tg_1d))
+                    b.push_str(", \"recommended_tg_2d\": [")
+                    b.push_str(std.text.show(r.recommended_tg_2d_x))
+                    b.push_str(", ")
+                    b.push_str(std.text.show(r.recommended_tg_2d_y))
+                    b.push_str("], \"recommended_tile_mnk\": [")
+                    b.push_str(std.text.show(r.recommended_tile_m))
+                    b.push_str(", ")
+                    b.push_str(std.text.show(r.recommended_tile_n))
+                    b.push_str(", ")
+                    b.push_str(std.text.show(r.recommended_tile_k))
+                    b.push_str("], \"recommended_vec_width\": ")
+                    b.push_str(std.text.show(r.recommended_vec_width))
+                    b.push_str(", \"est_regs_32b\": ")
+                    b.push_str(std.text.show(r.est_regs_32b))
+                    b.push_str(", \"est_occupancy_pct\": ")
+                    b.push_str(std.text.show(r.est_occupancy_pct))
+                    b.push_str(", \"bottleneck\": ")
+                    j_str(mut b, bottleneck_label(r.bottleneck))
+                    b.push_str(", \"hw_backend\": ")
+                    j_str(mut b, r.hw_backend)
+                    b.push_str(", \"quant_formats\": [")
+                    for qi in 0..r.quant_formats.len() {
+                        if qi > 0 { b.push_str(", ") }
+                        j_str(mut b, r.quant_formats[qi])
+                    }
+                    b.push_str("]}")
+                    break
+                }
+            }
+        }
+        b.push_byte('}')
+    }
+    if fn_written > 0 { b.push_str("\n  ") }
+    b.push_str("],\n  \"instantiations\": [")
+
+    for ii in 0..cm.inst_infos.len() {
+        let inst = cm.inst_infos[ii].clone()
+        if ii > 0 { b.push_byte(',') }
+        b.push_str("\n    {\"function\": ")
+        j_str(mut b, inst.fn_name)
+        b.push_str(", \"type_args\": [")
+        for ti in 0..inst.type_arg_msl.len() {
+            if ti > 0 { b.push_str(", ") }
+            j_str(mut b, inst.type_arg_msl[ti])
+        }
+        b.push_byte(']')
+        if inst.host_name is .Some(hn) {
+            b.push_str(", \"host_name\": ")
+            j_str(mut b, hn)
+        }
+        if inst.user_annotation is .Some(ua) {
+            b.push_str(", \"user_annotation\": ")
+            j_str(mut b, ua)
+        }
+        b.push_byte('}')
+    }
+    if cm.inst_infos.len() > 0 { b.push_str("\n  ") }
+    b.push_str("]\n}\n")
+    b.to_str() ?? ""
+}
+
+/// Formats a human-readable MSL struct and union layout report (Tables 2.2–2.6, §2.13).
+pub fn format_layout_report(cm: CheckedModule) -> str {
+    let b = std.bytes.Bytes.new()
+    if cm.struct_order.len() == 0 && cm.ts.unions.len() == 0 {
+        return "no structs or unions declared\n"
+    }
+    for si in cm.struct_order {
+        let sl = cm.ts.structs[si].clone()
+        b.push_str("struct ")
+        b.push_str(sl.name)
+        if sl.is_arg_buffer {
+            b.push_str(" (argument buffer)\n")
+        } else {
+            b.push_str(" (size=")
+            b.push_u64(sl.size)
+            b.push_str(", align=")
+            b.push_u64(sl.align)
+            b.push_str(")\n")
+        }
+        for f in sl.fields {
+            if f.arg_id is .Some(aid) {
+                b.push_str("  @id(")
+                b.push_u64(aid)
+                b.push_str(")\t")
+            } else {
+                b.push_str("  +")
+                b.push_u64(f.offset)
+                b.push_str("\t")
+            }
+            b.push_str(f.name)
+            b.push_str(": ")
+            b.push_str(f.msl_type)
+            b.push_str(" (size=")
+            b.push_u64(f.size)
+            b.push_str(", align=")
+            b.push_u64(f.align)
+            b.push_str(")\n")
+        }
+    }
+    for ui in 0..cm.ts.unions.len() {
+        let ul = cm.ts.unions[ui].clone()
+        b.push_str("union ")
+        b.push_str(ul.name)
+        b.push_str(" (size=")
+        b.push_u64(ul.size)
+        b.push_str(", align=")
+        b.push_u64(ul.align)
+        b.push_str(")\n")
+        for f in ul.fields {
+            b.push_str("  +0\t")
+            b.push_str(f.name)
+            b.push_str(": ")
+            b.push_str(f.msl_type)
+            b.push_str(" (size=")
+            b.push_u64(f.size)
+            b.push_str(", align=")
+            b.push_u64(f.align)
+            b.push_str(")\n")
+        }
+    }
+    b.to_str() ?? ""
+}

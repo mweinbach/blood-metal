@@ -1,0 +1,36 @@
+namespace shaders.mandelbrot
+
+pub struct FractalParams {
+    pub width: u32
+    pub height: u32
+    pub max_iter: u32
+    pub zoom: f32
+    pub center: Vec2<f32>
+}
+
+/// Computes escape-time Mandelbrot iteration counts using Blood's stateful `loop`.
+@kernel
+pub fn mandelbrot(
+    @buffer(0) mut out_iters: Device<u32>,
+    @buffer(1) params: Constant<FractalParams>,
+    @thread_position_in_grid gid: Vec2<u32>,
+) {
+    if gid.x >= params.width || gid.y >= params.height {
+        return
+    }
+    let uv = Vec2<f32>(
+        gid.x.to_f32() / params.width.to_f32() - 0.5,
+        gid.y.to_f32() / params.height.to_f32() - 0.5,
+    )
+    let c = params.center + uv * params.zoom
+
+    let iters: u32 = loop (i: u32 = 0, zx: f32 = 0.0, zy: f32 = 0.0) {
+        let zx2 = zx * zx
+        let zy2 = zy * zy
+        if i >= params.max_iter || zx2 + zy2 > 4.0 {
+            break i
+        }
+        continue(i + 1, zx2 - zy2 + c.x, 2.0 * zx * zy + c.y)
+    }
+    out_iters[gid.y * params.width + gid.x] = iters
+}

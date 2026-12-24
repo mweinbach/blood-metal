@@ -1,0 +1,99 @@
+namespace shaders.idioms
+
+// Demonstrates Blood-first shader ergonomics: deduplicated `import` with
+// `namespace` stripping, `trait` + `impl Trait for T` + inherent `impl`,
+// out-of-order struct literals, tagged payload `enum`s, `Option<T>`,
+// newline-dot tail expressions, guarded `match` destructuring, `if is`,
+// `let ... else`, `for x in arr`, single-brace assign lambdas (Metal 3.2+),
+// and `-O2` constant folding, unsigned strength reduction, and FMA fusion.
+
+import "idioms_shared.blood"
+import "idioms_shared.blood"
+
+pub trait Norm {
+    fn mag_sq(self) -> f32
+}
+
+impl Norm for Pt {
+    fn mag_sq(self) -> f32 {
+        self.x * self.x + self.y * self.y
+    }
+}
+
+impl Pt {
+    fn shifted(self, d: f32) -> Pt {
+        Pt { y: self.y + d, x: self.x + d }
+    }
+}
+
+pub enum Shape {
+    Empty
+    Circle(f32)
+    Rect { w: f32, h: f32 }
+}
+
+fn safe_div(a: f32, b: f32) -> Option<f32> {
+    if b == 0.0 {
+        return .None
+    }
+    .Some(a / b)
+}
+
+fn area(s: Shape) -> f32 {
+    match s {
+        .Circle(r) if r > 10.0 => r * r * 3.0
+        .Circle(r) => r * r
+        .Rect { h, w } => w * h
+        .Empty => 0.0
+    }
+}
+
+fn use_let_else(o: Option<f32>) -> f32 {
+    let .Some(v) = o else {
+        return -1.0
+    }
+    v * 2.0
+}
+
+@kernel
+pub fn test_idioms(
+    @buffer(0) mut out: Device<f32>,
+    @buffer(1) inp: Device<f32>,
+    @thread_position_in_grid tid: u32,
+) {
+    if tid > 0u {
+        return
+    }
+    let p = Pt { x: 2.0, y: 3.0 }
+    let q = p.shifted(1.0)
+    let m = q.mag_sq()
+
+    let a1 = area(.Circle(2.0))
+    let a2 = area(.Circle(11.0))
+    let a3 = area(.Rect { w: 3.0, h: 5.0 })
+    let a4 = area(.Empty)
+
+    let o1 = safe_div(10.0, 2.0)
+    let o2 = safe_div(10.0, 0.0)
+    let r1 = if o1 is .Some(v) { v } else { -1.0 }
+    let r2 = if o2 is .Some(v) { v } else { 7.0 }
+    let r3 = use_let_else(o1)
+    let r4 = use_let_else(o2)
+
+    let arr: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let sum: f32 = 0.0
+    for x in arr {
+        sum += x
+    }
+
+    out[0] = m + a1 + a2 + a3 + a4 + r1 + r2 + r3 + r4 + sum + BIAS
+
+    let setter = { => out[1] = 99.0 }
+    setter()
+
+    let fma_v = inp[0] * inp[1] + inp[2]
+    let fold_v = if true { 2.0 + 3.0 * 4.0 } else { -999.0 }
+    let u: u32 = tid + 12u
+    let sr_v = ((u * 8u) / 4u + (u % 8u)).to_f32()
+    out[2] = fma_v + fold_v + sr_v
+}

@@ -1,0 +1,702 @@
+namespace blood_metal_train
+
+priv const CLI_MAX_ST_HEADER_BYTES: u64 = 100_000_000
+priv const CLI_MAX_NPY_HEADER_BYTES: u64 = 1_048_576
+priv const CLI_MAX_INSPECT_FILE_BYTES: u64 = 512 * 1024 * 1024
+priv const CLI_MAX_NPZ_PEEK_BYTES: u64 = 16 * 1024 * 1024
+priv const CLI_MAX_PNG_DECODE_BYTES: u64 = 256 * 1024 * 1024
+priv const CLI_LN_TWO_PI: f64 = 1.8378770664093453
+
+priv fn cli_println(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = try { std.sys.Stdio.write_out(line)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cli_print(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cli_usage() -> str {
+    """
+    blood-metal-train $VERSION — pure-Blood Apple Silicon Metal GPU training framework
+
+    USAGE:
+      blood-metal-train device
+      blood-metal-train inspect-data <path>
+      blood-metal-train inspect-ckpt <path.safetensors>
+      blood-metal-train demo-vision  [--steps N] [--chip <id>]
+      blood-metal-train demo-rl      [--steps N] [--chip <id>]
+      blood-metal-train help | --help | --version
+    """
+}
+
+priv fn cli_parse_u32(s: str, flag: str, min_val: u64, max_val: u64) -> u32 fails { TrainError } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail train_err("cli", "invalid integer for $flag: '$s'")
+        std.Overflow { .. } => fail train_err("cli", "integer overflow for $flag: '$s'")
+    }
+    let lim = if max_val < std.u32.MAX.to_u64() { max_val } else { std.u32.MAX.to_u64() }
+    if v < min_val || v > lim {
+        fail train_err("cli", "value for $flag out of range: $v (expected $min_val..=$lim)")
+    }
+    v.to_u32()
+}
+
+priv fn cli_sorted_keys(raw_keys: [str]) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(raw_keys.len())
+    for i in 0..raw_keys.len() {
+        keys.push(raw_keys[i].clone())
+    }
+    if keys.len() >= 2 {
+        keys.sort_by { a, b => a.cmp(b) }
+    }
+    keys
+}
+
+priv fn cli_format_shape(dims: [u64]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    for i in 0..dims.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_u64(dims[i])
+    }
+    b.push_str("]")
+    std.text.Builder.finish(move b)
+}
+
+priv fn cli_format_bytes(n: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let mib: u64 = 1024 * 1024
+    let kib: u64 = 1024
+    if n >= gib {
+        let whole = n / gib
+        let frac = ((n % gib) * 100) / gib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} GiB ($n B)"
+    } else if n >= mib {
+        let whole = n / mib
+        let frac = ((n % mib) * 100) / mib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} MiB ($n B)"
+    } else if n >= kib {
+        let whole = n / kib
+        let frac = ((n % kib) * 100) / kib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} KiB ($n B)"
+    } else {
+        "$n B"
+    }
+}
+
+priv fn cli_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64()
+        | (bytes[at + 1].to_u64() << 8)
+        | (bytes[at + 2].to_u64() << 16)
+        | (bytes[at + 3].to_u64() << 24)
+        | (bytes[at + 4].to_u64() << 32)
+        | (bytes[at + 5].to_u64() << 40)
+        | (bytes[at + 6].to_u64() << 48)
+        | (bytes[at + 7].to_u64() << 56)
+}
+
+priv fn cli_checked_numel(dims: [u64]) -> u64 fails { TrainError } {
+    let n: u64 = 1
+    for i in 0..dims.len() {
+        n = try { std.u64.checked_mul(n, dims[i])? } catch {
+            std.Overflow { .. } => fail train_err("overflow", "tensor numel overflow")
+        }
+    }
+    n
+}
+
+priv fn cli_read_prefix(path: str, max_bytes: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { TrainError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat '$path'", e)
+    }
+    if !(st.kind is .File) {
+        fail train_err("io", "'$path' is not a regular file")
+    }
+    let to_read = if st.len < max_bytes { st.len } else { max_bytes }
+    if to_read == 0 {
+        return ([], st.len)
+    }
+    let fd_res = try { std.sys.Fs.open(path, .Read)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => fail wrap_io_err("open '$path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let bytes = try { std.sys.Fs.read_exact_at(fd, 0, to_read)? } catch {
+        e => fail wrap_io_err("read '$path'", e)
+    }
+    (bytes, st.len)
+}
+
+priv fn cli_read_bounded_file(path: str, max_bytes: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { TrainError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat '$path'", e)
+    }
+    if !(st.kind is .File) {
+        fail train_err("io", "'$path' is not a regular file")
+    }
+    if st.len > max_bytes {
+        fail train_err("io", "'$path' is ${cli_format_bytes(st.len)}, exceeding inspect limit ${cli_format_bytes(max_bytes)}")
+    }
+    if st.len == 0 {
+        return ([], 0)
+    }
+    let fd_res = try { std.sys.Fs.open(path, .Read)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => fail wrap_io_err("open '$path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let raw = try { std.sys.Fs.read_exact_at(fd, 0, st.len)? } catch {
+        e => fail wrap_io_err("read '$path'", e)
+    }
+    (raw, st.len)
+}
+
+// ============================================================================
+// Subcommands
+// ============================================================================
+
+priv fn cli_cmd_device() needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { TrainError } {
+    let dev_res = try { blood_metal_rt.Device.default()? }
+    let dev = match move dev_res {
+        .Ok(d) => move d
+        .Err(e) => fail train_err("metal", "default Metal device: ${e.message}")
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+    let name = dev.name()
+    let mib: u64 = 1024 * 1024
+    let rec_mb = dev.recommended_max_working_set_size() / mib
+    let max_buf_mb = dev.max_buffer_length() / mib
+    let tg_mem = dev.max_threadgroup_memory()
+    let freq = dev.timestamp_frequency()
+    let sp = detect_chip_for_device(dev)
+    let matched = blood_metal.detect_chip_model(name, 0).is_some()
+    cli_println("device: $name")
+    cli_println("chip: ${sp.name} (id=${sp.id}, matched=$matched)")
+    cli_println("family: ${sp.family}  gen=${sp.gpu_gen}  arch=${sp.gpu_arch}  cores=${sp.gpu_cores}  bandwidth=${sp.dram_bw_quoted_gbps} GB/s")
+    cli_println("metal4: ${dev.supports_metal4()}  metal3: ${dev.supports_family(blood_metal_rt.METAL3)}")
+    cli_println("apple_families: apple7=${dev.supports_family(blood_metal_rt.APPLE7)} apple8=${dev.supports_family(blood_metal_rt.APPLE8)} apple9=${dev.supports_family(blood_metal_rt.APPLE9)} apple10=${dev.supports_family(blood_metal_rt.APPLE10)} apple11=${dev.supports_family(blood_metal_rt.APPLE11)}")
+    cli_println("neural_accelerators: ${dev.supports_neural_accelerators()}  native_fp8: ${dev.supports_native_fp8()}")
+    cli_println("max_working_set: ${rec_mb} MiB  max_buffer: ${max_buf_mb} MiB  max_tg_memory: $tg_mem B  timestamp_freq: $freq Hz")
+}
+
+priv fn cli_inspect_safetensors(
+    path: str,
+    list_all: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat safetensors '$path'", e)
+    }
+    if !(st.kind is .File) {
+        fail train_err("io", "'$path' is not a regular file")
+    }
+    if st.len < 8 {
+        fail train_err("checkpoint", "safetensors '$path' is truncated (${st.len} B < 8 B)")
+    }
+    let fd_res = try { std.sys.Fs.open(path, .Read)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => fail wrap_io_err("open safetensors '$path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let len_bytes = try { std.sys.Fs.read_exact_at(fd, 0, 8)? } catch {
+        e => fail wrap_io_err("read safetensors header length '$path'", e)
+    }
+    let hdr_len = cli_read_u64_le(len_bytes, 0)
+    if hdr_len == 0 || hdr_len > CLI_MAX_ST_HEADER_BYTES {
+        fail train_err("checkpoint", "safetensors '$path' header length $hdr_len out of range (1..=$CLI_MAX_ST_HEADER_BYTES)")
+    }
+    if hdr_len > st.len - 8 {
+        fail train_err("checkpoint", "safetensors '$path' header length $hdr_len exceeds file size ${st.len}")
+    }
+    let hdr_bytes = try { std.sys.Fs.read_exact_at(fd, 0, 8 + hdr_len)? } catch {
+        e => fail wrap_io_err("read safetensors header '$path'", e)
+    }
+    let hdr = try { blood_metal_graph.parse_safetensors_header(hdr_bytes, st.len)? } catch {
+        e => fail wrap_graph_err("parse safetensors header '$path'", e)
+    }
+
+    let total_params: u64 = 0
+    let total_payload: u64 = 0
+    for i in 0..hdr.tensors.len() {
+        let t = hdr.tensors[i]
+        let n = cli_checked_numel(t.shape)?
+        total_params = try { std.u64.checked_add(total_params, n)? } catch {
+            std.Overflow { .. } => fail train_err("overflow", "total parameter count overflow")
+        }
+        if t.data_end >= t.data_start {
+            total_payload += t.data_end - t.data_start
+        }
+    }
+
+    cli_println("=== safetensors: $path ===")
+    cli_println("file_size: ${cli_format_bytes(st.len)}  header_bytes: $hdr_len  payload: ${cli_format_bytes(total_payload)}")
+    cli_println("tensors: ${hdr.tensors.len()}  total_params: $total_params")
+    if !hdr.metadata.is_empty() {
+        cli_println("metadata (${hdr.metadata.len()}):")
+        let mkeys = cli_sorted_keys(hdr.metadata.keys_view())
+        for i in 0..mkeys.len() {
+            let k = mkeys[i]
+            if hdr.metadata.get_view(k) is .Some(v) {
+                cli_println("  $k = $v")
+            }
+        }
+    }
+    let show_n: u64 = if list_all || hdr.tensors.len() <= 20 { hdr.tensors.len() } else { 20 }
+    for i in 0..show_n {
+        let t = hdr.tensors[i]
+        let n = cli_checked_numel(t.shape)?
+        cli_println("  $i. ${t.name}  ${t.dtype.short_name()}  ${cli_format_shape(t.shape)}  numel=$n  [${t.data_start}..${t.data_end})")
+    }
+    if hdr.tensors.len() > show_n {
+        cli_println("  ... (${hdr.tensors.len() - show_n} more; use inspect-ckpt to list all)")
+    }
+}
+
+priv fn cli_inspect_npy(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    let (prefix, file_len) = cli_read_prefix(path, CLI_MAX_NPY_HEADER_BYTES)?
+    let hdr = parse_npy_header(prefix, file_len)?
+    let numel = cli_checked_numel(hdr.shape)?
+    cli_println("=== npy: $path ===")
+    cli_println("file_size: ${cli_format_bytes(file_len)}  dtype: ${hdr.dtype.short_name()}  shape: ${cli_format_shape(hdr.shape)}  numel: $numel")
+    cli_println("fortran_order: ${hdr.fortran_order}  data_offset: ${hdr.data_offset}  data_bytes: ${hdr.data_bytes}")
+}
+
+priv fn cli_inspect_npz(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    let (raw, file_len) = cli_read_bounded_file(path, CLI_MAX_INSPECT_FILE_BYTES)?
+    let entries = list_zip_entries(raw)?
+    cli_println("=== npz: $path ===")
+    cli_println("file_size: ${cli_format_bytes(file_len)}  entries: ${entries.len()}")
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let method_str = if e.method == 0 { "store" } else if e.method == 8 { "deflate" } else { "m${e.method}" }
+        if e.name.ends_with(".npy") && e.uncompressed_size <= CLI_MAX_NPZ_PEEK_BYTES {
+            let peek: Result<NpyHeader, TrainError> = try {
+                let data = read_zip_entry(raw, e, CLI_MAX_NPZ_PEEK_BYTES)?
+                parse_npy_header(data, data.len())?
+            }
+            match peek {
+                .Ok(nh) => cli_println("  $i. ${e.name}  ${nh.dtype.short_name()}  ${cli_format_shape(nh.shape)}  ($method_str, ${e.compressed_size}/${e.uncompressed_size} B)")
+                .Err(err) => cli_println("  $i. ${e.name}  ($method_str, ${e.compressed_size}/${e.uncompressed_size} B, header error: ${err.message})")
+            }
+        } else {
+            cli_println("  $i. ${e.name}  ($method_str, ${e.compressed_size}/${e.uncompressed_size} B)")
+        }
+    }
+}
+
+priv fn cli_inspect_png(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    let (raw, file_len) = cli_read_bounded_file(path, CLI_MAX_INSPECT_FILE_BYTES)?
+    let img = decode_png(raw, CLI_MAX_PNG_DECODE_BYTES)?
+    cli_println("=== png: $path ===")
+    cli_println("file_size: ${cli_format_bytes(file_len)}  dimensions: ${img.width}x${img.height}  channels: ${img.channels}  bit_depth: ${img.bit_depth}")
+    cli_println("decoded_bytes: ${cli_format_bytes(img.data.len())}")
+}
+
+priv fn cli_inspect_jsonl(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    let (raw, file_len) = cli_read_bounded_file(path, CLI_MAX_INSPECT_FILE_BYTES)?
+    let text = try { std.bytes.to_str(raw.view_of())? } catch {
+        std.Malformed { .. } => fail train_err("manifest", "manifest '$path' is not valid UTF-8")
+    }
+    let manifest = parse_manifest_jsonl(text)?
+    let splits: Map<str, u64> = Map.new()
+    let domains: Map<str, u64> = Map.new()
+    for i in 0..manifest.records.len() {
+        let r = manifest.records[i]
+        let sp = if r.split.is_empty() { "<none>" } else { r.split.clone() }
+        let sc = splits.lookup(sp) ?? 0
+        splits.insert(move sp, sc + 1)
+        let dm = if r.domain.is_empty() { "<none>" } else { r.domain.clone() }
+        let dc = domains.lookup(dm) ?? 0
+        domains.insert(move dm, dc + 1)
+    }
+    cli_println("=== jsonl manifest: $path ===")
+    cli_println("records: ${manifest.records.len()}  file_size: ${cli_format_bytes(file_len)}")
+    let sk = cli_sorted_keys(splits.keys_view())
+    let sb = std.text.Builder.new()
+    sb.push_str("splits:")
+    for i in 0..sk.len() {
+        let cnt = splits.lookup(sk[i]) ?? 0
+        sb.push_str(" ")
+        sb.push_str(sk[i])
+        sb.push_str("=")
+        sb.push_u64(cnt)
+    }
+    cli_println(std.text.Builder.finish(move sb))
+    let dk = cli_sorted_keys(domains.keys_view())
+    let db = std.text.Builder.new()
+    db.push_str("domains:")
+    for i in 0..dk.len() {
+        let cnt = domains.lookup(dk[i]) ?? 0
+        db.push_str(" ")
+        db.push_str(dk[i])
+        db.push_str("=")
+        db.push_u64(cnt)
+    }
+    cli_println(std.text.Builder.finish(move db))
+    let show_n: u64 = if manifest.records.len() < 5 { manifest.records.len() } else { 5 }
+    for i in 0..show_n {
+        let r = manifest.records[i]
+        let fb = std.text.Builder.new()
+        for fi in 0..r.fields.len() {
+            if fi > 0 { fb.push_str(", ") }
+            fb.push_str(r.fields[fi].name)
+            fb.push_str(":")
+            fb.push_str(r.fields[fi].kind)
+        }
+        cli_println("  $i. id='${r.id}' split='${r.split}' domain='${r.domain}' weight=${r.weight} fields=[${std.text.Builder.finish(move fb)}]")
+    }
+}
+
+priv fn cli_cmd_inspect_data(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    if args.is_empty() {
+        fail train_err("cli", "inspect-data requires a <path> argument")
+    }
+    let path = args[0]
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".npy") {
+        cli_inspect_npy(path)?
+    } else if low.ends_with(".npz") {
+        cli_inspect_npz(path)?
+    } else if low.ends_with(".png") {
+        cli_inspect_png(path)?
+    } else if low.ends_with(".safetensors") {
+        cli_inspect_safetensors(path, false)?
+    } else if low.ends_with(".jsonl") {
+        cli_inspect_jsonl(path)?
+    } else {
+        fail train_err("cli", "unsupported extension for '$path' (expected .npy, .npz, .png, .safetensors, or .jsonl)")
+    }
+}
+
+priv fn cli_cmd_inspect_ckpt(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { TrainError } {
+    if args.is_empty() {
+        fail train_err("cli", "inspect-ckpt requires a <path.safetensors> argument")
+    }
+    cli_inspect_safetensors(args[0], true)?
+}
+
+priv fn cli_parse_demo_args(
+    args: [str],
+    default_steps: u32,
+    cmd_name: str,
+) -> (u32, Option<str>) fails { TrainError } {
+    let steps = default_steps
+    let chip_flag: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--steps" && i + 1 < args.len() {
+            steps = cli_parse_u32(args[i + 1], "--steps", 1, 1_000_000)?
+            i += 2
+        } else if a == "--chip" && i + 1 < args.len() {
+            chip_flag = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail train_err("cli", "unknown or incomplete flag for $cmd_name: '$a'")
+        }
+    }
+    (steps, chip_flag)
+}
+
+priv fn cli_cmd_demo_vision(
+    args: [str],
+) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { TrainError } {
+    let (steps, chip_flag) = cli_parse_demo_args(args, 8, "demo-vision")?
+    let chip = resolve_chip(chip_flag)?
+
+    let batch: u64 = 1
+    let ch: u64 = 3
+    let h: u64 = 16
+    let w: u64 = 16
+
+    let mb = ModelBuilder.new("demo_vision_encdec", .F32)
+    let x = mb.input("input", blood_metal_graph.Shape.d4(batch, ch, h, w))
+    let target = mb.input("target", blood_metal_graph.Shape.d4(batch, ch, h, w))
+
+    let s0 = mb.conv2d_k3("stem", x, ch, 8, 1, 1, 1, true)
+    let e0 = mb.res_block_2d("enc0", s0, 8, 1, 4, true)
+    let d1 = mb.downsample_2d("down1", e0, 8, 16)
+    let mid = mb.res_block_2d("mid", d1, 16, 1, 4, true)
+    let u1 = mb.upsample_conv_2d("up1", mid, 16, 8)
+    let fused = mb.g.add(u1, e0)
+    let dec0 = mb.res_block_2d("dec0", fused, 8, 1, 4, true)
+    let pred = mb.conv2d_k1("head", dec0, 8, ch, true)
+
+    let acc = LossAccumulator.new()
+    let l_l1 = l1_loss(mut mb.g, pred, target)
+    let l_fft = fft_magnitude_l1_loss(mut mb.g, pred, target, .Ortho, 1.0e-6)
+    let l_grad = gradient_matching_l1_loss(mut mb.g, pred, target)
+    acc.add(mut mb.g, "l1", 1.0, l_l1)
+    acc.add(mut mb.g, "fft", 0.25, l_fft)
+    acc.add(mut mb.g, "grad", 0.5, l_grad)
+    let loss = acc.finalize(mut mb.g)
+    let aux_nodes = acc.aux_nodes()
+    let aux_names = acc.aux_names()
+    let init_params = mb.init_params(42)
+    let fwd = ModelBuilder.into_graph(move mb)
+
+    let warmup: u32 = if steps > 3 { 2 } else { 0 }
+    let cfg = default_adamw_config(3.0e-3, 1.0e-4, steps, warmup, 1.0e-4, 1.0)
+    let tr = Trainer.new(fwd, loss, aux_nodes.view_of(), aux_names.view_of(), cfg, chip, init_params)?
+    defer { Trainer.release(move tr) }
+
+    cli_println(format_trainer_summary(tr))
+
+    // Deterministic synthetic target (smooth spatial pattern) and noisy input.
+    let rng = SeededRng.new(12345)
+    let numel = batch * ch * h * w
+    let x_vals: Vec<f32> = Vec.with_capacity(numel)
+    let y_vals: Vec<f32> = Vec.with_capacity(numel)
+    for c in 0..ch {
+        for r in 0..h {
+            for col in 0..w {
+                let u = col.to_f64() / w.to_f64()
+                let v = r.to_f64() / h.to_f64()
+                let phase = (c.to_f64() + 1.0) * 1.5
+                let clean = 0.5 * std.f64.sin(6.283185307179586 * u + phase)
+                    + 0.3 * std.f64.cos(6.283185307179586 * v)
+                let noisy = clean + 0.1 * rng.next_normal_f64()
+                x_vals.push(noisy.to_f32())
+                y_vals.push(clean.to_f32())
+            }
+        }
+    }
+    let f32_in: Map<str, Vec<f32>> = Map.new()
+    f32_in.insert("input", move x_vals)
+    f32_in.insert("target", move y_vals)
+    let i32_in: Map<str, Vec<i32>> = Map.new()
+
+    for _ in 0..steps {
+        let rep = tr.step_named(f32_in, i32_in, .None)?
+        cli_println("  ${format_step_report(rep)}")
+    }
+}
+
+priv fn cli_build_rl_policy(
+    name: str,
+    batch: u64,
+    obs_dim: u64,
+    hidden: u64,
+    act_dim: u64,
+) -> (ModelBuilder, blood_metal_graph.NodeId) {
+    let mb = ModelBuilder.new(name, .F32)
+    let obs = mb.input("obs", blood_metal_graph.Shape.d2(batch, obs_dim))
+    let h1 = mb.linear("fc1", obs, obs_dim, hidden, true)
+    let h2 = mb.tanh(h1)
+    let mean = mb.linear("mean_head", h2, hidden, act_dim, true)
+    (mb, mean)
+}
+
+priv fn cli_diag_gaussian_logp(
+    action: [f32],
+    mean: [f32],
+    sigma: f64,
+    log_sigma: f64,
+) -> f32 {
+    let sum: f64 = 0.0
+    for d in 0..action.len() {
+        let z = (action[d].to_f64() - mean[d].to_f64()) / sigma
+        sum += z * z + 2.0 * log_sigma + CLI_LN_TWO_PI
+    }
+    (-0.5 * sum).to_f32()
+}
+
+priv fn cli_cmd_demo_rl(
+    args: [str],
+) needs { blood_metal_rt.MetalSys, std.sys.Stdio } fails { TrainError } {
+    let (steps, chip_flag) = cli_parse_demo_args(args, 5, "demo-rl")?
+    let chip = resolve_chip(chip_flag)?
+
+    let grpo_cfg = GrpoConfig {
+        group_size: 8
+        adv_eps: 1.0e-8
+        adv_clip: 5.0
+        best_of_g_weight: 0.0
+        inner_epochs: 2
+        clip_eps: 0.2
+        kl_coef: 0.01
+        use_antithetic: true
+        use_orthogonal_noise: false
+    }
+    let group_size = grpo_cfg.group_size
+    let obs_dim: u64 = 4
+    let hidden: u64 = 16
+    let act_dim: u64 = 2
+    let noise_std: f64 = 0.25
+    let log_std_f64: f64 = std.f64.ln(noise_std)
+    let log_std_f32: f32 = log_std_f64.to_f32()
+
+    let (mb_tr, mean) = cli_build_rl_policy("demo_rl_grpo", group_size, obs_dim, hidden, act_dim)
+    let actions_in = mb_tr.input("actions", blood_metal_graph.Shape.d2(group_size, act_dim))
+    let old_logp_in = mb_tr.input("old_log_probs", blood_metal_graph.Shape.d1(group_size))
+    let ref_logp_in = mb_tr.input("ref_log_probs", blood_metal_graph.Shape.d1(group_size))
+    let adv_in = mb_tr.input("advantages", blood_metal_graph.Shape.d1(group_size))
+    let log_std_p = mb_tr.param_opt("log_std", blood_metal_graph.Shape.d2(1, act_dim), .Constant { value: log_std_f32 }, false)
+
+    let new_logp = gaussian_log_prob(mut mb_tr.g, actions_in, mean, log_std_p)
+    let pg_loss = grpo_clipped_surrogate_loss(mut mb_tr.g, new_logp, old_logp_in, adv_in, grpo_cfg.clip_eps)
+    let kl_elem = kl_approx_schulman_graph(mut mb_tr.g, new_logp, ref_logp_in)
+    let kl_loss = reduce_mean_all(mut mb_tr.g, kl_elem)
+
+    let acc = LossAccumulator.new()
+    acc.add(mut mb_tr.g, "pg", 1.0, pg_loss)
+    acc.add(mut mb_tr.g, "kl", grpo_cfg.kl_coef, kl_loss)
+    let loss = acc.finalize(mut mb_tr.g)
+    let aux_nodes = acc.aux_nodes()
+    let aux_names = acc.aux_names()
+    let init_params = mb_tr.init_params(101)
+    let fwd = ModelBuilder.into_graph(move mb_tr)
+
+    let total_updates: u32 = steps * grpo_cfg.inner_epochs
+    let cfg = default_adamw_config(2.0e-2, 0.0, total_updates, 0, 2.0e-3, 1.0)
+    let tr = Trainer.new(fwd, loss, aux_nodes.view_of(), aux_names.view_of(), cfg, chip, init_params)?
+    defer { Trainer.release(move tr) }
+
+    let (mb_ev, ev_mean) = cli_build_rl_policy("demo_rl_eval", 1, obs_dim, hidden, act_dim)
+    mb_ev.mark_output(ev_mean)
+    let ev_graph = ModelBuilder.into_graph(move mb_ev)
+    let out_names: Vec<str> = ["mean"]
+    let policy_ev = EvalRunner.new(ev_graph, out_names.view_of(), chip, blood_metal_graph.OptConfig.default_infer(), init_params)?
+    defer { EvalRunner.release(move policy_ev) }
+
+    let ref_ev = EvalRunner.new(ev_graph, out_names.view_of(), chip, blood_metal_graph.OptConfig.default_infer(), init_params)?
+    defer { EvalRunner.release(move ref_ev) }
+
+    cli_println(format_trainer_summary(tr))
+
+    let obs0: Vec<f32> = [0.4, -0.25, 0.8, 0.1]
+    let target_a0: f64 = 0.6
+    let target_a1: f64 = -0.4
+    let empty_i32: Map<str, Vec<i32>> = Map.new()
+
+    let single_obs: Map<str, Vec<f32>> = Map.new()
+    single_obs.insert("obs", obs0.clone())
+    let (ref_outs, _) = ref_ev.run_named(single_obs, empty_i32)?
+    let .Some(ref_mean_v) = ref_outs.remove("mean") else {
+        fail train_err("rl", "reference runner missing 'mean' output")
+    }
+
+    let obs_group_vec: Vec<f32> = Vec.with_capacity(group_size * obs_dim)
+    for _ in 0..group_size {
+        for d in 0..obs_dim {
+            obs_group_vec.push(obs0[d])
+        }
+    }
+    let group_obs: Map<str, Vec<f32>> = Map.new()
+    group_obs.insert("obs", move obs_group_vec)
+
+    let sync_names: Vec<str> = ["fc1.weight", "fc1.bias", "mean_head.weight", "mean_head.bias"]
+    let rng = SeededRng.new(777)
+
+    for s in 0..steps {
+        let (pol_outs, _) = policy_ev.run_named(single_obs, empty_i32)?
+        let .Some(pol_mean) = pol_outs.remove("mean") else {
+            fail train_err("rl", "policy runner missing 'mean' output")
+        }
+        let noise = sample_policy_noise(
+            mut rng,
+            1,
+            group_size,
+            act_dim,
+            noise_std,
+            grpo_cfg.use_antithetic,
+            grpo_cfg.use_orthogonal_noise,
+        )?
+        let actions_flat: Vec<f32> = Vec.with_capacity(group_size * act_dim)
+        let old_logps: Vec<f32> = Vec.with_capacity(group_size)
+        let ref_logps: Vec<f32> = Vec.with_capacity(group_size)
+        let rewards: Vec<f64> = Vec.with_capacity(group_size)
+        for gi in 0..group_size {
+            let act: Vec<f32> = Vec.with_capacity(act_dim)
+            for d in 0..act_dim {
+                let v = pol_mean[d] + noise[gi][d]
+                act.push(v)
+                actions_flat.push(v)
+            }
+            old_logps.push(cli_diag_gaussian_logp(act.view_of(), pol_mean.view_of(), noise_std, log_std_f64))
+            ref_logps.push(cli_diag_gaussian_logp(act.view_of(), ref_mean_v.view_of(), noise_std, log_std_f64))
+            let dx = act[0].to_f64() - target_a0
+            let dy = act[1].to_f64() - target_a1
+            rewards.push(-(dx * dx + dy * dy))
+        }
+        let stats = compute_group_advantages(rewards.view_of(), group_size, grpo_cfg.adv_eps, grpo_cfg.adv_clip)?
+        let last_loss: f32 = 0.0
+        let last_gpu_ns: u64 = 0
+        for _ in 0..grpo_cfg.inner_epochs {
+            let rep = tr.step_grpo(
+                group_obs,
+                empty_i32,
+                actions_flat.view_of(),
+                old_logps.view_of(),
+                ref_logps.view_of(),
+                stats.advantages.view_of(),
+                .None,
+            )?
+            last_loss = rep.loss
+            last_gpu_ns = rep.gpu_ns
+        }
+        for ni in 0..sync_names.len() {
+            let nm = sync_names[ni]
+            let vals = tr.read_param(nm)?
+            policy_ev.write_param(nm, vals.view_of())?
+        }
+        cli_println("  iter ${s + 1} | mean_reward=${stats.raw_mean} best_reward=${stats.raw_max} loss=$last_loss gpu=${last_gpu_ns / 1000} us")
+    }
+}
+
+priv fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, blood_metal_rt.MetalSys } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        cli_print(cli_usage())
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        cli_println("blood-metal-train $VERSION")
+        return 0
+    }
+    let sub = args[0]
+    let rest = args[1..]
+    try {
+        if sub == "device" {
+            cli_cmd_device()?
+            0
+        } else if sub == "inspect-data" {
+            cli_cmd_inspect_data(rest)?
+            0
+        } else if sub == "inspect-ckpt" {
+            cli_cmd_inspect_ckpt(rest)?
+            0
+        } else if sub == "demo-vision" {
+            cli_cmd_demo_vision(rest)?
+            0
+        } else if sub == "demo-rl" {
+            cli_cmd_demo_rl(rest)?
+            0
+        } else {
+            std.sys.Stdio.eprintln("error: unknown subcommand '$sub' (run with --help)")
+            2
+        }
+    } catch {
+        TrainError { kind, message } => {
+            std.sys.Stdio.eprintln("error [$kind]: $message")
+            1
+        }
+    }
+}
+
+/// CLI entry point for `blood-metal-train`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { blood_metal_rt.MetalSys } {
+        cli_run(args)
+    }
+}

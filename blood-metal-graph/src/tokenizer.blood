@@ -1,0 +1,2724 @@
+namespace blood_metal_graph
+
+// Pure-Blood, zero-FFI BPE, SentencePiece (Unigram & BPE), WordLevel, and ByteLevel
+// tokenizer supporting Hugging Face `tokenizer.json`, SentencePiece `.model` protobufs,
+// `tokenizer_config.json`, `generation_config.json`, O(n log n) heap-based BPE merging,
+// exact Viterbi Unigram DP, and streaming UTF-8-safe decoding.
+
+/// Core subword or byte tokenization algorithm backing a `Tokenizer`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenizerKind {
+    Bpe
+    Unigram
+    WordLevel
+    ByteLevel
+}
+
+/// Special or user-defined added token with Hugging Face matching attributes.
+@derive(Eq, Show)
+pub struct SpecialToken {
+    pub id: i32
+    pub content: str
+    pub lstrip: bool
+    pub rstrip: bool
+    pub single_word: bool
+    pub normalized: bool
+    pub special: bool
+}
+
+/// Complete tokenizer state covering vocabulary, merges/scores, special tokens,
+/// normalization/pre-tokenization/decoding flags, and byte-level lookup tables.
+pub struct Tokenizer {
+    pub kind: TokenizerKind
+    pub vocab: Vec<str>
+    pub token_to_id: Map<str, i32>
+    pub scores: Vec<f32>
+    pub merges: Map<u64, u32>
+    pub bos_id: i32
+    pub eos_ids: Vec<i32>
+    pub unk_id: i32
+    pub pad_id: i32
+    pub add_bos_token: bool
+    pub add_eos_token: bool
+    pub byte_fallback: bool
+    pub byte_level: bool
+    pub byte_level_add_prefix_space: bool = false
+    pub use_pretok_regex: bool
+    pub split_digits_individually: bool
+    pub split_isolated: bool = false
+    pub metaspace: bool
+    pub metaspace_replacement: str
+    pub prepend_str: str = ""
+    pub add_dummy_prefix: bool
+    pub prepend_always: bool
+    pub strip_leading_space: bool
+    pub remove_extra_whitespaces: bool
+    pub end_of_word_suffix: str
+    pub continuing_subword_prefix: str
+    pub replace_from: Vec<str>
+    pub replace_to: Vec<str>
+    pub added_tokens: Vec<SpecialToken>
+    pub added_by_id: Set<i32>
+    pub verbatim_by_id: Set<i32> = Set.new()
+    pub max_piece_bytes: u64
+    pub byte_to_cp: Vec<u32>
+    pub cp_to_byte: Map<u32, u8>
+    pub byte_token_ids: Vec<i32>
+    pub source_format: str
+}
+
+// Private constants and compact Copy helpers (all `<= 64 B`).
+
+priv const TK_NONE_U32: u32 = 0xFFFF_FFFF
+priv const TK_MAX_VOCAB_ID: u64 = 16_777_216
+priv const TK_MAX_SEQ_DEPTH: u32 = 32
+priv const TK_METASPACE_BYTES: [u8; 3] = [0xE2, 0x96, 0x81]
+
+priv const TK_CLS_LETTER: u8 = 1
+priv const TK_CLS_DIGIT: u8 = 2
+priv const TK_CLS_NL: u8 = 3
+priv const TK_CLS_SPACE: u8 = 4
+priv const TK_CLS_OTHER: u8 = 5
+
+priv const TK_UNIGRAM_UNK_PENALTY: f64 = 1_000_000.0
+
+// 256-bit first-byte filter for fast added-token skipping (32 B).
+@derive(Copy)
+priv struct TkByteMask {
+    w0: u64
+    w1: u64
+    w2: u64
+    w3: u64
+}
+
+// Candidate adjacent BPE merge stored in the binary min-heap (24 B).
+@derive(Copy)
+priv struct TkBpePair {
+    rank: u32
+    left: u32
+    right: u32
+    left_id: i32
+    right_id: i32
+    merged_id: i32
+}
+
+priv fn tk_mask_empty() -> TkByteMask {
+    TkByteMask { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+priv fn tk_mask_set(mut m: TkByteMask, b: u8) {
+    let bit: u64 = 1u64 << (b & 63).to_u64()
+    let word = b >> 6
+    if word == 0 {
+        m.w0 |= bit
+    } else if word == 1 {
+        m.w1 |= bit
+    } else if word == 2 {
+        m.w2 |= bit
+    } else {
+        m.w3 |= bit
+    }
+}
+
+priv fn tk_mask_has(m: TkByteMask, b: u8) -> bool {
+    let bit: u64 = 1u64 << (b & 63).to_u64()
+    let word = b >> 6
+    if word == 0 {
+        (m.w0 & bit) != 0
+    } else if word == 1 {
+        (m.w1 & bit) != 0
+    } else if word == 2 {
+        (m.w2 & bit) != 0
+    } else {
+        (m.w3 & bit) != 0
+    }
+}
+
+priv fn tk_default_metaspace() -> str {
+    std.text.from_utf8_lossy(TK_METASPACE_BYTES)
+}
+
+priv fn tk_is_gpt2_direct_byte(b: u32) -> bool {
+    (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+}
+
+priv fn tk_build_gpt2_byte_tables() -> (Vec<u32>, Map<u32, u8>) {
+    let byte_to_cp: Vec<u32> = Vec.with_capacity(256)
+    let cp_to_byte: Map<u32, u8> = Map.with_capacity(256)
+    let extra: u32 = 0
+    for b in 0u32..256 {
+        let cp: u32 = if tk_is_gpt2_direct_byte(b) {
+            b
+        } else {
+            let v = 256 + extra
+            extra += 1
+            v
+        }
+        byte_to_cp.push(cp)
+        cp_to_byte.insert(cp, b.to_u8())
+    }
+    (byte_to_cp, cp_to_byte)
+}
+
+priv fn tk_hex_upper(nib: u8) -> u8 {
+    let x = nib & 0x0F
+    if x < 10 { '0' + x } else { 'A' + (x - 10) }
+}
+
+priv fn tk_hex_lower(nib: u8) -> u8 {
+    let x = nib & 0x0F
+    if x < 10 { '0' + x } else { 'a' + (x - 10) }
+}
+
+priv fn tk_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a') + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A') + 10) }
+    .None
+}
+
+priv fn tk_parse_byte_token(s: str) -> Option<u8> {
+    if s.len() != 6 { return .None }
+    if s.byte(0) != '<' || s.byte(1) != '0' || s.byte(2) != 'x' || s.byte(5) != '>' {
+        return .None
+    }
+    let .Some(hi) = tk_hex_val(s.byte(3)) else { return .None }
+    let .Some(lo) = tk_hex_val(s.byte(4)) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+priv fn tk_build_byte_token_ids(token_to_id: Map<str, i32>) -> Vec<i32> {
+    let ids: Vec<i32> = Vec.with_capacity(256)
+    let buf = std.bytes.Bytes.with_capacity(6)
+    for b in 0u32..256 {
+        let bu = b.to_u8()
+        let hi = bu >> 4
+        let lo = bu & 0x0F
+        buf.clear()
+        buf.push_str("<0x")
+        buf.push_byte(tk_hex_upper(hi))
+        buf.push_byte(tk_hex_upper(lo))
+        buf.push_byte('>')
+        let found: i32 = if token_to_id.lookup_bytes(buf.view_of()) is .Some(id) {
+            id
+        } else if hi >= 10 || lo >= 10 {
+            buf.clear()
+            buf.push_str("<0x")
+            buf.push_byte(tk_hex_lower(hi))
+            buf.push_byte(tk_hex_lower(lo))
+            buf.push_byte('>')
+            token_to_id.lookup_bytes(buf.view_of()) ?? -1
+        } else {
+            -1
+        }
+        ids.push(found)
+    }
+    ids
+}
+
+priv fn tk_sort_added_tokens(mut added: Vec<SpecialToken>) {
+    if added.len() < 2 { return }
+    added.sort_by { a, b =>
+        match b.content.len().cmp(a.content.len()) {
+            .Equal => match a.id.cmp(b.id) {
+                .Equal => a.content.cmp(b.content)
+                o2 => o2
+            }
+            o => o
+        }
+    }
+}
+
+priv fn tk_finalize(mut tok: Tokenizer) {
+    let max_len: u64 = 0
+    for i in 0..tok.vocab.len() {
+        let n = tok.vocab[i].len()
+        if n > max_len { max_len = n }
+    }
+    tok.max_piece_bytes = max_len
+    let (b2c, c2b) = tk_build_gpt2_byte_tables()
+    tok.byte_to_cp = b2c
+    tok.cp_to_byte = c2b
+    tok.byte_token_ids = tk_build_byte_token_ids(tok.token_to_id)
+    for i in 0..tok.added_tokens.len() {
+        let _ = tok.verbatim_by_id.insert(tok.added_tokens[i].id)
+    }
+    let spec_ids = tok.added_by_id.items_view()
+    for i in 0..spec_ids.len() {
+        let _ = tok.verbatim_by_id.insert(spec_ids[i])
+    }
+    tk_sort_added_tokens(mut tok.added_tokens)
+}
+
+priv fn tk_empty(kind: TokenizerKind, source_format: str) -> Tokenizer {
+    let vocab: Vec<str> = []
+    let token_to_id: Map<str, i32> = Map.new()
+    let scores: Vec<f32> = []
+    let merges: Map<u64, u32> = Map.new()
+    let eos_ids: Vec<i32> = []
+    let replace_from: Vec<str> = []
+    let replace_to: Vec<str> = []
+    let added_tokens: Vec<SpecialToken> = []
+    let added_by_id: Set<i32> = Set.new()
+    let verbatim_by_id: Set<i32> = Set.new()
+    let byte_to_cp: Vec<u32> = []
+    let cp_to_byte: Map<u32, u8> = Map.new()
+    let byte_token_ids: Vec<i32> = []
+    Tokenizer {
+        kind
+        vocab
+        token_to_id
+        scores
+        merges
+        bos_id: -1
+        eos_ids
+        unk_id: -1
+        pad_id: -1
+        add_bos_token: false
+        add_eos_token: false
+        byte_fallback: false
+        byte_level: false
+        byte_level_add_prefix_space: false
+        use_pretok_regex: false
+        split_digits_individually: false
+        split_isolated: false
+        metaspace: false
+        metaspace_replacement: tk_default_metaspace()
+        prepend_str: ""
+        add_dummy_prefix: false
+        prepend_always: false
+        strip_leading_space: false
+        remove_extra_whitespaces: false
+        end_of_word_suffix: ""
+        continuing_subword_prefix: ""
+        replace_from
+        replace_to
+        added_tokens
+        added_by_id
+        verbatim_by_id
+        max_piece_bytes: 0
+        byte_to_cp
+        cp_to_byte
+        byte_token_ids
+        source_format: source_format.clone()
+    }
+}
+
+priv fn tk_push_unique_i32(mut v: Vec<i32>, x: i32) {
+    for i in 0..v.len() {
+        if v[i] == x { return }
+    }
+    v.push(x)
+}
+
+priv fn tk_ensure_vocab_slot(mut tok: Tokenizer, id: u64, with_scores: bool) {
+    while tok.vocab.len() <= id {
+        tok.vocab.push("")
+        if with_scores {
+            tok.scores.push(0.0)
+        }
+    }
+    if with_scores {
+        while tok.scores.len() < tok.vocab.len() {
+            tok.scores.push(0.0)
+        }
+    }
+}
+
+priv fn tk_pack_pair(left_id: i32, right_id: i32) -> u64 {
+    (left_id.to_u32().to_u64() << 32) | right_id.to_u32().to_u64()
+}
+
+priv fn tk_try_insert_merge(mut tok: Tokenizer, left: str, right: str, rank: u32, mut scratch: std.bytes.Bytes) {
+    if left.is_empty() || right.is_empty() { return }
+    let .Some(l_id) = tok.token_to_id.lookup_str(left) else { return }
+    let .Some(r_id) = tok.token_to_id.lookup_str(right) else { return }
+    if l_id < 0 || r_id < 0 { return }
+    scratch.clear()
+    scratch.push_str(left)
+    scratch.push_str(right)
+    if tok.token_to_id.lookup_bytes(scratch.view_of()).is_none() { return }
+    let key = tk_pack_pair(l_id, r_id)
+    if !tok.merges.contains(key) {
+        tok.merges.insert(key, rank)
+    }
+}
+
+priv fn tk_lookup_range(m: Map<str, i32>, s: [u8], start: u64, end: u64) -> Option<i32> {
+    m.lookup_bytes(s[start..end])
+}
+
+priv fn tk_str_matches_at(s: str, at: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    let slen = s.len()
+    if at > slen || nlen > slen - at { return false }
+    for i in 0..nlen {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn tk_utf8_char_len(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n { return 0 }
+    let lead = s.byte(at)
+    let want: u64 = if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+    let rem = n - at
+    if want <= rem { want } else { rem }
+}
+
+priv fn tk_decode_utf8_at(s: str, at: u64) -> (u32, u64) {
+    let n = s.len()
+    if at >= n { return (0, 0) }
+    let b0 = s.byte(at)
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF && at + 1 < n {
+        let b1 = s.byte(at + 1)
+        if (b1 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+            return (cp, 2)
+        }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && at + 2 < n {
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x0F).to_u32() << 12)
+                | ((b1 & 0x3F).to_u32() << 6)
+                | (b2 & 0x3F).to_u32()
+            return (cp, 3)
+        }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && at + 3 < n {
+        let b1 = s.byte(at + 1)
+        let b2 = s.byte(at + 2)
+        let b3 = s.byte(at + 3)
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x07).to_u32() << 18)
+                | ((b1 & 0x3F).to_u32() << 12)
+                | ((b2 & 0x3F).to_u32() << 6)
+                | (b3 & 0x3F).to_u32()
+            return (cp, 4)
+        }
+    }
+    (0xFFFD, 1)
+}
+
+priv fn tk_push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            b.push_byte(0xEF)
+            b.push_byte(0xBF)
+            b.push_byte(0xBD)
+        } else {
+            b.push_byte((0xE0 | (cp >> 12)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+    } else if cp <= 0x10FFFF {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte(0xEF)
+        b.push_byte(0xBF)
+        b.push_byte(0xBD)
+    }
+}
+
+priv fn tk_autodetect_from_map(mut tok: Tokenizer, m: Map<str, i32>) {
+    if tok.bos_id < 0 {
+        if m.lookup_str("<|begin_of_text|>") is .Some(id) {
+            tok.bos_id = id
+        } else if m.lookup_str("<bos>") is .Some(id) {
+            tok.bos_id = id
+        } else if m.lookup_str("<s>") is .Some(id) {
+            tok.bos_id = id
+        }
+    }
+    if tok.eos_ids.is_empty() {
+        let eos_cands: Vec<str> = [
+            "</s>",
+            "<eos>",
+            "<|end_of_text|>",
+            "<|eot_id|>",
+            "<|im_end|>",
+            "<end_of_turn>",
+            "<|endoftext|>"
+        ]
+        for i in 0..eos_cands.len() {
+            if m.lookup_str(eos_cands[i]) is .Some(id) {
+                tk_push_unique_i32(mut tok.eos_ids, id)
+            }
+        }
+    }
+    if tok.pad_id < 0 {
+        if m.lookup_str("<pad>") is .Some(id) {
+            tok.pad_id = id
+        } else if m.lookup_str("<|pad|>") is .Some(id) {
+            tok.pad_id = id
+        } else if m.lookup_str("[PAD]") is .Some(id) {
+            tok.pad_id = id
+        } else if m.lookup_str("<|finetune_right_pad_id|>") is .Some(id) {
+            tok.pad_id = id
+        }
+    }
+    if tok.unk_id < 0 {
+        if m.lookup_str("<unk>") is .Some(id) {
+            tok.unk_id = id
+        } else if m.lookup_str("[UNK]") is .Some(id) {
+            tok.unk_id = id
+        } else if m.lookup_str("<|unk|>") is .Some(id) {
+            tok.unk_id = id
+        }
+    }
+}
+
+priv fn tk_autodetect_from_vocab(mut tok: Tokenizer) {
+    if tok.bos_id < 0 {
+        if tok.token_to_id.lookup_str("<|begin_of_text|>") is .Some(id) {
+            tok.bos_id = id
+        } else if tok.token_to_id.lookup_str("<bos>") is .Some(id) {
+            tok.bos_id = id
+        } else if tok.token_to_id.lookup_str("<s>") is .Some(id) {
+            tok.bos_id = id
+        }
+    }
+    if tok.eos_ids.is_empty() {
+        let eos_cands: Vec<str> = [
+            "</s>",
+            "<eos>",
+            "<|end_of_text|>",
+            "<|eot_id|>",
+            "<|im_end|>",
+            "<end_of_turn>",
+            "<|endoftext|>"
+        ]
+        for i in 0..eos_cands.len() {
+            if tok.token_to_id.lookup_str(eos_cands[i]) is .Some(id) {
+                tk_push_unique_i32(mut tok.eos_ids, id)
+            }
+        }
+    }
+    if tok.pad_id < 0 {
+        if tok.token_to_id.lookup_str("<pad>") is .Some(id) {
+            tok.pad_id = id
+        } else if tok.token_to_id.lookup_str("<|pad|>") is .Some(id) {
+            tok.pad_id = id
+        } else if tok.token_to_id.lookup_str("[PAD]") is .Some(id) {
+            tok.pad_id = id
+        } else if tok.token_to_id.lookup_str("<|finetune_right_pad_id|>") is .Some(id) {
+            tok.pad_id = id
+        }
+    }
+    if tok.unk_id < 0 {
+        if tok.token_to_id.lookup_str("<unk>") is .Some(id) {
+            tok.unk_id = id
+        } else if tok.token_to_id.lookup_str("[UNK]") is .Some(id) {
+            tok.unk_id = id
+        } else if tok.token_to_id.lookup_str("<|unk|>") is .Some(id) {
+            tok.unk_id = id
+        }
+    }
+}
+
+priv fn tk_autodetect_from_added(mut tok: Tokenizer) {
+    let added_map: Map<str, i32> = Map.with_capacity(tok.added_tokens.len())
+    for i in 0..tok.added_tokens.len() {
+        let st = tok.added_tokens[i]
+        if !st.content.is_empty() && !added_map.contains_str(st.content) {
+            added_map.insert(st.content.clone(), st.id)
+        }
+    }
+    tk_autodetect_from_map(mut tok, added_map)
+}
+
+// Public constructors
+
+/// Builds a 260-token raw byte-level tokenizer (`0..=255` mapped via GPT-2 printable Unicode
+/// symbols for valid UTF-8 `vocab` entries, plus `pad=256`, `unk=257`, `bos=258`, `eos=259`).
+pub fn Tokenizer.simple_byte_level() -> Tokenizer {
+    let tok = tk_empty(.ByteLevel, "byte_level")
+    tok.byte_level = true
+    tok.vocab.reserve(260)
+    let (b2c, _) = tk_build_gpt2_byte_tables()
+    for b in 0u32..256 {
+        let s = std.text.from_scalar(b2c[b.to_u64()])
+        tok.token_to_id.insert(s.clone(), b.to_i32())
+        tok.vocab.push(move s)
+    }
+    let specials: Vec<str> = ["<pad>", "<unk>", "<s>", "</s>"]
+    for i in 0..specials.len() {
+        let id = (256 + i).to_i32()
+        let content = specials[i]
+        tok.token_to_id.insert(content.clone(), id)
+        tok.vocab.push(content.clone())
+        let st = SpecialToken {
+            id
+            content: content.clone()
+            lstrip: false
+            rstrip: false
+            single_word: false
+            normalized: false
+            special: true
+        }
+        tok.added_tokens.push(move st)
+        let _ = tok.added_by_id.insert(id)
+        let _ = tok.verbatim_by_id.insert(id)
+    }
+    tok.pad_id = 256
+    tok.unk_id = 257
+    tok.bos_id = 258
+    tok.eos_ids.push(259)
+    tk_finalize(mut tok)
+    tok
+}
+
+/// Builds a BPE tokenizer directly from an indexed `vocab` slice and ordered `merges` pairs.
+///
+/// Sets `use_pretok_regex = byte_level`, and enables `add_dummy_prefix` / `strip_leading_space`
+/// when `metaspace` is `true` (all flags remain directly editable on the returned `Tokenizer`).
+pub fn Tokenizer.from_bpe_tables(
+    vocab: [str],
+    merges: [(str, str)],
+    byte_level: bool,
+    metaspace: bool,
+    byte_fallback: bool,
+) -> Tokenizer {
+    let tok = tk_empty(.Bpe, "custom")
+    tok.byte_level = byte_level
+    tok.use_pretok_regex = byte_level
+    tok.metaspace = metaspace
+    tok.byte_fallback = byte_fallback
+    if metaspace {
+        tok.add_dummy_prefix = true
+        tok.strip_leading_space = true
+    }
+    tok.vocab.reserve(vocab.len())
+    for i in 0..vocab.len() {
+        let piece = vocab[i]
+        if !piece.is_empty() && !tok.token_to_id.contains_str(piece) {
+            tok.token_to_id.insert(piece.clone(), i.to_i32())
+        }
+        tok.vocab.push(piece.clone())
+    }
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..merges.len() {
+        let pair = merges[i]
+        tk_try_insert_merge(mut tok, pair.0, pair.1, i.to_u32(), mut scratch)
+    }
+    tk_autodetect_from_vocab(mut tok)
+    tk_finalize(mut tok)
+    tok
+}
+
+/// Builds a Unigram (Viterbi) tokenizer directly from parallel `pieces` and `scores` tables.
+pub fn Tokenizer.from_unigram_tables(
+    pieces: [str],
+    scores: [f32],
+    unk_id: i32,
+    metaspace: bool,
+    byte_fallback: bool,
+) -> Tokenizer {
+    let tok = tk_empty(.Unigram, "custom")
+    tok.metaspace = metaspace
+    tok.byte_fallback = byte_fallback
+    if metaspace {
+        tok.add_dummy_prefix = true
+        tok.strip_leading_space = true
+    }
+    tok.vocab.reserve(pieces.len())
+    tok.scores.reserve(pieces.len())
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if !piece.is_empty() && !tok.token_to_id.contains_str(piece) {
+            tok.token_to_id.insert(piece.clone(), i.to_i32())
+        }
+        tok.vocab.push(piece.clone())
+        let sc: f32 = if i < scores.len() { scores[i] } else { 0.0 }
+        tok.scores.push(sc)
+    }
+    if unk_id >= 0 && unk_id.to_u64() < tok.vocab.len() {
+        tok.unk_id = unk_id
+    }
+    tk_finalize(mut tok)
+    tok
+}
+
+// Hugging Face `tokenizer.json` parser
+
+priv fn tk_checked_vocab_id(raw: i64, ctx: str) -> u64 fails { GraphError } {
+    let max_i32 = std.i32.MAX.to_i64()
+    if raw < 0 || raw > max_i32 {
+        fail graph_err("tokenizer", "$ctx has out-of-range token id $raw")
+    }
+    let u = raw.to_u64()
+    if u > TK_MAX_VOCAB_ID {
+        fail graph_err("tokenizer", "$ctx token id $u exceeds limit $TK_MAX_VOCAB_ID")
+    }
+    u
+}
+
+priv fn tk_parse_vocab_obj(v: JsonVal, mut tok: Tokenizer) fails { GraphError } {
+    match v {
+        .Obj(m) => {
+            if m.is_empty() { return }
+            let keys = m.keys_view()
+            let max_id: u64 = 0
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let .Some(fv) = m.get_view(k) else { continue }
+                let .Some(raw_id) = fv.as_i64() else {
+                    fail graph_err("tokenizer", "vocab entry '$k' has non-integer id")
+                }
+                let id = tk_checked_vocab_id(raw_id, "vocab['$k']")?
+                if id > max_id { max_id = id }
+            }
+            tk_ensure_vocab_slot(mut tok, max_id, false)
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let .Some(fv) = m.get_view(k) else { continue }
+                let .Some(raw_id) = fv.as_i64() else { continue }
+                let id_u = raw_id.to_u64()
+                let id_i = raw_id.to_i32()
+                let owned = k.clone()
+                let _ = std.mem.replace(mut tok.vocab[id_u], move owned)
+                if !k.is_empty() {
+                    tok.token_to_id.insert(k.clone(), id_i)
+                }
+            }
+        }
+        _ => fail graph_err("tokenizer", "model.vocab must be a JSON object")
+    }
+}
+
+priv fn tk_parse_bpe_merges(v: JsonVal, mut tok: Tokenizer) fails { GraphError } {
+    match v {
+        .Arr(items) => {
+            let scratch = std.bytes.Bytes.new()
+            for rank in 0..items.len() {
+                let it = items[rank]
+                match it {
+                    .Str(s) => {
+                        let slen = s.len()
+                        let first_pos = std.text.find_byte_in(s, 0, slen, ' ')
+                        if first_pos >= slen {
+                            fail graph_err("tokenizer", "BPE merge at index $rank is missing space separator")
+                        }
+                        let chosen = slen
+                        let p = first_pos
+                        while p < slen {
+                            if p > 0 && p + 1 < slen {
+                                let lv: view str = s[0..p]
+                                let rv: view str = s[(p + 1)..]
+                                if tok.token_to_id.contains_str(lv) && tok.token_to_id.contains_str(rv) {
+                                    chosen = p
+                                    break
+                                }
+                            }
+                            p = std.text.find_byte_in(s, p + 1, slen, ' ')
+                        }
+                        if chosen >= slen {
+                            chosen = first_pos
+                        }
+                        if chosen == 0 || chosen + 1 >= slen {
+                            fail graph_err("tokenizer", "BPE merge at index $rank has empty left or right token")
+                        }
+                        let left_v: view str = s[0..chosen]
+                        let right_v: view str = s[(chosen + 1)..]
+                        tk_try_insert_merge(mut tok, left_v, right_v, rank.to_u32(), mut scratch)
+                    }
+                    .Arr(pair) => {
+                        if pair.len() != 2 {
+                            fail graph_err("tokenizer", "BPE merge pair at index $rank must have length 2")
+                        }
+                        let .Some(ls) = pair[0].as_str() else {
+                            fail graph_err("tokenizer", "BPE merge pair at index $rank has non-string left token")
+                        }
+                        let .Some(rs) = pair[1].as_str() else {
+                            fail graph_err("tokenizer", "BPE merge pair at index $rank has non-string right token")
+                        }
+                        tk_try_insert_merge(mut tok, ls, rs, rank.to_u32(), mut scratch)
+                    }
+                    _ => fail graph_err("tokenizer", "invalid BPE merge entry at index $rank")
+                }
+            }
+        }
+        _ => fail graph_err("tokenizer", "model.merges must be a JSON array")
+    }
+}
+
+priv fn tk_parse_unigram_vocab(v: JsonVal, mut tok: Tokenizer) fails { GraphError } {
+    match v {
+        .Arr(items) => {
+            if items.len() > TK_MAX_VOCAB_ID + 1 {
+                fail graph_err("tokenizer", "Unigram vocab length ${items.len()} exceeds limit")
+            }
+            tok.vocab.reserve(items.len())
+            tok.scores.reserve(items.len())
+            for i in 0..items.len() {
+                let it = items[i]
+                match it {
+                    .Arr(pair) => {
+                        if pair.len() != 2 {
+                            fail graph_err("tokenizer", "Unigram vocab entry $i must be [piece, score]")
+                        }
+                        let .Some(piece) = pair[0].as_str() else {
+                            fail graph_err("tokenizer", "Unigram vocab entry $i has non-string piece")
+                        }
+                        let .Some(sc) = pair[1].as_f64() else {
+                            fail graph_err("tokenizer", "Unigram vocab entry $i has non-numeric score")
+                        }
+                        let sc_f32 = sc.to_f32()
+                        if !std.f32.is_finite(sc_f32) {
+                            fail graph_err("tokenizer", "Unigram vocab entry $i has non-finite score")
+                        }
+                        let id = i.to_i32()
+                        if !piece.is_empty() && !tok.token_to_id.contains_str(piece) {
+                            tok.token_to_id.insert(piece.clone(), id)
+                        }
+                        tok.vocab.push(move piece)
+                        tok.scores.push(sc_f32)
+                    }
+                    _ => fail graph_err("tokenizer", "Unigram vocab entry $i must be a JSON array")
+                }
+            }
+        }
+        _ => fail graph_err("tokenizer", "Unigram model.vocab must be a JSON array")
+    }
+}
+
+priv fn tk_parse_added_tokens(v: JsonVal, mut tok: Tokenizer) fails { GraphError } {
+    match v {
+        .Arr(items) => {
+            let with_scores = (tok.kind is .Unigram) || !tok.scores.is_empty()
+            let seen: Set<str> = Set.new()
+            for i in 0..items.len() {
+                let it = items[i]
+                if !(it is .Obj(_)) {
+                    fail graph_err("tokenizer", "added_tokens[$i] must be a JSON object")
+                }
+                let .Some(raw_id) = it.get_i64("id") else {
+                    fail graph_err("tokenizer", "added_tokens[$i] missing integer 'id'")
+                }
+                let id_u = tk_checked_vocab_id(raw_id, "added_tokens[$i]")?
+                let id_i = raw_id.to_i32()
+                let .Some(content) = it.get_str("content") else {
+                    fail graph_err("tokenizer", "added_tokens[$i] missing string 'content'")
+                }
+                let lstrip = it.get_bool("lstrip") ?? false
+                let rstrip = it.get_bool("rstrip") ?? false
+                let single_word = it.get_bool("single_word") ?? false
+                let normalized = it.get_bool("normalized") ?? false
+                let special = it.get_bool("special") ?? false
+                tk_ensure_vocab_slot(mut tok, id_u, with_scores)
+                if tok.vocab[id_u].is_empty() && !content.is_empty() {
+                    let owned = content.clone()
+                    let _ = std.mem.replace(mut tok.vocab[id_u], move owned)
+                }
+                if !content.is_empty() && !tok.token_to_id.contains_str(content) {
+                    tok.token_to_id.insert(content.clone(), id_i)
+                }
+                let _ = tok.verbatim_by_id.insert(id_i)
+                if special {
+                    let _ = tok.added_by_id.insert(id_i)
+                }
+                if !content.is_empty() && seen.insert(content.clone()) {
+                    let st = SpecialToken {
+                        id: id_i
+                        content
+                        lstrip
+                        rstrip
+                        single_word
+                        normalized
+                        special
+                    }
+                    tok.added_tokens.push(move st)
+                }
+            }
+        }
+        _ => fail graph_err("tokenizer", "added_tokens must be a JSON array")
+    }
+}
+
+priv fn tk_push_ascii_lowercase(mut tok: Tokenizer) {
+    for c in 0u32..26 {
+        let up = std.text.from_scalar(65 + c)
+        let lo = std.text.from_scalar(97 + c)
+        tok.replace_from.push(move up)
+        tok.replace_to.push(move lo)
+    }
+}
+
+priv fn tk_apply_normalizer(mut tok: Tokenizer, v: JsonVal, depth: u32) {
+    if depth > TK_MAX_SEQ_DEPTH || v.is_null() { return }
+    let .Some(kind) = v.get_str("type") else { return }
+    if kind == "Sequence" {
+        if v.get("normalizers") is .Some(arr) {
+            match arr {
+                .Arr(items) => {
+                    for i in 0..items.len() {
+                        tk_apply_normalizer(mut tok, items[i], depth + 1)
+                    }
+                }
+                _ => ()
+            }
+        }
+    } else if kind == "Prepend" {
+        let prepend = v.get_str("prepend") ?? ""
+        if prepend == tk_default_metaspace() || (!prepend.is_empty() && prepend == tok.metaspace_replacement) {
+            tok.metaspace = true
+            tok.metaspace_replacement = prepend
+            tok.add_dummy_prefix = true
+            tok.prepend_always = true
+        } else if prepend == " " {
+            tok.add_dummy_prefix = true
+            tok.prepend_always = true
+        } else if !prepend.is_empty() {
+            tok.prepend_str = prepend
+        }
+    } else if kind == "Replace" {
+        let content = v.get_str("content") ?? ""
+        if v.get("pattern") is .Some(pat) {
+            if pat.get_str("String") is .Some(from) {
+                let def_ms = tk_default_metaspace()
+                if from == " " && (content == def_ms || (tok.metaspace && content == tok.metaspace_replacement)) {
+                    tok.metaspace = true
+                    tok.metaspace_replacement = content
+                } else if !from.is_empty() {
+                    tok.replace_from.push(move from)
+                    tok.replace_to.push(move content)
+                }
+            } else if pat.get_str("Regex") is .Some(rx) {
+                if content == " " && (rx == "\\s+" || rx == " +" || rx == " {2,}") {
+                    tok.remove_extra_whitespaces = true
+                }
+            }
+        }
+    } else if kind == "NFC" || kind == "NFD" || kind == "NFKC" || kind == "NFKD" || kind == "StripAccents" {
+        // Intentional no-op: input UTF-8 is assumed to be pre-normalized.
+        ()
+    } else if kind == "Strip" {
+        let strip_left = v.get_bool("strip_left") ?? true
+        let strip_right = v.get_bool("strip_right") ?? true
+        if strip_left && strip_right {
+            tok.remove_extra_whitespaces = true
+        }
+    } else if kind == "Lowercase" {
+        tk_push_ascii_lowercase(mut tok)
+    } else if kind == "BertNormalizer" {
+        if v.get_bool("lowercase") ?? true {
+            tk_push_ascii_lowercase(mut tok)
+        }
+    } else if kind == "ByteLevel" {
+        tok.byte_level = true
+    }
+}
+
+priv fn tk_apply_pretokenizer(mut tok: Tokenizer, v: JsonVal, depth: u32, mut has_regex_split: bool) {
+    if depth > TK_MAX_SEQ_DEPTH || v.is_null() { return }
+    let .Some(kind) = v.get_str("type") else { return }
+    if kind == "Sequence" {
+        if v.get("pretokenizers") is .Some(arr) {
+            match arr {
+                .Arr(items) => {
+                    for i in 0..items.len() {
+                        tk_apply_pretokenizer(mut tok, items[i], depth + 1, mut has_regex_split)
+                    }
+                }
+                _ => ()
+            }
+        }
+    } else if kind == "ByteLevel" {
+        tok.byte_level = true
+        let aps = v.get_bool("add_prefix_space") ?? false
+        if aps {
+            tok.byte_level_add_prefix_space = true
+            tok.add_dummy_prefix = true
+        }
+        let ur = v.get_bool("use_regex") ?? true
+        if ur {
+            tok.use_pretok_regex = true
+        } else if !has_regex_split {
+            tok.use_pretok_regex = false
+        }
+    } else if kind == "Metaspace" {
+        tok.metaspace = true
+        if v.get_str("replacement") is .Some(repl) && !repl.is_empty() {
+            tok.metaspace_replacement = repl
+        }
+        if v.get_str("prepend_scheme") is .Some(ps) {
+            if ps == "always" {
+                tok.add_dummy_prefix = true
+                tok.prepend_always = true
+            } else if ps == "first" {
+                tok.add_dummy_prefix = true
+                tok.prepend_always = false
+            } else if ps == "never" {
+                tok.add_dummy_prefix = false
+                tok.prepend_always = false
+            }
+        } else if v.get_bool("add_prefix_space") is .Some(aps) {
+            tok.add_dummy_prefix = aps
+            tok.prepend_always = aps
+        } else {
+            tok.add_dummy_prefix = true
+            tok.prepend_always = true
+        }
+        tok.strip_leading_space = tok.add_dummy_prefix
+    } else if kind == "Digits" {
+        tok.split_digits_individually = v.get_bool("individual_digits") ?? false
+    } else if kind == "Split" {
+        let behavior = v.get_str("behavior") ?? ""
+        if v.get("pattern") is .Some(pat) {
+            if pat.get_str("Regex") is .Some(rx) {
+                if rx.contains("\\p{N}") && !rx.contains("\\p{N}{") {
+                    tok.split_digits_individually = true
+                }
+                if rx == "\\p{N}" || rx == "[0-9]" || rx == "\\d" {
+                    tok.split_digits_individually = true
+                } else if rx.contains("'s") || rx.contains("\\p{L}") || rx.contains("\\p{N}")
+                    || rx.contains("\\s") || rx.contains("[^\\r\\n")
+                {
+                    if behavior == "Isolated" && !tok.byte_level && !tok.metaspace {
+                        tok.split_isolated = true
+                    } else {
+                        tok.use_pretok_regex = true
+                        has_regex_split = true
+                    }
+                }
+            } else if pat.get_str("String") is .Some(lit) {
+                if lit == " " && behavior == "Removed" && !tok.byte_level && !tok.metaspace {
+                    tok.use_pretok_regex = true
+                } else if lit == " " && behavior == "Isolated" && !tok.byte_level && !tok.metaspace {
+                    tok.split_isolated = true
+                }
+            }
+        }
+    } else if kind == "Whitespace" || kind == "WhitespaceSplit" {
+        if !tok.byte_level && !tok.metaspace {
+            tok.use_pretok_regex = true
+        }
+    }
+}
+
+priv fn tk_apply_decoder(mut tok: Tokenizer, v: JsonVal, depth: u32, mut saw_strip_setting: bool) {
+    if depth > TK_MAX_SEQ_DEPTH || v.is_null() { return }
+    let .Some(kind) = v.get_str("type") else { return }
+    if kind == "Sequence" {
+        if v.get("decoders") is .Some(arr) {
+            match arr {
+                .Arr(items) => {
+                    for i in 0..items.len() {
+                        tk_apply_decoder(mut tok, items[i], depth + 1, mut saw_strip_setting)
+                    }
+                }
+                _ => ()
+            }
+        }
+    } else if kind == "ByteLevel" {
+        tok.byte_level = true
+    } else if kind == "Metaspace" {
+        tok.metaspace = true
+        if v.get_str("replacement") is .Some(repl) && !repl.is_empty() {
+            tok.metaspace_replacement = repl
+        }
+        if v.get_str("prepend_scheme") is .Some(ps) {
+            tok.strip_leading_space = ps != "never"
+            saw_strip_setting = true
+        } else if v.get_bool("add_prefix_space") is .Some(aps) {
+            tok.strip_leading_space = aps
+            saw_strip_setting = true
+        } else {
+            tok.strip_leading_space = true
+            saw_strip_setting = true
+        }
+    } else if kind == "ByteFallback" {
+        tok.byte_fallback = true
+    } else if kind == "Fuse" {
+        // Streaming decode already fuses token bytes in `pending` prior to UTF-8 decoding.
+        ()
+    } else if kind == "Strip" {
+        let content = v.get_str("content") ?? " "
+        let start = v.get_u64("start") ?? 0
+        let _ = v.get_u64("stop") ?? 0
+        if content == " " || content == tok.metaspace_replacement {
+            tok.strip_leading_space = start > 0
+            saw_strip_setting = true
+        }
+    } else if kind == "Replace" {
+        let content = v.get_str("content") ?? ""
+        if content == " " {
+            if v.get("pattern") is .Some(pat) {
+                if pat.get_str("String") is .Some(from) && !from.is_empty() {
+                    if from == tk_default_metaspace() || from == tok.metaspace_replacement {
+                        tok.metaspace = true
+                        tok.metaspace_replacement = from
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a Hugging Face `tokenizer.json` payload (BPE, Unigram, or WordLevel).
+pub fn parse_hf_tokenizer_json(bytes: [u8]) -> Tokenizer fails { GraphError } {
+    let root = parse_json_bytes(bytes)?
+    if !(root is .Obj(_)) {
+        fail graph_err("tokenizer", "tokenizer.json root must be a JSON object")
+    }
+    let .Some(model_v) = root.get("model") else {
+        fail graph_err("tokenizer", "tokenizer.json missing 'model' object")
+    }
+    if !(model_v is .Obj(_)) {
+        fail graph_err("tokenizer", "tokenizer.json 'model' must be a JSON object")
+    }
+
+    let raw_type = model_v.get_str("type") ?? ""
+    let model_type = if !raw_type.is_empty() {
+        raw_type
+    } else if model_v.get("merges").is_some() {
+        "BPE"
+    } else if model_v.get("vocab") is .Some(vv) && (vv is .Arr(_)) {
+        "Unigram"
+    } else if model_v.get("vocab") is .Some(vv) && (vv is .Obj(_)) {
+        "WordLevel"
+    } else {
+        ""
+    }
+
+    let tok = tk_empty(.Bpe, "hf_tokenizer_json")
+    let pending_unk = ""
+
+    if model_type == "BPE" {
+        tok.kind = .Bpe
+        let .Some(vocab_v) = model_v.get("vocab") else {
+            fail graph_err("tokenizer", "BPE model missing 'vocab'")
+        }
+        tk_parse_vocab_obj(vocab_v, mut tok)?
+        if model_v.get("merges") is .Some(merges_v) && !merges_v.is_null() {
+            tk_parse_bpe_merges(merges_v, mut tok)?
+        }
+        if model_v.get_str("unk_token") is .Some(ut) { pending_unk = ut }
+        if model_v.get_bool("byte_fallback") is .Some(bf) { tok.byte_fallback = bf }
+        if model_v.get_str("end_of_word_suffix") is .Some(eow) { tok.end_of_word_suffix = eow }
+        if model_v.get_str("continuing_subword_prefix") is .Some(csp) { tok.continuing_subword_prefix = csp }
+    } else if model_type == "Unigram" {
+        tok.kind = .Unigram
+        let .Some(vocab_v) = model_v.get("vocab") else {
+            fail graph_err("tokenizer", "Unigram model missing 'vocab'")
+        }
+        tk_parse_unigram_vocab(vocab_v, mut tok)?
+        if model_v.get_i64("unk_id") is .Some(uid) {
+            if uid >= 0 && uid.to_u64() < tok.vocab.len() {
+                tok.unk_id = uid.to_i32()
+            }
+        }
+        if model_v.get_bool("byte_fallback") is .Some(bf) { tok.byte_fallback = bf }
+    } else if model_type == "WordLevel" {
+        tok.kind = .WordLevel
+        let .Some(vocab_v) = model_v.get("vocab") else {
+            fail graph_err("tokenizer", "WordLevel model missing 'vocab'")
+        }
+        tk_parse_vocab_obj(vocab_v, mut tok)?
+        if model_v.get_str("unk_token") is .Some(ut) { pending_unk = ut }
+    } else {
+        fail graph_err("tokenizer", "unsupported HF tokenizer model type '$model_type'")
+    }
+
+    if root.get("added_tokens") is .Some(added_v) && !added_v.is_null() {
+        tk_parse_added_tokens(added_v, mut tok)?
+    }
+
+    if tok.unk_id < 0 && !pending_unk.is_empty() {
+        if tok.token_to_id.lookup_str(pending_unk) is .Some(uid) {
+            tok.unk_id = uid
+        }
+    }
+
+    if root.get("normalizer") is .Some(norm_v) && !norm_v.is_null() {
+        tk_apply_normalizer(mut tok, norm_v, 0)
+    }
+
+    let has_regex_split = false
+    if root.get("pre_tokenizer") is .Some(pre_v) && !pre_v.is_null() {
+        tk_apply_pretokenizer(mut tok, pre_v, 0, mut has_regex_split)
+    }
+
+    let has_decoder = false
+    let saw_strip_setting = false
+    let is_seq_decoder = false
+    if root.get("decoder") is .Some(dec_v) && !dec_v.is_null() {
+        has_decoder = true
+        if dec_v.get_str("type") is .Some(dt) && dt == "Sequence" {
+            is_seq_decoder = true
+        }
+        tk_apply_decoder(mut tok, dec_v, 0, mut saw_strip_setting)
+    }
+    if is_seq_decoder && !saw_strip_setting {
+        tok.strip_leading_space = false
+    } else if !has_decoder && !saw_strip_setting && tok.metaspace && tok.add_dummy_prefix && !tok.byte_level {
+        tok.strip_leading_space = true
+    }
+
+    tk_autodetect_from_added(mut tok)
+    tk_finalize(mut tok)
+    tok
+}
+
+// Pure-Blood protobuf wire-format decoder for SentencePiece `.model` files
+
+priv fn tk_pb_read_varint(bytes: [u8], mut pos: u64, limit: u64) -> u64 fails { GraphError } {
+    let acc: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    while count < 10 {
+        if pos >= limit {
+            fail graph_err("sentencepiece", "truncated protobuf varint at byte $pos")
+        }
+        let b = bytes[pos]
+        pos += 1
+        if count == 9 && b > 1 {
+            fail graph_err("sentencepiece", "protobuf varint overflow at byte $pos")
+        }
+        acc |= (b & 0x7F).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return acc
+        }
+        shift += 7
+        count += 1
+    }
+    fail graph_err("sentencepiece", "protobuf varint exceeds 10 bytes at byte $pos")
+}
+
+priv fn tk_pb_read_fixed32(bytes: [u8], mut pos: u64, limit: u64) -> u32 fails { GraphError } {
+    if limit - pos < 4 {
+        fail graph_err("sentencepiece", "truncated protobuf fixed32 at byte $pos")
+    }
+    let v = bytes[pos].to_u32()
+        | (bytes[pos + 1].to_u32() << 8)
+        | (bytes[pos + 2].to_u32() << 16)
+        | (bytes[pos + 3].to_u32() << 24)
+    pos += 4
+    v
+}
+
+priv fn tk_pb_read_len_delim(bytes: [u8], mut pos: u64, limit: u64) -> (u64, u64) fails { GraphError } {
+    let n = tk_pb_read_varint(bytes, mut pos, limit)?
+    let rem = limit - pos
+    if n > rem {
+        fail graph_err("sentencepiece", "truncated protobuf length-delimited field: need $n bytes, have $rem")
+    }
+    let start = pos
+    pos += n
+    (start, pos)
+}
+
+priv fn tk_pb_read_tag(bytes: [u8], mut pos: u64, limit: u64) -> (u64, u64) fails { GraphError } {
+    let tag = tk_pb_read_varint(bytes, mut pos, limit)?
+    if tag == 0 {
+        fail graph_err("sentencepiece", "invalid protobuf tag 0")
+    }
+    let field_num = tag >> 3
+    let wt = tag & 7
+    if field_num == 0 {
+        fail graph_err("sentencepiece", "invalid protobuf field number 0")
+    }
+    if wt != 0 && wt != 1 && wt != 2 && wt != 5 {
+        fail graph_err("sentencepiece", "unsupported protobuf wire type $wt")
+    }
+    (field_num, wt)
+}
+
+priv fn tk_pb_skip(bytes: [u8], mut pos: u64, limit: u64, wt: u64) fails { GraphError } {
+    if wt == 0 {
+        let _ = tk_pb_read_varint(bytes, mut pos, limit)?
+    } else if wt == 1 {
+        if limit - pos < 8 {
+            fail graph_err("sentencepiece", "truncated protobuf fixed64 at byte $pos")
+        }
+        pos += 8
+    } else if wt == 2 {
+        let _ = tk_pb_read_len_delim(bytes, mut pos, limit)?
+    } else if wt == 5 {
+        let _ = tk_pb_read_fixed32(bytes, mut pos, limit)?
+    } else {
+        fail graph_err("sentencepiece", "unsupported protobuf wire type $wt")
+    }
+}
+
+priv fn tk_pb_parse_piece(bytes: [u8], start: u64, end: u64) -> (str, f32, u8) fails { GraphError } {
+    let pos = start
+    let piece = ""
+    let score: f32 = 0.0
+    let ptype: u8 = 1
+    while pos < end {
+        let (fnum, wt) = tk_pb_read_tag(bytes, mut pos, end)?
+        if fnum == 1 {
+            if wt != 2 {
+                fail graph_err("sentencepiece", "SentencePiece.piece expects wire type 2, got $wt")
+            }
+            let (ps, pe) = tk_pb_read_len_delim(bytes, mut pos, end)?
+            piece = try { std.bytes.to_str(bytes[ps..pe])? } catch {
+                std.Malformed { .. } => fail graph_err("sentencepiece", "invalid UTF-8 in SentencePiece.piece")
+            }
+        } else if fnum == 2 {
+            if wt != 5 {
+                fail graph_err("sentencepiece", "SentencePiece.score expects wire type 5, got $wt")
+            }
+            score = f32_from_bits(tk_pb_read_fixed32(bytes, mut pos, end)?)
+        } else if fnum == 3 {
+            if wt != 0 {
+                fail graph_err("sentencepiece", "SentencePiece.type expects wire type 0, got $wt")
+            }
+            let tv = tk_pb_read_varint(bytes, mut pos, end)?
+            ptype = tv.to_u8()
+        } else {
+            tk_pb_skip(bytes, mut pos, end, wt)?
+        }
+    }
+    (piece, score, ptype)
+}
+
+/// Parses a binary SentencePiece `ModelProto` (`.model`) file using a checked protobuf decoder.
+pub fn parse_sentencepiece_model(bytes: [u8]) -> Tokenizer fails { GraphError } {
+    let tok = tk_empty(.Unigram, "sentencepiece_model")
+    tok.metaspace = true
+    tok.metaspace_replacement = tk_default_metaspace()
+
+    let piece_types: Vec<u8> = []
+    let seen_added: Set<str> = Set.new()
+    let sp_byte_ids: Vec<i32> = Vec.with_capacity(256)
+    for _ in 0u64..256 { sp_byte_ids.push(-1) }
+    let unk_from_piece: i32 = -1
+
+    let saw_trainer = false
+    let model_type: u64 = 1
+    let ts_byte_fallback = false
+    let saw_unk_id = false
+    let saw_bos_id = false
+    let saw_eos_id = false
+    let saw_pad_id = false
+    let ts_unk_id: i32 = 0
+    let ts_bos_id: i32 = 1
+    let ts_eos_id: i32 = 2
+    let ts_pad_id: i32 = -1
+
+    let ns_add_dummy_prefix = true
+    let ns_remove_extra_whitespaces = true
+
+    let pos: u64 = 0
+    let limit = bytes.len()
+    while pos < limit {
+        let (fnum, wt) = tk_pb_read_tag(bytes, mut pos, limit)?
+        if fnum == 1 {
+            if wt != 2 {
+                fail graph_err("sentencepiece", "ModelProto.pieces expects wire type 2, got $wt")
+            }
+            if tok.vocab.len() > TK_MAX_VOCAB_ID {
+                fail graph_err("sentencepiece", "SentencePiece vocab size exceeds limit $TK_MAX_VOCAB_ID")
+            }
+            let (ps, pe) = tk_pb_read_len_delim(bytes, mut pos, limit)?
+            let (piece, score, ptype) = tk_pb_parse_piece(bytes, ps, pe)?
+            let id = tok.vocab.len().to_i32()
+            if ptype == 6 {
+                if tk_parse_byte_token(piece) is .Some(bv) {
+                    if sp_byte_ids[bv.to_u64()] < 0 {
+                        sp_byte_ids[bv.to_u64()] = id
+                    }
+                }
+            } else if !piece.is_empty() && ptype != 5 && !tok.token_to_id.contains_str(piece) {
+                tok.token_to_id.insert(piece.clone(), id)
+            }
+            if ptype == 2 && unk_from_piece < 0 {
+                unk_from_piece = id
+            }
+            if ptype == 3 || ptype == 4 {
+                let is_ctrl = ptype == 3
+                let _ = tok.verbatim_by_id.insert(id)
+                if is_ctrl {
+                    let _ = tok.added_by_id.insert(id)
+                }
+                if !piece.is_empty() && seen_added.insert(piece.clone()) {
+                    let st = SpecialToken {
+                        id
+                        content: piece.clone()
+                        lstrip: false
+                        rstrip: false
+                        single_word: false
+                        normalized: false
+                        special: is_ctrl
+                    }
+                    tok.added_tokens.push(move st)
+                }
+            }
+            tok.vocab.push(move piece)
+            tok.scores.push(score)
+            piece_types.push(ptype)
+        } else if fnum == 2 {
+            if wt != 2 {
+                fail graph_err("sentencepiece", "ModelProto.trainer_spec expects wire type 2, got $wt")
+            }
+            saw_trainer = true
+            let (ts, te) = tk_pb_read_len_delim(bytes, mut pos, limit)?
+            let tpos = ts
+            while tpos < te {
+                let (tf, twt) = tk_pb_read_tag(bytes, mut tpos, te)?
+                if tf == 3 {
+                    if twt != 0 { fail graph_err("sentencepiece", "TrainerSpec.model_type expects wire type 0") }
+                    model_type = tk_pb_read_varint(bytes, mut tpos, te)?
+                } else if tf == 35 {
+                    if twt != 0 { fail graph_err("sentencepiece", "TrainerSpec.byte_fallback expects wire type 0") }
+                    ts_byte_fallback = tk_pb_read_varint(bytes, mut tpos, te)? != 0
+                } else if tf == 40 {
+                    if twt != 0 { fail graph_err("sentencepiece", "TrainerSpec.unk_id expects wire type 0") }
+                    ts_unk_id = tk_pb_read_varint(bytes, mut tpos, te)?.to_i32()
+                    saw_unk_id = true
+                } else if tf == 41 {
+                    if twt != 0 { fail graph_err("sentencepiece", "TrainerSpec.bos_id expects wire type 0") }
+                    ts_bos_id = tk_pb_read_varint(bytes, mut tpos, te)?.to_i32()
+                    saw_bos_id = true
+                } else if tf == 42 {
+                    if twt != 0 { fail graph_err("sentencepiece", "TrainerSpec.eos_id expects wire type 0") }
+                    ts_eos_id = tk_pb_read_varint(bytes, mut tpos, te)?.to_i32()
+                    saw_eos_id = true
+                } else if tf == 43 {
+                    if twt != 0 { fail graph_err("sentencepiece", "TrainerSpec.pad_id expects wire type 0") }
+                    ts_pad_id = tk_pb_read_varint(bytes, mut tpos, te)?.to_i32()
+                    saw_pad_id = true
+                } else {
+                    tk_pb_skip(bytes, mut tpos, te, twt)?
+                }
+            }
+        } else if fnum == 3 {
+            if wt != 2 {
+                fail graph_err("sentencepiece", "ModelProto.normalizer_spec expects wire type 2, got $wt")
+            }
+            let (ns, ne) = tk_pb_read_len_delim(bytes, mut pos, limit)?
+            let npos = ns
+            while npos < ne {
+                let (nf, nwt) = tk_pb_read_tag(bytes, mut npos, ne)?
+                if nf == 3 {
+                    if nwt != 0 { fail graph_err("sentencepiece", "NormalizerSpec.add_dummy_prefix expects wire type 0") }
+                    ns_add_dummy_prefix = tk_pb_read_varint(bytes, mut npos, ne)? != 0
+                } else if nf == 4 {
+                    if nwt != 0 { fail graph_err("sentencepiece", "NormalizerSpec.remove_extra_whitespaces expects wire type 0") }
+                    ns_remove_extra_whitespaces = tk_pb_read_varint(bytes, mut npos, ne)? != 0
+                } else {
+                    tk_pb_skip(bytes, mut npos, ne, nwt)?
+                }
+            }
+        } else {
+            tk_pb_skip(bytes, mut pos, limit, wt)?
+        }
+    }
+
+    if model_type == 2 {
+        tok.kind = .Bpe
+    } else if model_type == 3 {
+        tok.kind = .WordLevel
+    } else {
+        tok.kind = .Unigram
+    }
+    tok.byte_fallback = ts_byte_fallback
+    tok.add_dummy_prefix = ns_add_dummy_prefix
+    tok.strip_leading_space = ns_add_dummy_prefix
+    tok.remove_extra_whitespaces = ns_remove_extra_whitespaces
+
+    let vlen = tok.vocab.len()
+    if saw_unk_id {
+        if ts_unk_id >= 0 && ts_unk_id.to_u64() < vlen { tok.unk_id = ts_unk_id }
+    } else if unk_from_piece >= 0 {
+        tok.unk_id = unk_from_piece
+    } else if saw_trainer && vlen > 0 && piece_types[0] == 2 {
+        tok.unk_id = 0
+    }
+
+    if saw_bos_id {
+        if ts_bos_id >= 0 && ts_bos_id.to_u64() < vlen {
+            tok.bos_id = ts_bos_id
+            let _ = tok.added_by_id.insert(ts_bos_id)
+        }
+    } else if saw_trainer && vlen > 1 && piece_types[1] == 3 {
+        tok.bos_id = 1
+        let _ = tok.added_by_id.insert(1)
+    }
+
+    if saw_eos_id {
+        if ts_eos_id >= 0 && ts_eos_id.to_u64() < vlen {
+            tk_push_unique_i32(mut tok.eos_ids, ts_eos_id)
+            let _ = tok.added_by_id.insert(ts_eos_id)
+        }
+    } else if saw_trainer && vlen > 2 && piece_types[2] == 3 {
+        tk_push_unique_i32(mut tok.eos_ids, 2)
+        let _ = tok.added_by_id.insert(2)
+    }
+
+    if saw_pad_id {
+        if ts_pad_id >= 0 && ts_pad_id.to_u64() < vlen {
+            tok.pad_id = ts_pad_id
+            let _ = tok.added_by_id.insert(ts_pad_id)
+        }
+    }
+
+    tk_finalize(mut tok)
+    tok.byte_token_ids = sp_byte_ids
+    tok
+}
+
+// Config overlays (`tokenizer_config.json` and `generation_config.json`)
+
+priv fn tk_json_token_spec(v: JsonVal) -> Option<(str, bool)> {
+    match v {
+        .Str(s) => .Some((s.clone(), false))
+        .Obj(_) => {
+            let .Some(content) = v.get_str("content") else { return .None }
+            let is_spec = v.get_bool("special") ?? false
+            .Some((content, is_spec))
+        }
+        _ => .None
+    }
+}
+
+priv fn tk_resolve_json_token(tok: Tokenizer, v: JsonVal) -> Option<(i32, bool)> {
+    let .Some(pair) = tk_json_token_spec(v) else { return .None }
+    let .Some(id) = tok.token_to_id.lookup_str(pair.0) else { return .None }
+    .Some((id, pair.1))
+}
+
+/// Applies `bos_token`, `eos_token` (single or array, string or `{content}`), `pad_token`,
+/// `unk_token`, `add_bos_token`, and `add_eos_token` from a `tokenizer_config.json` string.
+pub fn apply_tokenizer_config_json(mut tok: Tokenizer, json: str) fails { GraphError } {
+    let root = parse_json(json)?
+    if !(root is .Obj(_)) {
+        fail graph_err("tokenizer_config", "tokenizer_config.json root must be a JSON object")
+    }
+    if root.get("bos_token") is .Some(bv) && !bv.is_null() {
+        if tk_resolve_json_token(tok, bv) is .Some(res) {
+            tok.bos_id = res.0
+            if res.1 {
+                let _ = tok.added_by_id.insert(res.0)
+                let _ = tok.verbatim_by_id.insert(res.0)
+            }
+        }
+    }
+    if root.get("pad_token") is .Some(pv) && !pv.is_null() {
+        if tk_resolve_json_token(tok, pv) is .Some(res) {
+            tok.pad_id = res.0
+            if res.1 {
+                let _ = tok.added_by_id.insert(res.0)
+                let _ = tok.verbatim_by_id.insert(res.0)
+            }
+        }
+    }
+    if root.get("unk_token") is .Some(uv) && !uv.is_null() {
+        if tk_resolve_json_token(tok, uv) is .Some(res) {
+            tok.unk_id = res.0
+            if res.1 {
+                let _ = tok.added_by_id.insert(res.0)
+                let _ = tok.verbatim_by_id.insert(res.0)
+            }
+        }
+    }
+    if root.get("eos_token") is .Some(ev) && !ev.is_null() {
+        let new_eos: Vec<i32> = []
+        match ev {
+            .Arr(items) => {
+                for i in 0..items.len() {
+                    if tk_resolve_json_token(tok, items[i]) is .Some(res) {
+                        tk_push_unique_i32(mut new_eos, res.0)
+                        if res.1 {
+                            let _ = tok.added_by_id.insert(res.0)
+                            let _ = tok.verbatim_by_id.insert(res.0)
+                        }
+                    }
+                }
+            }
+            _ => {
+                if tk_resolve_json_token(tok, ev) is .Some(res) {
+                    tk_push_unique_i32(mut new_eos, res.0)
+                    if res.1 {
+                        let _ = tok.added_by_id.insert(res.0)
+                        let _ = tok.verbatim_by_id.insert(res.0)
+                    }
+                }
+            }
+        }
+        if !new_eos.is_empty() {
+            tok.eos_ids = new_eos
+        }
+    }
+    if root.get_bool("add_bos_token") is .Some(b) { tok.add_bos_token = b }
+    if root.get_bool("add_eos_token") is .Some(b) { tok.add_eos_token = b }
+}
+
+/// Applies `bos_token_id`, `eos_token_id` (int or array of ints), and `pad_token_id`
+/// from a `generation_config.json` string.
+pub fn apply_generation_config_json(mut tok: Tokenizer, json: str) fails { GraphError } {
+    let root = parse_json(json)?
+    if !(root is .Obj(_)) {
+        fail graph_err("generation_config", "generation_config.json root must be a JSON object")
+    }
+    let max_i32 = std.i32.MAX.to_i64()
+    let vlen = tok.vocab.len()
+    if root.get_i64("bos_token_id") is .Some(v) {
+        if v < 0 || v > max_i32 || v.to_u64() >= vlen {
+            fail graph_err("generation_config", "bos_token_id $v out of vocab range 0..$vlen")
+        }
+        tok.bos_id = v.to_i32()
+    }
+    if root.get_i64("pad_token_id") is .Some(v) {
+        if v < 0 || v > max_i32 || v.to_u64() >= vlen {
+            fail graph_err("generation_config", "pad_token_id $v out of vocab range 0..$vlen")
+        }
+        tok.pad_id = v.to_i32()
+    }
+    if root.get("eos_token_id") is .Some(ev) && !ev.is_null() {
+        let new_eos: Vec<i32> = []
+        match ev {
+            .Arr(items) => {
+                for i in 0..items.len() {
+                    if items[i].as_i64() is .Some(v) {
+                        if v < 0 || v > max_i32 || v.to_u64() >= vlen {
+                            fail graph_err("generation_config", "eos_token_id[$i] $v out of vocab range 0..$vlen")
+                        }
+                        tk_push_unique_i32(mut new_eos, v.to_i32())
+                    }
+                }
+            }
+            _ => {
+                if ev.as_i64() is .Some(v) {
+                    if v < 0 || v > max_i32 || v.to_u64() >= vlen {
+                        fail graph_err("generation_config", "eos_token_id $v out of vocab range 0..$vlen")
+                    }
+                    tk_push_unique_i32(mut new_eos, v.to_i32())
+                }
+            }
+        }
+        if !new_eos.is_empty() {
+            tok.eos_ids = new_eos
+        }
+    }
+}
+
+// Queries
+
+/// Returns the total vocabulary slot count (including sparse gap entries, if any).
+pub fn Tokenizer.vocab_size(tok: Tokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+/// Returns `true` when `id` is listed in `tok.eos_ids`.
+pub fn Tokenizer.is_eos(tok: Tokenizer, id: i32) -> bool {
+    for i in 0..tok.eos_ids.len() {
+        if tok.eos_ids[i] == id { return true }
+    }
+    false
+}
+
+/// Returns `true` when `id` is registered as a special token in `tok.added_by_id`.
+pub fn Tokenizer.is_special(tok: Tokenizer, id: i32) -> bool {
+    tok.added_by_id.contains(id)
+}
+
+/// Looks up the token ID for `token`, or `.None` if absent.
+pub fn Tokenizer.id_of(tok: Tokenizer, token: str) -> Option<i32> {
+    tok.token_to_id.lookup_str(token)
+}
+
+/// Returns an owned copy of the vocabulary string at `id`, or `.None` if out of range.
+pub fn Tokenizer.token_str(tok: Tokenizer, id: i32) -> Option<str> {
+    if id < 0 { return .None }
+    let idx = id.to_u64()
+    if idx >= tok.vocab.len() { return .None }
+    .Some(tok.vocab[idx].clone())
+}
+
+// Normalization, pre-tokenization, and added-token matching
+
+priv fn tk_remove_extra_whitespaces(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws = false
+    let started = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if std.text.is_ascii_space(b) {
+            if started { in_ws = true }
+        } else {
+            if in_ws {
+                out.push_byte(' ')
+                in_ws = false
+            }
+            out.push_byte(b)
+            started = true
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tk_is_single_ascii_pair(from: str, to: str) -> bool {
+    from.len() == 1 && to.len() == 1 && from.byte(0) < 128 && to.byte(0) < 128
+}
+
+priv fn tk_apply_ascii_table(s: str, tbl: [u8]) -> str {
+    let n = s.len()
+    let changed = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 128 && tbl[b.to_u64()] != b {
+            changed = true
+            break
+        }
+    }
+    if !changed { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 128 {
+            out.push_byte(tbl[b.to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tk_normalize_segment(tok: Tokenizer, seg: str) -> str {
+    let cur = seg.clone()
+    let n_rep = if tok.replace_from.len() <= tok.replace_to.len() {
+        tok.replace_from.len()
+    } else {
+        tok.replace_to.len()
+    }
+    let i: u64 = 0
+    while i < n_rep {
+        let from = tok.replace_from[i]
+        let to = tok.replace_to[i]
+        if from.is_empty() {
+            i += 1
+            continue
+        }
+        if tk_is_single_ascii_pair(from, to) {
+            let tbl: Vec<u8> = Vec.with_capacity(128)
+            for c in 0u32..128 { tbl.push(c.to_u8()) }
+            while i < n_rep && tk_is_single_ascii_pair(tok.replace_from[i], tok.replace_to[i]) {
+                let fb = tok.replace_from[i].byte(0)
+                let tb = tok.replace_to[i].byte(0)
+                for c in 0u64..128 {
+                    if tbl[c] == fb { tbl[c] = tb }
+                }
+                i += 1
+            }
+            cur = tk_apply_ascii_table(cur, tbl)
+        } else {
+            cur = cur.replace(from, to)
+            i += 1
+        }
+    }
+    if tok.remove_extra_whitespaces {
+        cur = tk_remove_extra_whitespaces(cur)
+    }
+    cur
+}
+
+priv fn tk_classify_at(s: str, at: u64) -> (u8, u64) {
+    let n = s.len()
+    if at >= n { return (TK_CLS_OTHER, 0) }
+    let b = s.byte(at)
+    if b < 0x80 {
+        if std.text.is_ascii_alpha(b) { return (TK_CLS_LETTER, 1) }
+        if std.text.is_ascii_digit(b) { return (TK_CLS_DIGIT, 1) }
+        if b == '\r' || b == '\n' { return (TK_CLS_NL, 1) }
+        if std.text.is_ascii_space(b) { return (TK_CLS_SPACE, 1) }
+        return (TK_CLS_OTHER, 1)
+    }
+    let d = std.text.decode_char_bounded(s, at, n)
+    let clen: u64 = if d.len > 0 { d.len } else { 1 }
+    if std.text.is_whitespace(d.c) { return (TK_CLS_SPACE, clen) }
+    if std.text.is_alphabetic(d.c) { return (TK_CLS_LETTER, clen) }
+    if std.text.is_alphanumeric(d.c) { return (TK_CLS_DIGIT, clen) }
+    (TK_CLS_OTHER, clen)
+}
+
+priv fn tk_is_word_char_at(s: str, at: u64) -> bool {
+    let n = s.len()
+    if at >= n { return false }
+    let b = s.byte(at)
+    if b < 0x80 {
+        return std.text.is_ascii_alnum(b) || b == '_'
+    }
+    let d = std.text.decode_char_bounded(s, at, n)
+    std.text.is_alphanumeric(d.c)
+}
+
+priv fn tk_is_word_char_before(s: str, at: u64) -> bool {
+    if at == 0 || at > s.len() { return false }
+    let p = at - 1
+    while p > 0 && (s.byte(p) & 0xC0) == 0x80 {
+        p -= 1
+    }
+    tk_is_word_char_at(s, p)
+}
+
+priv fn tk_build_added_mask(added: [SpecialToken]) -> TkByteMask {
+    let m = tk_mask_empty()
+    for i in 0..added.len() {
+        let st = added[i]
+        if !st.content.is_empty() {
+            tk_mask_set(mut m, st.content.byte(0))
+        }
+    }
+    m
+}
+
+priv fn tk_added_is_sorted_desc(added: [SpecialToken]) -> bool {
+    let n = added.len()
+    if n < 2 { return true }
+    for i in 0..(n - 1) {
+        if added[i].content.len() < added[i + 1].content.len() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tk_match_added_at(
+    text: str,
+    pos: u64,
+    added: [SpecialToken],
+    mask: TkByteMask,
+    is_sorted: bool,
+) -> Option<u64> {
+    let tlen = text.len()
+    if pos >= tlen { return .None }
+    let first = text.byte(pos)
+    if !tk_mask_has(mask, first) { return .None }
+    let rem = tlen - pos
+    let found = false
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    for i in 0..added.len() {
+        let st = added[i]
+        let clen = st.content.len()
+        if clen == 0 || clen > rem { continue }
+        if found && clen <= best_len {
+            if is_sorted { break }
+            continue
+        }
+        if st.content.byte(0) != first { continue }
+        if !tk_str_matches_at(text, pos, st.content) { continue }
+        if st.single_word {
+            if tk_is_word_char_before(text, pos) || tk_is_word_char_at(text, pos + clen) {
+                continue
+            }
+        }
+        found = true
+        best_idx = i
+        best_len = clen
+        if is_sorted { break }
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+// Lossless GPT-2 / Llama-3 / Qwen-style pre-tokenization into contiguous UTF-8 byte spans.
+priv fn tk_pretok_byte_level(s: str, split_digits_individually: bool) -> Vec<(u64, u64)> {
+    let n = s.len()
+    let spans: Vec<(u64, u64)> = []
+    let max_digits: u64 = if split_digits_individually { 1 } else { 3 }
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let b0 = s.byte(i)
+        if b0 == '\'' {
+            if i + 1 < n {
+                let c1 = std.text.ascii_lower(s.byte(i + 1))
+                if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+                    spans.push((start, i + 2))
+                    i += 2
+                    continue
+                }
+            }
+            if i + 2 < n {
+                let c1 = std.text.ascii_lower(s.byte(i + 1))
+                let c2 = std.text.ascii_lower(s.byte(i + 2))
+                if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+                    spans.push((start, i + 3))
+                    i += 3
+                    continue
+                }
+            }
+        }
+
+        if b0 == ' ' && i + 1 < n {
+            let (cls1, len1) = tk_classify_at(s, i + 1)
+            if cls1 == TK_CLS_LETTER || cls1 == TK_CLS_OTHER {
+                let j = i + 1 + len1
+                while j < n {
+                    let (cj, lj) = tk_classify_at(s, j)
+                    if cj != cls1 || lj == 0 { break }
+                    j += lj
+                }
+                spans.push((start, j))
+                i = j
+                continue
+            }
+        }
+
+        let (cls0, len0) = tk_classify_at(s, i)
+        if len0 == 0 { break }
+
+        if cls0 == TK_CLS_LETTER || cls0 == TK_CLS_OTHER {
+            let j = i + len0
+            while j < n {
+                let (cj, lj) = tk_classify_at(s, j)
+                if cj != cls0 || lj == 0 { break }
+                j += lj
+            }
+            spans.push((start, j))
+            i = j
+        } else if cls0 == TK_CLS_DIGIT {
+            let j = i + len0
+            let cnt: u64 = 1
+            while j < n && cnt < max_digits {
+                let (cj, lj) = tk_classify_at(s, j)
+                if cj != TK_CLS_DIGIT || lj == 0 { break }
+                j += lj
+                cnt += 1
+            }
+            spans.push((start, j))
+            i = j
+        } else {
+            let j = start
+            let last_nl_end = start
+            let last_ws_start = start
+            let last_ws_is_space = false
+            while j < n {
+                let (cj, lj) = tk_classify_at(s, j)
+                if (cj != TK_CLS_SPACE && cj != TK_CLS_NL) || lj == 0 { break }
+                last_ws_start = j
+                last_ws_is_space = s.byte(j) == ' '
+                j += lj
+                if cj == TK_CLS_NL {
+                    last_nl_end = j
+                }
+            }
+            if last_nl_end > start {
+                spans.push((start, last_nl_end))
+                i = last_nl_end
+            } else if j < n && last_ws_start > start && last_ws_is_space {
+                spans.push((start, last_ws_start))
+                i = last_ws_start
+            } else {
+                spans.push((start, j))
+                i = j
+            }
+        }
+    }
+    spans
+}
+
+priv fn tk_bytes_to_gpt2_str(s: str, start: u64, end: u64, byte_to_cp: [u32]) -> str {
+    if byte_to_cp.len() != 256 {
+        let out = std.bytes.Bytes.with_capacity(end - start)
+        for i in start..end { out.push_byte(s.byte(i)) }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let out = std.bytes.Bytes.with_capacity((end - start) * 2)
+    for i in start..end {
+        let cp = byte_to_cp[s.byte(i).to_u64()]
+        tk_push_utf8_cp(mut out, cp)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// BPE O(n log n) doubly-linked list + binary min-heap encoder
+
+priv fn tk_bpe_score_key(score: f32) -> u32 {
+    if std.f32.is_nan(score) { return 0xFFFF_FFFF }
+    let bits: u32 = if score == 0.0 { 0 } else { std.f32.to_bits(score) }
+    if (bits & 0x8000_0000) != 0 { bits } else { bits ^ 0x7FFF_FFFF }
+}
+
+priv fn tk_bpe_pair_less(a: TkBpePair, b: TkBpePair) -> bool {
+    a.rank < b.rank || (a.rank == b.rank && a.left < b.left)
+}
+
+priv fn tk_heap_push(mut heap: Vec<TkBpePair>, item: TkBpePair) {
+    let idx = heap.len()
+    heap.push(item)
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if tk_bpe_pair_less(heap[idx], heap[parent]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[idx]
+            heap[idx] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn tk_heap_pop(mut heap: Vec<TkBpePair>) -> TkBpePair {
+    let top = heap[0]
+    let last = heap.len() - 1
+    if last == 0 {
+        heap.truncate(0)
+        return top
+    }
+    heap[0] = heap[last]
+    heap.truncate(last)
+    let idx: u64 = 0
+    while true {
+        let left = idx * 2 + 1
+        if left >= last { break }
+        let right = left + 1
+        let best = if right < last && tk_bpe_pair_less(heap[right], heap[left]) {
+            right
+        } else {
+            left
+        }
+        if tk_bpe_pair_less(heap[best], heap[idx]) {
+            let tmp = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+    top
+}
+
+priv fn tk_bpe_try_push(
+    tok: Tokenizer,
+    use_sp_scores: bool,
+    left: u32,
+    right: u32,
+    left_id: i32,
+    right_id: i32,
+    mut scratch: std.bytes.Bytes,
+    mut heap: Vec<TkBpePair>,
+) {
+    if left_id < 0 || right_id < 0 || left_id == tok.unk_id || right_id == tok.unk_id { return }
+    let li = left_id.to_u64()
+    let ri = right_id.to_u64()
+    if li >= tok.vocab.len() || ri >= tok.vocab.len() { return }
+    if !use_sp_scores {
+        let key = tk_pack_pair(left_id, right_id)
+        let .Some(rank) = tok.merges.lookup(key) else { return }
+        scratch.clear()
+        scratch.push_str(tok.vocab[li])
+        scratch.push_str(tok.vocab[ri])
+        let .Some(merged_id) = tok.token_to_id.lookup_bytes(scratch.view_of()) else { return }
+        if merged_id < 0 || merged_id == tok.unk_id { return }
+        tk_heap_push(mut heap, TkBpePair { rank, left, right, left_id, right_id, merged_id })
+    } else {
+        scratch.clear()
+        scratch.push_str(tok.vocab[li])
+        scratch.push_str(tok.vocab[ri])
+        let .Some(merged_id) = tok.token_to_id.lookup_bytes(scratch.view_of()) else { return }
+        if merged_id < 0 || merged_id == tok.unk_id || tok.added_by_id.contains(merged_id) {
+            return
+        }
+        let mi = merged_id.to_u64()
+        if mi >= tok.scores.len() || mi >= tok.vocab.len() { return }
+        if tok.byte_fallback && tok.vocab[mi].len() == 6 && tk_parse_byte_token(tok.vocab[mi]).is_some() {
+            return
+        }
+        let sc = tok.scores[mi]
+        if std.f32.is_nan(sc) { return }
+        let rank = tk_bpe_score_key(sc)
+        tk_heap_push(mut heap, TkBpePair { rank, left, right, left_id, right_id, merged_id })
+    }
+}
+
+priv fn tk_emit_byte_fallback_or_unk(tok: Tokenizer, chunk: str, start: u64, end: u64, mut sym: Vec<i32>) {
+    if tok.byte_fallback && tok.byte_token_ids.len() == 256 {
+        for k in start..end {
+            let bid = tok.byte_token_ids[chunk.byte(k).to_u64()]
+            if bid >= 0 {
+                sym.push(bid)
+            } else if tok.unk_id >= 0 {
+                sym.push(tok.unk_id)
+            }
+        }
+    } else if tok.unk_id >= 0 {
+        sym.push(tok.unk_id)
+    }
+}
+
+priv fn tk_bpe_encode(tok: Tokenizer, chunk: str, mut out: Vec<i32>) {
+    let clen_total = chunk.len()
+    if clen_total == 0 { return }
+
+    let sym: Vec<i32> = Vec.with_capacity(clen_total)
+    let has_eow = !tok.end_of_word_suffix.is_empty()
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < clen_total {
+        let step = tk_utf8_char_len(chunk, pos)
+        if step == 0 { break }
+        let end = pos + step
+        let matched = false
+        if has_eow && end == clen_total {
+            scratch.clear()
+            for k in pos..end { scratch.push_byte(chunk.byte(k)) }
+            scratch.push_str(tok.end_of_word_suffix)
+            if tok.token_to_id.lookup_bytes(scratch.view_of()) is .Some(id) && id >= 0 && id != tok.unk_id && !tok.added_by_id.contains(id) {
+                sym.push(id)
+                matched = true
+            }
+        }
+        if !matched {
+            if tk_lookup_range(tok.token_to_id, chunk, pos, end) is .Some(id) && id >= 0 && id != tok.unk_id && !tok.added_by_id.contains(id) {
+                sym.push(id)
+            } else {
+                tk_emit_byte_fallback_or_unk(tok, chunk, pos, end, mut sym)
+            }
+        }
+        pos = end
+    }
+
+    let n = sym.len()
+    if n == 0 { return }
+    if n == 1 {
+        out.push(sym[0])
+        return
+    }
+    let use_sp_scores = tok.source_format == "sentencepiece_model" && tok.merges.is_empty()
+    if (!use_sp_scores && tok.merges.is_empty()) || n >= TK_NONE_U32.to_u64() {
+        for i in 0..n { out.push(sym[i]) }
+        return
+    }
+
+    let prev: Vec<u32> = Vec.with_capacity(n)
+    let next: Vec<u32> = Vec.with_capacity(n)
+    let alive: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p: u32 = if i == 0 { TK_NONE_U32 } else { (i - 1).to_u32() }
+        let nx: u32 = if i + 1 == n { TK_NONE_U32 } else { (i + 1).to_u32() }
+        prev.push(p)
+        next.push(nx)
+        alive.push(true)
+    }
+
+    let heap: Vec<TkBpePair> = Vec.with_capacity(n)
+    for i in 0..(n - 1) {
+        tk_bpe_try_push(tok, use_sp_scores, i.to_u32(), (i + 1).to_u32(), sym[i], sym[i + 1], mut scratch, mut heap)
+    }
+
+    while !heap.is_empty() {
+        let top = tk_heap_pop(mut heap)
+        let l = top.left.to_u64()
+        let r = top.right.to_u64()
+        if !alive[l] || !alive[r] || next[l] != top.right || sym[l] != top.left_id || sym[r] != top.right_id {
+            continue
+        }
+        sym[l] = top.merged_id
+        alive[r] = false
+        let nr = next[r]
+        next[l] = nr
+        if nr != TK_NONE_U32 {
+            prev[nr.to_u64()] = top.left
+        }
+        let pl = prev[l]
+        if pl != TK_NONE_U32 {
+            tk_bpe_try_push(tok, use_sp_scores, pl, top.left, sym[pl.to_u64()], sym[l], mut scratch, mut heap)
+        }
+        if nr != TK_NONE_U32 {
+            tk_bpe_try_push(tok, use_sp_scores, top.left, nr, sym[l], sym[nr.to_u64()], mut scratch, mut heap)
+        }
+    }
+
+    let cur: u32 = 0
+    while cur != TK_NONE_U32 {
+        let cu = cur.to_u64()
+        if alive[cu] { out.push(sym[cu]) }
+        cur = next[cu]
+    }
+}
+
+// Exact Viterbi DP encoder for Unigram models
+
+priv fn tk_unigram_encode(tok: Tokenizer, chunk: str, mut out: Vec<i32>) {
+    let nbytes = chunk.len()
+    if nbytes == 0 { return }
+    let offs: Vec<u64> = Vec.with_capacity(nbytes + 1)
+    let pos: u64 = 0
+    while pos < nbytes {
+        offs.push(pos)
+        let step = tk_utf8_char_len(chunk, pos)
+        if step == 0 { break }
+        pos += step
+    }
+    offs.push(nbytes)
+    let m = offs.len() - 1
+    if m == 0 { return }
+
+    let dp: Vec<f64> = Vec.with_capacity(m + 1)
+    let back_idx: Vec<u64> = Vec.with_capacity(m + 1)
+    let back_id: Vec<i32> = Vec.with_capacity(m + 1)
+    for _ in 0..=m {
+        dp.push(std.f64.NEG_INFINITY)
+        back_idx.push(0)
+        back_id.push(-2)
+    }
+    dp[0] = 0.0
+
+    let max_bytes: u64 = if tok.max_piece_bytes > 0 { tok.max_piece_bytes } else { 1 }
+    for e in 1u64..=m {
+        let end_b = offs[e]
+        let matched_single = false
+        let s = e
+        while s > 0 {
+            s -= 1
+            let start_b = offs[s]
+            if end_b - start_b > max_bytes { break }
+            if dp[s] == std.f64.NEG_INFINITY { continue }
+            if tk_lookup_range(tok.token_to_id, chunk, start_b, end_b) is .Some(id) {
+                if id >= 0 && id != tok.unk_id && !tok.added_by_id.contains(id) {
+                    let iu = id.to_u64()
+                    if iu < tok.vocab.len() && !tok.vocab[iu].is_empty() {
+                        if tok.byte_fallback && end_b - start_b == 6 && tk_parse_byte_token(tok.vocab[iu]).is_some() {
+                            continue
+                        }
+                        let sc: f64 = if iu < tok.scores.len() { tok.scores[iu].to_f64() } else { 0.0 }
+                        if !std.f64.is_finite(sc) { continue }
+                        if s + 1 == e { matched_single = true }
+                        let cand = dp[s] + sc
+                        if cand > dp[e] {
+                            dp[e] = cand
+                            back_idx[e] = s
+                            back_id[e] = id
+                        }
+                    }
+                }
+            }
+        }
+        if (!matched_single || dp[e] == std.f64.NEG_INFINITY) && dp[e - 1] != std.f64.NEG_INFINITY {
+            let cand = dp[e - 1] - TK_UNIGRAM_UNK_PENALTY
+            if cand > dp[e] {
+                dp[e] = cand
+                back_idx[e] = e - 1
+                back_id[e] = -2
+            }
+        }
+    }
+
+    let rev_ids: Vec<i32> = []
+    let rev_starts: Vec<u64> = []
+    let rev_ends: Vec<u64> = []
+    let cur = m
+    while cur > 0 {
+        let p = back_idx[cur]
+        rev_ids.push(back_id[cur])
+        rev_starts.push(offs[p])
+        rev_ends.push(offs[cur])
+        if p >= cur { break }
+        cur = p
+    }
+
+    let prev_was_unk = false
+    let k = rev_ids.len()
+    while k > 0 {
+        k -= 1
+        let id = rev_ids[k]
+        if id >= 0 {
+            out.push(id)
+            prev_was_unk = false
+        } else {
+            let sb = rev_starts[k]
+            let eb = rev_ends[k]
+            if tok.byte_fallback && tok.byte_token_ids.len() == 256 {
+                for bi in sb..eb {
+                    let bid = tok.byte_token_ids[chunk.byte(bi).to_u64()]
+                    if bid >= 0 {
+                        out.push(bid)
+                        prev_was_unk = false
+                    } else if tok.unk_id >= 0 && !prev_was_unk {
+                        out.push(tok.unk_id)
+                        prev_was_unk = true
+                    }
+                }
+            } else if tok.unk_id >= 0 && !prev_was_unk {
+                out.push(tok.unk_id)
+                prev_was_unk = true
+            }
+        }
+    }
+}
+
+priv fn tk_wordlevel_encode(tok: Tokenizer, chunk: str, mut out: Vec<i32>) {
+    let n = chunk.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && std.text.is_ascii_space(chunk.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !std.text.is_ascii_space(chunk.byte(i)) { i += 1 }
+        if tk_lookup_range(tok.token_to_id, chunk, start, i) is .Some(id) {
+            let is_byte_tok = tok.byte_fallback && (i - start == 6) && id >= 0 && id.to_u64() < tok.vocab.len() && tk_parse_byte_token(tok.vocab[id.to_u64()]).is_some()
+            if id >= 0 && id != tok.unk_id && !tok.added_by_id.contains(id) && !is_byte_tok {
+                out.push(id)
+            } else if tok.unk_id >= 0 {
+                out.push(tok.unk_id)
+            }
+        } else if tok.unk_id >= 0 {
+            out.push(tok.unk_id)
+        }
+    }
+}
+
+priv fn tk_encode_chunk(tok: Tokenizer, chunk: str, mut out: Vec<i32>) {
+    if chunk.is_empty() { return }
+    match tok.kind {
+        .Bpe => tk_bpe_encode(tok, chunk, mut out)
+        .Unigram => tk_unigram_encode(tok, chunk, mut out)
+        .WordLevel => tk_wordlevel_encode(tok, chunk, mut out)
+        .ByteLevel => {
+            for i in 0..chunk.len() { out.push(chunk.byte(i).to_i32()) }
+        }
+    }
+}
+
+priv fn tk_encode_digit_split(tok: Tokenizer, s: str, mut out: Vec<i32>) {
+    let n = s.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if std.text.is_ascii_digit(b) {
+            if i > seg_start {
+                let before: view str = s[seg_start..i]
+                tk_encode_chunk(tok, before, mut out)
+            }
+            let d = std.text.from_scalar(b.to_u32())
+            tk_encode_chunk(tok, d, mut out)
+            i += 1
+            seg_start = i
+        } else {
+            let step = tk_utf8_char_len(s, i)
+            if step == 0 { break }
+            i += step
+        }
+    }
+    if seg_start < n {
+        let tail: view str = s[seg_start..n]
+        tk_encode_chunk(tok, tail, mut out)
+    }
+}
+
+priv fn tk_encode_byte_level(tok: Tokenizer, src: str, mut out: Vec<i32>) {
+    if tok.use_pretok_regex {
+        let spans = tk_pretok_byte_level(src, tok.split_digits_individually)
+        for i in 0..spans.len() {
+            let sp = spans[i]
+            let mapped = tk_bytes_to_gpt2_str(src, sp.0, sp.1, tok.byte_to_cp)
+            tk_encode_chunk(tok, mapped, mut out)
+        }
+    } else if tok.split_digits_individually {
+        let n = src.len()
+        let seg_start: u64 = 0
+        for i in 0..n {
+            if std.text.is_ascii_digit(src.byte(i)) {
+                if i > seg_start {
+                    let mapped = tk_bytes_to_gpt2_str(src, seg_start, i, tok.byte_to_cp)
+                    tk_encode_chunk(tok, mapped, mut out)
+                }
+                let dm = tk_bytes_to_gpt2_str(src, i, i + 1, tok.byte_to_cp)
+                tk_encode_chunk(tok, dm, mut out)
+                seg_start = i + 1
+            }
+        }
+        if seg_start < n {
+            let tail = tk_bytes_to_gpt2_str(src, seg_start, n, tok.byte_to_cp)
+            tk_encode_chunk(tok, tail, mut out)
+        }
+    } else {
+        let mapped = tk_bytes_to_gpt2_str(src, 0, src.len(), tok.byte_to_cp)
+        tk_encode_chunk(tok, mapped, mut out)
+    }
+}
+
+priv fn tk_encode_normalized(tok: Tokenizer, norm_in: str, is_first_seg: bool, mut out: Vec<i32>) {
+    if norm_in.is_empty() { return }
+    let owned_prep = ""
+    let norm: view str = if !tok.prepend_str.is_empty() && is_first_seg {
+        let pb = std.bytes.Bytes.with_capacity(tok.prepend_str.len() + norm_in.len())
+        pb.push_str(tok.prepend_str)
+        pb.push_str(norm_in)
+        owned_prep = std.bytes.Bytes.into_str_lossy(move pb)
+        owned_prep
+    } else {
+        norm_in
+    }
+    if tok.kind is .ByteLevel {
+        for i in 0..norm.len() { out.push(norm.byte(i).to_i32()) }
+        return
+    }
+    if tok.byte_level {
+        let need_prefix = (tok.byte_level_add_prefix_space && norm.byte(0) != ' ')
+            || tok.prepend_always
+            || (is_first_seg && tok.add_dummy_prefix && norm.byte(0) != ' ')
+        if need_prefix {
+            let pb = std.bytes.Bytes.with_capacity(norm.len() + 1)
+            pb.push_byte(' ')
+            pb.push_str(norm)
+            let prefixed = std.bytes.Bytes.into_str_lossy(move pb)
+            tk_encode_byte_level(tok, prefixed, mut out)
+        } else {
+            tk_encode_byte_level(tok, norm, mut out)
+        }
+    } else if tok.metaspace {
+        let repl = if tok.metaspace_replacement.is_empty() {
+            tk_default_metaspace()
+        } else {
+            tok.metaspace_replacement.clone()
+        }
+        let starts_with_ws = norm.byte(0) == ' ' || tk_str_matches_at(norm, 0, repl)
+        let should_prepend = (tok.prepend_always || (is_first_seg && tok.add_dummy_prefix)) && !starts_with_ws
+        let ms = std.bytes.Bytes.with_capacity(norm.len() + repl.len() * 4)
+        if should_prepend {
+            ms.push_str(repl)
+        }
+        for i in 0..norm.len() {
+            let b = norm.byte(i)
+            if b == ' ' {
+                ms.push_str(repl)
+            } else {
+                ms.push_byte(b)
+            }
+        }
+        let ms_str = std.bytes.Bytes.into_str_lossy(move ms)
+        if tok.split_digits_individually {
+            tk_encode_digit_split(tok, ms_str, mut out)
+        } else {
+            tk_encode_chunk(tok, ms_str, mut out)
+        }
+    } else if tok.split_isolated && !(tok.kind is .WordLevel) {
+        let n = norm.len()
+        let i: u64 = 0
+        while i < n {
+            let start = i
+            if norm.byte(i) == ' ' {
+                i += 1
+            } else {
+                while i < n && norm.byte(i) != ' ' {
+                    let step = tk_utf8_char_len(norm, i)
+                    if step == 0 { break }
+                    i += step
+                }
+            }
+            let part: view str = norm[start..i]
+            if tok.split_digits_individually {
+                tk_encode_digit_split(tok, part, mut out)
+            } else {
+                tk_encode_chunk(tok, part, mut out)
+            }
+        }
+    } else if (tok.kind is .WordLevel) || tok.use_pretok_regex {
+        let n = norm.len()
+        let i: u64 = 0
+        while i < n {
+            while i < n && std.text.is_ascii_space(norm.byte(i)) { i += 1 }
+            if i >= n { break }
+            let start = i
+            while i < n && !std.text.is_ascii_space(norm.byte(i)) { i += 1 }
+            let word: view str = norm[start..i]
+            if tok.split_digits_individually {
+                tk_encode_digit_split(tok, word, mut out)
+            } else {
+                tk_encode_chunk(tok, word, mut out)
+            }
+        }
+    } else if tok.split_digits_individually {
+        tk_encode_digit_split(tok, norm, mut out)
+    } else {
+        tk_encode_chunk(tok, norm, mut out)
+    }
+}
+
+priv fn tk_encode_segment(tok: Tokenizer, seg: str, is_first_seg: bool, mut out: Vec<i32>) {
+    if seg.is_empty() { return }
+    if tok.replace_from.is_empty() && !tok.remove_extra_whitespaces {
+        tk_encode_normalized(tok, seg, is_first_seg, mut out)
+    } else {
+        let norm = tk_normalize_segment(tok, seg)
+        tk_encode_normalized(tok, norm, is_first_seg, mut out)
+    }
+}
+
+/// Encodes `text` into token IDs, optionally prepending `bos_id` and appending `eos_ids[0]`.
+pub fn Tokenizer.encode(tok: Tokenizer, text: str, add_bos: bool, add_eos: bool) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if add_bos && tok.bos_id >= 0 {
+        out.push(tok.bos_id)
+    }
+    if !text.is_empty() {
+        if tok.added_tokens.is_empty() {
+            tk_encode_segment(tok, text, true, mut out)
+        } else {
+            let mask = tk_build_added_mask(tok.added_tokens)
+            let is_sorted = tk_added_is_sorted_desc(tok.added_tokens)
+            let tlen = text.len()
+            let seg_start: u64 = 0
+            let pos: u64 = 0
+            let is_first_seg = true
+            while pos < tlen {
+                if tk_match_added_at(text, pos, tok.added_tokens, mask, is_sorted) is .Some(aidx) {
+                    let st = tok.added_tokens[aidx]
+                    let seg_end = pos
+                    if st.lstrip {
+                        while seg_end > seg_start && std.text.is_ascii_space(text.byte(seg_end - 1)) {
+                            seg_end -= 1
+                        }
+                    }
+                    if seg_end > seg_start {
+                        let plain: view str = text[seg_start..seg_end]
+                        tk_encode_segment(tok, plain, is_first_seg, mut out)
+                        is_first_seg = false
+                    }
+                    out.push(st.id)
+                    is_first_seg = false
+                    pos += st.content.len()
+                    if st.rstrip {
+                        while pos < tlen && std.text.is_ascii_space(text.byte(pos)) {
+                            pos += 1
+                        }
+                    }
+                    seg_start = pos
+                } else {
+                    let step = tk_utf8_char_len(text, pos)
+                    if step == 0 { break }
+                    pos += step
+                }
+            }
+            if seg_start < tlen {
+                let tail: view str = text[seg_start..tlen]
+                tk_encode_segment(tok, tail, is_first_seg, mut out)
+            }
+        }
+    }
+    if add_eos && !tok.eos_ids.is_empty() {
+        out.push(tok.eos_ids[0])
+    }
+    out
+}
+
+// Streaming UTF-8-safe decoding
+
+priv fn tk_append_piece_bytes(tok: Tokenizer, piece: str, is_spec: bool, mut pending: Vec<u8>) {
+    if piece.is_empty() { return }
+    if is_spec {
+        pending.push_str(piece)
+        return
+    }
+    if tok.byte_fallback {
+        if tk_parse_byte_token(piece) is .Some(b) {
+            pending.push(b)
+            return
+        }
+    }
+    if tok.byte_level {
+        let plen = piece.len()
+        let i: u64 = 0
+        while i < plen {
+            let (cp, clen) = tk_decode_utf8_at(piece, i)
+            if clen == 0 { break }
+            if tok.cp_to_byte.lookup(cp) is .Some(b) {
+                pending.push(b)
+            } else {
+                for k in i..(i + clen) { pending.push(piece.byte(k)) }
+            }
+            i += clen
+        }
+    } else if tok.metaspace && !tok.metaspace_replacement.is_empty() {
+        let plen = piece.len()
+        let rlen = tok.metaspace_replacement.len()
+        let i: u64 = 0
+        while i < plen {
+            if tk_str_matches_at(piece, i, tok.metaspace_replacement) {
+                pending.push(' ')
+                i += rlen
+            } else {
+                pending.push(piece.byte(i))
+                i += 1
+            }
+        }
+    } else {
+        pending.push_str(piece)
+    }
+}
+
+priv fn tk_utf8_flush_len(buf: [u8]) -> u64 {
+    let len = buf.len()
+    let i: u64 = 0
+    while i < len {
+        let b0 = buf[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= len { break }
+            let b1 = buf[i + 1]
+            if (b1 & 0xC0) == 0x80 { i += 2 } else { i += 1 }
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 1 >= len { break }
+            let b1 = buf[i + 1]
+            let b1_ok = if b0 == 0xE0 {
+                b1 >= 0xA0 && b1 <= 0xBF
+            } else if b0 == 0xED {
+                b1 >= 0x80 && b1 <= 0x9F
+            } else {
+                (b1 & 0xC0) == 0x80
+            }
+            if !b1_ok {
+                i += 1
+                continue
+            }
+            if i + 2 >= len { break }
+            let b2 = buf[i + 2]
+            if (b2 & 0xC0) == 0x80 { i += 3 } else { i += 2 }
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 1 >= len { break }
+            let b1 = buf[i + 1]
+            let b1_ok = if b0 == 0xF0 {
+                b1 >= 0x90 && b1 <= 0xBF
+            } else if b0 == 0xF4 {
+                b1 >= 0x80 && b1 <= 0x8F
+            } else {
+                (b1 & 0xC0) == 0x80
+            }
+            if !b1_ok {
+                i += 1
+                continue
+            }
+            if i + 2 >= len { break }
+            let b2 = buf[i + 2]
+            if (b2 & 0xC0) != 0x80 {
+                i += 2
+                continue
+            }
+            if i + 3 >= len { break }
+            let b3 = buf[i + 3]
+            if (b3 & 0xC0) == 0x80 { i += 4 } else { i += 3 }
+        } else {
+            // Definitively invalid UTF-8 lead/continuation byte; flush lossily without stalling.
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn tk_prefix_utf8_lossy(buf: [u8], n: u64) -> str {
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+/// Decodes a single token `id` into `pending`, flushing the longest complete UTF-8 prefix
+/// (and any definitively invalid leading bytes lossily) while retaining up to 3 trailing bytes
+/// of an incomplete valid UTF-8 sequence for subsequent tokens.
+pub fn Tokenizer.decode_stream(tok: Tokenizer, id: i32, mut pending: Vec<u8>, skip_special: bool) -> str {
+    if id < 0 { return "" }
+    let idx = id.to_u64()
+    if idx >= tok.vocab.len() { return "" }
+    let is_spec = tok.added_by_id.contains(id)
+    if skip_special && is_spec { return "" }
+    let is_verbatim = is_spec || tok.verbatim_by_id.contains(id)
+
+    if (tok.kind is .ByteLevel) && id < 256 {
+        pending.push(id.to_u8())
+    } else {
+        tk_append_piece_bytes(tok, tok.vocab[idx], is_verbatim, mut pending)
+    }
+
+    let total = pending.len()
+    if total == 0 { return "" }
+    let flush_end = tk_utf8_flush_len(pending)
+    if flush_end == 0 { return "" }
+    let emitted = tk_prefix_utf8_lossy(pending, flush_end)
+    let rem = total - flush_end
+    for k in 0..rem {
+        pending[k] = pending[flush_end + k]
+    }
+    pending.truncate(rem)
+    emitted
+}
+
+/// Decodes a sequence of token `ids` into UTF-8 text, flushing trailing incomplete bytes
+/// via `std.text.from_utf8_lossy` and stripping a single leading `' '` when `strip_leading_space`
+/// is set.
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [i32], skip_special: bool) -> str {
+    let pending: Vec<u8> = []
+    let out = std.text.Builder.new()
+    for i in 0..ids.len() {
+        let piece = tok.decode_stream(ids[i], mut pending, skip_special)
+        if !piece.is_empty() {
+            out.push_str(piece)
+        }
+    }
+    if !pending.is_empty() {
+        out.push_str(std.text.from_utf8_lossy(pending))
+    }
+    let res = std.text.Builder.finish(move out)
+    if tok.strip_leading_space && !res.is_empty() && res.byte(0) == ' ' {
+        let rest: view str = res[1..]
+        return rest.to_owned()
+    }
+    res
+}
+
+/// Formats a concise single-line diagnostic summary of `tok`.
+pub fn format_tokenizer_summary(tok: Tokenizer) -> str {
+    let kind_s = match tok.kind {
+        .Bpe => "Bpe"
+        .Unigram => "Unigram"
+        .WordLevel => "WordLevel"
+        .ByteLevel => "ByteLevel"
+    }
+    let b = std.text.Builder.new()
+    b.push_str("Tokenizer(")
+    b.push_str(kind_s)
+    b.push_str(", src=")
+    b.push_str(tok.source_format)
+    b.push_str(", vocab=")
+    b.push_u64(tok.vocab.len())
+    b.push_str(", merges=")
+    b.push_u64(tok.merges.len())
+    b.push_str(", added=")
+    b.push_u64(tok.added_tokens.len())
+    b.push_str(", special=")
+    b.push_u64(tok.added_by_id.len())
+    b.push_str(", bos=")
+    b.push_i64(tok.bos_id.to_i64())
+    b.push_str(", eos=[")
+    for i in 0..tok.eos_ids.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_i64(tok.eos_ids[i].to_i64())
+    }
+    b.push_str("], unk=")
+    b.push_i64(tok.unk_id.to_i64())
+    b.push_str(", pad=")
+    b.push_i64(tok.pad_id.to_i64())
+    if tok.byte_level { b.push_str(", byte_level") }
+    if tok.metaspace { b.push_str(", metaspace") }
+    if tok.byte_fallback { b.push_str(", byte_fallback") }
+    if tok.use_pretok_regex { b.push_str(", pretok_regex") }
+    if tok.split_digits_individually { b.push_str(", split_digits") }
+    b.push_str(")")
+    std.text.Builder.finish(move b)
+}

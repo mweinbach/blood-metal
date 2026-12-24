@@ -1,0 +1,1278 @@
+namespace blood_metal_graph
+
+// Analytical roofline cost model, execution-tier selection, and schedule enumeration.
+//
+// Phase 0 [Measured M3 Ultra] hardware baselines (80-core Apple9 / AGX G15D, 96 MB SLC,
+// ~700 GB/s sustained DRAM, ~1450 GB/s SLC):
+//   - MTL4 intra-encoder pure barrier overhead (DVFS-warmed): 1660 ns
+//     (grid=1: 1869 - 197 = 1672 ns; grid=80: 2402 - 757 = 1645 ns; cold grid=1: 3454 ns).
+//   - MTL4 no-barrier dispatch overhead: 197 ns (grid=1), 757 ns (grid=80).
+//   - Classic serial dispatch+barrier: 1912 ns (grid=1), 2470 ns (grid=80).
+//   - Classic concurrent memoryBarrier(.buffers): 2196 ns (grid=1), 2577 ns (grid=80).
+//   - FP16->FP32 matmul crossover (N=4096,K=4096 SLC 33.6 MB; N=19968,K=6656 DRAM 265.8 MB):
+//       M = 1    : Gemv1Row wins (1300.9 GB/s SLC / 694.2 GB/s DRAM).
+//       M = 2..4 : GemvBm wins (1197.5 GB/s @ M=2 SLC; 656.4 @ M=2, 573.7 @ M=4 DRAM).
+//       M >= 8   : MppMatMul2d with bk_dynamic = true (BK = DynamicExtent) wins
+//                  (32x32xK SLC M=8..32 up to 10.90 TF/s; 32x64xK DRAM M=8..32 up to 17.88 TF/s
+//                  flat ~472 us & SLC M=64 16.60 TF/s; 64x64xK DRAM M=64 22.00 TF/s).
+//                  BK = DynamicExtent consistently beats explicit BK = 32 K-loops everywhere.
+//   - Persistent kernels on Apple9 (gpu_gen <= 16): recommendedPersistentThreadgroupsPerGrid
+//     returns 0 for all TG sizes, and yield_simdgroup / atomic_wait_*_simdgroup fail PSO
+//     creation. BoundedPersistentMegakernel is strictly gated on chip.gpu_gen >= 17 (Apple10+).
+//   - GPU timestamp clock: 24_000_000 Hz (41.667 ns/tick).
+
+/// [Measured M3 Ultra] DVFS-warmed MTL4 intra-encoder pure barrier latency in nanoseconds.
+pub const MEASURED_MTL4_BARRIER_NS: u64 = 1660
+
+/// [Measured M3 Ultra] MTL4 no-barrier dispatch overhead at `grid = 1` in nanoseconds.
+pub const MEASURED_MTL4_DISPATCH_NS_MIN: u64 = 197
+
+/// [Measured M3 Ultra] MTL4 no-barrier dispatch overhead at `grid = 80` in nanoseconds.
+pub const MEASURED_MTL4_DISPATCH_NS_80TG: u64 = 757
+
+/// [Measured M3 Ultra] Apple Silicon GPU timestamp counter frequency in Hz (41.667 ns/tick).
+pub const MEASURED_TIMESTAMP_HZ: u64 = 24_000_000
+
+/// Detailed analytical roofline and occupancy cost breakdown for one `(group, schedule)`.
+@derive(Eq, Show)
+pub struct CostBreakdown {
+    pub time_ns: u64
+    pub mem_time_ns: u64
+    pub compute_time_ns: u64
+    pub launch_ns: u64
+    pub bytes_dram: u64
+    pub bytes_slc: u64
+    pub flops: u64
+    pub fits_slc: bool
+    pub resident_tgs_per_core: u64
+    pub grid_tgs: u64
+    pub bottleneck: str
+    pub feasible: bool
+    pub reject_reason: str
+}
+
+/// Whole-graph latency, traffic, compute, and weight-footprint summary for a `FusionPlan`.
+@derive(Eq, Show, Copy)
+pub struct CostSummary {
+    pub total_time_ns: u64
+    pub total_barrier_ns: u64
+    pub total_bytes: u64
+    pub total_flops: u64
+    pub barrier_count: u64
+    pub group_count: u64
+    pub active_weight_bytes: u64
+}
+
+priv fn co_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn co_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+priv fn co_ceil_div(n: u64, d: u64) -> u64 {
+    if n == 0 || d == 0 { return 0 }
+    ((n - 1) / d) + 1
+}
+
+priv fn co_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn co_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn co_align16_u32(x: u32) -> u32 {
+    if x == 0 { return 0 }
+    (((x - 1) / 16) + 1) * 16
+}
+
+priv fn co_base_schedule() -> TileSchedule {
+    TileSchedule {
+        backend: .NaiveTiled
+        tile_m: 16
+        tile_n: 16
+        tile_k: 16
+        bk_dynamic: false
+        tile_v: 16
+        chunk_c: 64
+        bm_rows: 1
+        tg_x: 256
+        tg_y: 1
+        tg_z: 1
+        simd_groups: 8
+        split_k: 1
+        vec_width: 4
+        stage_a_tg: false
+        stage_b_tg: false
+        static_tg_bytes: 0
+        est_regs_32b: 32
+        use_persistent: false
+        persistent_tgs: 0
+        accum_f32: true
+    }
+}
+
+priv fn co_clamp_schedule(move s: TileSchedule, chip: blood_metal.ChipSpec) -> TileSchedule {
+    let sw = if chip.simd_width == 0 { 32 } else { chip.simd_width }
+    let max_t = if chip.max_threads_per_tg == 0 { 1024 } else { chip.max_threads_per_tg }
+    if s.tg_x == 0 { s.tg_x = sw }
+    if s.tg_y == 0 { s.tg_y = 1 }
+    if s.tg_z == 0 { s.tg_z = 1 }
+    while s.tg_x.to_u64() * s.tg_y.to_u64() * s.tg_z.to_u64() > max_t.to_u64() {
+        if s.tg_z > 1 {
+            s.tg_z /= 2
+        } else if s.tg_y > 1 {
+            s.tg_y /= 2
+        } else if s.tg_x > sw {
+            s.tg_x /= 2
+        } else {
+            s.tg_x = max_t
+            break
+        }
+    }
+    let total_t = s.tg_x * s.tg_y * s.tg_z
+    s.simd_groups = co_max_u64(co_ceil_div(total_t.to_u64(), sw.to_u64()), 1).to_u32()
+    if s.tile_m == 0 { s.tile_m = 1 }
+    if s.tile_n == 0 { s.tile_n = 1 }
+    if s.tile_k == 0 { s.tile_k = 1 }
+    if s.bm_rows == 0 { s.bm_rows = 1 }
+    if s.split_k == 0 { s.split_k = 1 }
+    if s.vec_width == 0 { s.vec_width = 1 }
+    if s.tile_v == 0 { s.tile_v = 16 }
+    if s.chunk_c == 0 { s.chunk_c = 1 }
+    if chip.gpu_gen < 17 {
+        s.use_persistent = false
+        s.persistent_tgs = 0
+    }
+    s
+}
+
+@derive(Copy, Eq, Show)
+priv struct CoGemmInfo {
+    found: bool
+    batch: u64
+    m: u64
+    n: u64
+    k: u64
+    x_dt: DType
+    w_dt: DType
+    out_dt: DType
+    weight_bytes: u64
+    quant: QuantSpec
+    accum_f32: bool
+    trans_a: bool
+}
+
+priv fn co_empty_gemm() -> CoGemmInfo {
+    CoGemmInfo {
+        found: false
+        batch: 1
+        m: 1
+        n: 1
+        k: 1
+        x_dt: .F16
+        w_dt: .F16
+        out_dt: .F16
+        weight_bytes: 0
+        quant: .None
+        accum_f32: true
+        trans_a: false
+    }
+}
+
+priv fn co_extract_gemm_info(g: Graph, nodes: [NodeId]) -> CoGemmInfo {
+    for i in 0..nodes.len() {
+        let nd = g.nodes[nodes[i].to_u64()]
+        match nd.op {
+            .LinearQ(attr) => {
+                if nd.inputs.len() < 2 { continue }
+                let x = g.nodes[nd.inputs[0].to_u64()]
+                let w = g.nodes[nd.inputs[1].to_u64()]
+                let sx = x.meta.shape
+                let sw = w.meta.shape
+                let k: u64 = if sx.rank() == 0 {
+                    1
+                } else if attr.trans_a && sx.rank() >= 2 {
+                    sx.dims[sx.rank() - 2]
+                } else {
+                    sx.dims[sx.rank() - 1]
+                }
+                let x_numel = sx.numel()
+                let m: u64 = if k > 0 { x_numel / k } else { 1 }
+                let n: u64 = if sw.rank() >= 2 {
+                    if attr.trans_b { sw.dims[sw.rank() - 2] } else { sw.dims[sw.rank() - 1] }
+                } else {
+                    1
+                }
+                return CoGemmInfo {
+                    found: true
+                    batch: 1
+                    m: co_max_u64(m, 1)
+                    n: co_max_u64(n, 1)
+                    k: co_max_u64(k, 1)
+                    x_dt: x.meta.dtype
+                    w_dt: w.meta.dtype
+                    out_dt: nd.meta.dtype
+                    weight_bytes: w.meta.byte_size()
+                    quant: attr.quant
+                    accum_f32: attr.accum_dtype is .F32
+                    trans_a: attr.trans_a
+                }
+            }
+            .BatchMatMul { trans_a, trans_b } => {
+                if nd.inputs.len() < 2 { continue }
+                let a = g.nodes[nd.inputs[0].to_u64()]
+                let b = g.nodes[nd.inputs[1].to_u64()]
+                let sa = a.meta.shape
+                let sb = b.meta.shape
+                let so = nd.meta.shape
+                let ro = so.rank()
+                let batch: u64 = 1
+                if ro > 2 {
+                    for d in 0..(ro - 2) { batch = co_sat_mul(batch, so.dims[d]) }
+                }
+                let m: u64 = if sa.rank() >= 2 {
+                    if trans_a { sa.dims[sa.rank() - 1] } else { sa.dims[sa.rank() - 2] }
+                } else {
+                    1
+                }
+                let k: u64 = if sa.rank() >= 2 {
+                    if trans_a { sa.dims[sa.rank() - 2] } else { sa.dims[sa.rank() - 1] }
+                } else {
+                    1
+                }
+                let n: u64 = if sb.rank() >= 2 {
+                    if trans_b { sb.dims[sb.rank() - 2] } else { sb.dims[sb.rank() - 1] }
+                } else {
+                    1
+                }
+                return CoGemmInfo {
+                    found: true
+                    batch: co_max_u64(batch, 1)
+                    m: co_max_u64(m, 1)
+                    n: co_max_u64(n, 1)
+                    k: co_max_u64(k, 1)
+                    x_dt: a.meta.dtype
+                    w_dt: b.meta.dtype
+                    out_dt: nd.meta.dtype
+                    weight_bytes: b.meta.byte_size()
+                    quant: .None
+                    accum_f32: true
+                    trans_a
+                }
+            }
+            _ => ()
+        }
+    }
+    co_empty_gemm()
+}
+
+priv fn co_mpp_supported(info: CoGemmInfo, chip: blood_metal.ChipSpec, cfg: OptConfig) -> bool {
+    if !cfg.enable_mpp || chip.gpu_gen < 15 { return false }
+    if info.x_dt.is_block_quant() || info.w_dt.is_block_quant() || info.out_dt.is_block_quant() {
+        return false
+    }
+    if info.trans_a && (info.quant is .Mxfp4 { .. } | .Mxfp8E4m3 { .. } | .Mxfp8E5m2 { .. }) {
+        return false
+    }
+    let q_ok = match info.quant {
+        .None | .Mxfp4 { .. } | .Mxfp8E4m3 { .. } | .Mxfp8E5m2 { .. }
+            | .Nvfp4 { .. } | .Int4Sym { .. } | .Int8Sym { .. } => true
+        .Fp8Block2D { .. } | .MlxAffine { .. } | .Gguf { .. } => false
+    }
+    if !q_ok { return false }
+    let dst_msl = if info.accum_f32 && info.out_dt.is_float() { "float" } else { info.out_dt.msl_name() }
+    blood_metal.mpp_matmul2d_dtypes_valid(info.x_dt.msl_name(), info.w_dt.msl_name(), dst_msl)
+}
+
+priv fn co_simdgroup_supported(info: CoGemmInfo) -> bool {
+    if info.x_dt.is_block_quant() || info.w_dt.is_block_quant() { return false }
+    (info.x_dt is .F16 | .BF16 | .F32) && (info.w_dt is .F16 | .BF16 | .F32) && (info.quant is .None)
+}
+
+priv fn co_active_weight_bytes(g: Graph) -> u64 {
+    let total: u64 = 0
+    for i in 0..g.params.len() {
+        let p = g.params[i]
+        if p.is_some() && p.to_u64() < g.nodes.len() {
+            total = co_sat_add(total, g.nodes[p.to_u64()].meta.byte_size())
+        }
+    }
+    total
+}
+
+/// Selects the execution tier (`SingleEncoderMultiDispatch`, `LayerMixerMegakernel`, or
+/// `BoundedPersistentMegakernel`) and returns `(tier, rationale)`.
+///
+/// Strictly gates `BoundedPersistentMegakernel` on `chip.gpu_gen >= 17` (`Apple10+`) per
+/// Phase 0 [Measured M3 Ultra] verification (Apple9 returns 0 persistent TGs).
+pub fn select_exec_tier(
+    g: Graph,
+    chip: blood_metal.ChipSpec,
+    mode: CompileMode,
+    cfg: OptConfig,
+) -> (ExecTier, str) {
+    let weight_bytes = co_active_weight_bytes(g)
+    let is_decode = mode is .InferenceDecode | .InferenceVerify { .. }
+    let compute_ops: u64 = 0
+    let has_mixer = false
+    for i in 0..g.nodes.len() {
+        let op = g.nodes[i].op
+        if !(op is .Input | .Param | .StateRead { .. } | .ConstScalar { .. } | .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. }) {
+            compute_ops += 1
+        }
+        if op is .SDPA(_) | .MLAAttend(_) | .RecurrenceDelta(_) | .RecurrenceSSD(_) {
+            has_mixer = true
+        }
+    }
+
+    let dram_bw = co_max_u64(chip.dram_bw_sustained_gbps, 1)
+    let stream_ns = co_ceil_div(weight_bytes, dram_bw)
+    let est_barrier_ns = co_sat_mul(co_max_u64(compute_ops / 2, 1), MEASURED_MTL4_BARRIER_NS)
+
+    // Tier 3: BoundedPersistentMegakernel (Apple10+ only).
+    if cfg.enable_persistent && chip.gpu_gen >= 17 && is_decode {
+        let slc_cap = co_sat_mul(co_max_u64(chip.slc_bytes, 1), 4)
+        if weight_bytes <= slc_cap || co_sat_mul(est_barrier_ns, 4) >= stream_ns {
+            return (
+                .BoundedPersistentMegakernel,
+                "Apple10+ (gpu_gen=${chip.gpu_gen}) decode/verify with enable_persistent; caller must verify runtime recommended_persistent_tgs > 0",
+            )
+        }
+    }
+
+    let persistent_note = if cfg.enable_persistent && chip.gpu_gen < 17 {
+        " (persistent gated off: Apple gpu_gen=${chip.gpu_gen} < 17)"
+    } else {
+        ""
+    }
+
+    // Tier 2: LayerMixerMegakernel for SLC-resident or barrier-dominated decode/verify mixers.
+    if cfg.opt_level >= 2 && cfg.enable_fusion && is_decode && has_mixer {
+        let slc_cap = co_sat_mul(co_max_u64(chip.slc_bytes, 1), 2)
+        if weight_bytes <= slc_cap || co_sat_mul(est_barrier_ns, 5) >= stream_ns {
+            return (
+                .LayerMixerMegakernel,
+                "decode/verify mixer is SLC-resident or barrier-heavy (barriers~${est_barrier_ns}ns vs stream~${stream_ns}ns)$persistent_note",
+            )
+        }
+    }
+
+    // Tier 1: SingleEncoderMultiDispatch (default for prefill, training, eval, and large DRAM decode).
+    let mode_tag = match mode {
+        .InferencePrefill => "prefill"
+        .InferenceDecode => "decode"
+        .InferenceVerify { k_spec } => "verify(k=$k_spec)"
+        .TrainStep => "train"
+        .Eval => "eval"
+    }
+    (
+        .SingleEncoderMultiDispatch,
+        "single MTL4 encoder multi-dispatch for $mode_tag (weights=${weight_bytes}B, stream~${stream_ns}ns, barriers~${est_barrier_ns}ns)$persistent_note",
+    )
+}
+
+priv fn co_pick_split_k(m: u64, n: u64, k: u64, tile_m: u32, tile_n: u32, chip: blood_metal.ChipSpec) -> u32 {
+    let tiles_m = co_ceil_div(m, tile_m.to_u64())
+    let tiles_n = co_ceil_div(n, tile_n.to_u64())
+    let grid = co_sat_mul(tiles_m, tiles_n)
+    let cores = co_max_u64(chip.gpu_cores.to_u64(), 1)
+    if grid >= cores || k < 1024 { return 1 }
+    if co_sat_mul(grid, 2) < cores && k >= 4096 { return 4 }
+    2
+}
+
+/// Returns the default hardware-tuned `TileSchedule` for a group of `kind` containing `nodes`.
+///
+/// Implements the Phase 0 [Measured M3 Ultra] matmul crossover:
+/// - `M = 1`: `Gemv1Row`
+/// - `M = 2..4` (and up to `M < 8`): `GemvBm` (`bm_rows = min(M, 8)`)
+/// - `M >= 8`: `MppMatMul2d` with `bk_dynamic = true` (`BK = DynamicExtent`) when enabled and
+///   supported on `chip.gpu_gen >= 15`, else `SimdgroupTiled` / `NaiveTiled`.
+pub fn default_schedule(
+    g: Graph,
+    kind: GroupKind,
+    nodes: [NodeId],
+    chip: blood_metal.ChipSpec,
+    mode: CompileMode,
+    cfg: OptConfig,
+) -> TileSchedule {
+    let s = co_base_schedule()
+    let sw = if chip.simd_width == 0 { 32 } else { chip.simd_width }
+
+    match kind {
+        .LinearMatMul | .BatchMatMul => {
+            let info = co_extract_gemm_info(g, nodes)
+            let mpp_ok = co_mpp_supported(info, chip, cfg)
+            let sg_ok = co_simdgroup_supported(info)
+            let fits_slc = info.weight_bytes <= chip.slc_bytes
+            s.accum_f32 = info.accum_f32
+            if info.m <= 1 {
+                // [Measured M3 Ultra] Gemv1Row wins at M = 1 (1300.9 GB/s SLC / 694.2 GB/s DRAM).
+                s.backend = .Gemv1Row
+                s.tile_m = 1
+                s.tile_n = 4
+                s.tile_k = 64
+                s.bk_dynamic = false
+                s.bm_rows = 1
+                s.tg_x = 128
+                s.vec_width = 4
+                s.static_tg_bytes = 0
+                s.est_regs_32b = 40
+            } else if info.m < 8 {
+                // [Measured M3 Ultra] GemvBm shared-B multi-row GEMV wins at M = 2..4 (up to M < 8).
+                let bm = co_min_u64(info.m, 8).to_u32()
+                s.backend = .GemvBm
+                s.tile_m = bm
+                s.tile_n = 4
+                s.tile_k = 64
+                s.bk_dynamic = false
+                s.bm_rows = bm
+                s.tg_x = 128
+                s.vec_width = 4
+                s.static_tg_bytes = 0
+                s.est_regs_32b = 56
+            } else if mpp_ok {
+                // [Measured M3 Ultra] MppMatMul2d with BK = DynamicExtent wins for M >= 8.
+                s.backend = .MppMatMul2d
+                s.bk_dynamic = true
+                s.tile_k = 32
+                if info.m >= 64 && !fits_slc {
+                    // 64x64xK DRAM @ M=64: 22.00 TF/s.
+                    s.tile_m = 64
+                    s.tile_n = 64
+                    s.est_regs_32b = 96
+                } else if !fits_slc || info.m >= 64 {
+                    // 32x64xK DRAM M=8..32 (17.88 TF/s) & SLC M=64 (16.60 TF/s).
+                    s.tile_m = 32
+                    s.tile_n = 64
+                    s.est_regs_32b = 80
+                } else {
+                    // 32x32xK SLC M=8..32 (10.90 TF/s).
+                    s.tile_m = 32
+                    s.tile_n = 32
+                    s.est_regs_32b = 64
+                }
+                s.bm_rows = 1
+                s.tg_x = 128
+                s.simd_groups = 4
+                s.vec_width = 4
+                s.stage_a_tg = false
+                s.stage_b_tg = false
+                s.static_tg_bytes = 0
+            } else if sg_ok {
+                let eb: u64 = if (info.x_dt is .F32) || (info.w_dt is .F32) { 4 } else { 2 }
+                let (tm, tn, tk) = chip.optimal_tile_mnk(eb, chip.has_neural_accelerators)
+                s.backend = .SimdgroupTiled
+                s.tile_m = co_min_u64(tm, 64).to_u32()
+                s.tile_n = co_min_u64(tn, 64).to_u32()
+                s.tile_k = co_min_u64(tk, 32).to_u32()
+                s.bk_dynamic = false
+                s.bm_rows = 1
+                s.tg_x = 128
+                s.simd_groups = 4
+                s.stage_a_tg = true
+                s.stage_b_tg = true
+                let raw_tg = co_sat_mul(co_sat_add(s.tile_m.to_u64(), s.tile_n.to_u64()), co_sat_mul(s.tile_k.to_u64(), eb))
+                while raw_tg > chip.tg_mem_max_per_tg_bytes && (s.tile_k > 8 || s.tile_m > 8 || s.tile_n > 8) {
+                    if s.tile_k > 8 {
+                        s.tile_k /= 2
+                    } else if s.tile_m >= s.tile_n && s.tile_m > 8 {
+                        s.tile_m /= 2
+                    } else if s.tile_n > 8 {
+                        s.tile_n /= 2
+                    }
+                    raw_tg = co_sat_mul(co_sat_add(s.tile_m.to_u64(), s.tile_n.to_u64()), co_sat_mul(s.tile_k.to_u64(), eb))
+                }
+                let aligned_tg = if raw_tg <= 0xFFFF_FFF0 { co_align16_u32(raw_tg.to_u32()).to_u64() } else { raw_tg }
+                if aligned_tg > chip.tg_mem_max_per_tg_bytes {
+                    s.backend = .NaiveTiled
+                    s.tile_m = 16
+                    s.tile_n = 16
+                    s.tile_k = 16
+                    s.tg_x = 16
+                    s.tg_y = 16
+                    s.stage_a_tg = false
+                    s.stage_b_tg = false
+                    s.static_tg_bytes = 0
+                    s.est_regs_32b = 48
+                } else {
+                    s.static_tg_bytes = aligned_tg.to_u32()
+                    s.est_regs_32b = 72
+                }
+            } else {
+                s.backend = .NaiveTiled
+                s.tile_m = 16
+                s.tile_n = 16
+                s.tile_k = 16
+                s.tg_x = 16
+                s.tg_y = 16
+                s.static_tg_bytes = 0
+                s.est_regs_32b = 48
+            }
+            if (kind is .LinearMatMul) && (s.backend is .MppMatMul2d | .SimdgroupTiled | .NaiveTiled) && info.quant.is_none() {
+                s.split_k = co_pick_split_k(info.m, info.n, info.k, s.tile_m, s.tile_n, chip)
+                if s.split_k > 1 {
+                    s.bk_dynamic = false
+                }
+            }
+        }
+        .MoeBlock => {
+            s.backend = .GroupedRagged
+            let has_gmm = false
+            let tokens: u64 = 1
+            for i in 0..nodes.len() {
+                if g.nodes[nodes[i].to_u64()].op is .GroupedMatMulQ { .. } {
+                    has_gmm = true
+                    if g.nodes[nodes[i].to_u64()].inputs.len() >= 1 {
+                        let sh = g.nodes[g.nodes[nodes[i].to_u64()].inputs[0].to_u64()].meta.shape
+                        if sh.rank() >= 1 { tokens = co_max_u64(sh.dims[0], 1) }
+                    }
+                    break
+                }
+            }
+            if has_gmm {
+                s.tile_m = if tokens <= 4 { tokens.to_u32() } else { 32 }
+                s.tile_n = 64
+                s.tile_k = 32
+                s.bm_rows = co_min_u64(tokens, 8).to_u32()
+                s.bk_dynamic = cfg.enable_mpp && chip.gpu_gen >= 15 && tokens >= 8
+                s.tg_x = 128
+                s.est_regs_32b = 64
+            } else {
+                s.tg_x = 256
+                s.est_regs_32b = 32
+            }
+        }
+        .LinearAttnMixer => {
+            let seq_t: u64 = 1
+            let dv: u64 = 128
+            for i in 0..nodes.len() {
+                let nd = g.nodes[nodes[i].to_u64()]
+                if nd.meta.shape.rank() >= 3 { seq_t = co_max_u64(nd.meta.shape.dims[2], 1) }
+                if nd.meta.shape.rank() >= 4 { dv = co_max_u64(nd.meta.shape.dims[3], 1) }
+                match nd.op {
+                    .RecurrenceDelta(attr) | .RecurrenceSSD(attr) => {
+                        if attr.head_dim_v > 0 { dv = attr.head_dim_v.to_u64() }
+                        break
+                    }
+                    _ => ()
+                }
+            }
+            let is_prefill = seq_t > 1 && (mode is .InferencePrefill | .TrainStep | .Eval)
+            s.backend = if cfg.enable_mpp && chip.gpu_gen >= 15 && is_prefill { .MppMatMul2d } else { .SimdgroupTiled }
+            s.bk_dynamic = s.backend is .MppMatMul2d
+            s.accum_f32 = true
+            s.tg_x = 128
+            s.est_regs_32b = 64
+            if is_prefill {
+                // 64 x 64 x f32 = 16 KB <= 32 KB per-TG limit.
+                s.chunk_c = 64
+                s.tile_v = co_min_u64(dv, 32).to_u32()
+                s.tile_m = 64
+                s.tile_n = s.tile_v
+                s.tile_k = 32
+                s.static_tg_bytes = 16384
+                while s.static_tg_bytes.to_u64() > chip.tg_mem_max_per_tg_bytes && s.chunk_c > 1 {
+                    s.chunk_c = if s.chunk_c >= 16 { s.chunk_c / 2 } else { 1 }
+                    s.tile_m = s.chunk_c
+                    s.static_tg_bytes = if s.chunk_c == 1 { 4096 } else { s.chunk_c * s.chunk_c * 4 }
+                }
+            } else {
+                // d_v-split for decode/verify: 128 x 16 x 4 = 8 KB -> 16 regs/thread @ 128 threads.
+                s.chunk_c = 1
+                s.tile_v = if dv >= 128 { 16 } else { 32 }
+                s.tile_m = 1
+                s.tile_n = s.tile_v
+                s.tile_k = 32
+                s.static_tg_bytes = 4096
+            }
+            if s.static_tg_bytes.to_u64() > chip.tg_mem_max_per_tg_bytes {
+                s.backend = .NaiveTiled
+                s.bk_dynamic = false
+                s.static_tg_bytes = 0
+            }
+        }
+        .FlashAttn => {
+            let dk: u64 = 64
+            let dv: u64 = 64
+            for i in 0..nodes.len() {
+                match g.nodes[nodes[i].to_u64()].op {
+                    .SDPA(attr) => {
+                        dk = co_max_u64(attr.head_dim_qk.to_u64(), 16)
+                        dv = co_max_u64(attr.head_dim_v.to_u64(), 16)
+                        break
+                    }
+                    .MLAAttend(attr) => {
+                        dk = co_max_u64((attr.d_nope + attr.d_r).to_u64(), 16)
+                        dv = co_max_u64(attr.d_v.to_u64(), 16)
+                        break
+                    }
+                    _ => ()
+                }
+            }
+            s.backend = if cfg.enable_mpp && chip.gpu_gen >= 15 { .MppMatMul2d } else { .SimdgroupTiled }
+            s.bk_dynamic = s.backend is .MppMatMul2d
+            s.tile_m = if mode is .InferenceDecode { 16 } else { 32 }
+            s.tile_n = 32
+            s.tile_k = co_min_u64(dk, 128).to_u32()
+            s.tile_v = co_min_u64(dv, 128).to_u32()
+            s.tg_x = 128
+            s.accum_f32 = true
+            let raw_tg = co_sat_mul(co_sat_add(s.tile_m.to_u64(), s.tile_n.to_u64()), co_sat_mul(s.tile_k.to_u64(), 2))
+            while raw_tg > chip.tg_mem_max_per_tg_bytes && (s.tile_k > 8 || s.tile_m > 8 || s.tile_n > 8) {
+                if s.tile_k > 8 {
+                    s.tile_k /= 2
+                } else if s.tile_m >= s.tile_n && s.tile_m > 8 {
+                    s.tile_m /= 2
+                } else if s.tile_n > 8 {
+                    s.tile_n /= 2
+                }
+                raw_tg = co_sat_mul(co_sat_add(s.tile_m.to_u64(), s.tile_n.to_u64()), co_sat_mul(s.tile_k.to_u64(), 2))
+            }
+            let capped_tg = co_min_u64(raw_tg, 16384)
+            let aligned_tg = co_align16_u32(capped_tg.to_u32())
+            if aligned_tg.to_u64() > chip.tg_mem_max_per_tg_bytes {
+                s.backend = .NaiveTiled
+                s.bk_dynamic = false
+                s.static_tg_bytes = 0
+            } else {
+                s.static_tg_bytes = aligned_tg
+            }
+            s.est_regs_32b = 96
+        }
+        .Norm | .ResidualNorm | .FusedReduction | .CrossEntropy | .ChunkedLmHead => {
+            let last_dim: u64 = if !nodes.is_empty() {
+                g.nodes[nodes[0].to_u64()].meta.shape.last()
+            } else {
+                256
+            }
+            let tgx: u32 = if last_dim <= 256 { 128 } else if last_dim <= 2048 { 256 } else { 512 }
+            s.tg_x = co_min_u64(tgx.to_u64(), chip.max_threads_per_tg.to_u64()).to_u32()
+            let sg = co_max_u64(co_ceil_div(s.tg_x.to_u64(), sw.to_u64()), 1).to_u32()
+            s.simd_groups = sg
+            s.static_tg_bytes = co_align16_u32(sg * 4)
+            s.est_regs_32b = 32
+            s.vec_width = 4
+            s.accum_f32 = true
+        }
+        _ => {
+            let opt_tg = chip.optimal_tg_size_1d(0, 32)
+            s.tg_x = co_max_u64(opt_tg, sw.to_u64()).to_u32()
+            s.static_tg_bytes = 0
+            s.est_regs_32b = 32
+            s.vec_width = 4
+        }
+    }
+    co_clamp_schedule(move s, chip)
+}
+
+priv fn co_infeasible(reason: str) -> CostBreakdown {
+    CostBreakdown {
+        time_ns: std.u64.MAX
+        mem_time_ns: 0
+        compute_time_ns: 0
+        launch_ns: 0
+        bytes_dram: 0
+        bytes_slc: 0
+        flops: 0
+        fits_slc: false
+        resident_tgs_per_core: 0
+        grid_tgs: 0
+        bottleneck: "infeasible"
+        feasible: false
+        reject_reason: reason.clone()
+    }
+}
+
+priv fn co_launch_ns(grid_tgs: u64) -> u64 {
+    // [Measured M3 Ultra] Linear interpolation between 197 ns (grid=1) and 757 ns (grid=80).
+    if grid_tgs <= 1 { return MEASURED_MTL4_DISPATCH_NS_MIN }
+    if grid_tgs >= 80 { return MEASURED_MTL4_DISPATCH_NS_80TG }
+    let span = MEASURED_MTL4_DISPATCH_NS_80TG - MEASURED_MTL4_DISPATCH_NS_MIN
+    MEASURED_MTL4_DISPATCH_NS_MIN + ((grid_tgs - 1) * span) / 79
+}
+
+priv fn co_group_bytes(g: Graph, group: FusedGroup) -> u64 {
+    let total: u64 = 0
+    for i in 0..group.ext_inputs.len() {
+        let id = group.ext_inputs[i]
+        if id.is_some() && id.to_u64() < g.nodes.len() {
+            let nd = g.nodes[id.to_u64()]
+            if !(nd.op is .ConstScalar { .. }) {
+                total = co_sat_add(total, nd.meta.byte_size())
+            }
+        }
+    }
+    for i in 0..group.ext_outputs.len() {
+        let id = group.ext_outputs[i]
+        if id.is_some() && id.to_u64() < g.nodes.len() {
+            let nd = g.nodes[id.to_u64()]
+            total = co_sat_add(total, nd.meta.byte_size())
+            for a in 0..nd.aux_metas.len() {
+                total = co_sat_add(total, nd.aux_metas[a].byte_size())
+            }
+        }
+    }
+    total
+}
+
+/// Scores a candidate `TileSchedule` for `group` on `chip` using roofline bandwidth/compute
+/// bounds, occupancy, SLC residency, and Phase 0 [Measured M3 Ultra] dispatch overhead.
+pub fn score_group_schedule(
+    g: Graph,
+    group: FusedGroup,
+    sched: TileSchedule,
+    chip: blood_metal.ChipSpec,
+    mode: CompileMode,
+) -> CostBreakdown {
+    let _ = mode
+    let tg_threads = co_sat_mul(co_sat_mul(sched.tg_x.to_u64(), sched.tg_y.to_u64()), sched.tg_z.to_u64())
+    if tg_threads == 0 || tg_threads > chip.max_threads_per_tg.to_u64() {
+        return co_infeasible("tg threads $tg_threads outside 1..=${chip.max_threads_per_tg}")
+    }
+    if sched.static_tg_bytes.to_u64() > chip.tg_mem_max_per_tg_bytes {
+        return co_infeasible("static TG memory ${sched.static_tg_bytes} > ${chip.tg_mem_max_per_tg_bytes}")
+    }
+    if chip.max_regs_per_thread_32b > 0 && sched.est_regs_32b > chip.max_regs_per_thread_32b {
+        return co_infeasible("est regs ${sched.est_regs_32b} > ${chip.max_regs_per_thread_32b}")
+    }
+    if sched.use_persistent && chip.gpu_gen < 17 {
+        return co_infeasible("persistent kernels require Apple10+ (gpu_gen >= 17)")
+    }
+    if (sched.backend is .MppMatMul2d) && chip.gpu_gen < 15 {
+        return co_infeasible("MppMatMul2d requires Apple9+ (gpu_gen >= 15)")
+    }
+    if sched.tile_m == 0 || sched.tile_n == 0 || sched.tile_k == 0 || sched.bm_rows == 0 || sched.split_k == 0 {
+        return co_infeasible("tile dimensions, bm_rows, and split_k must be >= 1")
+    }
+    let resident = chip.max_concurrent_tgs_per_core(tg_threads, sched.static_tg_bytes.to_u64(), sched.est_regs_32b.to_u64())
+    if resident == 0 {
+        return co_infeasible("zero resident threadgroups per core on ${chip.id}")
+    }
+
+    let bytes_total = co_group_bytes(g, group)
+    let flops: u64 = 0
+    let grid_tgs: u64 = 1
+    let peak_gflops = co_max_u64(chip.peak_fp32_gflops(), 1)
+    let bw_eff_pct: u64 = 90
+    let compute_eff_pct: u64 = 75
+    let ridge_x10 = chip.dram_ridge_fp32_x10()
+
+    match group.kind {
+        .LinearMatMul | .BatchMatMul => {
+            let info = co_extract_gemm_info(g, group.nodes)
+            flops = co_sat_mul(2, co_sat_mul(info.batch, co_sat_mul(info.m, co_sat_mul(info.n, info.k))))
+            let tm = co_ceil_div(info.m, sched.tile_m.to_u64())
+            let tn = co_ceil_div(info.n, sched.tile_n.to_u64())
+            grid_tgs = co_max_u64(co_sat_mul(info.batch, co_sat_mul(tm, co_sat_mul(tn, sched.split_k.to_u64()))), 1)
+            let is_fp8 = chip.has_native_fp8 && (info.w_dt is .F8E4M3 | .F8E5M2 | .F4E2M1)
+            let is_fp16 = info.w_dt is .F16 | .BF16 | .F8E4M3 | .F8E5M2 | .F4E2M1
+            match sched.backend {
+                .MppMatMul2d => {
+                    peak_gflops = if is_fp8 { chip.peak_matrix_fp8_gflops() } else if is_fp16 { chip.peak_matrix_fp16_gflops() } else { chip.peak_fp32_gflops() }
+                    ridge_x10 = if is_fp8 { chip.dram_ridge_matrix_fp8_x10() } else { chip.dram_ridge_matrix_fp16_x10() }
+                    // [Measured M3 Ultra] BK = DynamicExtent beats explicit BK = 32 across all tested shapes.
+                    compute_eff_pct = if sched.bk_dynamic { 78 } else { 62 }
+                    bw_eff_pct = if info.m >= 8 { 92 } else { 55 }
+                }
+                .SimdgroupTiled => {
+                    peak_gflops = if is_fp16 { chip.peak_matrix_fp16_gflops() } else { chip.peak_fp32_gflops() }
+                    ridge_x10 = chip.dram_ridge_matrix_fp16_x10()
+                    compute_eff_pct = 55
+                    bw_eff_pct = if info.m >= 8 { 85 } else { 55 }
+                }
+                .Gemv1Row => {
+                    peak_gflops = if is_fp16 { chip.peak_fp16_gflops() } else { chip.peak_fp32_gflops() }
+                    // [Measured M3 Ultra] 694.2 / 700 GB/s DRAM at M=1; collapses if forced at M > 1.
+                    bw_eff_pct = if info.m <= 1 { 99 } else if info.m <= 4 { 45 } else { 18 }
+                    compute_eff_pct = 20
+                }
+                .GemvBm => {
+                    peak_gflops = if is_fp16 { chip.peak_fp16_gflops() } else { chip.peak_fp32_gflops() }
+                    // [Measured M3 Ultra] 656.4 GB/s @ M=2, 573.7 GB/s @ M=4 DRAM.
+                    bw_eff_pct = if info.m >= 2 && info.m <= 4 { 92 } else if info.m <= 8 { 75 } else { 28 }
+                    compute_eff_pct = 30
+                }
+                .NaiveTiled => {
+                    peak_gflops = chip.peak_fp32_gflops()
+                    bw_eff_pct = 50
+                    compute_eff_pct = 20
+                }
+                .GroupedRagged => {
+                    peak_gflops = chip.peak_matrix_fp16_gflops()
+                    bw_eff_pct = 75
+                    compute_eff_pct = 55
+                }
+            }
+            if sched.split_k > 1 {
+                // Split-K writes and reduces `split_k` f32 (4 B) partial-sum slices of `[m, n]`.
+                let partial_bytes = co_sat_mul(2, co_sat_mul(sched.split_k.to_u64(), co_sat_mul(info.m, co_sat_mul(info.n, 4))))
+                bytes_total = co_sat_add(bytes_total, partial_bytes)
+            }
+        }
+        .FlashAttn => {
+            if group.root.is_some() && group.root.to_u64() < g.nodes.len() {
+                let so = g.nodes[group.root.to_u64()].meta.shape
+                let b: u64 = if so.rank() >= 1 { so.dims[0] } else { 1 }
+                let h: u64 = if so.rank() >= 2 { so.dims[1] } else { 1 }
+                let tq: u64 = if so.rank() >= 3 { so.dims[2] } else { 1 }
+                let dv: u64 = if so.rank() >= 4 { so.dims[3] } else { 64 }
+                let tk = tq
+                let dk = dv
+                if !group.nodes.is_empty() {
+                    let n0 = g.nodes[group.nodes[0].to_u64()]
+                    if n0.op is .MLAAttend(attr) {
+                        if n0.inputs.len() >= 3 {
+                            let slat = g.nodes[n0.inputs[2].to_u64()].meta.shape
+                            if slat.rank() >= 2 { tk = slat.dims[1] }
+                        }
+                        dk = co_max_u64((attr.d_nope + attr.d_r).to_u64(), 1)
+                        dv = co_max_u64(attr.d_v.to_u64(), dv)
+                    } else if n0.inputs.len() >= 2 {
+                        let sk = g.nodes[n0.inputs[1].to_u64()].meta.shape
+                        if sk.rank() >= 3 { tk = sk.dims[2] }
+                        if sk.rank() >= 4 { dk = sk.dims[3] }
+                    }
+                }
+                flops = co_sat_mul(2, co_sat_mul(b, co_sat_mul(h, co_sat_mul(tq, co_sat_mul(tk, co_sat_add(dk, dv))))))
+                grid_tgs = co_max_u64(co_sat_mul(b, co_sat_mul(h, co_ceil_div(tq, sched.tile_m.to_u64()))), 1)
+            }
+            peak_gflops = co_max_u64(chip.peak_matrix_fp16_gflops(), 1)
+            ridge_x10 = chip.dram_ridge_matrix_fp16_x10()
+            compute_eff_pct = 65
+            bw_eff_pct = 85
+        }
+        .LinearAttnMixer => {
+            if group.root.is_some() && group.root.to_u64() < g.nodes.len() {
+                let so = g.nodes[group.root.to_u64()].meta.shape
+                let b: u64 = if so.rank() >= 1 { so.dims[0] } else { 1 }
+                let hv: u64 = if so.rank() >= 2 { so.dims[1] } else { 1 }
+                let t: u64 = if so.rank() >= 3 { so.dims[2] } else { 1 }
+                let dv: u64 = if so.rank() >= 4 { so.dims[3] } else { 64 }
+                let dk = dv
+                flops = co_sat_mul(6, co_sat_mul(b, co_sat_mul(hv, co_sat_mul(t, co_sat_mul(dk, dv)))))
+                let v_tiles = co_ceil_div(dv, co_max_u64(sched.tile_v.to_u64(), 1))
+                grid_tgs = co_max_u64(co_sat_mul(b, co_sat_mul(hv, v_tiles)), 1)
+            }
+            peak_gflops = co_max_u64(chip.peak_fp32_gflops(), 1)
+            bw_eff_pct = 88
+            compute_eff_pct = 60
+        }
+        .Norm | .ResidualNorm | .FusedReduction | .CrossEntropy | .ChunkedLmHead => {
+            if !group.nodes.is_empty() && group.nodes[0].is_some() && group.nodes[0].to_u64() < g.nodes.len() {
+                let numel = g.nodes[group.nodes[0].to_u64()].meta.shape.numel()
+                let last = co_max_u64(g.nodes[group.nodes[0].to_u64()].meta.shape.last(), 1)
+                let rows = co_max_u64(numel / last, 1)
+                flops = co_sat_mul(numel, 6)
+                grid_tgs = rows
+            }
+            peak_gflops = co_max_u64(chip.peak_fp32_gflops(), 1)
+            bw_eff_pct = 85
+        }
+        _ => {
+            let is_fp16 = false
+            if group.root.is_some() && group.root.to_u64() < g.nodes.len() {
+                let rnd = g.nodes[group.root.to_u64()]
+                let numel = rnd.meta.shape.numel()
+                flops = match rnd.op {
+                    .Conv2d(_) => {
+                        if rnd.inputs.len() >= 2 && g.nodes[rnd.inputs[1].to_u64()].meta.shape.rank() == 4 {
+                            let sw = g.nodes[rnd.inputs[1].to_u64()].meta.shape
+                            co_sat_mul(2, co_sat_mul(numel, co_sat_mul(sw.dims[1], co_sat_mul(sw.dims[2], sw.dims[3]))))
+                        } else {
+                            co_sat_mul(numel, co_max_u64(group.nodes.len(), 1))
+                        }
+                    }
+                    .Conv2dBackward(_) => {
+                        if rnd.inputs.len() >= 3 && g.nodes[rnd.inputs[2].to_u64()].meta.shape.rank() == 4 {
+                            let dy_n = g.nodes[rnd.inputs[0].to_u64()].meta.shape.numel()
+                            let sw = g.nodes[rnd.inputs[2].to_u64()].meta.shape
+                            co_sat_mul(4, co_sat_mul(dy_n, co_sat_mul(sw.dims[1], co_sat_mul(sw.dims[2], sw.dims[3]))))
+                        } else {
+                            co_sat_mul(numel, 4)
+                        }
+                    }
+                    .Pool2d(attr) | .Pool2dBackward(attr) => {
+                        let ref_n = if rnd.op is .Pool2dBackward(_) && rnd.inputs.len() >= 1 {
+                            g.nodes[rnd.inputs[0].to_u64()].meta.shape.numel()
+                        } else {
+                            numel
+                        }
+                        co_sat_mul(ref_n, co_max_u64(co_sat_mul(attr.kernel_h.to_u64(), attr.kernel_w.to_u64()), 1))
+                    }
+                    .Resize2d(attr) | .Resize2dBackward(attr) => {
+                        let ref_n = if rnd.op is .Resize2dBackward(_) && rnd.inputs.len() >= 1 {
+                            g.nodes[rnd.inputs[0].to_u64()].meta.shape.numel()
+                        } else {
+                            numel
+                        }
+                        let w_ops: u64 = match attr.mode { .Nearest => 1, .Bilinear => 8, .Bicubic => 32 }
+                        co_sat_mul(ref_n, w_ops)
+                    }
+                    .GridSample2d(attr) | .GridSample2dBackward(attr) => {
+                        let ref_n = if rnd.op is .GridSample2dBackward(_) && rnd.inputs.len() >= 1 {
+                            g.nodes[rnd.inputs[0].to_u64()].meta.shape.numel()
+                        } else {
+                            numel
+                        }
+                        let w_ops: u64 = match attr.mode { .Nearest => 2, .Bilinear => 12, .Bicubic => 48 }
+                        co_sat_mul(ref_n, w_ops)
+                    }
+                    .Rfft2 { .. } | .Irfft2 { .. } => co_sat_mul(numel, 16)
+                    _ => co_sat_mul(numel, co_max_u64(group.nodes.len(), 1))
+                }
+                let elems_per_tg = co_max_u64(co_sat_mul(tg_threads, co_max_u64(sched.vec_width.to_u64(), 1)), 1)
+                grid_tgs = co_max_u64(co_ceil_div(numel, elems_per_tg), 1)
+                is_fp16 = rnd.meta.dtype is .F16 | .BF16
+            }
+            peak_gflops = co_max_u64(if is_fp16 { chip.peak_fp16_gflops() } else { chip.peak_fp32_gflops() }, 1)
+            bw_eff_pct = if sched.vec_width >= 4 { 90 } else if sched.vec_width == 2 { 80 } else { 65 }
+        }
+    }
+
+    let fits_slc = chip.slc_bytes > 0 && bytes_total <= chip.slc_bytes
+    let bytes_slc: u64 = if fits_slc { bytes_total } else { 0 }
+    let bytes_dram: u64 = if fits_slc { 0 } else { bytes_total }
+
+    let dram_bw = co_max_u64(co_sat_mul(chip.dram_bw_sustained_gbps, bw_eff_pct) / 100, 1)
+    let raw_slc_bw = chip.slc_bw_gbps
+    let dies = co_max_u64(chip.die_count.to_u64(), 1)
+    let die_slc = chip.slc_bytes / dies
+    let adj_slc_bw = if dies > 1 && bytes_total > die_slc {
+        co_sat_mul(raw_slc_bw, 9) / 10
+    } else {
+        raw_slc_bw
+    }
+    let slc_bw = co_max_u64(co_sat_mul(adj_slc_bw, bw_eff_pct) / 100, 1)
+
+    // Under-filling available GPU cores reduces effective aggregate throughput.
+    let cores = co_max_u64(chip.gpu_cores.to_u64(), 1)
+    let core_util_pct: u64 = if grid_tgs >= cores { 100 } else { co_max_u64(co_sat_mul(grid_tgs, 100) / cores, 5) }
+
+    let eff_dram_bw = co_max_u64(co_sat_mul(dram_bw, core_util_pct) / 100, 1)
+    let eff_slc_bw = co_max_u64(co_sat_mul(slc_bw, core_util_pct) / 100, 1)
+    let eff_peak = co_sat_mul(peak_gflops, compute_eff_pct) / 100
+    let eff_gflops = co_max_u64(co_sat_mul(eff_peak, core_util_pct) / 100, 1)
+
+    // 1 byte / (1 GB/s) == 1 ns; 1 FLOP / (1 GFLOP/s) == 1 ns.
+    let mem_time_ns = co_sat_add(co_ceil_div(bytes_dram, eff_dram_bw), co_ceil_div(bytes_slc, eff_slc_bw))
+    let compute_time_ns = co_ceil_div(flops, eff_gflops)
+    let launch_ns = co_launch_ns(grid_tgs)
+    let body_ns = co_max_u64(mem_time_ns, compute_time_ns)
+    let time_ns = co_sat_add(launch_ns, body_ns)
+
+    let ai_x10: u64 = if bytes_total > 0 { co_sat_mul(flops, 10) / bytes_total } else { 0 }
+    let bottleneck = if launch_ns >= body_ns {
+        "launch"
+    } else if compute_time_ns > mem_time_ns || (ridge_x10 > 0 && ai_x10 > co_sat_mul(ridge_x10, 2) && co_sat_mul(compute_time_ns, 10) >= co_sat_mul(mem_time_ns, 8)) {
+        "compute"
+    } else if fits_slc {
+        "slc"
+    } else {
+        "dram"
+    }
+
+    CostBreakdown {
+        time_ns
+        mem_time_ns
+        compute_time_ns
+        launch_ns
+        bytes_dram
+        bytes_slc
+        flops
+        fits_slc
+        resident_tgs_per_core: resident
+        grid_tgs
+        bottleneck
+        feasible: true
+        reject_reason: ""
+    }
+}
+
+priv fn co_push_unique(mut cands: Vec<TileSchedule>, s: TileSchedule) {
+    for i in 0..cands.len() {
+        if cands[i] == s { return }
+    }
+    cands.push(s.clone())
+}
+
+/// Enumerates, filters, and ranks the top feasible `TileSchedule` candidates for autotuning.
+pub fn enumerate_schedules(
+    g: Graph,
+    group: FusedGroup,
+    chip: blood_metal.ChipSpec,
+    mode: CompileMode,
+    cfg: OptConfig,
+) -> Vec<TileSchedule> {
+    let raw: Vec<TileSchedule> = []
+    let def = default_schedule(g, group.kind, group.nodes, chip, mode, cfg)
+    co_push_unique(mut raw, def)
+
+    match group.kind {
+        .LinearMatMul | .BatchMatMul => {
+            let info = co_extract_gemm_info(g, group.nodes)
+            let mpp_ok = co_mpp_supported(info, chip, cfg)
+            let sg_ok = co_simdgroup_supported(info)
+
+            // GEMV 1-row and multi-row Bm candidates.
+            let g1 = def.clone()
+            g1.backend = .Gemv1Row
+            g1.tile_m = 1
+            g1.tile_n = 4
+            g1.tile_k = 64
+            g1.bm_rows = 1
+            g1.bk_dynamic = false
+            g1.split_k = 1
+            g1.tg_x = 128
+            g1.tg_y = 1
+            g1.static_tg_bytes = 0
+            g1.est_regs_32b = 40
+            co_push_unique(mut raw, co_clamp_schedule(move g1, chip))
+
+            let bms: [u32; 3] = [2, 4, 8]
+            for bi in 0u64..3 {
+                let gb = def.clone()
+                gb.backend = .GemvBm
+                gb.tile_m = bms[bi]
+                gb.tile_n = 4
+                gb.tile_k = 64
+                gb.bm_rows = bms[bi]
+                gb.bk_dynamic = false
+                gb.split_k = 1
+                gb.tg_x = 128
+                gb.tg_y = 1
+                gb.static_tg_bytes = 0
+                gb.est_regs_32b = 56
+                co_push_unique(mut raw, co_clamp_schedule(move gb, chip))
+            }
+
+            let is_linear = group.kind is .LinearMatMul
+            let core_thresh = co_sat_mul(co_max_u64(chip.gpu_cores.to_u64(), 1), 2)
+
+            if mpp_ok {
+                let tiles: [(u32, u32, u32); 3] = [(32, 32, 64), (32, 64, 80), (64, 64, 96)]
+                let mpp_sks: [u32; 4] = [1, 2, 4, 8]
+                for ti in 0u64..3 {
+                    let bm = tiles[ti].0
+                    let bn = tiles[ti].1
+                    let out_tiles = co_sat_mul(co_ceil_div(info.m, bm.to_u64()), co_ceil_div(info.n, bn.to_u64()))
+                    let want_sk = is_linear && info.k >= 256 && out_tiles < core_thresh
+                    let s_dyn = def.clone()
+                    s_dyn.backend = .MppMatMul2d
+                    s_dyn.tile_m = bm
+                    s_dyn.tile_n = bn
+                    s_dyn.tile_k = 32
+                    s_dyn.bk_dynamic = true
+                    s_dyn.bm_rows = 1
+                    s_dyn.split_k = 1
+                    s_dyn.tg_x = 128
+                    s_dyn.tg_y = 1
+                    s_dyn.stage_a_tg = false
+                    s_dyn.stage_b_tg = false
+                    s_dyn.static_tg_bytes = 0
+                    s_dyn.est_regs_32b = tiles[ti].2
+                    co_push_unique(mut raw, co_clamp_schedule(move s_dyn, chip))
+
+                    let sk_lim: u64 = if want_sk { 4 } else { 1 }
+                    for ski in 0..sk_lim {
+                        let s_fix = def.clone()
+                        s_fix.backend = .MppMatMul2d
+                        s_fix.tile_m = bm
+                        s_fix.tile_n = bn
+                        s_fix.tile_k = 32
+                        s_fix.bk_dynamic = false
+                        s_fix.bm_rows = 1
+                        s_fix.split_k = mpp_sks[ski]
+                        s_fix.tg_x = 128
+                        s_fix.tg_y = 1
+                        s_fix.stage_a_tg = false
+                        s_fix.stage_b_tg = false
+                        s_fix.static_tg_bytes = 0
+                        s_fix.est_regs_32b = tiles[ti].2
+                        co_push_unique(mut raw, co_clamp_schedule(move s_fix, chip))
+                    }
+                }
+            }
+
+            if sg_ok {
+                let eb: u32 = if (info.x_dt is .F32) || (info.w_dt is .F32) { 4 } else { 2 }
+                let sg_sks: [u32; 3] = [1, 2, 4]
+                let ot1 = co_sat_mul(co_ceil_div(info.m, 32), co_ceil_div(info.n, 32))
+                let lim1: u64 = if is_linear && info.k >= 256 && ot1 < core_thresh { 3 } else { 1 }
+                for ski in 0..lim1 {
+                    let s1 = def.clone()
+                    s1.backend = .SimdgroupTiled
+                    s1.tile_m = 32
+                    s1.tile_n = 32
+                    s1.tile_k = 16
+                    s1.bk_dynamic = false
+                    s1.split_k = sg_sks[ski]
+                    s1.tg_x = 128
+                    s1.tg_y = 1
+                    s1.stage_a_tg = true
+                    s1.stage_b_tg = true
+                    s1.static_tg_bytes = co_align16_u32((32 + 32) * 16 * eb)
+                    s1.est_regs_32b = 64
+                    if s1.static_tg_bytes.to_u64() <= chip.tg_mem_max_per_tg_bytes {
+                        co_push_unique(mut raw, co_clamp_schedule(move s1, chip))
+                    }
+                }
+
+                let ot2 = co_sat_mul(co_ceil_div(info.m, 64), co_ceil_div(info.n, 64))
+                let lim2: u64 = if is_linear && info.k >= 256 && ot2 < core_thresh { 3 } else { 1 }
+                for ski in 0..lim2 {
+                    let s2 = def.clone()
+                    s2.backend = .SimdgroupTiled
+                    s2.tile_m = 64
+                    s2.tile_n = 64
+                    s2.tile_k = 32
+                    s2.bk_dynamic = false
+                    s2.split_k = sg_sks[ski]
+                    s2.tg_x = 128
+                    s2.tg_y = 1
+                    s2.stage_a_tg = true
+                    s2.stage_b_tg = true
+                    s2.static_tg_bytes = co_align16_u32((64 + 64) * 32 * eb)
+                    s2.est_regs_32b = 80
+                    if s2.static_tg_bytes.to_u64() <= chip.tg_mem_max_per_tg_bytes {
+                        co_push_unique(mut raw, co_clamp_schedule(move s2, chip))
+                    }
+                }
+            }
+
+            if is_linear && info.k >= 256 {
+                let ot_n = co_sat_mul(co_ceil_div(info.m, 16), co_ceil_div(info.n, 16))
+                if ot_n < core_thresh {
+                    let nt_sks: [u32; 3] = [1, 2, 4]
+                    for ski in 0u64..3 {
+                        let sn = def.clone()
+                        sn.backend = .NaiveTiled
+                        sn.tile_m = 16
+                        sn.tile_n = 16
+                        sn.tile_k = 16
+                        sn.bk_dynamic = false
+                        sn.split_k = nt_sks[ski]
+                        sn.tg_x = 16
+                        sn.tg_y = 16
+                        sn.stage_a_tg = false
+                        sn.stage_b_tg = false
+                        sn.static_tg_bytes = 0
+                        sn.est_regs_32b = 48
+                        co_push_unique(mut raw, co_clamp_schedule(move sn, chip))
+                    }
+                }
+            }
+        }
+        .LinearAttnMixer => {
+            let chunks: [u32; 3] = [1, 32, 64]
+            let tvs: [u32; 2] = [16, 32]
+            for ci in 0u64..3 {
+                for vi in 0u64..2 {
+                    let sc = def.clone()
+                    sc.chunk_c = chunks[ci]
+                    sc.tile_v = tvs[vi]
+                    sc.static_tg_bytes = if chunks[ci] == 1 { 4096 } else { chunks[ci] * chunks[ci] * 4 }
+                    if sc.static_tg_bytes.to_u64() <= chip.tg_mem_max_per_tg_bytes {
+                        co_push_unique(mut raw, co_clamp_schedule(move sc, chip))
+                    }
+                }
+            }
+        }
+        .FlashAttn => {
+            let dims: [(u32, u32); 3] = [(16, 32), (32, 32), (32, 64)]
+            for di in 0u64..3 {
+                let sc = def.clone()
+                sc.tile_m = dims[di].0
+                sc.tile_n = dims[di].1
+                co_push_unique(mut raw, co_clamp_schedule(move sc, chip))
+            }
+        }
+        _ => {
+            let tgs: [u32; 4] = [64, 128, 256, 512]
+            let vws: [u32; 3] = [1, 2, 4]
+            for ti in 0u64..4 {
+                for vi in 0u64..3 {
+                    let sc = def.clone()
+                    sc.tg_x = tgs[ti]
+                    sc.vec_width = vws[vi]
+                    co_push_unique(mut raw, co_clamp_schedule(move sc, chip))
+                }
+            }
+        }
+    }
+
+    let feasible: Vec<TileSchedule> = []
+    let scores: Vec<u64> = []
+    let res: Vec<u64> = []
+    for i in 0..raw.len() {
+        let cb = score_group_schedule(g, group, raw[i], chip, mode)
+        if cb.feasible {
+            feasible.push(raw[i].clone())
+            scores.push(cb.time_ns)
+            res.push(cb.resident_tgs_per_core)
+        }
+    }
+
+    // Small candidate set (<= 20): deterministic selection sort by (time_ns asc, resident desc).
+    let nf = feasible.len()
+    let order: Vec<u64> = Vec.with_capacity(nf)
+    for i in 0..nf { order.push(i) }
+    for i in 0..nf {
+        let best = i
+        for j in (i + 1)..nf {
+            let ob = order[best]
+            let oj = order[j]
+            if scores[oj] < scores[ob] || (scores[oj] == scores[ob] && res[oj] > res[ob]) {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = order[i]
+            order[i] = order[best]
+            order[best] = tmp
+        }
+    }
+
+    let limit = co_min_u64(nf, 16)
+    let out: Vec<TileSchedule> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        out.push(feasible[order[i]].clone())
+    }
+    out
+}
+
+/// Aggregates estimated compute, memory, dispatch, barrier latency, and active weight bytes
+/// across an entire `FusionPlan`.
+pub fn estimate_graph_cost(g: Graph, plan: FusionPlan, chip: blood_metal.ChipSpec) -> CostSummary {
+    let _ = chip
+    let sum_time: u64 = 0
+    let sum_bytes: u64 = 0
+    let sum_flops: u64 = 0
+    for i in 0..plan.groups.len() {
+        let grp = plan.groups[i]
+        sum_time = co_sat_add(sum_time, grp.est_time_ns)
+        sum_bytes = co_sat_add(sum_bytes, grp.est_bytes)
+        sum_flops = co_sat_add(sum_flops, grp.est_flops)
+    }
+    let barrier_count: u64 = 0
+    for i in 0..plan.barriers_after_group.len() {
+        if plan.barriers_after_group[i] {
+            barrier_count += 1
+        }
+    }
+    let total_barrier_ns = co_sat_mul(barrier_count, MEASURED_MTL4_BARRIER_NS)
+    CostSummary {
+        total_time_ns: co_sat_add(sum_time, total_barrier_ns)
+        total_barrier_ns
+        total_bytes: sum_bytes
+        total_flops: sum_flops
+        barrier_count
+        group_count: plan.groups.len()
+        active_weight_bytes: co_active_weight_bytes(g)
+    }
+}

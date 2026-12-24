@@ -1,0 +1,988 @@
+namespace blood_metal_train
+
+// ---------------------------------------------------------------------------
+// HostTensor
+// ---------------------------------------------------------------------------
+
+/// Owned contiguous little-endian host-memory tensor.
+@derive(Eq, Show)
+pub struct HostTensor {
+    pub dtype: blood_metal_graph.DType
+    pub shape: Vec<u64>
+    pub data: Vec<u8>
+}
+
+priv fn dat_copy_shape(shape: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(shape.len())
+    for i in 0..shape.len() {
+        out.push(shape[i])
+    }
+    out
+}
+
+priv fn dat_copy_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn dat_clone_tensor(t: HostTensor) -> HostTensor {
+    HostTensor {
+        dtype: t.dtype
+        shape: t.shape.clone()
+        data: t.data.clone()
+    }
+}
+
+priv fn dat_checked_numel(shape: [u64]) -> u64 fails { TrainError } {
+    for i in 0..shape.len() {
+        if shape[i] == 0 {
+            return 0
+        }
+    }
+    let n: u64 = 1
+    for i in 0..shape.len() {
+        n = try { std.u64.checked_mul(n, shape[i])? } catch {
+            std.Overflow { .. } => fail train_err("data", "tensor shape numel overflow")
+        }
+    }
+    n
+}
+
+/// Constructs an `F32` `HostTensor` from `vals` and `shape`, validating element count.
+pub fn HostTensor.from_f32(vals: [f32], shape: [u64]) -> HostTensor fails { TrainError } {
+    let n = dat_checked_numel(shape)?
+    if vals.len() != n {
+        fail train_err("data", "HostTensor.from_f32 length ${vals.len()} != shape numel $n")
+    }
+    let b = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        b.push_u32_le(blood_metal_graph.f32_to_bits(vals[i]))
+    }
+    HostTensor {
+        dtype: .F32
+        shape: dat_copy_shape(shape)
+        data: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+/// Constructs an `I32` `HostTensor` from `vals` and `shape`, validating element count.
+pub fn HostTensor.from_i32(vals: [i32], shape: [u64]) -> HostTensor fails { TrainError } {
+    let n = dat_checked_numel(shape)?
+    if vals.len() != n {
+        fail train_err("data", "HostTensor.from_i32 length ${vals.len()} != shape numel $n")
+    }
+    let b = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        let x: i64 = vals[i].to_i64()
+        let bits: u32 = if x < 0 { (4294967296 + x).to_u32() } else { x.to_u32() }
+        b.push_u32_le(bits)
+    }
+    HostTensor {
+        dtype: .I32
+        shape: dat_copy_shape(shape)
+        data: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+/// Constructs a `U8` `HostTensor` from `vals` and `shape`, validating element count.
+pub fn HostTensor.from_u8(vals: [u8], shape: [u64]) -> HostTensor fails { TrainError } {
+    let n = dat_checked_numel(shape)?
+    if vals.len() != n {
+        fail train_err("data", "HostTensor.from_u8 length ${vals.len()} != shape numel $n")
+    }
+    HostTensor {
+        dtype: .U8
+        shape: dat_copy_shape(shape)
+        data: dat_copy_bytes(vals)
+    }
+}
+
+/// Returns the total number of elements in `t` (`1` for a rank-0 scalar).
+pub fn HostTensor.numel(t: HostTensor) -> u64 {
+    let n: u64 = 1
+    for i in 0..t.shape.len() {
+        n *= t.shape[i]
+    }
+    n
+}
+
+/// Returns the raw payload byte length of `t`.
+pub fn HostTensor.byte_size(t: HostTensor) -> u64 {
+    t.data.len()
+}
+
+/// Decodes `t` into a flat `Vec<f32>` using `blood_metal_graph.decode_tensor_to_f32`.
+pub fn HostTensor.to_f32(t: HostTensor) -> Vec<f32> fails { TrainError } {
+    let n = dat_checked_numel(t.shape)?
+    try { blood_metal_graph.decode_tensor_to_f32(t.data, t.dtype, n)? } catch {
+        e => fail wrap_graph_err("HostTensor.to_f32", e)
+    }
+}
+
+/// Converts a rank-3 `[H, W, C]` tensor to a flat `[C, H, W]` `Vec<f32>`.
+pub fn HostTensor.hwc_to_chw_f32(t: HostTensor) -> Vec<f32> fails { TrainError } {
+    if t.shape.len() != 3 {
+        fail train_err("data", "hwc_to_chw_f32 requires rank 3 [H, W, C], got rank ${t.shape.len()}")
+    }
+    let h = t.shape[0]
+    let w = t.shape[1]
+    let c = t.shape[2]
+    let src = t.to_f32()?
+    if h == 0 || w == 0 || c == 0 {
+        return []
+    }
+    let hw = h * w
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for _ in 0..src.len() {
+        out.push(0.0)
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let pix = y * w + x
+            for ch in 0..c {
+                out[ch * hw + pix] = src[pix * c + ch]
+            }
+        }
+    }
+    out
+}
+
+/// Converts a rank-3 `[C, H, W]` tensor to a flat `[H, W, C]` `Vec<f32>`.
+pub fn HostTensor.chw_to_hwc_f32(t: HostTensor) -> Vec<f32> fails { TrainError } {
+    if t.shape.len() != 3 {
+        fail train_err("data", "chw_to_hwc_f32 requires rank 3 [C, H, W], got rank ${t.shape.len()}")
+    }
+    let c = t.shape[0]
+    let h = t.shape[1]
+    let w = t.shape[2]
+    let src = t.to_f32()?
+    if c == 0 || h == 0 || w == 0 {
+        return []
+    }
+    let hw = h * w
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for _ in 0..src.len() {
+        out.push(0.0)
+    }
+    for ch in 0..c {
+        for y in 0..h {
+            for x in 0..w {
+                let pix = y * w + x
+                out[pix * c + ch] = src[ch * hw + pix]
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a `[C, ch, cw]` crop starting at `(y0, x0)` from a rank-3 `[C, H, W]` tensor.
+pub fn HostTensor.crop_chw_f32(
+    t: HostTensor,
+    y0: u64,
+    x0: u64,
+    ch: u64,
+    cw: u64,
+) -> Vec<f32> fails { TrainError } {
+    if t.shape.len() != 3 {
+        fail train_err("data", "crop_chw_f32 requires rank 3 [C, H, W], got rank ${t.shape.len()}")
+    }
+    let c = t.shape[0]
+    let h = t.shape[1]
+    let w = t.shape[2]
+    let y1 = try { std.u64.checked_add(y0, ch)? } catch {
+        std.Overflow { .. } => fail train_err("data", "crop height start=$y0 len=$ch overflow")
+    }
+    if y1 > h {
+        fail train_err("data", "crop height start=$y0 len=$ch out of bounds for H=$h")
+    }
+    let x1 = try { std.u64.checked_add(x0, cw)? } catch {
+        std.Overflow { .. } => fail train_err("data", "crop width start=$x0 len=$cw overflow")
+    }
+    if x1 > w {
+        fail train_err("data", "crop width start=$x0 len=$cw out of bounds for W=$w")
+    }
+    let src = t.to_f32()?
+    if c == 0 || ch == 0 || cw == 0 {
+        return []
+    }
+    let hw = h * w
+    let out: Vec<f32> = Vec.with_capacity(c * ch * cw)
+    for ci in 0..c {
+        let c_base = ci * hw
+        for dy in 0..ch {
+            let r_base = c_base + (y0 + dy) * w + x0
+            for dx in 0..cw {
+                out.push(src[r_base + dx])
+            }
+        }
+    }
+    out
+}
+
+/// Horizontally flips (reverses width axis) a rank-3 `[C, H, W]` tensor as a flat `Vec<f32>`.
+pub fn HostTensor.flip_h_chw_f32(t: HostTensor) -> Vec<f32> fails { TrainError } {
+    if t.shape.len() != 3 {
+        fail train_err("data", "flip_h_chw_f32 requires rank 3 [C, H, W], got rank ${t.shape.len()}")
+    }
+    let c = t.shape[0]
+    let h = t.shape[1]
+    let w = t.shape[2]
+    let src = t.to_f32()?
+    if c == 0 || h == 0 || w == 0 {
+        return []
+    }
+    let hw = h * w
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for ci in 0..c {
+        let c_base = ci * hw
+        for y in 0..h {
+            let r_base = c_base + y * w
+            for x in 0..w {
+                out.push(src[r_base + (w - 1 - x)])
+            }
+        }
+    }
+    out
+}
+
+/// Vertically flips (reverses height axis) a rank-3 `[C, H, W]` tensor as a flat `Vec<f32>`.
+pub fn HostTensor.flip_v_chw_f32(t: HostTensor) -> Vec<f32> fails { TrainError } {
+    if t.shape.len() != 3 {
+        fail train_err("data", "flip_v_chw_f32 requires rank 3 [C, H, W], got rank ${t.shape.len()}")
+    }
+    let c = t.shape[0]
+    let h = t.shape[1]
+    let w = t.shape[2]
+    let src = t.to_f32()?
+    if c == 0 || h == 0 || w == 0 {
+        return []
+    }
+    let hw = h * w
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    for ci in 0..c {
+        let c_base = ci * hw
+        for y in 0..h {
+            let r_base = c_base + (h - 1 - y) * w
+            for x in 0..w {
+                out.push(src[r_base + x])
+            }
+        }
+    }
+    out
+}
+
+/// Stacks `items` (each flattened `f32` of shape `item_shape`) along a new leading batch axis
+/// into an `F32` `HostTensor` of shape `[items.len(), ...item_shape]`.
+pub fn HostTensor.stack_f32(items: [Vec<f32>], item_shape: [u64]) -> HostTensor fails { TrainError } {
+    let per_item = dat_checked_numel(item_shape)?
+    let total = try { std.u64.checked_mul(items.len(), per_item)? } catch {
+        std.Overflow { .. } => fail train_err("data", "stack_f32 total element count overflow")
+    }
+    let total_bytes = try { std.u64.checked_mul(total, 4)? } catch {
+        std.Overflow { .. } => fail train_err("data", "stack_f32 byte count overflow")
+    }
+    for i in 0..items.len() {
+        if items[i].len() != per_item {
+            fail train_err("data", "stack_f32 item $i length ${items[i].len()} != expected $per_item")
+        }
+    }
+    let out_shape: Vec<u64> = Vec.with_capacity(1 + item_shape.len())
+    out_shape.push(items.len())
+    for i in 0..item_shape.len() {
+        out_shape.push(item_shape[i])
+    }
+    let b = std.bytes.Bytes.with_capacity(total_bytes)
+    for i in 0..items.len() {
+        for j in 0..per_item {
+            b.push_u32_le(blood_metal_graph.f32_to_bits(items[i][j]))
+        }
+    }
+    HostTensor {
+        dtype: .F32
+        shape: out_shape
+        data: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest-driven dataset loader
+// ---------------------------------------------------------------------------
+
+/// Loaded training/evaluation sample mapping named fields to `HostTensor`s plus string metadata.
+pub struct Sample {
+    pub tensors: Map<str, HostTensor>
+    pub meta: Map<str, str>
+}
+
+/// Source specification for one tensor field in a `DatasetRecord`.
+///
+/// Supported `kind` values: `"npy"`, `"npz"`, `"png"`, `"safetensors"`.
+@derive(Eq, Show)
+pub struct FieldSpec {
+    pub name: str
+    pub kind: str
+    pub path: str
+    pub key: str
+}
+
+/// One record parsed from a JSONL dataset manifest.
+pub struct DatasetRecord {
+    pub id: str
+    pub split: str
+    pub domain: str
+    pub weight: f64
+    pub fields: Vec<FieldSpec>
+    pub meta: Map<str, str>
+}
+
+/// Collection of `DatasetRecord`s parsed from a JSONL manifest.
+pub struct DatasetManifest {
+    pub records: Vec<DatasetRecord>
+}
+
+priv fn dat_clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn dat_clone_record(r: DatasetRecord) -> DatasetRecord {
+    DatasetRecord {
+        id: r.id.clone()
+        split: r.split.clone()
+        domain: r.domain.clone()
+        weight: r.weight
+        fields: r.fields.clone()
+        meta: dat_clone_str_map(r.meta)
+    }
+}
+
+priv fn dat_json_scalar_to_str(v: blood_metal_graph.JsonVal, ctx: str) -> str fails { TrainError } {
+    match v {
+        .Str(s) => s.clone()
+        .Int(n) => "$n"
+        .U64(n) => "$n"
+        .Float(f) => "$f"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null => "null"
+        _ => fail train_err("manifest", "$ctx must be a JSON scalar")
+    }
+}
+
+/// Parses a JSONL dataset manifest where each non-empty line is a JSON object:
+/// `{ "id", "split"?, "domain"?, "weight"?, "fields": { "<name>": { "kind", "path", "key"? } }, "meta"?: { ... } }`.
+pub fn parse_manifest_jsonl(text: str) -> DatasetManifest fails { TrainError } {
+    let records: Vec<DatasetRecord> = []
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let root = try { blood_metal_graph.parse_json(trimmed)? } catch {
+            e => fail wrap_graph_err("manifest line $line_no", e)
+        }
+        match root {
+            .Obj(_) => ()
+            _ => fail train_err("manifest", "line $line_no: record must be a JSON object")
+        }
+        let .Some(id) = root.get_str("id") else {
+            fail train_err("manifest", "line $line_no: missing or non-string 'id'")
+        }
+        let split: str = "train"
+        if root.get("split") is .Some(sv) {
+            let .Some(ss) = sv.as_str() else {
+                fail train_err("manifest", "line $line_no: 'split' must be a string")
+            }
+            split = move ss
+        }
+        let domain: str = ""
+        if root.get("domain") is .Some(dv) {
+            let .Some(ds) = dv.as_str() else {
+                fail train_err("manifest", "line $line_no: 'domain' must be a string")
+            }
+            domain = move ds
+        }
+        let weight: f64 = 1.0
+        if root.get("weight") is .Some(wv) {
+            let .Some(wf) = wv.as_f64() else {
+                fail train_err("manifest", "line $line_no: 'weight' must be a number")
+            }
+            if !std.f64.is_finite(wf) || wf < 0.0 {
+                fail train_err("manifest", "line $line_no: 'weight' must be finite and >= 0")
+            }
+            weight = wf
+        }
+
+        let fields: Vec<FieldSpec> = []
+        let .Some(fields_val) = root.get("fields") else {
+            fail train_err("manifest", "line $line_no: missing 'fields' object")
+        }
+        match fields_val {
+            .Obj(fm) => {
+                let fkeys = fm.keys_view()
+                for i in 0..fkeys.len() {
+                    let fname = fkeys[i]
+                    let .Some(fobj) = fm.get_view(fname) else { continue }
+                    let .Some(kind) = fobj.get_str("kind") else {
+                        fail train_err("manifest", "line $line_no field '$fname': missing or non-string 'kind'")
+                    }
+                    if kind != "npy" && kind != "npz" && kind != "png" && kind != "safetensors" {
+                        fail train_err("manifest", "line $line_no field '$fname': unsupported kind '$kind'")
+                    }
+                    let .Some(path) = fobj.get_str("path") else {
+                        fail train_err("manifest", "line $line_no field '$fname': missing or non-string 'path'")
+                    }
+                    let key: str = ""
+                    if fobj.get("key") is .Some(kv) {
+                        if !kv.is_null() {
+                            let .Some(ks) = kv.as_str() else {
+                                fail train_err("manifest", "line $line_no field '$fname': 'key' must be a string")
+                            }
+                            key = move ks
+                        }
+                    }
+                    fields.push(FieldSpec {
+                        name: fname.clone()
+                        kind
+                        path
+                        key
+                    })
+                }
+            }
+            _ => fail train_err("manifest", "line $line_no: 'fields' must be a JSON object")
+        }
+
+        let meta: Map<str, str> = Map.new()
+        if root.get("meta") is .Some(meta_val) {
+            if !meta_val.is_null() {
+                match meta_val {
+                    .Obj(mm) => {
+                        let mkeys = mm.keys_view()
+                        for i in 0..mkeys.len() {
+                            let mk = mkeys[i]
+                            if mm.get_view(mk) is .Some(mv) {
+                                let ms = dat_json_scalar_to_str(mv, "line $line_no meta.'$mk'")?
+                                meta.insert(mk.clone(), move ms)
+                            }
+                        }
+                    }
+                    _ => fail train_err("manifest", "line $line_no: 'meta' must be a JSON object")
+                }
+            }
+        }
+
+        records.push(DatasetRecord { id, split, domain, weight, fields, meta })
+    }
+    DatasetManifest { records }
+}
+
+/// Returns a new `DatasetManifest` containing clones of all records matching `split`.
+pub fn DatasetManifest.filter_split(m: DatasetManifest, split: str) -> DatasetManifest {
+    let out: Vec<DatasetRecord> = []
+    for i in 0..m.records.len() {
+        if m.records[i].split == split {
+            out.push(dat_clone_record(m.records[i]))
+        }
+    }
+    DatasetManifest { records: out }
+}
+
+priv fn dat_validate_rel_path(path: str) fails { TrainError } {
+    if path.is_empty() {
+        fail train_err("data", "sample field path must not be empty")
+    }
+    if path.byte(0) == '/' || path.byte(0) == '\\' {
+        fail train_err("data", "sample field path '$path' must be relative")
+    }
+    let comp_start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == 0 {
+            fail train_err("data", "sample field path '$path' contains disallowed character")
+        }
+        if b == '/' {
+            if i - comp_start == 2 && path.byte(comp_start) == '.' && path.byte(comp_start + 1) == '.' {
+                fail train_err("data", "sample field path '$path' must not contain '..' component")
+            }
+            comp_start = i + 1
+        }
+    }
+    if path.len() - comp_start == 2 && path.byte(comp_start) == '.' && path.byte(comp_start + 1) == '.' {
+        fail train_err("data", "sample field path '$path' must not contain '..' component")
+    }
+}
+
+priv fn dat_charge_budget(
+    mut used: u64,
+    added: u64,
+    max_bytes: u64,
+    label: str,
+) fails { TrainError } {
+    let rem = if max_bytes >= used { max_bytes - used } else { 0 }
+    if added > rem {
+        fail train_err("data", "$label ($added B) exceeds remaining max_bytes $rem (limit $max_bytes)")
+    }
+    used += added
+}
+
+priv fn dat_read_bounded(
+    full_path: str,
+    max_bytes: u64,
+    mut total_read: u64,
+    mut cache: Map<str, Vec<u8>>,
+) needs { std.sys.Fs } fails { TrainError } {
+    if cache.contains(full_path) {
+        return
+    }
+    let st = try { std.sys.Fs.stat(full_path)? } catch {
+        e => fail wrap_io_err("stat sample file '$full_path'", e)
+    }
+    if !(st.kind is .File) {
+        fail train_err("data", "sample file '$full_path' is not a regular file")
+    }
+    let rem = if max_bytes >= total_read { max_bytes - total_read } else { 0 }
+    if st.len > rem {
+        fail train_err("data", "sample file '$full_path' size ${st.len} exceeds remaining max_bytes $rem (limit $max_bytes)")
+    }
+    if st.len == 0 {
+        cache.insert(full_path.clone(), [])
+        return
+    }
+    let fd_res = try { std.sys.Fs.open(full_path, .Read)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => fail wrap_io_err("open sample file '$full_path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let raw = try { std.sys.Fs.read_exact_at(fd, 0, st.len)? } catch {
+        e => fail wrap_io_err("read sample file '$full_path'", e)
+    }
+    total_read += st.len
+    cache.insert(full_path.clone(), move raw)
+}
+
+/// Loads all fields specified by `rec` relative to `base_dir`, bounding cumulative file reads and
+/// decoded payloads by `max_bytes`.
+///
+/// For `"npz"` and `"safetensors"` fields, a non-empty `key` loads that single entry under
+/// `field.name`; an empty `key` loads every entry under `"${field.name}.${entry_key}"`.
+pub fn load_sample(
+    rec: DatasetRecord,
+    base_dir: str,
+    max_bytes: u64,
+) -> Sample needs { std.sys.Fs } fails { TrainError } {
+    let tensors: Map<str, HostTensor> = Map.new()
+    let file_cache: Map<str, Vec<u8>> = Map.new()
+    let total_read: u64 = 0
+    let total_decoded: u64 = 0
+
+    for i in 0..rec.fields.len() {
+        let f = rec.fields[i]
+        dat_validate_rel_path(f.path)?
+        let full_path = if base_dir.is_empty() {
+            f.path.clone()
+        } else {
+            std.path.join(base_dir, f.path)
+        }
+        dat_read_bounded(full_path, max_bytes, mut total_read, mut file_cache)?
+        let .Some(raw) = file_cache.get_view(full_path) else {
+            fail train_err("data", "internal cache miss for '$full_path'")
+        }
+        let raw_slice = raw.view_of()
+        if f.kind == "npy" {
+            let arr = decode_npy(raw_slice)?
+            dat_charge_budget(mut total_decoded, arr.data.len(), max_bytes, "npy field '${f.name}'")?
+            tensors.insert(f.name.clone(), HostTensor {
+                dtype: arr.dtype
+                shape: arr.shape
+                data: arr.data
+            })
+        } else if f.kind == "npz" {
+            if !f.key.is_empty() {
+                let entries = list_zip_entries(raw_slice)?
+                let target_name = if f.key.ends_with(".npy") { f.key.clone() } else { "${f.key}.npy" }
+                let matched = false
+                for ei in 0..entries.len() {
+                    if entries[ei].name == target_name {
+                        let rem = if max_bytes >= total_decoded { max_bytes - total_decoded } else { 0 }
+                        let entry_raw = read_zip_entry(raw_slice, entries[ei], rem)?
+                        let entry_len = entry_raw.len()
+                        let arr = decode_npy(entry_raw)?
+                        dat_charge_budget(mut total_decoded, entry_len, max_bytes, "npz entry '${f.key}' in '$full_path'")?
+                        tensors.insert(f.name.clone(), HostTensor {
+                            dtype: arr.dtype
+                            shape: arr.shape
+                            data: arr.data
+                        })
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    fail train_err("data", "record '${rec.id}': key '${f.key}' not found in '$full_path'")
+                }
+            } else {
+                let rem = if max_bytes >= total_decoded { max_bytes - total_decoded } else { 0 }
+                let entries = list_zip_entries(raw_slice)?
+                let npz_bytes: u64 = 0
+                for ei in 0..entries.len() {
+                    if entries[ei].name.ends_with(".npy") {
+                        dat_charge_budget(mut npz_bytes, entries[ei].uncompressed_size, rem, "npz '$full_path'")?
+                    }
+                }
+                let arrs = decode_npz(raw_slice, rem)?
+                total_decoded += npz_bytes
+                let akeys = arrs.keys_view()
+                for ai in 0..akeys.len() {
+                    let ak = akeys[ai]
+                    if arrs.get_view(ak) is .Some(arr) {
+                        let out_key = if f.name.is_empty() { ak.clone() } else { "${f.name}.$ak" }
+                        tensors.insert(move out_key, HostTensor {
+                            dtype: arr.dtype
+                            shape: arr.shape.clone()
+                            data: arr.data.clone()
+                        })
+                    }
+                }
+            }
+        } else if f.kind == "png" {
+            let rem = if max_bytes >= total_decoded { max_bytes - total_decoded } else { 0 }
+            let img = decode_png(raw_slice, rem)?
+            dat_charge_budget(mut total_decoded, img.data.len(), max_bytes, "png field '${f.name}'")?
+            let dt: blood_metal_graph.DType = if img.bit_depth == 16 { .U16 } else { .U8 }
+            let shape: Vec<u64> = [img.height.to_u64(), img.width.to_u64(), img.channels.to_u64()]
+            tensors.insert(f.name.clone(), HostTensor {
+                dtype: dt
+                shape
+                data: img.data
+            })
+        } else if f.kind == "safetensors" {
+            let hdr = try { blood_metal_graph.parse_safetensors_header(raw_slice, raw_slice.len())? } catch {
+                e => fail wrap_graph_err("parse safetensors '$full_path'", e)
+            }
+            if !f.key.is_empty() {
+                let .Some(tidx) = hdr.index.lookup(f.key) else {
+                    fail train_err("data", "record '${rec.id}': tensor '${f.key}' not found in '$full_path'")
+                }
+                let e = hdr.tensors[tidx]
+                let start = hdr.data_base_offset + e.data_start
+                let end = hdr.data_base_offset + e.data_end
+                dat_charge_budget(mut total_decoded, end - start, max_bytes, "tensor '${f.key}' in '$full_path'")?
+                tensors.insert(f.name.clone(), HostTensor {
+                    dtype: e.dtype
+                    shape: e.shape.clone()
+                    data: dat_copy_bytes(raw_slice[start..end])
+                })
+            } else {
+                for ti in 0..hdr.tensors.len() {
+                    let e = hdr.tensors[ti]
+                    let start = hdr.data_base_offset + e.data_start
+                    let end = hdr.data_base_offset + e.data_end
+                    dat_charge_budget(mut total_decoded, end - start, max_bytes, "tensor '${e.name}' in '$full_path'")?
+                    let out_key = if f.name.is_empty() { e.name.clone() } else { "${f.name}.${e.name}" }
+                    tensors.insert(move out_key, HostTensor {
+                        dtype: e.dtype
+                        shape: e.shape.clone()
+                        data: dat_copy_bytes(raw_slice[start..end])
+                    })
+                }
+            }
+        } else {
+            fail train_err("data", "record '${rec.id}' field '${f.name}': unsupported kind '${f.kind}'")
+        }
+    }
+
+    Sample { tensors, meta: dat_clone_str_map(rec.meta) }
+}
+
+// ---------------------------------------------------------------------------
+// BatchSampler
+// ---------------------------------------------------------------------------
+
+/// Sequential/shuffled or weighted index batch sampler.
+pub struct BatchSampler {
+    pub indices: Vec<u64>
+    pub weights: Vec<f64>
+    pub batch_size: u64
+    pub drop_last: bool
+    pub weighted: bool
+    priv cursor: u64
+    priv sampled_weighted: bool
+}
+
+/// Creates a sampler over indices `0..n` (iterates sequentially until `reset` shuffles it).
+///
+/// `batch_size == 0` is clamped to `1`.
+pub fn BatchSampler.new_sequential(n: u64, batch_size: u64, drop_last: bool) -> BatchSampler {
+    let bs = if batch_size == 0 { 1 } else { batch_size }
+    let indices: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        indices.push(i)
+    }
+    BatchSampler {
+        indices
+        weights: []
+        batch_size: bs
+        drop_last
+        weighted: false
+        cursor: 0
+        sampled_weighted: false
+    }
+}
+
+/// Creates a weighted-with-replacement sampler over `0..weights.len()`.
+///
+/// `batch_size == 0` is clamped to `1`. Non-finite or negative weights are treated as `0.0`.
+pub fn BatchSampler.new_weighted(weights: [f64], batch_size: u64, drop_last: bool) -> BatchSampler {
+    let bs = if batch_size == 0 { 1 } else { batch_size }
+    let n = weights.len()
+    let ws: Vec<f64> = Vec.with_capacity(n)
+    let indices: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        ws.push(weights[i])
+        indices.push(i)
+    }
+    BatchSampler {
+        indices
+        weights: ws
+        batch_size: bs
+        drop_last
+        weighted: true
+        cursor: 0
+        sampled_weighted: false
+    }
+}
+
+priv fn dat_resample_weighted(mut s: BatchSampler, mut rng: SeededRng) {
+    let n = s.weights.len()
+    s.indices.clear()
+    s.sampled_weighted = true
+    if n == 0 {
+        return
+    }
+    let cdf: Vec<f64> = Vec.with_capacity(n)
+    let total: f64 = 0.0
+    let last_pos: u64 = 0
+    for i in 0..n {
+        let w = s.weights[i]
+        let clean = if std.f64.is_finite(w) && w > 0.0 { w } else { 0.0 }
+        if clean > 0.0 {
+            last_pos = i
+        }
+        total += clean
+        cdf.push(total)
+    }
+    if !std.f64.is_finite(total) || total <= 0.0 {
+        for i in 0..n {
+            s.indices.push(i)
+        }
+        rng.shuffle_u64(mut s.indices)
+        return
+    }
+    for _ in 0..n {
+        let target = rng.next_f64() * total
+        let lo: u64 = 0
+        let hi: u64 = n - 1
+        while lo < hi {
+            let mid = lo + ((hi - lo) / 2)
+            if cdf[mid] <= target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > last_pos {
+            lo = last_pos
+        }
+        s.indices.push(lo)
+    }
+}
+
+/// Resets the epoch cursor to `0`, shuffling `indices` for unweighted samplers or drawing a
+/// fresh weighted-with-replacement epoch via binary-searched CDF for weighted samplers.
+pub fn BatchSampler.reset(mut s: BatchSampler, mut rng: SeededRng) {
+    s.cursor = 0
+    if s.weighted {
+        dat_resample_weighted(mut s, mut rng)
+    } else {
+        rng.shuffle_u64(mut s.indices)
+    }
+}
+
+/// Returns the next batch of indices, or `.None` when the epoch is exhausted.
+pub fn BatchSampler.next_batch(mut s: BatchSampler, mut rng: SeededRng) -> Option<Vec<u64>> {
+    if s.weighted && !s.sampled_weighted && s.cursor == 0 {
+        dat_resample_weighted(mut s, mut rng)
+    }
+    let bs = if s.batch_size == 0 { 1 } else { s.batch_size }
+    if s.cursor >= s.indices.len() {
+        return .None
+    }
+    let rem = s.indices.len() - s.cursor
+    if s.drop_last && rem < bs {
+        s.cursor = s.indices.len()
+        return .None
+    }
+    let take = if rem < bs { rem } else { bs }
+    let batch: Vec<u64> = Vec.with_capacity(take)
+    for i in 0..take {
+        batch.push(s.indices[s.cursor + i])
+    }
+    s.cursor += take
+    .Some(batch)
+}
+
+/// Returns the total number of batches produced per epoch.
+pub fn BatchSampler.num_batches(s: BatchSampler) -> u64 {
+    let n = if s.weighted && !s.sampled_weighted { s.weights.len() } else { s.indices.len() }
+    let bs = if s.batch_size == 0 { 1 } else { s.batch_size }
+    if n == 0 {
+        return 0
+    }
+    if s.drop_last {
+        n / bs
+    } else {
+        ((n - 1) / bs) + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TensorLruCache
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct CacheMeta {
+    tick: u64
+    bytes: u64
+}
+
+/// Bounded LRU cache storing `HostTensor` values keyed by `str`, enforcing both `max_entries`
+/// and `max_bytes`.
+pub struct TensorLruCache {
+    pub max_entries: u64
+    pub max_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub current_bytes: u64
+    pub evictions: u64
+    priv tick: u64
+    priv entries: Map<str, HostTensor>
+    priv metas: Map<str, CacheMeta>
+}
+
+/// Creates an empty `TensorLruCache` bounded by `max_entries` and `max_bytes`.
+pub fn TensorLruCache.new(max_entries: u64, max_bytes: u64) -> TensorLruCache {
+    TensorLruCache {
+        max_entries
+        max_bytes
+        hits: 0
+        misses: 0
+        current_bytes: 0
+        evictions: 0
+        tick: 0
+        entries: Map.new()
+        metas: Map.new()
+    }
+}
+
+priv fn dat_evict_lru(mut c: TensorLruCache) -> bool {
+    let has_victim = false
+    let victim_key = ""
+    let victim_tick: u64 = 0
+    let victim_bytes: u64 = 0
+    let keys = c.metas.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if c.metas.lookup(k) is .Some(m) {
+            if !has_victim || m.tick < victim_tick {
+                has_victim = true
+                victim_key = k.clone()
+                victim_tick = m.tick
+                victim_bytes = m.bytes
+            }
+        }
+    }
+    if !has_victim {
+        return false
+    }
+    let _ = c.entries.remove(victim_key)
+    let _ = c.metas.remove(victim_key)
+    c.current_bytes = if victim_bytes <= c.current_bytes { c.current_bytes - victim_bytes } else { 0 }
+    c.evictions += 1
+    true
+}
+
+/// Looks up `key`, returning a cloned `HostTensor` and refreshing its recency stamp on a hit.
+pub fn TensorLruCache.get_cloned(mut c: TensorLruCache, key: str) -> Option<HostTensor> {
+    let cloned: Option<HostTensor> = match c.entries.get_view(key) {
+        .Some(t) => .Some(dat_clone_tensor(t))
+        .None => .None
+    }
+    let .Some(tensor) = cloned else {
+        c.misses += 1
+        return .None
+    }
+    c.tick += 1
+    c.hits += 1
+    let nbytes = tensor.data.len()
+    c.metas.insert(key.clone(), CacheMeta { tick: c.tick, bytes: nbytes })
+    .Some(tensor)
+}
+
+/// Inserts or replaces `key` with `tensor`, evicting least-recently-used entries as needed to
+/// stay within `max_entries` and `max_bytes`. Entries larger than `max_bytes` are not cached.
+pub fn TensorLruCache.put(mut c: TensorLruCache, key: str, tensor: HostTensor) {
+    let prev_bytes: Option<u64> = match c.metas.lookup(key) {
+        .Some(m) => .Some(m.bytes)
+        .None => .None
+    }
+    if prev_bytes is .Some(old_b) {
+        let _ = c.entries.remove(key)
+        let _ = c.metas.remove(key)
+        c.current_bytes = if old_b <= c.current_bytes { c.current_bytes - old_b } else { 0 }
+    }
+    let nbytes = tensor.data.len()
+    if c.max_entries == 0 || nbytes > c.max_bytes {
+        return
+    }
+    while c.entries.len() >= c.max_entries || nbytes > c.max_bytes - c.current_bytes {
+        if !dat_evict_lru(mut c) {
+            break
+        }
+    }
+    c.tick += 1
+    c.entries.insert(key.clone(), dat_clone_tensor(tensor))
+    c.metas.insert(key.clone(), CacheMeta { tick: c.tick, bytes: nbytes })
+    c.current_bytes += nbytes
+}
+
+/// Removes all cached entries and resets `current_bytes` to `0` (preserving stat counters).
+pub fn TensorLruCache.clear(mut c: TensorLruCache) {
+    c.entries = Map.new()
+    c.metas = Map.new()
+    c.current_bytes = 0
+}
+
+/// Returns the number of entries currently cached.
+pub fn TensorLruCache.len(c: TensorLruCache) -> u64 {
+    c.entries.len()
+}
+
+/// Returns the total payload bytes currently held in the cache.
+pub fn TensorLruCache.bytes_used(c: TensorLruCache) -> u64 {
+    c.current_bytes
+}
+
+/// Returns `true` when `key` is present in the cache without updating recency or stats.
+pub fn TensorLruCache.contains(c: TensorLruCache, key: str) -> bool {
+    c.entries.contains(key)
+}

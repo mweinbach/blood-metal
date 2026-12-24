@@ -1,0 +1,4144 @@
+namespace blood_metal
+
+priv fn expect_ok(src: str, opts: Options) -> CompileResult needs { std.r#test.Asserts } {
+    let res = compile(src, opts)
+    if !res.ok {
+        let msg = format_diagnostics("test.blood", src, res.diagnostics)
+        assert msg == ""
+    }
+    assert res.ok
+    res
+}
+
+priv fn expect_err(src: str, opts: Options, code: str) needs { std.r#test.Asserts } {
+    let res = compile(src, opts)
+    assert !res.ok
+    if !has_diag_code(res, code) {
+        let msg = format_diagnostics("test.blood", src, res.diagnostics)
+        assert msg == "expected diagnostic [$code]"
+    }
+}
+
+test "lexer rejects C block comments and unterminated strings" {
+    let r1 = lex("/* nope */ fn f() {}")
+    assert has_errors(r1.diagnostics) && r1.diagnostics[0].code == "block_comment"
+    let r2 = lex("@host_name(\"oops)\nfn f() {}")
+    assert has_errors(r2.diagnostics) && r2.diagnostics[0].code == "unterminated_string"
+    let r3 = lex("let x = 0x")
+    assert has_errors(r3.diagnostics) && r3.diagnostics[0].code == "invalid_number"
+}
+
+test "language versions parse and expose MSL macro codes" {
+    assert parse_language_version("macos-metal2.4") == .Some(.Metal2_4)
+    assert parse_language_version("metal3.0") == .Some(.Metal3_0)
+    assert parse_language_version("3.1") == .Some(.Metal3_1)
+    assert parse_language_version("metal3.2") == .Some(.Metal3_2)
+    assert parse_language_version("metal4.0") == .Some(.Metal4_0)
+    assert parse_language_version("metal4.1") == .Some(.Metal4_1)
+    assert parse_language_version("metal1.0") == .None
+    assert LanguageVersion.Metal2_4.code() == 240
+    assert LanguageVersion.Metal3_2.code() == 320
+    assert LanguageVersion.Metal4_1.code() == 410
+}
+
+test "MSL layout tables 2.2-2.5 for scalars, vectors, packed vectors, and matrices" {
+    let ts = TypeStore.new()
+    assert type_layout(ts, ts.ty_bool) == .Some(Layout { size: 1, align: 1 })
+    assert type_layout(ts, ts.ty_f16) == .Some(Layout { size: 2, align: 2 })
+    assert type_layout(ts, ts.ty_bf16) == .Some(Layout { size: 2, align: 2 })
+    assert type_layout(ts, ts.ty_f32) == .Some(Layout { size: 4, align: 4 })
+    assert type_layout(ts, ts.ty_u64) == .Some(Layout { size: 8, align: 8 })
+
+    // Table 2.3: 3-component vectors have 4-component size and alignment.
+    assert vec_layout(.Bool, 3) == Layout { size: 4, align: 4 }
+    assert vec_layout(.I8, 3) == Layout { size: 4, align: 4 }
+    assert vec_layout(.F16, 3) == Layout { size: 8, align: 8 }
+    assert vec_layout(.Bf16, 3) == Layout { size: 8, align: 8 }
+    assert vec_layout(.F32, 3) == Layout { size: 16, align: 16 }
+    assert vec_layout(.U64, 3) == Layout { size: 32, align: 32 }
+
+    // Table 2.4: packed vectors align to element size.
+    assert packed_vec_layout(.F16, 3) == Layout { size: 6, align: 2 }
+    assert packed_vec_layout(.F32, 3) == Layout { size: 12, align: 4 }
+    assert packed_vec_layout(.I64, 3) == Layout { size: 24, align: 8 }
+
+    // Table 2.5: column-major matrices.
+    assert mat_layout(.F16, 2, 2) == Layout { size: 8, align: 4 }
+    assert mat_layout(.F16, 3, 3) == Layout { size: 24, align: 8 }
+    assert mat_layout(.F16, 4, 3) == Layout { size: 32, align: 8 }
+    assert mat_layout(.F32, 2, 3) == Layout { size: 32, align: 16 }
+    assert mat_layout(.F32, 3, 2) == Layout { size: 24, align: 8 }
+    assert mat_layout(.F32, 3, 3) == Layout { size: 48, align: 16 }
+    assert mat_layout(.F32, 4, 4) == Layout { size: 64, align: 16 }
+}
+
+test "struct layout padding, alignas, const array len, and topological emit order" {
+    let src = """
+    const N: u32 = 3
+    struct Outer {
+        tag: u8
+        inner: Inner
+        arr: [f32; N]
+    }
+    @align(32)
+    struct Inner {
+        pos: Vec3<f32>
+        packed: Packed3<f32>
+        flag: u8
+    }
+    @kernel fn noop(@buffer(0) o: Constant<Outer>) {}
+    """
+    let res = expect_ok(src, Options.default())
+    assert res.layouts.len() == 2
+    // Inner emitted before Outer.
+    let inner = res.layouts[0].clone()
+    assert inner.name == "Inner"
+    assert inner.align == 32
+    assert inner.fields[0].offset == 0 && inner.fields[0].size == 16
+    assert inner.fields[1].offset == 16 && inner.fields[1].size == 12
+    assert inner.fields[2].offset == 28 && inner.fields[2].size == 1
+    assert inner.size == 32
+
+    let outer = res.layouts[1].clone()
+    assert outer.name == "Outer"
+    assert outer.align == 32
+    assert outer.fields[0].offset == 0
+    assert outer.fields[1].offset == 32
+    assert outer.fields[2].offset == 64 && outer.fields[2].size == 12
+    assert outer.size == 96
+
+    // Check Inner appears before Outer in emitted MSL.
+    let pos_inner = res.msl.find("struct alignas(32) Inner")?
+    let pos_outer = res.msl.find("struct Outer")?
+    assert pos_inner < pos_outer
+}
+
+test "rejects cyclic structs and non-power-of-two alignments" {
+    expect_err("struct A { b: B } struct B { a: A }", Options.default(), "cyclic_struct")
+    expect_err("@align(3) struct Bad { x: f32 }", Options.default(), "invalid_align")
+}
+
+test "rejects unsupported types and reserved main name" {
+    let opts = Options.default()
+    expect_err("@kernel fn k() { let x: f64 = 1.0 }", opts, "unsupported_type")
+    expect_err("@kernel fn k() { let x: str = 0 }", opts, "unsupported_type")
+    expect_err("@kernel fn main() {}", opts, "reserved_main")
+    expect_err("@kernel fn k() { let mut x: u32 = 1 }", opts, "old_syntax")
+    expect_err("struct S { b: packed_bool4 }", opts, "packed_bool")
+    expect_err("struct S { m: Mat4x4<i32> }", opts, "invalid_mat_elem")
+    expect_err("struct S { v: Vec<f32, 5> }", opts, "invalid_vec_len")
+    expect_err("struct S { a: Atomic<f16> }", opts, "invalid_atomic_type")
+    expect_err("struct S { a: Atomic<i64> }", opts, "invalid_atomic_type")
+    let te_res = expect_ok("enum E { A { x: u32 } }", opts)
+    assert te_res.msl.contains("struct E {") && te_res.msl.contains("uint _tag;")
+}
+
+test "version gates enforce MSL 2.4, 3.0, 3.1, 3.2, 4.0, and 4.1 rules" {
+    let v24 = Options.default().with_version(.Metal2_4)
+    let v30 = Options.default().with_version(.Metal3_0)
+    let v31 = Options.default().with_version(.Metal3_1)
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v40 = Options.default().with_version(.Metal4_0)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    let atomic_f = "@kernel fn k(@buffer(0) mut a: Device<Atomic<f32>>) { let _ = atomic_fetch_add(mut a[0], 1.0) }"
+    expect_err(atomic_f, v24, "version_required")
+    let _ = expect_ok(atomic_f, v30)
+
+    let bf = "@kernel fn k(@buffer(0) mut p: Device<bf16>) { p[0] = 1.0bf16 }"
+    expect_err(bf, v30, "version_required")
+    let _ = expect_ok(bf, v31)
+
+    let coh = "@kernel fn k(@buffer(0) @coherent mut p: Device<f32>) { p[0] = 1.0 }"
+    expect_err(coh, v31, "version_required")
+    let _ = expect_ok(coh, v32)
+
+    let fence = "@kernel fn k() { atomic_thread_fence(.Device, .Release, .Device) }"
+    expect_err(fence, v31, "version_required")
+    let _ = expect_ok(fence, v32)
+
+    let m4 = "@kernel @required_threads_per_threadgroup(64) @user_annotation(\"tag\") fn k() {}"
+    expect_err(m4, v32, "version_required")
+    let _ = expect_ok(m4, v40)
+
+    let bar41 = "@kernel fn k() { threadgroup_barrier(.Threadgroup, .SeqCst, .Threadgroup) }"
+    expect_err(bar41, v40, "version_required")
+    let _ = expect_ok(bar41, v41)
+
+    // 3-arg atomic_store_explicit only allows memory_order_relaxed.
+    let bad_ord = "@kernel fn k(@buffer(0) mut a: Device<Atomic<u32>>) { atomic_store_explicit(mut a[0], 1, .Release) }"
+    expect_err(bad_ord, v41, "atomic_order_relaxed")
+}
+
+test "stage return types, vertex position, early_fragment_tests, and vertex writes" {
+    let opts = Options.default()
+    expect_err("@kernel fn k() -> u32 { 1 }", opts, "stage_return_void")
+    expect_err("struct V { c: Vec4<f32> } @vertex fn v() -> V { V { c: Vec4<f32>(0.0) } }", opts, "vertex_missing_position")
+    expect_err("@vertex fn v() -> i32 { 0 }", opts, "invalid_vertex_return")
+    expect_err("struct V { @invariant p: Vec4<f32> } @vertex fn v() -> V { V { p: Vec4<f32>(0.0) } }", opts, "invariant_requires_position")
+    expect_err("@vertex fn v(@buffer(0) mut dst: Device<f32>) -> Vec4<f32> { dst[0] = 1.0\n Vec4<f32>(0.0) }", opts, "vertex_write_nonvoid")
+    let _ = expect_ok("@vertex fn v(@buffer(0) mut dst: Device<f32>) { dst[0] = 1.0 }", opts)
+
+    expect_err("@kernel @early_fragment_tests fn k() {}", opts, "early_fragment_tests_stage")
+    expect_err("struct F { @depth(any) d: f32 } @fragment @early_fragment_tests fn f() -> F { F { d: 0.5 } }", opts, "early_ft_depth")
+    expect_err("struct F { @stencil s: u32 } @fragment @early_fragment_tests fn f() -> F { F { s: 1 } }", opts, "early_ft_stencil")
+    expect_err("@fragment fn f(@sample_mask @post_depth_coverage m: u32) -> Vec4<f32> { Vec4<f32>(0.0) }", opts, "post_depth_requires_early")
+    let _ = expect_ok("@fragment @early_fragment_tests fn f(@sample_mask @post_depth_coverage m: u32) -> Vec4<f32> { Vec4<f32>(0.0) }", opts)
+}
+
+test "resource binding uniqueness, function_constant overlap, and auto-assignment" {
+    let opts = Options.default()
+    expect_err("@kernel fn k(@buffer(0) a: Device<f32>, @buffer(0) b: Device<f32>) {}", opts, "duplicate_binding")
+    let overlap = """
+    @function_constant(0) const USE_B: bool
+    @kernel fn k(
+        @buffer(0) a: Device<f32>,
+        @buffer(0) @function_constant(USE_B) b: Device<f32>,
+    ) {}
+    """
+    let _ = expect_ok(overlap, opts)
+
+    // Auto-assignment fills first free slot (skips explicit 0 and 2 -> assigns 1).
+    let auto_src = """
+    @kernel fn k(
+        @buffer(0) a: Device<f32>,
+        b: Device<f32>,
+        @buffer(2) mut c: Device<f32>,
+    ) { c[0] = a[0] + b[0] }
+    """
+    let res = expect_ok(auto_src, opts)
+    assert res.msl.contains("const device float* b [[buffer(1)]]")
+}
+
+test "address space mutability and stage constraints" {
+    let opts = Options.default()
+    expect_err("@kernel fn k(@buffer(0) a: Device<f32>) { a[0] = 1.0 }", opts, "write_readonly")
+    expect_err("struct P { x: f32 } @kernel fn k(@buffer(0) mut p: Constant<P>) {}", opts, "mut_constant")
+    expect_err("struct P { x: f32 } @kernel fn k(@buffer(0) p: Constant<P>) { p.x = 1.0 }", opts, "write_constant")
+    expect_err("@fragment fn f() { @threadgroup let s: [f32; 4] }", opts, "threadgroup_local_stage")
+    expect_err("@vertex fn v(@threadgroup(0) s: Threadgroup<f32>) {}", opts, "threadgroup_stage")
+}
+
+test "stage_in, interpolation, and fragment output validation" {
+    let opts = Options.default()
+    expect_err("@vertex fn v(@stage_in a: f32, @stage_in b: f32) {}", opts, "multiple_stage_in")
+    expect_err("struct V { p: Vec3<f32> } @vertex fn v(@stage_in a: V) {}", opts, "missing_attribute")
+    expect_err("struct V { @attribute(0) m: Mat4x4<f32> } @vertex fn v(@stage_in a: V) {}", opts, "invalid_stage_in_field")
+    expect_err("struct F { @position p: Vec4<f32>, id: u32 } @fragment fn f(@stage_in a: F) -> Vec4<f32> { Vec4<f32>(0.0) }", opts, "int_varying_requires_flat")
+    expect_err("struct O { a: Vec4<f32>, b: Vec4<f32> } @fragment fn f() -> O { O { a: Vec4<f32>(0.0), b: Vec4<f32>(0.0) } }", opts, "missing_color_attr")
+    expect_err("struct O { @color(0) a: Vec4<f32>, @color(0) b: Vec4<f32> } @fragment fn f() -> O { O { a: Vec4<f32>(0.0), b: Vec4<f32>(0.0) } }", opts, "duplicate_color_out")
+    let dual = "struct O { @color(0) @index(0) a: Vec4<f32>, @color(0) @index(1) b: Vec4<f32> } @fragment fn f() -> O { O { a: Vec4<f32>(1.0), b: Vec4<f32>(0.5) } }"
+    let _ = expect_ok(dual, opts)
+    expect_err("@fragment fn f(@color(0) c: Vec4<f16>) -> Vec4<f32> { Vec4<f32>(0.0) }", opts, "color_io_mismatch")
+}
+
+test "built-in stage attributes, cross-attribute matching, and deprecation warnings" {
+    let opts = Options.default()
+    expect_err("@kernel fn k(@vertex_id id: u32) {}", opts, "builtin_wrong_stage")
+    expect_err("@kernel fn k(@thread_position_in_grid id: f32) {}", opts, "builtin_type_mismatch")
+    expect_err("@kernel fn k(@thread_position_in_grid a: Vec2<u32>, @threads_per_grid b: Vec3<u32>) {}", opts, "builtin_pair_mismatch")
+    expect_err("@kernel fn k(@thread_position_in_threadgroup a: u32, @thread_index_in_threadgroup b: u16) {}", opts, "builtin_pair_mismatch")
+    expect_err("@vertex fn v(@vertex_id a: u16, @base_vertex b: u32) {}", opts, "builtin_pair_mismatch")
+
+    let dep = expect_ok("@kernel fn k(@thread_execution_width w: u32) {}", opts)
+    assert has_diag_code(dep, "deprecated_builtin")
+}
+
+test "swizzles, constructors, as_type, textures, samplers, and function constants" {
+    let opts = Options.default()
+    expect_err("@kernel fn k() { let v = Vec4<f32>(1.0)\n let _ = v.xg }", opts, "mixed_swizzle")
+    expect_err("@kernel fn k() { let v = Vec2<f32>(1.0)\n let _ = v.z }", opts, "swizzle_oob")
+    expect_err("@kernel fn k() { let v = Vec4<f32>(1.0)\n v.xx = Vec2<f32>(2.0) }", opts, "dup_swizzle_lhs")
+    expect_err("@kernel fn k() { let _ = Vec4<f32>(1.0, 2.0) }", opts, "vec_ctor_arity")
+    expect_err("@kernel fn k() { let _ = Mat2x2<f32>(Vec2<f32>(1.0), 1.0, 2.0) }", opts, "mat_ctor_mixed")
+    expect_err("@kernel fn k() { let x: f32 = 1.0\n let _ = as_type<u64>(x) }", opts, "as_type_size")
+    let _ = expect_ok("@kernel fn k() { let x: f32 = 1.0\n let _ = as_type<u32>(x) }", opts)
+
+    expect_err("const S: Sampler = Sampler.new(coord: .Pixel, address: .Repeat)", opts, "pixel_sampler_addr")
+    expect_err("@kernel fn k(@texture(0) t: Depth2d<f16>) {}", opts, "invalid_depth_tex_type")
+    expect_err("@kernel fn k(@texture(0) t: Texture2dMs<f32, Write>) {}", opts, "invalid_tex_access")
+    expect_err("@kernel fn k(@texture(0) t: TextureBuffer<f32, Sample>) {}", opts, "invalid_tex_access")
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Read>) { t.write(Vec4<f32>(1.0), Vec2<u32>(0)) }", opts, "tex_access_denied")
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Read>, @sampler(0) s: Sampler) { let _ = t.sample(s, Vec2<f32>(0.0)) }", opts, "tex_access_denied")
+
+    expect_err("@function_constant(70000) const X: bool", opts, "fn_const_range")
+    expect_err("@function_constant(0) const A: bool\n@function_constant(0) const B: bool", opts, "duplicate_fn_const")
+    expect_err("struct S { x: f32 } @function_constant(0) const A: S", opts, "invalid_fn_const_type")
+    expect_err("@function_constant(0) const A: bool = true", opts, "fn_const_init")
+}
+
+test "call graph enforces entry calls, transitive stage capabilities, recursion, and host_name" {
+    let opts = Options.default()
+    expect_err("@vertex fn v() {}\n@fragment fn f() { v() }", opts, "call_entry_fn")
+    expect_err("fn kill_it() { discard_fragment() }\n@kernel fn k() { kill_it() }", opts, "frag_only_call")
+    expect_err("fn sync_it() { threadgroup_barrier(.Threadgroup) }\n@vertex fn v() { sync_it() }", opts, "barrier_wrong_stage")
+    expect_err("fn rec(n: u32) -> u32 { if n == 0 { 0 } else { rec(n - 1) } }\n@fragment fn f() -> Vec4<f32> { let _ = rec(3)\n Vec4<f32>(0.0) }", opts, "recursion_forbidden")
+    let _ = expect_ok("fn rec(n: u32) -> u32 { if n == 0 { 0 } else { rec(n - 1) } }\n@kernel fn k(@buffer(0) mut out: Device<u32>) { out[0] = rec(3) }", opts)
+    expect_err("@kernel @host_name(\"same\") fn a() {}\n@kernel @host_name(\"same\") fn b() {}", opts, "duplicate_host_name")
+    expect_err("fn bump(mut x: u32) { x += 1 }\n@kernel fn k() { let v: u32 = 0\n bump(v) }", opts, "missing_mut")
+}
+
+test "codegen lowers stateful loop, struct update, helper prototypes, and namespaces" {
+    let src = """
+    namespace demo.math
+
+    struct Pair { a: u32, b: u32 }
+
+    @kernel
+    pub fn fib_kernel(@buffer(0) mut out: Device<Pair>) {
+        let base = Pair { b: 9, a: 1 }
+        let updated = Pair { a: fib(6), ..base }
+        out[0] = updated
+    }
+
+    fn fib(n: u32) -> u32 {
+        loop (i: u32 = 0, a: u32 = 0, b: u32 = 1) {
+            if i >= n { break a }
+            continue(i + 1, b, a + b)
+        }
+    }
+    """
+    let res = expect_ok(src, Options.default().with_keep_namespace(true))
+    assert res.msl.contains("namespace demo::math")
+    assert res.msl.contains("uint fib(uint n);")
+    assert res.msl.contains("Pair{1u, 9u}")
+    assert res.msl.contains("_bm_c_")
+    assert res.reflection_json.contains("\"api_name\": \"demo::math::fib_kernel\"")
+
+    // Reflection JSON must be valid strict RFC 8259 JSON.
+    let cur = std.json.Cursor.new(res.reflection_json)
+    let code = cur.field("metal_version_code")?.as_u64()?
+    assert code == 320
+}
+
+priv fn example_path(rel: str) -> str needs { std.sys.Fs } {
+    let here = try { std.sys.Fs.exists(rel)? } catch { std.sys.IoError { .. } => false }
+    if here {
+        rel
+    } else {
+        std.path.join("blood-metal", rel)
+    }
+}
+
+test "C++ reserved words escape cleanly and all 25 example shaders compile" {
+    let kw_src = "@kernel fn k() { let r#class: u32 = 1\n let template: u32 = r#class + 1\n let _ = template }"
+    let kw_res = expect_ok(kw_src, Options.default())
+    assert kw_res.msl.contains("_bm_class") && kw_res.msl.contains("_bm_template")
+
+    provide { std.sys.Host } {
+        let files_32: Vec<str> = [
+            "examples/vec_add.blood",
+            "examples/reduce.blood",
+            "examples/lit_mesh.blood",
+            "examples/image_blur.blood",
+            "examples/ubershader.blood",
+            "examples/histogram.blood",
+            "examples/mandelbrot.blood",
+            "examples/mesh_pipeline.blood",
+            "examples/raytracing.blood",
+            "examples/tessellation.blood",
+            "examples/imageblock_tile.blood",
+            "examples/simdgroup_gemm.blood",
+            "examples/simd_quad_ops.blood",
+            "examples/argument_buffers_icb.blood",
+            "examples/sparse_textures.blood",
+            "examples/templates_unions_lambdas.blood",
+            "examples/classes_and_preprocessor.blood",
+            "examples/specialize_variadic_dowhile.blood",
+        ]
+        for rel in files_32 {
+            let path = example_path(rel)
+            let text = std.sys.Fs.read_text(path)?
+            let pp = preprocess_with_fs(text, path, Options.default(), PreprocessConfig.empty())
+            let res = compile_preprocessed(pp.source, Options.default(), [], pp.diagnostics)
+            if !res.ok {
+                let msg = format_diagnostics(path, res.preprocessed, res.diagnostics)
+                assert msg == ""
+            }
+            assert res.msl.contains("#include <metal_stdlib>")
+            let cur = std.json.Cursor.new(res.reflection_json)
+            let code = cur.field("metal_version_code")?.as_u64()?
+            assert code == 320
+        }
+        let files_41: Vec<str> = [
+            "examples/metal4_features.blood",
+            "examples/metal4_tensors_mpp.blood",
+            "examples/curves_and_metal41.blood",
+            "examples/mpp_neural_mlp.blood",
+            "examples/tensor_quantized_apple10.blood",
+            "examples/raster_pipeline_full.blood",
+            "examples/metal41_complete.blood",
+        ]
+        for rel in files_41 {
+            let path = example_path(rel)
+            let text = std.sys.Fs.read_text(path)?
+            let opts41 = Options.default().with_version(.Metal4_1)
+            let pp = preprocess_with_fs(text, path, opts41, PreprocessConfig.empty())
+            let res = compile_preprocessed(pp.source, opts41, [], pp.diagnostics)
+            if !res.ok {
+                let msg = format_diagnostics(path, res.preprocessed, res.diagnostics)
+                assert msg == ""
+            }
+            let cur = std.json.Cursor.new(res.reflection_json)
+            let code = cur.field("metal_version_code")?.as_u64()?
+            assert code == 410
+        }
+    }
+}
+
+test "preprocessor handles macros, #if precedence, #include, #pragma, and predefined macros" {
+    let cfg = PreprocessConfig.empty()
+    cfg.defines.push(("FLAG", "1"))
+    cfg.defines.push(("SCALE", "4"))
+    cfg.virtual_files.insert("defs.bloodh", "#pragma once\n#define ADD_ONE(x) ((x) + 1)\nconst INC_VAL: i32 = 9\n")
+
+    let src = """
+    #pragma METAL fp contract(fast)
+    #include "defs.bloodh"
+    #include "defs.bloodh"
+    #include <TargetConditionals.h>
+    #define STR(x) #x
+    #define CAT(a, b) a ## b
+    #define OBJ (10 + 5)
+    #if defined(FLAG) && (1 + 2 * 3 == 7) && (0x10 >> 2 == 4) && TARGET_OS_OSX
+    const PICKED: i32 = 1
+    #elif 1
+    const PICKED: i32 = 2
+    #else
+    const PICKED: i32 = 3
+    #endif
+    #undef FLAG
+    #ifndef FLAG
+    const WAS_UNDEF: i32 = 1
+    #endif
+    const VER: i32 = __METAL_VERSION__
+    @kernel fn CAT(my_, kernel)(@buffer(0) mut out: Device<i32>) {
+        #pragma unroll
+        for i in 0..2 {
+            out[i] = ADD_ONE(SCALE) + OBJ + INC_VAL + PICKED + WAS_UNDEF + VER
+        }
+    }
+    """
+    let opts = Options { math_mode: .Safe, fp32_functions: .Precise, preserve_invariance: true, ..Options.default() }
+    let res = compile_full(src, "test.blood", opts, cfg, [])
+    if !res.ok {
+        let msg = format_diagnostics("test.blood", res.preprocessed, res.diagnostics)
+        assert msg == ""
+    }
+    assert res.msl.contains("#pragma METAL fp contract(fast)")
+    assert res.msl.contains("#pragma unroll")
+    assert res.msl.contains("void my_kernel(")
+    assert res.msl.contains("VER = 320")
+    assert res.msl.contains("PICKED = 1")
+    assert res.reflection_json.contains("\"math_mode\": \"safe\"")
+    assert res.reflection_json.contains("\"fp32_functions\": \"precise\"")
+    assert res.reflection_json.contains("-fpreserve-invariance")
+
+    // #error, #warning, -Werror, -w, and line-number preservation
+    expect_err("#error boom\n@kernel fn k() {}", Options.default(), "pp_error")
+    let w_src = "#warning heads up\n@kernel fn k() {}"
+    let w_ok = expect_ok(w_src, Options.default())
+    assert has_diag_code(w_ok, "pp_warning")
+    let w_sup = expect_ok(w_src, Options { suppress_warnings: true, ..Options.default() })
+    assert w_sup.diagnostics.len() == 0
+    expect_err(w_src, Options { warnings_as_errors: true, ..Options.default() }, "pp_warning")
+
+    // Option version gates (§1.6)
+    expect_err("@kernel fn k() {}", Options { rtz_fp_conversion: true, ..Options.default() }, "version_required")
+    expect_err("@kernel fn k() {}", Options { enable_logging: true, ..Options.default().with_version(.Metal3_1) }, "version_required")
+    expect_err("@kernel fn k() {}", Options { max_threads_per_tg: .Some(64), ..Options.default().with_version(.Metal2_4) }, "version_required")
+    expect_err("@kernel fn k() {}", Options { tex_write_rounding: .Rte, ..Options.default().with_version(.Metal2_2) }, "version_required")
+}
+
+test "classes, methods, operators, const fn, generic aliases, and MSL §1.5.4 restrictions" {
+    let v32 = Options.default()
+
+    // Derived classes, virtual, and goto are forbidden per MSL §1.5.4
+    expect_err("struct Base { x: f32 }\nstruct Sub : Base { y: f32 }", v32, "derived_class_forbidden")
+    expect_err("class C { virtual fn f(self) {} }", v32, "virtual_forbidden")
+    expect_err("@kernel fn k() { goto end }", v32, "goto_forbidden")
+    expect_err("struct S { @destructor const fn drop(mut self) {} }", v32, "constexpr_destructor")
+
+    // -Wmetal-addr-spaces warns when `self` omits an explicit address space (§1.6.11)
+    let no_as = "struct S { x: f32 }\nfn S.get(self) -> f32 { self.x }\n@kernel fn k() {}"
+    let w = expect_ok(no_as, Options { warn_missing_addr_spaces: true, ..v32 })
+    assert has_diag_code(w, "missing_addr_space")
+
+    // Generic type alias emits `template <typename T> using`, functor `operator()` works, and `const fn` emits `constexpr`
+    let cls_src = """
+    type Triple<T> = Array<T, 3>
+    class Scale {
+        factor: f32 = 2.0
+        @constructor pub const fn init(f: f32) { self.factor = f }
+        @operator("()") pub const fn call(@thread self, x: f32) -> f32 { x * self.factor }
+    }
+    @kernel fn k(@buffer(0) mut out: Device<f32>) {
+        let s = Scale(3.0)
+        let t: Triple<f32> = [s(1.0), s(2.0), s(3.0)]
+        out[0] = t[0] + t[1] + t[2]
+    }
+    """
+    let r = expect_ok(cls_src, v32)
+    assert r.msl.contains("template <typename T>\nusing Triple = array<T, 3>;")
+    assert r.msl.contains("class Scale")
+    assert r.msl.contains("constexpr float operator()(float x) const thread")
+}
+
+test "curves, MTLResourceID, multiplane tensor rules, fence, i64 and recursion gates" {
+    let v21 = Options.default().with_version(.Metal2_1)
+    let v23 = Options.default().with_version(.Metal2_3)
+    let v24 = Options.default().with_version(.Metal2_4)
+    let v30 = Options.default().with_version(.Metal3_0)
+    let v31 = Options.default().with_version(.Metal3_1)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    // i64 requires Metal 2.2+ (Table 2.1); @kernel recursion requires Metal 2.4+ (§1.5.4)
+    expect_err("@kernel fn k() { let _: i64 = 1 }", v21, "version_required")
+    let rec_k = "fn fact(n: u32) -> u32 { if n <= 1 { 1 } else { n * fact(n - 1) } }\n@kernel fn k(@buffer(0) mut o: Device<u32>) { o[0] = fact(5) }"
+    expect_err(rec_k, v23, "version_required")
+    let _ = expect_ok(rec_k, v24)
+
+    // <metal_curves> requires Metal 3.1+ and hermite requires 5 arguments (§6.19.7)
+    let cv = "@kernel fn k(@buffer(0) mut o: Device<f32>) { o[0] = bezier(0.5, 0.0, 1.0, 2.0) }"
+    expect_err(cv, v30, "version_required")
+    let cv_ok = expect_ok(cv, v31)
+    assert cv_ok.msl.contains("#include <metal_curves>")
+    expect_err("@kernel fn k(@buffer(0) mut o: Device<f32>) { o[0] = hermite(0.5, 0.0, 1.0, 2.0) }", v31, "arity_mismatch")
+
+    // tensor_plane_scales rejects f16 primary element type (§2.22.2.2)
+    let bad_mp = "type Bad = Tensor<Device<f16>, Dextents<i32, 2>, TensorHandle, TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>>"
+    expect_err(bad_mp, v41, "invalid_tensor_tag")
+
+    // tex.fence() requires ReadWrite (§6.13.17)
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Read>) { t.fence() }", v31, "tex_access_denied")
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Write>) { t.fence() }", v31, "tex_access_denied")
+    let _ = expect_ok("@kernel fn k(@texture(0) t: Texture2d<f32, ReadWrite>) { t.fence() }", v31)
+
+    // Non-existent is_null_sampler / is_null_buffer are rejected; real is_null_tensor requires Metal 4.0+
+    expect_err("@kernel fn k(@sampler(0) s: Sampler) { let _ = is_null_sampler(s) }", v41, "unknown_fn")
+    expect_err("@kernel fn k(@buffer(0) b: Device<u32>) { let _ = is_null_buffer(b) }", v41, "unknown_fn")
+    expect_err("@kernel fn k(@buffer(0) t: Tensor<Device<f16>, Dextents<i32, 2>>) { let _ = is_null_tensor(t) }", v31, "version_required")
+    let _ = expect_ok("@kernel fn k(@buffer(0) t: Tensor<Device<f16>, Dextents<i32, 2>>) { let _ = is_null_tensor(t) }", v41)
+
+    // IntersectionResultRef tag & entry-point rules (§2.17.5) and MTLAccelerationStructureInstanceDescriptor field checks (§6.19.6)
+    expect_err("@kernel fn k(r: IntersectionResultRef<triangle_data>) {}", v41, "forbidden_entry_type")
+    expect_err("struct S { r: IntersectionResultRef<triangle_data> }", v41, "non_copyable_field")
+    expect_err("fn f(r: IntersectionResultRef<instancing>) -> Vec2<f32> { r.get_triangle_barycentric_coord() }", v41, "missing_tag")
+    expect_err("fn f(r: IntersectionResultRef<triangle_data>) -> u32 { r.get_function_id() }", v41, "missing_tag")
+    expect_err("@kernel fn k(@buffer(0) mut d: Device<MTLAccelerationStructureInstanceDescriptor>) { d[0].userID = 1 }", v31, "unknown_field")
+    expect_err("@kernel fn k(@buffer(0) mut d: Device<MTLAccelerationStructureInstanceDescriptor>) { d[0].bogus = 1 }", v31, "unknown_field")
+    expect_err("@kernel fn k(@buffer(0) mut d: Device<MTLResourceID>) {}", v30, "version_required")
+}
+
+test "variadic macros, template specialization, and do-while loops" {
+    let v32 = Options.default()
+
+    // Variadic macros: __VA_ARGS__, `, ## __VA_ARGS__`, `__VA_OPT__`, `#__VA_ARGS__`, named `rest...`
+    let va_src = """
+    #define STR_VA(...) #__VA_ARGS__
+    #define WRAP(a, ...) pick(a, ## __VA_ARGS__)
+    #define OPT(a, rest...) pick(a __VA_OPT__(, rest))
+    fn pick(a: i32) -> i32 { a }
+    fn pick(a: i32, b: i32) -> i32 { a + b }
+    @kernel fn k(@buffer(0) mut o: Device<i32>) {
+        o[0] = WRAP(1) + WRAP(2, 3) + OPT(4) + OPT(5, 6)
+        os_log_default.log(STR_VA(hi, 1))
+    }
+    """
+    let va_res = expect_ok(va_src, v32)
+    assert va_res.msl.contains("pick(1)") && va_res.msl.contains("pick(2, 3)")
+    assert va_res.msl.contains("os_log_default.log(\"hi, 1\")")
+
+    // Template specialization emitted after primary even when declared first; C++17 rules enforced
+    let sp_src = """
+    specialize struct Tag<f32> { pub const fn v() -> i32 { 9 } }
+    struct Tag<T> { pub const fn v() -> i32 { 1 } }
+    specialize<T> struct Pair<T, T> { pub const fn same() -> bool { true } }
+    struct Pair<A, B> { pub const fn same() -> bool { false } }
+    specialize fn z<f32>() -> i32 { 2 }
+    fn z<T>() -> i32 { 0 }
+    @kernel fn k(@buffer(0) mut o: Device<i32>) {
+        o[0] = Tag<f32>::v() + z<f32>()
+    }
+    """
+    let sp_res = expect_ok(sp_src, v32)
+    assert sp_res.msl.find("struct Tag {")? < sp_res.msl.find("struct Tag<float> {")?
+    assert sp_res.msl.find("template <typename A, typename B>")? < sp_res.msl.find("struct Pair<T, T> {")?
+    assert sp_res.msl.find("int z();")? < sp_res.msl.find("int z<float>();")?
+
+    expect_err("fn f<A, B>() {}\nspecialize<T> fn f<T, i32>() {}", v32, "partial_fn_spec_forbidden")
+    expect_err("struct Plain { x: i32 }\nspecialize struct Plain<i32> {}", v32, "not_a_template")
+    expect_err("fn plain() {}\nspecialize fn plain<i32>() {}", v32, "not_a_template")
+    expect_err("struct One<T> { x: T }\nspecialize struct One<i32, f32> {}", v32, "arity_mismatch")
+    expect_err("fn one<T>() {}\nspecialize fn one<i32, f32>() {}", v32, "arity_mismatch")
+
+    // `do { ... } while cond`: emits C++17 `do ... while`, supports break/continue, enforces bool cond & body scoping
+    let dw_src = """
+    @kernel fn k(@buffer(0) mut o: Device<i32>) {
+        let i: i32 = 0
+        do {
+            i += 1
+            if i == 2 { continue }
+            if i == 5 { break }
+        } while i < 10
+        o[0] = i
+    }
+    """
+    let dw_res = expect_ok(dw_src, v32)
+    assert dw_res.msl.contains("do {") && dw_res.msl.contains("} while (i < 10);")
+    expect_err("@kernel fn k() { do {} while 1 }", v32, "type_mismatch")
+    expect_err("@kernel fn k() { do { let inner = true } while inner }", v32, "unbound_name")
+}
+
+test "MSL 2.0-4.1 version parsing and extended version gates" {
+    assert parse_language_version("macos-metal2.0") == .Some(.Metal2_0)
+    assert parse_language_version("ios-metal2.1") == .Some(.Metal2_1)
+    assert parse_language_version("osx-metal2.2") == .Some(.Metal2_2)
+    assert parse_language_version("metal2.3") == .Some(.Metal2_3)
+    assert LanguageVersion.Metal2_0.code() == 200
+    assert LanguageVersion.Metal2_3.code() == 230
+
+    let v31 = Options.default().with_version(.Metal3_1)
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v40 = Options.default().with_version(.Metal4_0)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    // Lambdas require Metal 3.2+ (§1.5.4)
+    let lam = "@kernel fn k() { let f = { x: f32 => x + 1.0 }\n let _ = f(2.0) }"
+    expect_err(lam, v31, "version_required")
+    let _ = expect_ok(lam, v32)
+
+    // render_command raster state setters require Metal 4.0+ (§6.17.1)
+    let rc = "struct A { @id(0) cb: CommandBuffer } @kernel fn k(@buffer(0) a: Constant<A>) { let r = RenderCommand(a.cb, 0)\n r.set_cull_mode(.Back) }"
+    expect_err(rc, v32, "version_required")
+    let _ = expect_ok(rc, v40)
+
+    // threadgroup atomic_float requires Metal 4.1+
+    let tgf = "@kernel fn k() { @threadgroup let s: Atomic<f32>\n let _ = atomic_fetch_add(mut s, 1.0) }"
+    expect_err(tgf, v40, "version_required")
+    let _ = expect_ok(tgf, v41)
+
+    // 4-arg atomic_store_explicit requires Metal 4.1+
+    let a4 = "@kernel fn k(@buffer(0) mut a: Device<Atomic<u32>>) { atomic_store_explicit(mut a[0], 1u, .Release, .Device) }"
+    expect_err(a4, v40, "version_required")
+    let _ = expect_ok(a4, v41)
+
+    // interleave / deinterleave require Metal 4.1+
+    let il = "@kernel fn k(@buffer(0) mut o: Device<u32>) { o[0] = interleave(Vec2<u16>(1u, 2u)) }"
+    expect_err(il, v40, "version_required")
+    let _ = expect_ok(il, v41)
+
+    // placement_new requires Metal 4.1+
+    let pn = "@kernel fn k(@buffer(0) mut p: Device<i32>) { let q = placement_new<i32>(p)\n *q = 7 }"
+    expect_err(pn, v40, "version_required")
+    let _ = expect_ok(pn, v41)
+
+    // 64-bit atomic_max requires u64 (not u32)
+    let a64 = "@kernel fn k(@buffer(0) mut a: Device<Atomic<u32>>) { let _ = atomic_max_explicit(mut a[0], 1u, .Relaxed) }"
+    expect_err(a64, v41, "atomic_ulong_required")
+
+    // PackedNumeric count alignment and version gates
+    expect_err("@kernel fn k() { let _: PackedNumeric<Fp8E4m3, 4> }", v40, "version_required")
+    expect_err("@kernel fn k() { let _: PackedNumeric<Int4b, 3> }", v40, "invalid_packed_count")
+}
+
+test "pixel ALU, unions, argument buffers, Uniform, ArrayRef, size_t, and non-copyable types" {
+    let v32 = Options.default()
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    // Pixel ALU type checks (Table 2.6: r16unorm requires float, not half; wrong lane count)
+    expect_err("struct S { p: R16Unorm<f16> }", v32, "invalid_pixel_alu")
+    expect_err("struct S { p: Rgba8Unorm<Vec2<f16>> }", v32, "invalid_pixel_alu")
+
+    // Union layout (max size & align) + reflection/layout report
+    let u_src = "union U { a: u8, b: Vec4<f32>, c: u64 }\n@kernel fn k(@buffer(0) u: Constant<U>) {}"
+    let u_res = expect_ok(u_src, v32)
+    assert u_res.msl.contains("union U")
+    assert u_res.reflection_json.contains("\"unions\":")
+    assert u_res.layout_report.contains("union U (size=16, align=16)")
+
+    // Argument buffers: monotonic @id and no unions (§2.13)
+    expect_err("struct A { @id(2) a: Sampler, @id(1) b: Sampler }", v32, "arg_buffer_id_order")
+    expect_err("struct A { @id(0) t: Array<Texture2d<f32>, 4>, @id(2) s: Sampler }", v32, "arg_buffer_id_order")
+    expect_err("union U { x: u32, y: f32 }\nstruct A { @id(0) s: Sampler, @id(1) u: U }", v32, "arg_buffer_union")
+
+    // Uniform<T> pointer forbidden & nonuniform-to-uniform rejected (§2.14.2)
+    expect_err("@kernel fn k() { let _: Uniform<Device<f32>> }", v32, "invalid_uniform_type")
+    expect_err("@kernel fn k(@thread_position_in_grid tid: u32) { let u: Uniform<u32> = tid\n let _ = u }", v32, "nonuniform_to_uniform")
+
+    // ArrayRef cannot appear on entry point or local variable (§2.8)
+    expect_err("@kernel fn k(@buffer(0) a: ArrayRef<f32>) {}", v32, "array_ref_entry")
+    expect_err("@kernel fn k() { let a: ArrayRef<f32> }", v32, "array_ref_local")
+
+    // size_t / ptrdiff_t cannot appear on entry point parameters
+    expect_err("@kernel fn k(@buffer(0) n: size_t) {}", v32, "forbidden_entry_type")
+
+    // IntersectionQuery cannot live in struct, return, or be assigned (§2.17.6)
+    expect_err("struct S { q: IntersectionQuery<triangle_data> }", v32, "non_copyable_field")
+    expect_err("fn mk() -> IntersectionQuery<triangle_data> { let q: IntersectionQuery<triangle_data>\n q }", v32, "non_copyable_return")
+    expect_err("@kernel fn k() { let a: IntersectionQuery<triangle_data>\n let b: IntersectionQuery<triangle_data>\n a = b }", v32, "non_copyable_assign")
+
+    // tensor_inline and cooperative_tensor cannot be struct fields
+    expect_err("struct S { t: Tensor<Device<f16>, Dextents<i32, 2>, TensorInline> }", v41, "tensor_inline_field")
+    expect_err("struct S { c: CooperativeTensor }", v41, "coop_tensor_field")
+}
+
+test "mesh, intersection, imageblock, interpolant, os_log, helper calls, and overloads" {
+    let v32 = Options.default()
+
+    // Mesh vertex missing @position, V/P field collision, and mut @mesh @payload
+    expect_err("struct V { uv: Vec2<f32> }\nstruct P { c: Vec4<f32> }\n@mesh fn m(out: Mesh<V, P, 3, 1, Triangle>) {}", v32, "mesh_missing_position")
+    expect_err("struct V { @position p: Vec4<f32>, uv: Vec2<f32> }\nstruct P { uv: Vec2<f32> }\n@mesh fn m(out: Mesh<V, P, 3, 1, Triangle>) {}", v32, "mesh_field_collision")
+    expect_err("struct PL { x: f32 }\n@mesh fn m(@payload mut pl: ObjectData<PL>) {}", v32, "mesh_payload_const")
+
+    // Intersection missing tags (Table 5.10) & bounding_box return (Table 5.11)
+    expect_err("@intersection(triangle) fn isect(@instance_id id: u32) -> bool { true }", v32, "missing_isect_tag")
+    expect_err("@intersection(bounding_box) fn isect() -> bool { true }", v32, "isect_return_type")
+
+    // Explicit imageblock rules (§5.6)
+    expect_err("struct M { a: Rgba8Unorm<Vec4<f16>> }\nstruct O { @imageblock_data m: M }\n@fragment fn f() -> O { O { m: M { a: Vec4<f16>(0.0f16) } } }", v32, "imageblock_missing_rog")
+    expect_err("struct M { @color(0) @raster_order_group(0) a: Rgba8Unorm<Vec4<f16>> }\nstruct O { @imageblock_data m: M }\n@fragment fn f() -> O { O { m: M { a: Vec4<f16>(0.0f16) } } }", v32, "imageblock_color_attr")
+    expect_err("@function_constant(0) const FC: bool\nstruct M { @function_constant(FC) @raster_order_group(0) a: Rgba8Unorm<Vec4<f16>> }\nstruct O { @imageblock_data m: M }\n@fragment fn f() -> O { O { m: M { a: Vec4<f16>(0.0f16) } } }", v32, "imageblock_fn_const")
+
+    // Interpolant cannot carry @flat qualifier (§2.18)
+    expect_err("struct F { @position p: Vec4<f32>, @flat uv: Interpolant<Vec2<f32>, Perspective> }\n@fragment fn f(@stage_in i: F) -> Vec4<f32> { Vec4<f32>(0.0) }", v32, "interpolant_with_qualifier")
+
+    // os_log format validation (§6.20)
+    expect_err("@kernel fn k() { os_log_default.log(\"bad %n\") }", v32, "invalid_log_format")
+    expect_err("@kernel fn k() { os_log_default.log(\"bad %s\") }", v32, "invalid_log_format")
+    expect_err("@kernel fn k() { os_log_default.log(\"bad %@\") }", v32, "invalid_log_format")
+    expect_err("@kernel fn k() { let x: u32 = 1\n os_log_default.log(x) }", v32, "log_format_literal")
+
+    // Fragment-only helper query rejected in @kernel
+    expect_err("@kernel fn k() { let _ = simd_is_helper_thread() }", v32, "frag_only_call")
+
+    // Helper overloading allowed (including default args only on prototype); entry overloading rejected
+    let ov_ok = """
+    fn f(x: f32, k: f32 = 1.0) -> f32 { x + k }
+    fn f(x: i32) -> i32 { x + 1 }
+    @kernel fn k(@buffer(0) mut a: Device<f32>, @buffer(1) mut b: Device<i32>) {
+        a[0] = f(1.0)
+        b[0] = f(1)
+    }
+    """
+    let r = expect_ok(ov_ok, v32)
+    assert r.msl.contains("float f(float x, float k = 1.0f);")
+    assert r.msl.contains("float f(float x, float k) {")
+    expect_err("@kernel fn k(@buffer(0) a: Device<f32>) {}\n@kernel fn k(@buffer(0) a: Device<i32>) {}", v32, "duplicate_fn")
+}
+
+test "pipeline linker (§5.7) and C/Blood host ABI headers" {
+    let v41 = Options.default().with_version(.Metal4_1)
+    let src = """
+    struct VOut { @position p: Vec4<f32>, uv: Vec2<f32>, col: Vec4<f32> }
+    struct FOk { @position p: Vec4<f32>, uv: Interpolant<Vec2<f32>, Perspective>, col: VertexValue<Vec4<f32>> }
+    struct FBadType { @position p: Vec4<f32>, uv: Vec3<f32> }
+    struct FMissing { @position p: Vec4<f32>, nope: f32 }
+    @vertex fn vs() -> VOut { VOut { p: Vec4<f32>(0.0), uv: Vec2<f32>(0.0), col: Vec4<f32>(1.0) } }
+    @fragment fn fs_ok(@stage_in i: FOk) -> Vec4<f32> { i.col.get(.First) }
+    @fragment fn fs_bad_type(@stage_in i: FBadType) -> Vec4<f32> { Vec4<f32>(i.uv, 1.0) }
+    @fragment fn fs_missing(@stage_in i: FMissing) -> Vec4<f32> { Vec4<f32>(i.nope) }
+    """
+    let ok = compile_with_pipelines(src, v41, [PipelineCheck { producer: "vs", fragment: "fs_ok" }])
+    assert ok.ok
+    let bad_t = compile_with_pipelines(src, v41, [PipelineCheck { producer: "vs", fragment: "fs_bad_type" }])
+    assert !bad_t.ok && has_diag_code(bad_t, "pipeline_type_mismatch")
+    let miss = compile_with_pipelines(src, v41, [PipelineCheck { producer: "vs", fragment: "fs_missing" }])
+    assert !miss.ok && has_diag_code(miss, "pipeline_missing_varying")
+
+    // C and Blood headers include layout assertions and explicit padding for float3.
+    let hdr_src = """
+    enum Mode { Off = 0, On = 1 }
+    union Word { f: f32, u: u32 }
+    struct Uniforms { tag: u8, pos: Vec3<f32>, mode: Mode, count: u32 }
+    @kernel fn k(@buffer(0) u: Constant<Uniforms>, @buffer(1) w: Constant<Word>) {}
+    """
+    let hres = expect_ok(hdr_src, Options.default())
+    assert hres.c_header.contains("BM_STATIC_ASSERT(sizeof(Uniforms) == 48")
+    assert hres.c_header.contains("BM_STATIC_ASSERT(offsetof(Uniforms, pos) == 16")
+    assert hres.c_header.contains("BM_STATIC_ASSERT(sizeof(Word) == 4")
+    assert hres.blood_header.contains("pub _pad0: [u8; 15]")
+    assert hres.blood_header.contains("pub pos: simd<f32, 4>")
+    assert hres.blood_header.contains("pub fn verify_layouts() -> bool")
+    assert hres.blood_header.contains("pub _pad_end: [u8; 8]")
+    assert hres.blood_header.contains("pub const Mode_On: u32 = 1")
+}
+
+test "MTLGPUFamily parsing, raw values, and GPU capability gating" {
+    assert parse_gpu_family("apple1") is .Some(.Apple(1))
+    assert parse_gpu_family("apple10") is .Some(.Apple(10))
+    assert parse_gpu_family("MTLGPUFamilyApple11") is .Some(.Apple(11))
+    assert parse_gpu_family("apple12") is .Some(.Apple(12))
+    assert parse_gpu_family("apple15") is .Some(.Apple(15))
+    assert parse_gpu_family("m1-max") is .Some(.Apple(7))
+    assert parse_gpu_family("m2") is .Some(.Apple(8))
+    assert parse_gpu_family("m3-ultra") is .Some(.Apple(9))
+    assert parse_gpu_family("m4-pro") is .Some(.Apple(9))
+    assert parse_gpu_family("m5") is .Some(.Apple(10))
+    assert parse_gpu_family("m6-max") is .Some(.Apple(11))
+    assert parse_gpu_family("m7") is .Some(.Apple(12))
+    assert parse_gpu_family("mac1") is .Some(.Mac1)
+    assert parse_gpu_family("mac2") is .Some(.Mac2)
+    assert parse_gpu_family("common1") is .Some(.Common1)
+    assert parse_gpu_family("common2") is .Some(.Common2)
+    assert parse_gpu_family("common3") is .Some(.Common3)
+    assert parse_gpu_family("maccatalyst1") is .Some(.MacCatalyst1)
+    assert parse_gpu_family("mac_catalyst2") is .Some(.MacCatalyst2)
+    assert parse_gpu_family("metal3") is .Some(.Metal3)
+    assert parse_gpu_family("metal4") is .Some(.Metal4)
+    assert parse_gpu_family("apple0").is_none()
+    assert parse_gpu_family("bogus").is_none()
+
+    assert GpuFamily.Apple(1).raw_value() == .Some(1001)
+    assert GpuFamily.Apple(10).raw_value() == .Some(1010)
+    assert GpuFamily.Apple(11).raw_value() == .Some(1011)
+    assert GpuFamily.Apple(12).raw_value() == .Some(1012)
+    assert GpuFamily.Apple(15).raw_value() == .Some(1015)
+    assert GpuFamily.Mac1.raw_value() == .Some(2001)
+    assert GpuFamily.Mac2.raw_value() == .Some(2002)
+    assert GpuFamily.Common3.raw_value() == .Some(3003)
+    assert GpuFamily.MacCatalyst2.raw_value() == .Some(4002)
+    assert GpuFamily.Metal3.raw_value() == .Some(5001)
+    assert GpuFamily.Metal4.raw_value() == .Some(5002)
+    assert !GpuFamily.Apple(11).is_forward_compatible()
+    assert GpuFamily.Apple(12).is_forward_compatible()
+    assert GpuFamily.Mac2.is_deprecated()
+    assert !GpuFamily.Apple(10).is_deprecated()
+    assert !GpuFamily.Apple(9).has_neural_accelerators()
+    assert GpuFamily.Apple(10).has_neural_accelerators()
+    assert GpuFamily.Apple(12).has_neural_accelerators()
+
+    assert parse_gpu_arch("air64_v28") is .Some(.Air64V(28))
+    assert parse_gpu_arch("applegpu_g15d") is .Some(.AppleGpuG { gen: 15, variant: 'd' })
+    assert parse_gpu_arch("applegpu_g17") is .Some(.AppleGpuG { gen: 17, variant: 0 })
+    assert (parse_gpu_arch("applegpu_g15d") ?? .Default).as_str() == "applegpu_g15d"
+    assert parse_deployment_os_version("27.3") == .Some(270300)
+    assert parse_deployment_os_version("26.2.1") == .Some(260201)
+    assert parse_deployment_os_version("270300") == .Some(270300)
+    assert format_deployment_os_version(270300) == "27.3.0"
+
+    let mac2_32 = Options.default().with_version(.Metal3_2).with_gpu_family(.Mac2)
+    let mac2_40 = Options.default().with_version(.Metal4_0).with_gpu_family(.Mac2)
+    let a6_40 = Options.default().with_version(.Metal4_0).with_gpu_family(.Apple(6))
+    let a9_41 = Options.default().with_version(.Metal4_1).with_gpu_family(.Apple(9))
+    let a10_41 = Options.default().with_version(.Metal4_1).with_gpu_family(.Apple(10))
+    let a11_41 = Options.default().with_version(.Metal4_1).with_gpu_family(.Apple(11))
+    let a12_41 = Options.default().with_version(.Metal4_1).with_gpu_family(.Apple(12))
+
+    expect_err("@kernel fn k() {}", mac2_40, "gpu_family_required")
+    expect_err("@kernel fn k() {}", a6_40, "gpu_family_required")
+    expect_err("@kernel fn k() { let _: SimdgroupFloat8x8 }", mac2_32, "gpu_family_required")
+    expect_err("struct G { @color(0) c: Vec4<f16> } @fragment fn f(@imageblock_data g: G) -> Vec4<f32> { Vec4<f32>(0.0) }", mac2_32, "gpu_family_required")
+
+    let ilv = "@kernel fn k(@buffer(0) x: Device<Vec2<u16>>, @buffer(1) mut o: Device<u32>) { o[0] = interleave(x[0]) }"
+    expect_err(ilv, a9_41, "gpu_family_required")
+    let r10 = expect_ok(ilv, a10_41)
+    assert r10.min_required_gpu_family == .Apple(10)
+    let r11 = expect_ok(ilv, a11_41)
+    assert r11.reflection_json.contains("\"MTLGPUFamilyApple11\"")
+    let r12 = expect_ok(ilv, a12_41)
+    assert r12.reflection_json.contains("\"forward_compatible\": true")
+    assert r12.reflection_json.contains("\"raw_value\": 1012")
+    assert r12.blood_header.contains("pub const REQUIRED_GPU_FAMILY_RAW: u64 = 1012")
+}
+
+test "Metal.framework 27.3 ABI reflection, Blood-native header, and __HAVE_ macros" {
+    let opts = Options.default().with_version(.Metal4_1).with_gpu_family(.Apple(10)).with_arch(.AppleGpuG { gen: 17, variant: 0 })
+    let src = """
+    namespace shaders.abi_check
+    #if defined(__HAVE_TENSOR_MULTIPLANE__) && defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__) && __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ >= 270300
+    pub struct Uniforms { pub scale: f32, pub dim: i32 }
+    @kernel pub fn run_q(
+        @buffer(0) w: Tensor<Device<Fp4E2m1>, Extents<i32, 32, 64>, TensorHandle, TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>>,
+        @buffer(1) mut out: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) u: Constant<Uniforms>,
+    ) {}
+    #endif
+    """
+    let res = expect_ok(src, opts)
+    assert res.reflection_json.contains("\"MTLLanguageVersion4_1\"")
+    assert res.reflection_json.contains("262145")
+    assert res.reflection_json.contains("\"MTLFunctionTypeKernel\"")
+    assert res.reflection_json.contains("\"MTLBindingTypeTensor\"")
+    assert res.reflection_json.contains("\"mtl_binding_type_raw\": 37")
+    assert res.reflection_json.contains("\"MTLTensorDataTypeMetalFloat4E2M1\"")
+    assert res.reflection_json.contains("\"mtl_data_type_raw\": 148")
+    assert res.reflection_json.contains("\"min_inner_dim_multiple\": 32")
+    assert res.reflection_json.contains("\"min_stride_align_bytes\": 128")
+    assert res.reflection_json.contains("\"MTLTensorPlaneTypeScales\"")
+    assert res.reflection_json.contains("\"MTLTensorDataTypeMetalFloat8UE8M0\"")
+    assert res.reflection_json.contains("\"max_buffer_bind_count\": 3")
+    assert res.reflection_json.contains("\"arch\": \"applegpu_g17\"")
+    assert res.blood_header.contains("namespace shaders.abi_check")
+    assert res.blood_header.contains("pub const MTL_LANGUAGE_VERSION_RAW: u64 = 262145")
+    assert res.blood_header.contains("pub const FN_RUN_Q_MAX_BUFFER_BIND_COUNT: u64 = 3")
+    assert res.blood_header.contains("pub const FN_RUN_Q_TENSOR_W_DTYPE_RAW: u64 = 148")
+    assert res.blood_header.contains("pub const FN_RUN_Q_TENSOR_W_HAS_SCALES: bool = true")
+    assert res.blood_header.contains("pub struct Uniforms")
+
+    // Exact Metal.framework MTLDataType & MTLTensorDataType raw values
+    assert mtl_tensor_data_type("metal_fp8_e5m2_format") is .Some(MtlTensorDataTypeInfo { raw_value: 141, .. })
+    assert mtl_tensor_data_type("metal_fp8_e4m3_format") is .Some(MtlTensorDataTypeInfo { raw_value: 142, .. })
+    assert mtl_tensor_data_type("int4b_format") is .Some(MtlTensorDataTypeInfo { raw_value: 143, .. })
+    assert mtl_tensor_data_type("uint4b_format") is .Some(MtlTensorDataTypeInfo { raw_value: 144, .. })
+    assert mtl_tensor_data_type("metal_fp8_ue8m0_format") is .Some(MtlTensorDataTypeInfo { raw_value: 145, .. })
+    assert mtl_tensor_data_type("metal_fp4_e2m1_format") is .Some(MtlTensorDataTypeInfo { raw_value: 148, .. })
+    assert mtl_tensor_data_type("uint2b_format") is .Some(MtlTensorDataTypeInfo { raw_value: 149, .. })
+    assert mtl_tensor_data_type("int2b_format") is .Some(MtlTensorDataTypeInfo { raw_value: 150, .. })
+}
+
+test "MPP TensorOps, MTLTensor, and packed_numeric static validation rules" {
+    // 78-row matmul2d dtype matrix
+    assert mpp_matmul2d_dtypes_valid("half", "half", "float")
+    assert mpp_matmul2d_dtypes_valid("metal_fp4_e2m1_format", "metal_fp4_e2m1_format", "float")
+    assert mpp_matmul2d_dtypes_valid("metal_fp8_e4m3_format", "metal_fp8_e4m3_format", "half")
+    assert mpp_matmul2d_dtypes_valid("half", "int2b_format", "half")
+    assert mpp_matmul2d_dtypes_valid("int8_t", "int4b_format", "half")
+    assert mpp_matmul2d_dtypes_valid("int8_t", "int4b_format", "int32_t")
+    assert !mpp_matmul2d_dtypes_valid("half", "half", "int32_t")
+    assert !mpp_matmul2d_dtypes_valid("metal_fp4_e2m1_format", "int2b_format", "float")
+    assert !mpp_matmul2d_dtypes_valid("int4b_format", "half", "float")
+
+    let v41 = Options.default().with_version(.Metal4_1)
+    let v41_270 = v41.with_deployment_os(270000)
+
+    // Constant tensor requires deployment target 27.3+
+    let const_t = "@kernel fn k(@buffer(0) a: Tensor<Constant<f16>, Extents<i32, 16, 16>>) {}"
+    expect_err(const_t, v41_270, "deployment_target_required")
+    let _ = expect_ok(const_t, v41)
+
+    // Constant destination rejected on matmul2d::run
+    expect_err(
+        """
+        @kernel fn k(
+            @buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+            @buffer(1) b: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+            @buffer(2) c: Tensor<Constant<f32>, Extents<i32, 16, 16>>,
+        ) {
+            const d = matmul2d_descriptor(16, 16, 16)
+            let op: MatMul2d<d, ExecutionSimdgroup>
+            op.run(a, b, c)
+        }
+        """,
+        v41,
+        "mpp_constant_dest",
+    )
+
+    // Unsupported dtype triple rejected
+    expect_err(
+        """
+        @kernel fn k(
+            @buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+            @buffer(1) b: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+            @buffer(2) mut c: Tensor<Device<i32>, Extents<i32, 16, 16>>,
+        ) {
+            const d = matmul2d_descriptor(16, 16, 16)
+            let op: MatMul2d<d, ExecutionSimdgroup>
+            op.run(a, b, c)
+        }
+        """,
+        v41,
+        "mpp_unsupported_dtypes",
+    )
+
+    // Unscaled int8 x int4 -> f16 rejected (requires scales + 27.3)
+    expect_err(
+        """
+        @kernel fn k(
+            @buffer(0) a: Tensor<Device<i8>, Extents<i32, 32, 32>>,
+            @buffer(1) b: Tensor<Device<Int4b>, Extents<i32, 32, 32>>,
+            @buffer(2) mut c: Tensor<Device<f16>, Extents<i32, 32, 32>>,
+        ) {
+            const d = matmul2d_descriptor(32, 32, 32)
+            let op: MatMul2d<d, ExecutionSimdgroup>
+            op.run(a, b, c)
+        }
+        """,
+        v41,
+        "mpp_unscaled_int_dest",
+    )
+
+    // Scaled right tensor must be transposed
+    expect_err(
+        """
+        @kernel fn k(
+            @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+            @buffer(1) b: Tensor<Device<Int2b>, Dextents<i32, 2>, TensorHandle, TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>>,
+            @buffer(2) mut c: Tensor<Device<f16>, Dextents<i32, 2>>,
+        ) {
+            const d = matmul2d_descriptor(16, 16, 32)
+            let op: MatMul2d<d, ExecutionSimdgroup>
+            op.run(a, b, c)
+        }
+        """,
+        v41,
+        "mpp_invalid_transpose",
+    )
+
+    // Linear cooperative tensor checks: 27.3+, right input rejected, M % 32 == 0, format elem rejected
+    let lin_src = """
+    @kernel fn k(@buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 32>>, @buffer(1) b: Tensor<Device<f16>, Extents<i32, 16, 16>>) {
+        const d = matmul2d_descriptor(32, 16, 16)
+        let op: MatMul2d<d, ExecutionSimdgroup>
+        let _ = op.get_destination_cooperative_tensor<decltype(a), decltype(b), f16, i32, MatMul2dLayout::linear>()
+    }
+    """
+    expect_err(lin_src, v41_270, "deployment_target_required")
+    let _ = expect_ok(lin_src, v41)
+    expect_err(
+        """
+        @kernel fn k() {
+            const d = matmul2d_descriptor(32, 16, 16)
+            let op: MatMul2d<d, ExecutionSimdgroup>
+            let _ = op.get_right_input_cooperative_tensor<f16, f16, f16, i32, MatMul2dLayout::linear>()
+        }
+        """,
+        v41,
+        "mpp_linear_layout",
+    )
+    expect_err(
+        """
+        @kernel fn k() {
+            const d = matmul2d_descriptor(16, 16, 16)
+            let op: MatMul2d<d, ExecutionSimdgroup>
+            let _ = op.get_left_input_cooperative_tensor<f16, f16, f16, i32, MatMul2dLayout::linear>()
+        }
+        """,
+        v41,
+        "mpp_linear_layout",
+    )
+
+    // Fragment matmul2d rejects execution_simdgroup
+    expect_err(
+        "@fragment fn f() -> Vec4<f32> { const d = matmul2d_descriptor(16, 16, 16); let _: MatMul2d<d, ExecutionSimdgroup>; Vec4<f32>(0.0) }",
+        v41,
+        "mpp_fragment_scope",
+    )
+
+    // convolution2d groups != 1 rejected
+    expect_err(
+        "@kernel fn k() { const d = convolution2d_descriptor(Vec4<i32>(16,8,8,1), Vec4<i32>(16,8,8,1), Vec2<i32>(3,3), .Nhwc, .Hwio, Vec2<i32>(1,1), Vec2<i32>(1,1), 2) }",
+        v41,
+        "mpp_conv_groups",
+    )
+
+    // reduction_operation::product was removed (does not exist in MPPTensorOpsMatMul2d.h)
+    expect_err("@kernel fn k() { let _ = reduction_operation::product }", v41, "unknown_variant")
+
+    // packed_numeric count & saturation_mode validation
+    expect_err("@kernel fn k(@buffer(0) v: Device<Vec4<f16>>) { let _ = pack<Fp4E2m1>(v[0]) }", v41, "invalid_packed_count")
+    expect_err("@kernel fn k(@buffer(0) v: Device<Vec4<f32>>) { let _ = pack<Fp8E4m3, ToNearestEven, None>(v[0]) }", v41, "invalid_saturation_mode")
+    expect_err("@kernel fn k(@buffer(0) v: Device<Vec4<f32>>) { let _ = pack<Fp8E5m2, ToNearestEven, SymmetricSaturate>(v[0]) }", v41, "invalid_saturation_mode")
+    let _ = expect_ok("@kernel fn k(@buffer(0) v: Device<Vec4<f32>>) { let _ = pack<Fp8E5m2, ToNearestEven, None>(v[0]) }", v41)
+
+    // Tensor rank > 16, ue8m0 primary plane, bad block factor, bad format inner dim
+    expect_err("type BadRank = Tensor<Device<f32>, Dextents<i32, 17>>", v41, "tensor_max_rank")
+    expect_err("type BadScale = Tensor<Device<Fp8Ue8m0>, Dextents<i32, 2>>", v41, "invalid_tensor_elem")
+    expect_err("type BadInner = Tensor<Device<Fp4E2m1>, Extents<i32, 16, 32>>", v41, "invalid_tensor_dim")
+    expect_err("type BadBf = Tensor<Device<Int4b>, Dextents<i32, 2>, TensorHandle, TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 16, 1>>", v41, "invalid_tensor_tag")
+    expect_err("type BadBfElem = Tensor<Device<Int4b>, Dextents<i32, 2>, TensorHandle, TensorBlockwise<TensorPlaneScales, Device<Fp8E4m3>, 32, 1>>", v41, "invalid_tensor_tag")
+
+    // Verify `i8` inside Tensor emits `int8_t` (not `char`) for MPPTensorOpsMatMul2dImpl `is_same_v`
+    let i8_res = expect_ok("@kernel fn k(@buffer(0) a: Tensor<Device<i8>, Extents<i32, 32, 32>>) {}", v41)
+    assert i8_res.msl.contains("tensor<device int8_t,")
+}
+
+test "full raster validation, winding, array attrs, pipeline linking, reflection, and Blood ABI header" {
+    let v20 = Options.default().with_version(.Metal2_0)
+    let v30 = Options.default().with_version(.Metal3_0)
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    // winding::counterclockwise has no underscore (`metal_graphics:244`)
+    let w_res = expect_ok(
+        "struct A { @id(0) cb: CommandBuffer }\n@kernel fn k(@buffer(0) a: Constant<A>) { let r = RenderCommand(a.cb, 0u); r.set_front_facing_winding(.CounterClockwise) }",
+        v41,
+    )
+    assert w_res.msl.contains("winding::counterclockwise")
+    assert !w_res.msl.contains("counter_clockwise")
+
+    // format_msl_decl places `[[clip_distance]]` on the declarator before array bounds (C++17 / MSL §5.2.3.3)
+    let cd_res = expect_ok(
+        "struct V { @invariant @position p: Vec4<f32>, @clip_distance clip: [f32; 4] }\n@vertex fn v() -> V { V { p: Vec4<f32>(0.0), clip: [1.0, 1.0, 1.0, 1.0] } }",
+        v32,
+    )
+    assert cd_res.msl.contains("float clip [[clip_distance]][4]")
+
+    // @clip_distance array length > 8 rejected
+    expect_err(
+        "struct V { @position p: Vec4<f32>, @clip_distance clip: [f32; 9] }\n@vertex fn v() -> V { V { p: Vec4<f32>(0.0), clip: [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0] } }",
+        v32,
+        "clip_distance_type",
+    )
+
+    // position_in_patch quad vs triangle mismatch rejected
+    expect_err("@patch(quad, 4) @vertex fn v(@position_in_patch p: Vec3<f32>) -> Vec4<f32> { Vec4<f32>(p, 1.0) }", v32, "builtin_type_mismatch")
+    expect_err("@patch(triangle, 3) @vertex fn v(@position_in_patch p: Vec2<f32>) -> Vec4<f32> { Vec4<f32>(p, 0.0, 1.0) }", v32, "builtin_type_mismatch")
+
+    // @post_depth_coverage without @sample_mask rejected
+    expect_err("@fragment @early_fragment_tests fn f(@sample_id @post_depth_coverage s: u32) -> Vec4<f32> { Vec4<f32>(0.0) }", v32, "post_depth_requires_sample_mask")
+
+    // @raster_order_group outside @fragment rejected
+    expect_err("@kernel fn k(@buffer(0) @raster_order_group(0) b: Device<u32>) {}", v32, "rog_stage")
+
+    // Dual-source blending @index validation
+    expect_err("struct F { @color(0) @index(2) c: Vec4<f32> }\n@fragment fn f() -> F { F { c: Vec4<f32>(0.0) } }", v32, "invalid_blend_index")
+    expect_err("struct F { @color(1) @index(1) c: Vec4<f32> }\n@fragment fn f() -> F { F { c: Vec4<f32>(0.0) } }", v32, "dual_source_color0")
+
+    // Version gates: @invariant/@stencil on 2.0, draw_mesh_threadgroups on 3.0, set_depth_bias on 3.2
+    expect_err("struct V { @invariant @position p: Vec4<f32> }\n@vertex fn v() -> V { V { p: Vec4<f32>(0.0) } }", v20, "version_required")
+    expect_err("struct F { @stencil s: u32 }\n@fragment fn f() -> F { F { s: 1u } }", v20, "version_required")
+    expect_err(
+        "struct A { @id(0) cb: CommandBuffer }\n@kernel fn k(@buffer(0) a: Constant<A>) { let r = RenderCommand(a.cb, 0u); r.draw_mesh_threadgroups(Vec3<u32>(1u), Vec3<u32>(1u), Vec3<u32>(1u)) }",
+        v30,
+        "version_required",
+    )
+    expect_err(
+        "struct A { @id(0) cb: CommandBuffer }\n@kernel fn k(@buffer(0) a: Constant<A>) { let r = RenderCommand(a.cb, 0u); r.set_depth_bias(0.0, 0.0, 0.0) }",
+        v32,
+        "version_required",
+    )
+
+    // Mesh vertex count > 256 rejected
+    expect_err("struct V { @position p: Vec4<f32> }\n@mesh fn m(mut o: Mesh<V, Void, 300, 1, Triangle>) {}", v32, "invalid_mesh_count")
+
+    // VrrDecoderCtor requires Constant<RasterRateMapData>
+    expect_err("@kernel fn k(@buffer(0) d: Device<RasterRateMapData>) { let _ = RasterRateMapDecoder(d) }", v32, "invalid_vrr_data")
+
+    // @early_fragment_tests + discard_fragment() produces warning (not error)
+    let wd = expect_ok("@fragment @early_fragment_tests fn f() -> Vec4<f32> { discard_fragment(); Vec4<f32>(0.0) }", v32)
+    let saw_warn = for d in wd.diagnostics { if d.code == "early_ft_discard" { break true } } else { false }
+    assert saw_warn
+
+    // Pipeline linking: object:mesh payload mismatch & mesh:fragment non-flat primitive varying
+    let bad_payload_src = """
+    struct P1 { pub x: f32 }
+    struct P2 { pub x: i32 }
+    struct V { @position pub p: Vec4<f32> }
+    @object fn o(@payload mut p: ObjectData<P1>) { p.x = 1.0 }
+    @mesh fn m(@payload p: ObjectData<P2>, mut o: Mesh<V, Void, 3, 1, Triangle>) { let _ = p.x }
+    """
+    let bp = compile_with_pipelines(bad_payload_src, v32, [PipelineCheck { producer: "o", fragment: "m" }])
+    assert !bp.ok && (for d in bp.diagnostics { if d.code == "pipeline_payload_mismatch" { break true } } else { false })
+
+    let bad_prim_src = """
+    struct V { @position pub p: Vec4<f32> }
+    struct P { pub tint: Vec4<f32> }
+    struct FI { @position pub p: Vec4<f32>, pub tint: Vec4<f32> }
+    @mesh fn m(mut o: Mesh<V, P, 3, 1, Triangle>) {}
+    @fragment fn f(@stage_in i: FI) -> Vec4<f32> { i.tint }
+    """
+    let bpr = compile_with_pipelines(bad_prim_src, v32, [PipelineCheck { producer: "m", fragment: "f" }])
+    assert !bpr.ok && (for d in bpr.diagnostics { if d.code == "mesh_prim_requires_flat" { break true } } else { false })
+
+    // GPU cap gating: apple3 rejects ROG, apple5 rejects VRR & amplification, apple6 rejects barycentrics
+    let a3 = v32.with_gpu_family(.Apple(3))
+    let a5 = v32.with_gpu_family(.Apple(5))
+    let a6 = v32.with_gpu_family(.Apple(6))
+    expect_err("@fragment fn f(@buffer(0) @raster_order_group(0) b: Device<u32>) -> Vec4<f32> { Vec4<f32>(0.0) }", a3, "gpu_family_required")
+    expect_err("@kernel fn k(@buffer(0) d: Constant<RasterRateMapData>) {}", a5, "gpu_family_required")
+    expect_err("@vertex fn v(@amplification_id id: u16) -> Vec4<f32> { Vec4<f32>(0.0) }", a5, "gpu_family_required")
+    expect_err("@fragment fn f(@barycentric_coord b: Vec3<f32>) -> Vec4<f32> { Vec4<f32>(b, 1.0) }", a6, "gpu_family_required")
+
+    // MTLVertexFormat raw values (`MTLVertexDescriptor.h`)
+    let ts = TypeStore.new()
+    assert mtl_vertex_format(ts, ts.intern(.Vec { elem: .F32, len: 2 })).1 == 29
+    assert mtl_vertex_format(ts, ts.intern(.Vec { elem: .F32, len: 4 })).1 == 31
+    assert mtl_vertex_format(ts, ts.ty_u32).1 == 36
+    assert mtl_vertex_format(ts, ts.intern(.Scalar(.F16))).1 == 53
+    assert mtl_patch_type(.Some("quad")).1 == 2
+    assert mtl_primitive_topology_class("triangle").1 == 3
+
+    // Raster reflection JSON & Blood-native ABI constants
+    let full_src = """
+    namespace shaders.r_bridge
+    pub struct Vin { @attribute(0) pub pos: Vec2<f32>, @attribute(1) pub col: Vec4<f32> }
+    pub struct Vout { @invariant @position pub p: Vec4<f32>, @clip_distance pub cd: [f32; 2] }
+    pub struct Fout { @color(0) @index(0) pub c0: Vec4<f32>, @color(0) @index(1) pub c1: Vec4<f32>, @depth(less) pub d: f32 }
+    pub struct G { @color(0) pub a: Vec4<f16> }
+    pub struct MPay { pub v: Vec4<f32> }
+    @vertex pub fn vs(@stage_in v: Vin) -> Vout { Vout { p: Vec4<f32>(v.pos, 0.0, 1.0), cd: [1.0, 1.0] } }
+    @fragment pub fn fs(@barycentric_coord b: Vec3<f32>) -> Fout { Fout { c0: Vec4<f32>(b, 1.0), c1: Vec4<f32>(1.0), d: 0.5 } }
+    @object @max_total_threadgroups_per_mesh_grid(4) pub fn os(@payload mut p: ObjectData<MPay>) { p.v = Vec4<f32>(0.0) }
+    @mesh pub fn ms(@payload p: ObjectData<MPay>, mut o: Mesh<Vout, Void, 16, 8, Triangle>) { let _ = p.v }
+    @kernel pub fn ts_fn(mut img: Imageblock<G, Implicit>) { let _ = img.get_width() }
+    """
+    let r = expect_ok(full_src, v41)
+    assert r.reflection_json.contains("\"MTLVertexFormatFloat2\"")
+    assert r.reflection_json.contains("\"vertex_stride\": 32")
+    assert r.reflection_json.contains("\"clip_distance_count\": 2")
+    assert r.reflection_json.contains("\"uses_dual_source_blending\": true")
+    assert r.reflection_json.contains("\"depth_output\": \"less\"")
+    assert r.reflection_json.contains("\"MTLPrimitiveTopologyClassTriangle\"")
+    assert r.reflection_json.contains("\"max_indices\": 24")
+    assert r.reflection_json.contains("\"is_tile_shader\": true")
+    assert r.blood_header.contains("pub const NEEDS_BARYCENTRICS: bool = true")
+    assert r.blood_header.contains("pub const FN_VS_VERTEX_STRIDE: u64 = 32")
+    assert r.blood_header.contains("pub const FN_VS_ATTR_POS_FORMAT_RAW: u64 = 29")
+    assert r.blood_header.contains("pub const FN_VS_RASTERIZATION_ENABLED: bool = true")
+    assert r.blood_header.contains("pub const FN_OS_MAX_TG_PER_MESH_GRID: u64 = 4")
+    assert r.blood_header.contains("pub const FN_MS_TOPOLOGY_CLASS_RAW: u64 = 3")
+    assert r.blood_header.contains("pub const FN_MS_MAX_INDICES: u64 = 24")
+    assert r.blood_header.contains("pub const FN_FS_USES_DUAL_SOURCE_BLENDING: bool = true")
+    assert r.blood_header.contains("pub const FN_FS_COLOR_C0: u64 = 0")
+    assert r.blood_header.contains("pub const FN_TS_FN_IS_TILE_SHADER: bool = true")
+}
+
+test "Metal 4.1 complete: metal_config parity, generic addr space, scheduling attrs, sync, block_read, and traits" {
+    let v31 = Options.default().with_version(.Metal3_1)
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v40 = Options.default().with_version(.Metal4_0)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    // Exact metal_config macro parity (including removals and macOS vs iOS 2.4 delta)
+    let mac24 = Options { platform: .MacOS, ..Options.default().with_version(.Metal2_4) }
+    let ios24 = Options { platform: .IOS, ..Options.default().with_version(.Metal2_4) }
+    let _ = expect_ok("#if !defined(__HAVE_SAMPLER_REDUCTION__)\n#error \"missing\"\n#endif\n@kernel fn k() {}", mac24)
+    let _ = expect_ok("#if defined(__HAVE_SAMPLER_REDUCTION__)\n#error \"unexpected\"\n#endif\n@kernel fn k() {}", ios24)
+    let _ = expect_ok("#if !defined(__HAVE_RELAXED_ORDER_ATOMIC__)\n#error \"missing\"\n#endif\n@kernel fn k() {}", v40)
+    let _ = expect_ok("#if defined(__HAVE_RELAXED_ORDER_ATOMIC__) || !defined(__HAVE_YIELD_SIMDGROUP__) || !defined(__HAVE_ATOMIC_WAIT_NOTIFY__)\n#error \"bad\"\n#endif\n@kernel fn k() {}", v41)
+
+    // 2-arg barrier (flags, thread_scope) works in Metal 3.2+, rejected in 3.1
+    let _ = expect_ok("@kernel fn k() { threadgroup_barrier(.Threadgroup, .Threadgroup) }", v32)
+    expect_err("@kernel fn k() { threadgroup_barrier(.Threadgroup, .Threadgroup) }", v31, "version_required")
+    expect_err("@kernel fn k() { threadgroup_barrier(.Threadgroup, .SeqCst, .Threadgroup) }", v40, "version_required")
+    let _ = expect_ok("@kernel fn k() { threadgroup_barrier(.Threadgroup, .SeqCst, .Threadgroup) }", v41)
+
+    // @persistent, @forward_progress_usage, @contention_relief
+    expect_err("@kernel @persistent fn k() {}", v40, "version_required")
+    expect_err("@vertex @persistent fn v() -> Vec4<f32> { Vec4<f32>(0.0) }", v41, "persistent_stage")
+    expect_err("@vertex @forward_progress_usage(weak) fn v() -> Vec4<f32> { Vec4<f32>(0.0) }", v41, "forward_progress_stage")
+    expect_err("@kernel @forward_progress_usage(strong) fn k() {}", v41, "invalid_attr")
+    expect_err("@kernel @contention_relief(bogus) fn k() {}", v41, "invalid_attr")
+    let wp = expect_ok("@kernel @persistent @forward_progress_usage(weak) fn k() {}", v41)
+    let saw_wp = for d in wp.diagnostics { if d.code == "persistent_weak_progress" { break true } } else { false }
+    assert saw_wp
+    let ok_sched = expect_ok("@kernel @persistent @forward_progress_usage(simdgroup_parallel) @contention_relief(none) fn k() {}", v41)
+    assert ok_sched.msl.contains("[[kernel, persistent, forward_progress_usage(simdgroup_parallel)]] __attribute__((contention_relief(none)))")
+    assert ok_sched.reflection_json.contains("\"MTLForwardProgressUsageSIMDGroupParallel\"")
+    assert ok_sched.reflection_json.contains("\"MTLContentionReliefNone\"")
+    assert ok_sched.blood_header.contains("pub const FN_K_PERSISTENT: bool = true")
+    assert ok_sched.blood_header.contains("pub const FN_K_FORWARD_PROGRESS_RAW: u64 = 2")
+    assert ok_sched.blood_header.contains("pub const FN_K_CONTENTION_RELIEF_RAW: u64 = 1")
+
+    // Generic address space rejected on 4.0 and on entry points; works on helpers in 4.1
+    expect_err("fn h(p: Generic<f32>) -> f32 { p[0] }", v40, "version_required")
+    expect_err("@kernel fn k(p: Generic<f32>) {}", v41, "thread_param_entry")
+    let g_res = expect_ok("fn h(mut p: Generic<f32>) { p[0] = 1.0 }\n@kernel fn k(@buffer(0) mut a: Device<f32>) { h(mut a) }", v41)
+    assert g_res.msl.contains("void h(float* p)")
+
+    // Metal 4.1 sync primitives version gates
+    expect_err("@kernel fn k() { yield_simdgroup(1u) }", v40, "version_required")
+    expect_err("@kernel fn k(@buffer(0) mut a: Device<Atomic<u32>>) { atomic_wait_simdgroup(a[0], 0u) }", v40, "version_required")
+    expect_err("@kernel fn k(@buffer(0) mut a: Device<u32>) { critical_section({ => a[0] == 0u }, { => { a[0] = 1u } }) }", v40, "version_required")
+
+    // block_read dimension & bounds validation + tuple_size_v
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Sample>, @sampler(0) s: Sampler) { let _ = t.block_read<2, 2>(s, Vec2<i32>(0)) }", v41, "invalid_block_read")
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Sample>, @sampler(0) s: Sampler) { let bc = t.block_read<2, 1>(s, Vec2<i32>(0)); let _ = bc.value<2, 0>() }", v41, "invalid_block_read")
+    expect_err("@kernel fn k(@texture(0) t: Texture2d<f32, Sample>, @sampler(0) s: Sampler) { let bc = t.block_read<2, 1>(s, Vec2<i32>(0)); let _ = get<2>(bc) }", v41, "invalid_block_read")
+    expect_err("@kernel fn k(@texture(0) t: Texture1d<f32, Sample>, @sampler(0) s: Sampler) { let _ = t.block_read<1, 2>(s, 0) }", v41, "invalid_block_read")
+
+    // Blood ABI header supports f16/bf16 as u16, Packed3 as [f32; 3], and FunctionHandle as u64
+    let hb = expect_ok("pub struct S { pub a: f16, pub b: bf16, pub p: Packed3<f32>, pub h: FunctionHandle }\n@kernel fn k() {}", v41)
+    assert hb.blood_header.contains("pub a: u16")
+    assert hb.blood_header.contains("pub b: u16")
+    assert hb.blood_header.contains("pub p: [f32; 3]")
+    assert hb.blood_header.contains("pub h: u64")
+    assert hb.blood_header.contains("pub const S_MSL_SIZE: u64")
+
+    // mesh.max_primitives (plural) & filter::bicubic & curve_basis
+    let _ = expect_ok("struct V { @position p: Vec4<f32> }\n@mesh fn m(mut o: Mesh<V, Void, 3, 1, Triangle>) { let _ = o.max_primitives }", v32)
+    let bic = expect_ok("const S: Sampler = Sampler.new(filter: .Bicubic)\n@kernel fn k() {}", v32)
+    assert bic.msl.contains("filter::bicubic")
+    assert resolve_msl_enum_variant("curve_basis", "CatmullRom") == .Some("curve_basis::catmull_rom")
+    assert resolve_msl_enum_variant("curve_type", "Round") == .Some("curve_type::round")
+}
+
+priv fn has_warn_code(res: CompileResult, code: str) -> bool {
+    for d in res.diagnostics {
+        if (d.severity is .Warning) && d.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "static_assert evaluates arithmetic, bitwise, ref sizeof, promotions, and float precision" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let src = """
+    const A: u8 = 200u8
+    const B: u8 = 100u8
+    const X: u32 = 0xFFFFFFFFu32 + 1u32
+    static_assert(1 + 2 * 3 == 7, "arith")
+    static_assert((0xF0u & 0x3Cu) == 0x30u, "bitand")
+    static_assert((0x0Fu | 0xF0u) == 0xFFu, "bitor")
+    static_assert((1u << 4u) == 16u && (32u >> 2u) == 8u, "shift")
+    static_assert(size_of<Constant<Vec4<f32>>>() == 16, "const ref size")
+    static_assert(size_of<Thread<u8>>() == 1, "thread ref size")
+    static_assert((A + B).to_u32() == 300u, "u8 promotion")
+    static_assert(0.1 + 0.2 == 0.3, "f32 precision")
+    static_assert(0xFFFFFFFF == -1, "hex unsigned")
+    static_assert(X == 0u32, "u32 wrap")
+    @kernel fn k() {}
+    """
+    let r = expect_ok(src, v32)
+    assert !has_diag_code(r, "static_assert_failed")
+}
+
+test "static_assert failures, cycles, 30-step diamond, and function_constant deferral" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let bad_msg = compile("static_assert(1 + 2 == 4, \"bad math\")\n@kernel fn k() {}", v32)
+    assert !bad_msg.ok && has_diag_code(bad_msg, "static_assert_failed")
+    let saw_bad_math = for d in bad_msg.diagnostics {
+        if d.code == "static_assert_failed" && d.message.contains("bad math") { break true }
+    } else { false }
+    assert saw_bad_math
+
+    let bad_def = compile("static_assert(false)\n@kernel fn k() {}", v32)
+    assert !bad_def.ok && has_diag_code(bad_def, "static_assert_failed")
+    for d in bad_def.diagnostics {
+        if d.code == "static_assert_failed" {
+            assert d.message.contains("static assertion failed")
+            assert !d.message.contains("static assertion failed: static assertion failed")
+        }
+    }
+
+    // Cyclic const declarations terminate cleanly without hanging or crashing.
+    let cyc = compile("const A: u32 = B\nconst B: u32 = A\nstatic_assert(A == 0u32)\n@kernel fn k() {}", v32)
+    assert cyc.ok || cyc.diagnostics.len() > 0
+
+    // 30-step diamond const chain terminates cleanly without exponential blowup.
+    let dlines: Vec<str> = ["const C0: f32 = 1.0"]
+    let di: u64 = 1
+    while di <= 30 {
+        let prev = di - 1
+        dlines.push("const C$di: f32 = C$prev + C$prev")
+        di += 1
+    }
+    dlines.push("static_assert(C30 > 0.0, \"diamond\")")
+    dlines.push("@kernel fn k() {}")
+    let _ = expect_ok(std.text.join(dlines, "\n"), v32)
+
+    // `@function_constant`-dependent assertions are deferred rather than falsely rejected.
+    let fc_src = """
+    @function_constant(0) const USE_FAST: bool
+    const DERIVED: bool = USE_FAST && true
+    static_assert(USE_FAST, "direct fn const")
+    static_assert(DERIVED, "derived fn const")
+    @kernel fn k() {}
+    """
+    let _ = expect_ok(fc_src, v32)
+}
+
+test "static threadgroup memory reflection, Blood header, and per-family limits" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let a9 = v32.with_gpu_family(.Apple(9))
+    let a3 = v32.with_gpu_family(.Apple(3))
+
+    let tg_ok = expect_ok("@kernel fn k() { @threadgroup let buf: [f32; 256]\n buf[0u] = 1.0 }", a9)
+    assert tg_ok.reflection_json.contains("\"static_threadgroup_memory_bytes\": 1024")
+    assert tg_ok.blood_header.contains("STATIC_TG_MEM_BYTES: u64 = 1024")
+
+    expect_err("@kernel fn k() { @threadgroup let huge: [f32; 9000]\n huge[0u] = 0.0 }", a9, "threadgroup_memory_exceeded")
+
+    let med = "@kernel fn k() { @threadgroup let buf: [f32; 5000]\n buf[0u] = 0.0 }"
+    let _ = expect_ok(med, a9)
+    expect_err(med, a3, "threadgroup_memory_exceeded")
+}
+
+test "payload size, binding index limits, required threadgroup size, and arg-buffer @id overflow" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v40 = Options.default().with_version(.Metal4_0)
+
+    let big_payload = """
+    struct Big { pub data: [u32; 5000] }
+    struct V { @position pub p: Vec4<f32> }
+    @mesh fn m(@payload p: ObjectData<Big>, mut o: Mesh<V, Void, 3, 1, Triangle>) { let _ = p.data[0u] }
+    """
+    expect_err(big_payload, v32, "payload_too_large")
+
+    let ptr_payload = """
+    struct Big { pub data: [u32; 5000] }
+    struct V { @position pub p: Vec4<f32> }
+    @mesh fn m(@payload p: ObjectData<Device<Big>>, mut o: Mesh<V, Void, 3, 1, Triangle>) { let _ = p }
+    """
+    let _ = expect_ok(ptr_payload, v32)
+
+    expect_err("@kernel fn k(@buffer(31) b: Device<u32>) { let _ = b }", v32, "binding_index_exceeded")
+    expect_err("@kernel fn k(@sampler(16) s: Sampler) { let _ = s }", v32, "binding_index_exceeded")
+    expect_err("@kernel fn k(@texture(128) t: Texture2d<f32>) { let _ = t }", v32, "binding_index_exceeded")
+
+    expect_err("@kernel @required_threads_per_threadgroup(32, 32, 2) fn k() {}", v40, "threads_per_tg_exceeded")
+    let zero_tg = compile("@kernel @required_threads_per_threadgroup(0, 1, 1) fn k() {}", v40)
+    assert !zero_tg.ok
+
+    let ov_id = compile("struct A { @id(18446744073709551615) a: u32 }\n@kernel fn k() {}", v32)
+    assert !ov_id.ok
+}
+
+test "control flow checks missing_return, metal::discard_fragment, user trap, and unreachable_code" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    expect_err("fn bad() -> i32 { let x = 1\n let _ = x }", v32, "missing_return")
+    expect_err("fn bad_branch(c: bool) -> i32 { if c { return 1 }; }", v32, "missing_return")
+
+    let disc = expect_ok("@fragment fn f() -> Vec4<f32> { metal::discard_fragment(); }", v32)
+    assert !has_diag_code(disc, "missing_return")
+    assert !has_diag_code(disc, "unreachable_code")
+
+    let trap_ok = expect_ok("fn trap() -> i32 { 1 }\nfn caller() -> i32 { trap(); return 2 }", v32)
+    assert !has_diag_code(trap_ok, "missing_return")
+    assert !has_diag_code(trap_ok, "unreachable_code")
+
+    let unreach = expect_ok("fn dead() -> i32 { return 1\n let y = 2\n let _ = y }", v32)
+    assert has_warn_code(unreach, "unreachable_code")
+}
+
+test "control flow checks non_exhaustive_match and unused_var including ref and decltype" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let enum_nonex = expect_ok("""
+    enum Color { Red = 0, Green = 1, Blue = 2 }
+    fn f(c: Color) {
+        let v = match c {
+            .Red => 1
+            .Green => 2
+        }
+        let _ = v
+    }
+    """, v32)
+    assert has_warn_code(enum_nonex, "non_exhaustive_match")
+
+    let bool_nonex = expect_ok("""
+    fn f(b: bool) {
+        let v = match b {
+            true => 1
+        }
+        let _ = v
+    }
+    """, v32)
+    assert has_warn_code(bool_nonex, "non_exhaustive_match")
+
+    let match_ex = expect_ok("""
+    enum Color { Red = 0, Green = 1, Blue = 2 }
+    fn f_all(c: Color) -> i32 {
+        match c {
+            .Red => 1
+            .Green => 2
+            .Blue => 3
+        }
+    }
+    fn f_wild(c: Color) -> i32 {
+        match c {
+            .Red => 1
+            _ => 0
+        }
+    }
+    fn f_bool(b: bool) -> i32 {
+        match b {
+            true => 1
+            false => 0
+        }
+    }
+    """, v32)
+    assert !has_warn_code(match_ex, "non_exhaustive_match")
+
+    let u_warn = expect_ok("@kernel fn k() { let x = 1 }", v32)
+    assert has_warn_code(u_warn, "unused_var")
+
+    let u_clean = expect_ok("""
+    fn helper(mut p: Thread<i32>) {
+        let _x = 1
+        @maybe_unused let y = 2
+        let r: Thread<i32> = p
+        r = 42
+        let z: i32 = 3
+        let w: decltype(z)
+        let _ = w
+    }
+    """, v32)
+    assert !has_warn_code(u_clean, "unused_var")
+}
+
+test "uniformity warns on divergent threadgroup_barrier, early return, simd_any, and simd_is_first" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let b1 = expect_ok("@kernel fn k(@thread_index_in_threadgroup tid: u32) { if tid == 0u { threadgroup_barrier(.Threadgroup) } }", v32)
+    assert has_warn_code(b1, "divergent_barrier")
+
+    let b2 = expect_ok("@kernel fn k(@thread_index_in_threadgroup tid: u32) { if tid == 0u { return }; threadgroup_barrier(.Threadgroup) }", v32)
+    assert has_warn_code(b2, "divergent_barrier")
+
+    let b3 = expect_ok("@kernel fn k(@thread_index_in_threadgroup tid: u32) { if simd_any(tid < 32u) { threadgroup_barrier(.Threadgroup) } }", v32)
+    assert has_warn_code(b3, "divergent_barrier")
+
+    let b4 = expect_ok("@kernel fn k() { if simd_is_first() { threadgroup_barrier(.Threadgroup) } }", v32)
+    assert has_warn_code(b4, "divergent_barrier")
+}
+
+test "uniformity handles simdgroup_barrier, uniform loops, collectives, active mask, and derivatives" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let s1 = expect_ok("@kernel fn k(@simdgroup_index_in_threadgroup simd_id: u32) { if simd_id == 0u { simdgroup_barrier(.None) } }", v32)
+    assert !has_warn_code(s1, "divergent_barrier")
+
+    let s2 = expect_ok("@kernel fn k(@simdgroup_index_in_threadgroup simd_id: u32) { if simd_id == 0u { threadgroup_barrier(.Threadgroup) } }", v32)
+    assert has_warn_code(s2, "divergent_barrier")
+
+    let s3 = expect_ok("@kernel fn k() { for i in 0..8 { threadgroup_barrier(.Threadgroup) } }", v32)
+    assert !has_warn_code(s3, "divergent_barrier")
+
+    let s4 = expect_ok("@kernel fn k(@thread_index_in_threadgroup tid: u32) { if tid < 4u { let m = simd_active_threads_mask()\n let _ = m } }", v32)
+    assert !has_warn_code(s4, "divergent_collective")
+
+    let s5 = expect_ok("@kernel fn k(@buffer(0) buf: Device<f32>, @thread_index_in_threadgroup tid: u32) { let x = buf[tid]\n if tid < 4u { let s = simd_sum(x)\n let _ = s } }", v32)
+    assert has_warn_code(s5, "divergent_collective")
+
+    let s6 = expect_ok("""
+    struct Fin { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    @fragment fn f(@stage_in input: Fin) -> Vec4<f32> {
+        if input.uv.x > 0.5 {
+            let d = fwidth(input.uv.x)
+            let _ = d
+        }
+        Vec4<f32>(1.0)
+    }
+    """, v32)
+    assert has_warn_code(s6, "divergent_derivative")
+}
+
+test "optimizer -O1 performs constant folding, algebraic identities, and dead-code pruning" {
+    let o1 = Options.default().with_version(.Metal3_2).with_opt_level(1)
+    let src = """
+    fn f(x: i32, b: bool) -> i32 {
+        let a: i32 = 2 + 3 * 4
+        let p: i32 = x + 0
+        let q: i32 = x * 1
+        let nb: bool = !!b
+        let c: i32 = if true { 7 } else { 9 }
+        while false {
+            let _ = 999
+        }
+        let _ = nb
+        return a + p + q + c
+        let _ = 888
+    }
+    """
+    let r = expect_ok(src, o1)
+    assert r.msl.contains("int a = 14;")
+    assert r.msl.contains("int p = x;")
+    assert r.msl.contains("int q = x;")
+    assert r.msl.contains("bool nb = b;")
+    assert r.msl.contains("int c = 7;")
+    assert !r.msl.contains("while") && !r.msl.contains("999")
+    assert !r.msl.contains("888")
+}
+
+test "optimizer -O2 strength reduction and FMA fusion gating" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o1 = v32.with_opt_level(1)
+    let o2 = v32.with_opt_level(2)
+
+    let sr = expect_ok("""
+    fn sr_fn(u: u32, s: i32) -> u32 {
+        let m: u32 = u * 8u
+        let d: u32 = u / 4u
+        let r: u32 = u % 8u
+        let sd: i32 = s / 4
+        let _ = sd
+        m + d + r
+    }
+    """, o2)
+    assert sr.msl.contains("u << 3u")
+    assert sr.msl.contains("u >> 2u")
+    assert sr.msl.contains("u & 7u")
+    assert sr.msl.contains("s / 4")
+
+    let fma_src = "fn muladd(a: f32, b: f32, c: f32) -> f32 { a * b + c }"
+    assert expect_ok(fma_src, o2).msl.contains("::metal::fma(a, b, c)")
+    assert !expect_ok(fma_src, o1).msl.contains("fma(")
+    assert !expect_ok(fma_src, Options { math_mode: .Safe, ..o2 }).msl.contains("fma(")
+    assert !expect_ok(fma_src, Options { no_opt_fma: true, ..o2 }).msl.contains("fma(")
+    assert !expect_ok(fma_src, Options { preserve_invariance: true, ..o2 }).msl.contains("fma(")
+    assert !expect_ok("const fn cmuladd(a: f32, b: f32, c: f32) -> f32 { a * b + c }", o2).msl.contains("fma(")
+}
+
+test "optimizer -O2 const propagation, safety guards, do-while break, and static_assert consts" {
+    let o2 = Options.default().with_version(.Metal3_2).with_opt_level(2)
+    let v40_o2 = Options.default().with_version(.Metal4_0).with_opt_level(2)
+
+    assert expect_ok("fn f(u: u32) -> u32 { let k: u32 = 4\n u + k }", o2).msl.contains("u + 4u")
+    assert expect_ok("fn f() { let x: i32 = 42\n let _ = as_const(x) }", v40_o2).msl.contains("as_const(x)")
+    assert expect_ok("fn f() -> u8 { let k: u8 = 1\n clz(k) }", o2).msl.contains("clz(k)")
+
+    let cas = expect_ok("""
+    @kernel fn k(@buffer(0) mut a: Device<Atomic<u32>>, @buffer(1) mut out: Device<u32>) {
+        let expected: u32 = 0
+        let _ = atomic_compare_exchange_weak_explicit(a[0u], expected, 1, .Relaxed, .Relaxed)
+        out[0u] = expected
+    }
+    """, o2)
+    assert cas.msl.contains("out[0u] = expected;")
+
+    let sc = expect_ok("""
+    fn f(x: f32) -> f32 {
+        let c: f32 = 0.0
+        let s = sincos(x, c)
+        s + c
+    }
+    """, o2)
+    assert sc.msl.contains("s + c")
+
+    assert expect_ok("fn f() -> i32 { @volatile let v: i32 = 7\n v * 0 }", o2).msl.contains("v * 0")
+    assert !expect_ok("fn f(u: u32) -> u32 { u * 016u32 }", o2).msl.contains("<< 4u")
+
+    let sub = expect_ok("fn f() -> f32 { 1.0e-30 * 1.0e-30 }", o2)
+    assert !sub.msl.contains("e-60f") && !sub.msl.contains("E-60f")
+
+    let dw = expect_ok("fn f(c: bool) { do { if c { break } } while false }", o2)
+    assert dw.msl.contains("do {") && dw.msl.contains("while (false)")
+
+    let sa_k = expect_ok("fn f() -> i32 { return 0; const k: i32 = 4; static_assert(k == 4, \"ok\") }", o2)
+    assert sa_k.msl.contains("constexpr int k = 4;")
+    assert sa_k.msl.contains("static_assert(")
+}
+
+test "precedence-aware emit, #line directives, fast-path filename, and __METAL_VERSION__" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let prec = expect_ok("""
+    fn p_add(a: u32, b: u32, c: u32) -> u32 { a + b + c }
+    fn p_bit(a: u32) -> bool { (a & 1u) == 0u }
+    fn p_sub(a: i32, b: i32, c: i32) -> i32 { a - (b - c) }
+    """, v32)
+    assert prec.msl.contains("return a + b + c;")
+    assert !prec.msl.contains("((a + b)")
+    assert prec.msl.contains("(a & 1u) == 0u")
+    assert prec.msl.contains("a - (b - c)")
+
+    let cfg = PreprocessConfig.empty()
+    cfg.virtual_files.insert("inc.bloodh", "fn inc_fn() -> i32 {\n    return 7\n}\n")
+    let line_opts = Options { emit_line_directives: true, ..v32 }
+    let outer_src = "#include \"inc.bloodh\"\n@kernel fn k() {\n    let x = inc_fn()\n    let _ = x\n}\n"
+    let lr = compile_full(outer_src, "outer.blood", line_opts, cfg, [])
+    assert lr.ok
+    let msl_lines = lr.msl.lines()
+    let inc_idx: Option<u64> = .None
+    let out_idx: Option<u64> = .None
+    for li in 0..msl_lines.len() {
+        let ln = msl_lines[li].clone()
+        if inc_idx.is_none() && (ln == "#line 1 \"inc.bloodh\"" || ln == "#line 2 \"inc.bloodh\"") {
+            inc_idx = .Some(li)
+        }
+        if inc_idx.is_some() && out_idx.is_none() && (ln == "#line 2 \"outer.blood\"" || ln == "#line 3 \"outer.blood\"") {
+            out_idx = .Some(li)
+        }
+    }
+    assert inc_idx.is_some() && out_idx.is_some()
+
+    let fast = compile_full("@kernel fn k() {\n    let x = 1\n    let _ = x\n}\n", "my_shader.blood", line_opts, PreprocessConfig.empty(), [])
+    assert fast.ok
+    assert fast.msl.contains("#line 1 \"my_shader.blood\"") || fast.msl.contains("#line 2 \"my_shader.blood\"")
+    assert !fast.msl.contains("<input>")
+
+    let mv = expect_ok("const VER: u32 = __METAL_VERSION__\nstatic_assert(VER == 320u, \"ver\")\n@kernel fn k() {}", v32)
+    assert mv.msl.contains("VER = 320")
+}
+
+test "bounds_check clamping, SourceMap diagnostics, JSON diagnostics, and preprocessor safety" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let bc_opts = Options { bounds_check: true, ..v32 }
+    let bc = expect_ok("""
+    fn f(iu: u32, ii: i32, uu: Uniform<u32>, raw: Device<f32>) -> f32 {
+        let arr: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        let v0 = arr[iu]
+        let v1 = arr[ii]
+        let v2 = arr[-1]
+        let v3 = arr[uu]
+        let v4 = raw[iu]
+        v0 + v1 + v2 + v3 + v4
+    }
+    """, bc_opts)
+    assert bc.msl.contains("arr[metal::min(static_cast<uint>(iu), 3u)]")
+    assert bc.msl.contains("arr[metal::clamp(static_cast<int>(ii), 0, 3)]")
+    let v2_ok = for line in bc.msl.lines() {
+        if line.contains("v2 = arr[") {
+            break line.contains("metal::clamp(") && line.contains(", 0, 3)") && !line.contains("metal::min(")
+        }
+    } else { false }
+    assert v2_ok
+    assert bc.msl.contains("arr[metal::min(static_cast<uint>(uu), 3u)]")
+    assert bc.msl.contains("raw[iu]")
+
+    let mcfg = PreprocessConfig.empty()
+    mcfg.virtual_files.insert("broken.bloodh", "const OK: i32 = 1\nstruct Bad { x: f64 }\n")
+    let msrc = "const TOP: i32 = 0\n#include \"broken.bloodh\"\n@kernel fn k() {}\n"
+    let mres = compile_full(msrc, "top.blood", v32, mcfg, [])
+    assert !mres.ok && mres.diagnostics.len() > 0
+    let formatted = format_diagnostic_mapped("top.blood", mres.preprocessed, mres.source_map, mres.diagnostics[0])
+    assert formatted.contains("broken.bloodh:2:")
+    let js = format_diagnostics_json("top.blood", mres.preprocessed, mres.source_map, mres.diagnostics)
+    let _ = std.json.format_pretty(js)?
+    assert js.contains("\"severity\"") && js.contains("\"code\"") && js.contains("\"labels\"")
+    assert js.contains("broken.bloodh")
+
+    let pp_line = preprocess("#line 99999999999999999999\n@kernel fn k() {}\n", "p.blood", v32, PreprocessConfig.empty())
+    assert pp_line.source.len() > 0 || pp_line.diagnostics.len() > 0
+    let pp_def = preprocess("#define F(@)\n@kernel fn k() {}\n", "p.blood", v32, PreprocessConfig.empty())
+    assert pp_def.source.len() > 0 || pp_def.diagnostics.len() > 0
+}
+
+test "auto-pipeline pairing, secondary labels, and auto emission for thread_elements and data" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let ap_opts = Options { auto_pipeline: true, ..v32 }
+
+    let ap_ok = expect_ok("""
+    struct VOut { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    @vertex fn vs() -> VOut { VOut { p: Vec4<f32>(0.0), uv: Vec2<f32>(0.0) } }
+    @fragment fn fs(@stage_in i: VOut) -> Vec4<f32> { Vec4<f32>(i.uv, 0.0, 1.0) }
+    """, ap_opts)
+    assert !has_warn_code(ap_ok, "unused_stage_output")
+
+    let ap_mis = compile("""
+    struct VOut { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    struct FIn { @position pub p: Vec4<f32>, pub uv: Vec4<f32> }
+    @vertex fn vs() -> VOut { VOut { p: Vec4<f32>(0.0), uv: Vec2<f32>(0.0) } }
+    @fragment fn fs(@stage_in i: FIn) -> Vec4<f32> { i.uv }
+    """, ap_opts)
+    assert !ap_mis.ok && has_diag_code(ap_mis, "pipeline_type_mismatch")
+    let saw_label = for d in ap_mis.diagnostics {
+        if d.code == "pipeline_type_mismatch" && d.labels.len() > 0 { break true }
+    } else { false }
+    assert saw_label
+    let ap_js = format_diagnostics_json("p.blood", ap_mis.preprocessed, ap_mis.source_map, ap_mis.diagnostics)
+    let _ = std.json.format_pretty(ap_js)?
+    assert ap_js.contains("\"labels\":[{")
+
+    let ap_void = expect_ok("""
+    struct FIn { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    @vertex fn vs_void(@buffer(0) mut out: Device<u32>) { out[0u] = 1u }
+    @fragment fn fs(@stage_in i: FIn) -> Vec4<f32> { Vec4<f32>(i.uv, 0.0, 1.0) }
+    """, ap_opts)
+    assert !has_diag_code(ap_void, "pipeline_missing_varying")
+
+    let ap_depth = expect_ok("""
+    struct VOut { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    struct DepthOut { @depth(less) pub d: f32 }
+    @vertex fn vs() -> VOut { VOut { p: Vec4<f32>(0.0), uv: Vec2<f32>(0.0) } }
+    @fragment fn fs_depth() -> DepthOut { DepthOut { d: 0.5 } }
+    """, ap_opts)
+    assert !has_warn_code(ap_depth, "unused_stage_output")
+
+    let auto_ptr = expect_ok("""
+    @kernel fn k() {
+        let m: SimdgroupMatrix<f32, 8, 8>
+        let te = m.thread_elements()
+        let arr: Array<f32, 4>
+        let dp = arr.data()
+        let _ = te
+        let _ = dp
+    }
+    """, v32)
+    assert auto_ptr.msl.contains("auto te = ")
+    assert auto_ptr.msl.contains("auto dp = ")
+    assert !auto_ptr.msl.contains("thread float* te")
+    assert !auto_ptr.msl.contains("thread float* dp")
+}
+
+priv fn r2_count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let hit: Option<u64> = try { .Some(hay.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = hit else { break }
+        count += 1
+        pos = idx + needle.len()
+    }
+    count
+}
+
+priv fn r2_repeat_byte(b: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        out.push_byte(b)
+    }
+    bytes_into_text(move out)
+}
+
+priv fn r2_lsp_did_open(uri: str, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":")
+    diag_json_str(mut out, uri)
+    out.push_str(",\"languageId\":\"blood\",\"version\":1,\"text\":")
+    diag_json_str(mut out, text)
+    out.push_str("}}}")
+    bytes_into_text(move out)
+}
+
+priv fn r2_lsp_hover(id: u64, uri: str, line: u64, ch: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":")
+    diag_json_str(mut out, uri)
+    out.push_str("},\"position\":{\"line\":")
+    out.push_u64(line)
+    out.push_str(",\"character\":")
+    out.push_u64(ch)
+    out.push_str("}}}")
+    bytes_into_text(move out)
+}
+
+priv fn r2_lsp_completion(id: u64, uri: str, line: u64, ch: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":")
+    diag_json_str(mut out, uri)
+    out.push_str("},\"position\":{\"line\":")
+    out.push_u64(line)
+    out.push_str(",\"character\":")
+    out.push_u64(ch)
+    out.push_str("}}}")
+    bytes_into_text(move out)
+}
+
+test "tagged payload enums, Option<T>, match, if is, let else, and hygiene" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let src = """
+    const CO: Option<i32> = .Some(1)
+
+    pub enum Shape {
+        Empty
+        Circle(f32)
+        Rect { w: f32, h: f32 }
+        Buf([f32; 4])
+    }
+
+    pub enum Hyg {
+        _empty(i32)
+        Mk { _bm_r: i32 }
+    }
+
+    fn safe_div(a: f32, b: f32) -> Option<f32> {
+        if b == 0.0 {
+            return .None
+        }
+        .Some(a / b)
+    }
+
+    fn area(s: Shape) -> f32 {
+        match s {
+            .Circle(r) if r > 10.0 => r * r * 3.0
+            .Circle(r) => r * r
+            .Rect { h, w } => w * h
+            .Buf(a) => a[0]
+            .Empty => 0.0
+        }
+    }
+
+    fn use_let_else(o: Option<f32>) -> f32 {
+        let .Some(v) = o else {
+            return -1.0
+        }
+        v * 2.0
+    }
+
+    fn read_hyg(h: Hyg) -> i32 {
+        match h {
+            ._empty(v) => v
+            .Mk { _bm_r } => _bm_r
+        }
+    }
+
+    @kernel fn k(@buffer(0) mut out: Device<f32>) {
+        let buf: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        let s = area(.Circle(2.0)) + area(.Circle(12.0)) + area(.Rect { w: 3.0, h: 4.0 }) + area(.Buf(buf)) + area(.Empty)
+        let o1 = safe_div(8.0, 2.0)
+        let o2 = safe_div(8.0, 0.0)
+        let a = if o1 is .Some(v) { v } else { 0.0 }
+        let b = if o2 is .None { 5.0 } else { 0.0 }
+        let c = use_let_else(o1) + use_let_else(o2)
+        let qs = Option<i32>.Some(42)
+        let qn = Option<i32>.None
+        let q1 = if qs is .Some(n) { n } else { 0 }
+        let q2 = if qn is .None { 1 } else { 0 }
+        let q3 = if CO is .Some(n) { n } else { 0 }
+        let h1 = read_hyg(._empty(3))
+        let h2 = read_hyg(.Mk { _bm_r: 4 })
+        out[0] = s + a + b + c + (q1 + q2 + q3 + h1 + h2).to_f32()
+    }
+    """
+    let res = expect_ok(src, v32)
+    assert res.msl.contains("array<float, 4>")
+    assert res.msl.contains("_bm_opt_some")
+    assert res.msl.contains("_bm_opt_none")
+    let some_constexpr = for ln in res.msl.split("\n") {
+        if ln.contains("_bm_opt_some") && ln.contains("constexpr") { break true }
+    } else { false }
+    let none_constexpr = for ln in res.msl.split("\n") {
+        if ln.contains("_bm_opt_none") && ln.contains("constexpr") { break true }
+    } else { false }
+    assert some_constexpr
+    assert none_constexpr
+    let hyg_pos = res.msl.find("struct Hyg")?
+    let hyg_end = res.msl.find_from("};", hyg_pos)?
+    let hyg_body: view str = res.msl[hyg_pos..hyg_end]
+    let hyg_str = hyg_body.to_owned()
+    assert !(hyg_str.contains("char _empty;") && hyg_str.contains("} _empty;"))
+    assert !res.msl.contains("_bm_r._u.Mk._bm_r = _bm_r;")
+}
+
+test "tagged enum and pattern negative diagnostics and edge cases" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    expect_err("enum E { A(i32), B(i32) }\nfn f(e: E) -> i32 { match e { .A(x) | .B(x) => x } }", v32, "or_pattern_bindings")
+    expect_err("fn f(o: Option<i32>) -> i32 { match o { .Bogus => 0, _ => 1 } }", v32, "unknown_variant")
+    expect_err("enum E { A(i32), B }\nfn f(e: E) -> i32 { match e { .Bogus => 0, _ => 1 } }", v32, "unknown_variant")
+    expect_err("enum E { A(i32), B }\nenum F { A(i32), B }\nfn f(e: E) -> i32 { match e { F.A(x) => x, _ => 0 } }", v32, "pattern_enum_mismatch")
+    expect_err("fn f() -> Option<i32> { Option<i32>.None() }", v32, "arity_mismatch")
+    expect_err("fn f() -> i32 {\n let x: Option<i32> = .Some(1)\n let .Some(x) = x else { return 0 }\n x\n}", v32, "let_else_shadow")
+
+    let nd = compile("fn f(o: Option<i32>) -> i32 {\n let .Some(v) = o else { let _ = 1 }\n v\n}", v32)
+    assert !nd.ok
+    let nd_is_err = for d in nd.diagnostics {
+        if d.code == "let_else_must_diverge" && (d.severity is .Error) { break true }
+    } else { false }
+    assert nd_is_err
+
+    expect_err("fn f(o: Option<i32>) -> i32 {\n let x: i32 = if o is .Some(v) { v }\n x\n}", v32, "type_mismatch")
+    expect_err("enum Node { Nil, Cons(i32, Node) }\n@kernel fn k() {}", v32, "recursive_type")
+    assert !compile("enum E { A(i32), B }\nfn f(a: E, b: E) -> bool { a == b }", v32).ok
+    assert !compile("enum E { A(i32), B }\nfn f(a: E) -> u32 { a.to_u32() }", v32).ok
+    assert !compile("enum E { A = 1, B(i32) }\n@kernel fn k() {}", v32).ok
+
+    let _ = compile("enum E { A = -9223372036854775808 }\n@kernel fn k() {}", v32)
+    let _ = compile("enum E { A = 9223372036854775807, B }\n@kernel fn k() {}", v32)
+
+    let _ = expect_ok("""
+    fn f(x: Option<i32>) -> i32 {
+        let a: i32 = 1
+        if x is .None { a = 2 }
+        { a = 3 }
+        a
+    }
+    """, v32)
+
+    let div_m = expect_ok("""
+    fn f(x: Option<i32>) -> i32 {
+        let v = match x {
+            .None => { return -1 }
+            .Some(n) => n + 1
+        }
+        v
+    }
+    """, v32)
+    assert !div_m.msl.contains("void _bm_mv")
+}
+
+test "import preprocessing: dedup, namespace strip, precedence, cycles, and SourceMap" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let line_opts = Options { emit_line_directives: true, ..v32 }
+
+    let cfg = PreprocessConfig.empty()
+    cfg.virtual_files.insert("shared.blood", "namespace lib.shared; const K: i32 = 7\nfn helper() -> i32 { K }\n")
+    let dup_src = "namespace app\nimport \"shared.blood\"\nimport \"shared.blood\"\nstatic_assert(K == 7, \"ok\")\n@kernel fn k(@buffer(0) mut out: Device<i32>) { out[0] = helper() }\n"
+    let dup_res = compile_full(dup_src, "main.blood", line_opts, cfg, [])
+    assert dup_res.ok
+    assert dup_res.msl.contains("#line")
+    assert dup_res.msl.contains("shared.blood")
+
+    let pcfg = PreprocessConfig.empty()
+    pcfg.virtual_files.insert("common.blood", "const WHICH: i32 = 1\n")
+    pcfg.virtual_files.insert("sub/common.blood", "const WHICH: i32 = 2\n")
+    let pres = compile_full("import \"common.blood\"\nstatic_assert(WHICH == 2, \"subdir\")\n@kernel fn k() {}\n", "sub/main.blood", v32, pcfg, [])
+    assert pres.ok
+
+    let ccfg = PreprocessConfig.empty()
+    ccfg.virtual_files.insert("a.blood", "import \"b.blood\"\nconst A: i32 = 1\n")
+    ccfg.virtual_files.insert("b.blood", "import \"a.blood\"\nconst B: i32 = 2\n")
+    let cres = compile_full("import \"a.blood\"\nstatic_assert(A + B == 3, \"cyc\")\n@kernel fn k() {}\n", "entry.blood", v32, ccfg, [])
+    assert cres.ok
+
+    let bad = compile_full("import \"a\" \"b\"\n@kernel fn k() {}\n", "bad.blood", v32, PreprocessConfig.empty(), [])
+    assert !bad.ok && has_diag_code(bad, "pp_import_syntax")
+
+    let ecfg = PreprocessConfig.empty()
+    ecfg.virtual_files.insert("shared_err.blood", "const OK: i32 = 1\nstruct Bad { x: f64 }\n")
+    let eres = compile_full("const TOP: i32 = 0\nimport \"shared_err.blood\"\n@kernel fn k() {}\n", "top.blood", v32, ecfg, [])
+    assert !eres.ok && eres.diagnostics.len() > 0
+    let mapped = format_diagnostic_mapped("top.blood", eres.preprocessed, eres.source_map, eres.diagnostics[0])
+    assert mapped.contains("shared_err.blood:2:")
+}
+
+test "trait, impl, inherent impl, and trait validation diagnostics" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let ok_src = """
+    trait Tr {
+        fn val(self) -> f32
+    }
+    struct S {
+        pub x: f32
+    }
+    impl Tr for S {
+        fn val(self) -> f32 { self.x }
+    }
+    impl S {
+        fn doubled(self) -> f32 { self.x * 2.0 }
+    }
+    fn read_tr<T: Tr>(item: T) -> f32 { item.val() }
+    @kernel fn k(@buffer(0) mut out: Device<f32>) {
+        let s = S { x: 3.0 }
+        out[0] = read_tr<S>(s) + s.doubled()
+    }
+    """
+    let _ = expect_ok(ok_src, v32)
+
+    expect_err("trait T {\n fn a(self) -> i32\n fn b(self) -> i32\n}\nstruct S { pub v: i32 }\nimpl T for S {\n fn a(self) -> i32 { self.v }\n}", v32, "missing_trait_method")
+    expect_err("trait T {\n fn a(self, x: i32) -> i32\n}\nstruct S { pub v: i32 }\nimpl T for S {\n fn a(self) -> i32 { self.v }\n}", v32, "trait_method_mismatch")
+    expect_err("trait T {\n fn a(self) -> i32\n}\nstruct S { pub v: i32 }\nimpl T for S {\n fn a(x: i32) -> i32 { x }\n}", v32, "trait_method_mismatch")
+    expect_err("struct S { pub v: i32 }\nimpl Nope for S {}", v32, "unknown_trait")
+    expect_err("trait T {\n fn a(self) -> i32\n}\ntrait T {\n fn b(self) -> i32\n}", v32, "duplicate_trait")
+    expect_err("trait T {\n fn a(self) -> i32 { 1 }\n}", v32, "trait_default_unsupported")
+}
+
+test "for x in collection iteration and empty array literal rejection" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let basic = expect_ok("""
+    @kernel fn k(@buffer(0) mut out: Device<f32>) {
+        let arr: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        let v = Vec4<f32>(1.0, 2.0, 3.0, 4.0)
+        let s: f32 = 0.0
+        for x in arr { s += x }
+        for c in v { s += c }
+        out[0] = s
+    }
+    """, v32)
+    assert basic.msl.contains("for (uint ")
+
+    let dev = expect_ok("""
+    @kernel fn k(@buffer(0) bufs: Device<[f32; 4]>, @buffer(1) mut out: Device<f32>) {
+        let s: f32 = 0.0
+        for x in bufs[0] { s += x }
+        out[0] = s
+    }
+    """, v32)
+    assert dev.msl.contains("device")
+    assert !dev.msl.contains("const auto& ")
+
+    let pcp = expect_ok("""
+    struct CP {
+        @attribute(0) pub p: Vec4<f32>
+    }
+    struct PatchIn {
+        pub cp: PatchControlPoint<CP>
+    }
+    struct VOut {
+        @position pub pos: Vec4<f32>
+    }
+    @vertex @patch(quad, 4) fn tv(@stage_in pin: PatchIn) -> VOut {
+        let acc = Vec4<f32>(0.0)
+        for pt in pin.cp { acc += pt.p }
+        VOut { pos: acc }
+    }
+    """, v32)
+    assert pcp.msl.contains(".size()")
+
+    let hoist = expect_ok("""
+    struct Wrap {
+        pub arr: [f32; 4]
+    }
+    fn make() -> Wrap {
+        Wrap { arr: [1.0, 2.0, 3.0, 4.0] }
+    }
+    @kernel fn k(@buffer(0) mut out: Device<f32>) {
+        let s: f32 = 0.0
+        for x in make().arr { s += x }
+        out[0] = s
+    }
+    """, v32)
+    let k_pos = hoist.msl.find("void k(")?
+    let k_tail: view str = hoist.msl[k_pos..hoist.msl.len()]
+    assert r2_count_substr(k_tail.to_owned(), "make()") == 1
+
+    expect_err("@kernel fn k() { for x in [] { let _ = x } }", v32, "empty_array_lit")
+}
+
+test "ergonomics, Uniform ternary unwrap, octal literals, and lexer/depth safety" {
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let lam = expect_ok("""
+    @kernel fn k(@buffer(0) mut gate: Device<u32>) {
+        let f = { => gate[0] = 1u }
+        f()
+    }
+    """, v32)
+    assert lam.msl.contains("gate[0u] = 1u;") || lam.msl.contains("gate[0] = 1u;")
+
+    let uni = expect_ok("""
+    @kernel fn k(@buffer(0) mut out: Device<u32>, @thread_position_in_grid tid: u32) {
+        let u1: Uniform<u32> = make_uniform(1u)
+        let u2: Uniform<u32> = make_uniform(2u)
+        let fv: bool = tid > 0u
+        let a = fv ? u1 : 0u
+        let b = fv ? u1 : u2
+        out[tid] = a + b
+    }
+    """, v32)
+    assert uni.msl.contains("static_cast<uint>(u1)")
+    assert !uni.msl.contains("uniform<uint> a")
+    assert !uni.msl.contains("uniform<uint> b")
+
+    let oo = expect_ok("struct Pair { pub first: i32, pub second: i32 }\nfn f() -> Pair { Pair { second: 20, first: 10 } }", v32)
+    assert oo.msl.contains("10, 20")
+
+    let oct = expect_ok("const C: u32 = 0o77u\nfn f() -> i32 { 0o77 }\n@kernel fn k(@buffer(0) mut out: Device<u32>) { out[0] = C }", v32)
+    assert oct.msl.contains("077") && !oct.msl.contains("0o77")
+
+    let bad_oct1 = lex("let x = 0o78")
+    assert has_errors(bad_oct1.diagnostics) && bad_oct1.diagnostics[0].code == "invalid_number"
+    expect_err("fn f() -> f32 { 0o10f }", v32, "invalid_number")
+
+    let _ = lex("\"abc\\")
+    let _ = lex("@host_name(\"abc\\")
+
+    let lp = r2_repeat_byte('(', 400)
+    let rp = r2_repeat_byte(')', 400)
+    let pp_deep = preprocess("#if ${lp}1${rp}\n#endif\n", "deep.blood", v32, PreprocessConfig.empty())
+    assert has_errors(pp_deep.diagnostics)
+    let fn_deep = compile("fn f() -> i32 { ${lp}1${rp} }", v32)
+    assert !fn_deep.ok
+}
+
+test "header emission: SIMD types, verify_layouts, tagged enum skip, escaping, and merging" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    let hsrc = """
+    enum Tag { Empty, Val(i32) }
+    struct WithTag {
+        pub t: Tag
+    }
+    struct SimdRec {
+        pub a: Vec2<f32>
+        pub b: Vec3<i32>
+        pub c: Vec4<u16>
+    }
+    struct PlainInt {
+        pub x: u32
+        pub y: u32
+    }
+    struct WideI64 {
+        pub v: Vec4<i64>
+    }
+    struct PadCollide {
+        pub _pad0: u8
+        pub x: u32
+    }
+    @kernel fn k(
+        @buffer(0) r: Constant<SimdRec>,
+        @buffer(1) p: Constant<PlainInt>,
+        @buffer(2) w: Constant<WideI64>,
+        @buffer(3) c: Constant<PadCollide>,
+        @buffer(4) mut out: Device<u32>,
+    ) {
+        let _ = r.a.x
+        let _ = r.b.x
+        let _ = r.c.x
+        let _ = w.v.x
+        let _ = c._pad0
+        out[0] = p.x + c.x
+    }
+    """
+    let res = expect_ok(hsrc, v32)
+    assert res.blood_header.contains("simd<f32, 2>")
+    assert res.blood_header.contains("simd<i32, 4>")
+    assert res.blood_header.contains("simd<u16, 4>")
+    assert res.blood_header.contains("@derive(Copy)\npub struct SimdRec")
+    assert res.blood_header.contains("@derive(Copy, Eq)\npub struct PlainInt")
+    assert res.blood_header.contains("pub fn verify_layouts() -> bool")
+    assert !res.blood_header.contains("pub struct WithTag")
+    assert !res.c_header.contains("} WithTag;")
+    assert res.c_header.contains("BM_ALIGNAS(32)")
+    assert res.blood_header.contains("pub _pad0: u8\n    pub _pad1: [u8; 3]")
+
+    let r41 = expect_ok("struct HugeI64 { pub v: Vec<i64, 16> }\n@kernel fn k() {}", v41)
+    assert !r41.c_header.contains("} HugeI64;")
+    assert !r41.c_header.contains("simd_long16")
+
+    let sb = std.bytes.Bytes.new()
+    let seen: Set<str> = Set.new()
+    b_emit_const_str(mut sb, mut seen, "ESC", r#"a$b"c\d"#)
+    let esc_out = bytes_into_text(move sb)
+    assert esc_out.contains(r#"a$$b\"c\\d"#)
+
+    let h1 = "namespace m\npub const MIN_REQUIRED_GPU_FAMILY_RAW: u64 = 1007 // MTLGPUFamilyApple7\npub const NEEDS_BARYCENTRICS: bool = false\n"
+    let h2 = "namespace m\npub const MIN_REQUIRED_GPU_FAMILY_RAW: u64 = 1010 // MTLGPUFamilyApple10\npub const NEEDS_BARYCENTRICS: bool = true\n"
+    let b_entries: Vec<(str, str)> = [("a.blood", h1), ("b.blood", h2)]
+    let mb = emit_merged_blood_header(b_entries)
+    assert mb.contains("NEEDS_BARYCENTRICS: bool = true")
+    assert !mb.contains("NEEDS_BARYCENTRICS: bool = false")
+    assert mb.contains("MIN_REQUIRED_GPU_FAMILY_RAW: u64 = 1010")
+    assert !mb.contains("MIN_REQUIRED_GPU_FAMILY_RAW: u64 = 1007")
+
+    let c1 = "typedef struct Foo {\n    uint32_t x;\n} Foo;\n"
+    let c2 = "typedef struct Foo {\n    float x;\n} Foo;\n"
+    let c_entries: Vec<(str, str)> = [("a.blood", c1), ("b.blood", c2)]
+    let mc = emit_merged_c_header(c_entries)
+    assert mc.contains("#error")
+}
+
+test "build_sys format_depfile escaping, deduplication, and snapshots_differ" {
+    let deps: Vec<str> = ["./a.blood", "a.blood", "dir/b c.blood", r"dir/d$e#f.blood", r"dir/h\ i.blood"]
+    let df = format_depfile("out/my:lib .metallib", deps)
+    assert df.contains(r"out/my\:lib\ .metallib:")
+    assert df.contains(r"dir/b\ c.blood")
+    assert df.contains(r"dir/d$$e\#f.blood")
+    assert df.contains(r"dir/h\\\ i.blood")
+    assert r2_count_substr(df, "a.blood") == 1
+
+    let z: [u8; 32] = [0; 32]
+    let z2: [u8; 32] = [0; 32]
+    z2[31] = 1
+    let s1: Map<str, [u8; 32]> = Map.new()
+    s1.insert("a.blood", z)
+    let s2: Map<str, [u8; 32]> = Map.new()
+    s2.insert("a.blood", z)
+    assert !snapshots_differ(s1, s2)
+
+    let s3: Map<str, [u8; 32]> = Map.new()
+    s3.insert("a.blood", z2)
+    assert snapshots_differ(s1, s3)
+
+    let s4: Map<str, [u8; 32]> = Map.new()
+    s4.insert("b.blood", z)
+    assert snapshots_differ(s1, s4)
+
+    let s5: Map<str, [u8; 32]> = Map.new()
+    s5.insert("a.blood", z)
+    s5.insert("b.blood", z)
+    assert snapshots_differ(s1, s5)
+}
+
+test "fmt idempotence, trailing backslash splice guard, multiline define, and quotes" {
+    let raw = "namespace   demo\n@kernel fn k(  @buffer(0) mut out: Device<f32>){\nlet x=1.0\nout[0]=x\n}\n"
+    let f1 = format_blood_shader(raw)
+    let f2 = format_blood_shader(f1)
+    assert f1 == f2
+
+    let sp_src = "// note \\   \nfn f() -> i32 { 1 }\n"
+    let sp_f = format_blood_shader(sp_src)
+    assert format_blood_shader(sp_f) == sp_f
+    assert !sp_f.contains("// note \\\n")
+
+    let def_src = "#define OPEN(x) \\\n    if (x) {\nfn f() -> i32 {\n    1\n}\n"
+    let def_f = format_blood_shader(def_src)
+    assert format_blood_shader(def_f) == def_f
+    assert def_f.contains("#define OPEN(x) \\\n    if (x) {\nfn f()")
+
+    let q_src = "fn f() {\n    let s = \"\"\"\n    raw text {\n    \"\"\"\n    let c = '\"'\n    if true {\n        let x = 1\n    }\n}\n"
+    let q_f = format_blood_shader(q_src)
+    assert format_blood_shader(q_f) == q_f
+    assert q_f.contains("let c = '\"'")
+}
+
+test "lsp lifecycle, didChange last-wins, UTF-16 positions, hover, completion, and shutdown" {
+    let st = LspState.new()
+    let uri = "file:///round2.blood"
+
+    let init_r = lsp_handle_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert init_r.len() == 1 && init_r[0].contains("capabilities") && init_r[0].contains("blood-metal")
+
+    let open_r = lsp_handle_message(mut st, r2_lsp_did_open(uri, "struct Bad { x: f64 }\n"))
+    assert open_r.len() == 1 && open_r[0].contains("unsupported_type")
+
+    let chg_r = lsp_handle_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///round2.blood\",\"version\":2},\"contentChanges\":[{\"text\":\"struct Bad { x: f64 }\"},{\"text\":\"@kernel fn ok() {}\"}]}}")
+    assert chg_r.len() == 1 && chg_r[0].contains("\"diagnostics\":[]")
+
+    // UTF-16: "🚀" is 2 code units, "é" is 1 code unit; `z` in `let z` is at UTF-16 col 48.
+    let _ = lsp_handle_message(mut st, r2_lsp_did_open(uri, "fn f() -> f32 { static_assert(true, \"🚀é\"); let z: f32 = 1.0; z }"))
+    let h_u16 = lsp_handle_message(mut st, r2_lsp_hover(2, uri, 0, 48))
+    assert h_u16.len() == 1 && h_u16[0].contains("float")
+
+    // Local binding `dot` shadows built-in `dot` stdlib hover.
+    let _ = lsp_handle_message(mut st, r2_lsp_did_open(uri, "fn f() -> f32 {\n    let dot: f32 = 1.0\n    dot\n}\n"))
+    let h_dot = lsp_handle_message(mut st, r2_lsp_hover(3, uri, 2, 5))
+    assert h_dot.len() == 1 && h_dot[0].contains("float") && !h_dot[0].contains("**`dot`**")
+
+    // Hover resolves types inside files containing `#define`.
+    let _ = lsp_handle_message(mut st, r2_lsp_did_open(uri, "#define SCALE 2.0\nfn f() -> f32 {\n    let y: f32 = SCALE\n    y\n}\n"))
+    let h_def = lsp_handle_message(mut st, r2_lsp_hover(4, uri, 3, 4))
+    assert h_def.len() == 1 && h_def[0].contains("float")
+
+    // Completions after `@` and `.`.
+    let _ = lsp_handle_message(mut st, r2_lsp_did_open(uri, "@"))
+    let c_at = lsp_handle_message(mut st, r2_lsp_completion(5, uri, 0, 1))
+    assert c_at.len() == 1 && c_at[0].contains("kernel")
+
+    let _ = lsp_handle_message(mut st, r2_lsp_did_open(uri, "."))
+    let c_dot = lsp_handle_message(mut st, r2_lsp_completion(6, uri, 0, 1))
+    assert c_dot.len() == 1 && c_dot[0].contains("Some") && c_dot[0].contains("Threadgroup")
+
+    // Shutdown rejects subsequent requests with -32600; exit marks exited.
+    let sd_r = lsp_handle_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\",\"params\":null}")
+    assert st.shutdown && sd_r.len() == 1 && sd_r[0].contains("\"result\":null")
+
+    let post_r = lsp_handle_message(mut st, r2_lsp_hover(8, uri, 0, 0))
+    assert post_r.len() == 1 && post_r[0].contains("-32600")
+
+    let ex_r = lsp_handle_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    assert st.exited && ex_r.is_empty()
+}
+
+priv fn r3_analyze_json(src: str, opts: Options) -> str needs { std.r#test.Asserts } {
+    let parsed = parse(src)
+    let init: Vec<Diagnostic> = []
+    for d in parsed.diagnostics {
+        init.push(d.clone())
+    }
+    let checked = check_ast(move parsed.ast, move init, opts)
+    if has_errors(checked.diagnostics) {
+        let msg = format_diagnostics("analyze.blood", src, checked.diagnostics)
+        assert msg == ""
+    }
+    assert !has_errors(checked.diagnostics)
+    let applied: Vec<str> = []
+    let reports = analyze_module_memory(checked, applied)
+    format_mem_reports_json(reports, effective_chip_spec(opts))
+}
+
+test "dead-local elimination prunes unused pure locals at -O2 without hiding warnings" {
+    let o2 = Options.default().with_version(.Metal3_2).with_opt_level(2)
+
+    let r_fold = expect_ok(
+        "@kernel fn k(@buffer(0) mut out: Device<f32>) {\n    let fold_v: f32 = 2.0 + 3.0 * 4.0\n    out[0u] = fold_v\n}\n",
+        o2,
+    )
+    assert !r_fold.msl.contains("fold_v")
+    assert r_fold.msl.contains("14.0")
+
+    let r_const = expect_ok(
+        "@kernel fn k(@buffer(0) x: Constant<i32>, @buffer(1) mut out: Device<i32>) {\n    const N: i32 = 16\n    out[0u] = x + N\n}\n",
+        o2,
+    )
+    assert !r_const.msl.contains("constexpr int N")
+    assert !r_const.msl.contains(" N =")
+    assert r_const.msl.contains("x + 16")
+
+    let r_keep = expect_ok(
+        "@kernel fn k() {\n    @volatile let v: i32 = 7\n    @maybe_unused let m: i32 = 3\n    @threadgroup let tg: [f32; 4]\n    const K: i32 = 4\n    static_assert(K == 4, \"ok\")\n}\n",
+        o2,
+    )
+    assert r_keep.msl.contains("volatile int v = 7;")
+    assert r_keep.msl.contains("maybe_unused") && r_keep.msl.contains("int m = 3;")
+    assert r_keep.msl.contains("threadgroup float tg[4];")
+    assert r_keep.msl.contains("constexpr int K = 4;")
+    assert r_keep.msl.contains("static_assert(")
+
+    let r_warn = expect_ok("@kernel fn k() { let unused_x: i32 = 1 }", o2)
+    assert has_warn_code(r_warn, "unused_var")
+    assert !r_warn.msl.contains("unused_x")
+
+    let r_bi = expect_ok(
+        "@kernel fn k(@buffer(0) mut out: Device<f32>, @buffer(1) inp: Device<f32>) {\n    let fold_v = if true { 2.0 + 3.0 * 4.0 } else { -999.0 }\n    out[0u] = inp[0u] + fold_v\n}\n",
+        o2,
+    )
+    assert !r_bi.msl.contains("fold_v")
+    assert r_bi.msl.contains("14.0")
+}
+
+test "apple silicon chip database covers M1-M6 and A14-A20 accurately" {
+    assert all_chip_models().len() >= 45
+
+    assert parse_chip_model("m1") is .Some(.M1)
+    assert parse_chip_model("m3-ultra") is .Some(.M3Ultra)
+    assert parse_chip_model("m3-ultra-60") is .Some(.M3Ultra_60c)
+    if parse_chip_model("m4-max-32") is .Some(c) {
+        assert c.spec().gpu_cores == 32
+    } else {
+        assert false
+    }
+    assert parse_chip_model("m5-ultra") is .Some(.M5Ultra)
+    if parse_chip_model("m5-ultra-64") is .Some(c) {
+        assert c.spec().gpu_cores == 64
+    } else {
+        assert false
+    }
+    assert parse_chip_model("m6") is .Some(.M6)
+    if parse_chip_model("a14") is .Some(c) {
+        assert c.spec().family is .Apple(7)
+    } else {
+        assert false
+    }
+    if parse_chip_model("a19-pro") is .Some(c) {
+        assert c.spec().family is .Apple(10)
+    } else {
+        assert false
+    }
+    if parse_chip_model("a20-pro") is .Some(c) {
+        assert c.spec().family is .Apple(11)
+    } else {
+        assert false
+    }
+    assert parse_chip_model("unknown-gpu") is .None
+
+    let m3u = ChipModel.M3Ultra.spec()
+    assert m3u.gpu_cores == 80
+    assert m3u.dram_bw_gbps_x10 == 8192
+    assert m3u.slc_bytes == 96 * 1024 * 1024
+    assert m3u.has_dynamic_caching
+    assert m3u.die_count == 2
+    assert m3u.dram_ridge_fp32_x10() > 0
+
+    let m1 = ChipModel.M1.spec()
+    assert m1.gpu_cores == 8
+    assert !m1.has_dynamic_caching
+    assert m1.max_concurrent_tgs_per_core(256, 30720, 16) >= 2
+    assert m1.max_concurrent_tgs_per_core(256, 32768, 16) == 1
+
+    let m5u = ChipModel.M5Ultra.spec()
+    assert m5u.gpu_cores == 80
+    assert m5u.dram_bw_gbps_x10 == 12288
+    assert m5u.has_neural_accelerators
+    assert m5u.die_count == 4
+
+    let m6 = ChipModel.M6.spec()
+    assert m6.gpu_cores == 12
+    assert m6.family is .Apple(11)
+    assert m6.has_neural_accelerators
+
+    assert detect_chip_model("Apple M3 Ultra", 80) is .Some(.M3Ultra)
+    assert detect_chip_model("Apple M3 Ultra", 60) is .Some(.M3Ultra_60c)
+
+    let _ = std.json.format_pretty(format_chips_json())?
+    let tbl = format_chips_table()
+    assert tbl.contains("m3-ultra")
+    assert tbl.contains("m5-ultra")
+    assert tbl.contains("m6")
+}
+
+test "memory optimizer __restrict inference at -O2 TBAA vs -O3" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o2 = v32.with_opt_level(2)
+    let o2_noalias = Options { assume_noalias: true, ..o2 }
+    let o3 = Options { opt_level: 3, assume_noalias: true, ..v32 }
+
+    let same = "@kernel fn k(@buffer(0) a: Device<f32>, @buffer(1) mut b: Device<f32>, @thread_position_in_grid i: u32) { b[i] = a[i] }"
+    assert !expect_ok(same, o2).msl.contains("__restrict")
+    assert expect_ok(same, o3).msl.contains("__restrict")
+    assert expect_ok(same, o2_noalias).msl.contains("__restrict")
+
+    let diff = "@kernel fn k(@buffer(0) a: Device<f32>, @buffer(1) mut b: Device<u32>, @thread_position_in_grid i: u32) { b[i] = a[i].to_u32() }"
+    assert expect_ok(diff, o2).msl.contains("__restrict")
+
+    let byte_alias = "@kernel fn k(@buffer(0) a: Device<u8>, @buffer(1) mut b: Device<f32>, @thread_position_in_grid i: u32) { b[i] = a[i].to_f32() }"
+    assert !expect_ok(byte_alias, o2).msl.contains("__restrict")
+}
+
+test "memory optimizer loop-invariant load hoisting and CSE" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o3 = Options { opt_level: 3, assume_noalias: true, ..v32 }
+
+    let hoist_src = """
+    @kernel fn hoist_k(
+        @buffer(0) a: Device<f32>,
+        @buffer(1) w: Device<f32>,
+        @buffer(2) mut out: Device<f32>,
+        @thread_position_in_grid tid: u32,
+    ) {
+        let acc: f32 = 0.0
+        for k in 0u..8u {
+            acc += a[k] + w[0u]
+        }
+        out[tid] = acc
+    }
+    """
+    assert expect_ok(hoist_src, o3).msl.contains("_bm_li_")
+
+    let bar_src = """
+    @kernel fn bar_k(
+        @buffer(0) a: Device<f32>,
+        @buffer(1) w: Device<f32>,
+        @buffer(2) mut out: Device<f32>,
+        @thread_position_in_grid tid: u32,
+    ) {
+        let acc: f32 = 0.0
+        for k in 0u..8u {
+            acc += a[k] + w[0u]
+            threadgroup_barrier(.Threadgroup)
+        }
+        out[tid] = acc
+    }
+    """
+    assert !expect_ok(bar_src, o3).msl.contains("_bm_li_")
+
+    let dyn_src = """
+    @kernel fn dyn_k(
+        @buffer(0) a: Device<f32>,
+        @buffer(1) w: Device<f32>,
+        @buffer(2) n: Constant<u32>,
+        @buffer(3) mut out: Device<f32>,
+        @thread_position_in_grid tid: u32,
+    ) {
+        let acc: f32 = 0.0
+        for k in 0u..n {
+            acc += a[k] + w[0u]
+        }
+        out[tid] = acc
+    }
+    """
+    assert !expect_ok(dyn_src, o3).msl.contains("_bm_li_")
+
+    let cse_src = "@kernel fn cse_k(@buffer(0) src: Device<f32>, @buffer(1) mut out: Device<f32>, @thread_position_in_grid i: u32) { out[i] = src[i] * 2.0 + src[i] }"
+    assert expect_ok(cse_src, o3).msl.contains("_bm_ld_")
+}
+
+test "memory optimizer unroll pragma placement with --emit-lines" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o2_lines = Options { emit_line_directives: true, ..v32.with_opt_level(2) }
+    let o3_rep = Options { opt_level: 3, assume_noalias: true, opt_report: true, ..v32 }
+
+    let src = """
+    @kernel fn sum4(
+        @buffer(0) a: Device<f32>,
+        @buffer(1) mut out: Device<f32>,
+        @thread_position_in_grid tid: u32,
+    ) {
+        let s: f32 = 0.0
+        for k in 0u..4u {
+            s += a[k]
+        }
+        out[tid] = s
+    }
+    """
+    let rl = expect_ok(src, o2_lines)
+    assert rl.msl.contains("#pragma clang loop unroll(full)\n    for (")
+
+    let rr = expect_ok(src, o3_rep)
+    assert !rr.opt_report.is_empty()
+}
+
+test "roofline and data-movement analyzer detects chip-specific bottlenecks" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v40 = Options.default().with_version(.Metal4_0)
+
+    let base_src = """
+    pub struct BigP {
+        pub p: Vec4<f32>
+        pub v: Vec4<f32>
+        pub a: Vec4<f32>
+        pub mass: f32
+        pub life: f32
+        pub f: u32
+        pub pad: u32
+    }
+    @kernel fn k_uncoal(@buffer(0) src: Device<f32>, @buffer(1) mut dst: Device<f32>, @buffer(2) dim: Constant<u32>, @thread_position_in_grid gid: Vec2<u32>) {
+        if gid.x >= dim || gid.y >= dim { return }
+        dst[gid.y * dim + gid.x] = src[gid.x * dim + gid.y]
+    }
+    @kernel fn k_aos(@buffer(0) ps: Device<BigP>, @buffer(1) mut out: Device<f32>, @thread_position_in_grid tid: u32) {
+        out[tid] = ps[tid].mass
+    }
+    @kernel fn k_const(@buffer(0) cfg: Device<f32>, @buffer(1) mut out: Device<f32>, @thread_position_in_grid tid: u32) {
+        out[tid] = cfg[0u]
+    }
+    @kernel fn k_v3(@buffer(0) v3: Device<Vec3<f32>>, @buffer(1) mut out: Device<f32>, @thread_position_in_grid tid: u32) {
+        out[tid] = v3[tid].x
+    }
+    @kernel @max_total_threads_per_threadgroup(16) fn k_sub_max(@buffer(0) mut out: Device<f32>, @thread_position_in_grid tid: u32) {
+        out[tid] = 1.0
+    }
+    @kernel @required_threads_per_threadgroup(16, 1, 1) fn k_sub_req(@buffer(0) mut out: Device<f32>, @thread_position_in_grid tid: u32) {
+        out[tid] = 1.0
+    }
+    @kernel fn k_rbar1(@buffer(0) inp: Device<f32>, @buffer(1) mut out: Device<f32>, @thread_index_in_threadgroup lid: u32) {
+        @threadgroup let s: [f32; 64]
+        s[lid] = inp[lid]
+        threadgroup_barrier(.Threadgroup)
+        threadgroup_barrier(.Threadgroup)
+        out[lid] = s[lid]
+    }
+    @kernel fn k_rbar2() {
+        threadgroup_barrier(.Threadgroup)
+    }
+    """
+    let j_base = r3_analyze_json(base_src, v40.with_chip(.M3))
+    let _ = std.json.format_pretty(j_base)?
+    assert j_base.contains("\"uncoalesced_stride\"")
+    assert j_base.contains("\"aos_strided_read\"")
+    assert j_base.contains("\"promote_to_constant\"")
+    assert j_base.contains("\"vec3_padding_waste\"")
+    assert j_base.contains("\"sub_simd_threadgroup\"")
+    assert j_base.contains("\"redundant_barrier\"")
+
+    let tg_src = """
+    @kernel @max_total_threads_per_threadgroup(256) fn k_tg(@buffer(0) mut out: Device<f32>, @thread_index_in_threadgroup lid: u32) {
+        @threadgroup let buf: [f32; 8192]
+        buf[lid] = 1.0
+        threadgroup_barrier(.Threadgroup)
+        out[lid] = buf[lid]
+    }
+    """
+    let j_m1 = r3_analyze_json(tg_src, v32.with_chip(.M1))
+    let _ = std.json.format_pretty(j_m1)?
+    assert j_m1.contains("\"tg_memory_occupancy_cliff\"")
+    assert !r3_analyze_json(tg_src, v32.with_chip(.M3)).contains("\"tg_memory_occupancy_cliff\"")
+
+    let mm_src = """
+    @kernel fn k_mm(@buffer(0) a: Device<f32>, @buffer(1) b: Device<f32>, @buffer(2) mut c: Device<f32>, @thread_position_in_grid tid: u32) {
+        let acc: f32 = 0.0
+        for i in 0u..4u {
+            for j in 0u..4u {
+                for k in 0u..4u {
+                    acc = acc + a[tid + i * 4u + k] * b[k * 4u + j]
+                }
+            }
+        }
+        c[tid] = acc
+    }
+    """
+    let j_m5 = r3_analyze_json(mm_src, v32.with_chip(.M5))
+    let _ = std.json.format_pretty(j_m5)?
+    assert j_m5.contains("\"use_neural_accelerator\"")
+    assert !r3_analyze_json(mm_src, v32.with_chip(.M3)).contains("\"use_neural_accelerator\"")
+
+    let at_src = """
+    @kernel fn k_at(@buffer(0) mut ctr: Device<Atomic<u32>>) {
+        let _ = atomic_fetch_add_explicit(mut ctr[0u], 1u, .Relaxed)
+    }
+    """
+    let j_u = r3_analyze_json(at_src, v32.with_chip(.M3Ultra))
+    let _ = std.json.format_pretty(j_u)?
+    assert j_u.contains("\"cross_die_ultra_atomics\"")
+    assert !r3_analyze_json(at_src, v32.with_chip(.M3)).contains("\"cross_die_ultra_atomics\"")
+}
+
+test "chip-targeted reflection JSON and Blood header emit tuning constants" {
+    let opts = Options.default().with_version(.Metal3_2).with_chip(.M3Ultra)
+    let res = expect_ok(
+        "@kernel fn k(@buffer(0) a: Device<f32>, @buffer(1) mut b: Device<f32>, @thread_position_in_grid tid: u32) { b[tid] = a[tid] }",
+        opts,
+    )
+    let _ = std.json.format_pretty(res.reflection_json)?
+    assert res.reflection_json.contains("\"target_chip\"")
+    assert res.reflection_json.contains("\"tuning\"")
+    assert res.blood_header.contains("TARGET_CHIP_ID")
+    assert res.blood_header.contains("OPT_TG_1D")
+    assert res.blood_header.contains("OPT_TILE_M")
+}
+
+test "bandwidth_opt example compiles cleanly at -O0, -O2, and -O3 for M3 Ultra" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(example_path("examples/bandwidth_opt.blood"))?
+        let base = Options.default().with_version(.Metal3_2)
+        let r0 = expect_ok(text, base.with_opt_level(0))
+        let r2 = expect_ok(text, base.with_opt_level(2).with_chip(.M3Ultra))
+        let r3 = expect_ok(text, Options { opt_level: 3, assume_noalias: true, ..base.with_chip(.M3Ultra) })
+        assert r0.diagnostics.is_empty()
+        assert r2.diagnostics.is_empty()
+        assert r3.diagnostics.is_empty()
+        assert !r2.msl.contains("dead_k")
+        assert !r3.msl.contains("dead_k")
+        assert r3.msl.contains("__restrict")
+        assert r3.msl.contains("#pragma clang loop")
+        assert r3.msl.contains("_bm_li_")
+        assert r3.msl.contains("_bm_ld_")
+        assert r3.msl.contains("::metal::fma")
+    }
+}
+
+test "round 3 review regressions: DCE and M1 TBAA soundness" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o2 = v32.with_opt_level(2)
+    let o3 = v32.with_opt_level(3)
+
+    // DCE preserves constexpr operand of #pragma clang loop
+    let r_prag = expect_ok(
+        "@kernel fn k(@buffer(0) mut out: Device<f32>) {\n    const U: u32 = 4u\n    #pragma clang loop unroll_count(U)\n    for i in 0u..16u { out[i] = 1.0 }\n}\n",
+        o2,
+    )
+    assert r_prag.msl.contains("constexpr uint U = 4u;")
+
+    // DCE preserves bare-ident match pattern on Auto scrutinee
+    let r_pat = expect_ok(
+        "fn id<T>(v: T) -> T { v }\n@kernel fn k(@buffer(0) mut out: Device<i32>) {\n    let target: i32 = 1\n    let a = id(out[0u])\n    match a {\n        target => { out[0u] = 2 }\n        _ => ()\n    }\n}\n",
+        o2,
+    )
+    assert r_pat.msl.contains("target")
+
+    // DCE preserves potentially trapping div and pointer deref dead locals
+    let r_trap = expect_ok(
+        "@kernel fn k(@buffer(0) p: Device<i32>, @buffer(1) mut out: Device<i32>, @thread_position_in_grid i: u32) {\n    let d = *p\n    let q = out[i] / 0\n    out[i] = 1\n}\n",
+        o2,
+    )
+    assert r_trap.msl.contains(" d =")
+    assert r_trap.msl.contains(" q =")
+
+    // M1 TBAA: Vec4<f32> vs f32 may alias at -O2
+    let r_vec = expect_ok(
+        "@kernel fn k(@buffer(0) src: Device<Vec4<f32>>, @buffer(1) mut dst: Device<f32>) {\n    for k in 0u..4u {\n        let v = src[0u].x\n        dst[0u] = v + 1.0\n    }\n}\n",
+        o2,
+    )
+    assert !r_vec.msl.contains("__restrict")
+    assert !r_vec.msl.contains("_bm_li_")
+
+    // M1 TBAA: Constant<Args> with mutable Device<f32> blocks __restrict at -O2
+    let r_arg = expect_ok(
+        "struct Args { @id(0) mut out: Device<f32> }\n@kernel fn k(@buffer(0) src: Device<f32>, @buffer(1) mut dummy: Device<i32>, @buffer(2) args: Constant<Args>) {\n    for k in 0u..4u {\n        let v = src[0u]\n        args.out[0u] = v + 1.0\n    }\n}\n",
+        o2,
+    )
+    assert !r_arg.msl.contains("__restrict")
+    assert !r_arg.msl.contains("_bm_li_")
+
+    // M1 TBAA: tagged enum vs f32 blocks __restrict at -O2
+    let r_tag = expect_ok(
+        "enum Val { F(f32), I(i32) }\n@kernel fn k(@buffer(0) a: Device<Val>, @buffer(1) mut b: Device<f32>) {\n    b[0u] = 1.0\n}\n",
+        o2,
+    )
+    assert !r_tag.msl.contains("__restrict")
+
+    // M1 skips @visible non-entry functions even at -O3
+    let r_vis = expect_ok(
+        "@visible fn vf(a: Device<f32>, mut b: Device<i32>) { b[0u] = a[0u].to_i32() }\n",
+        o3,
+    )
+    assert !r_vis.msl.contains("__restrict")
+
+    // @restrict on non-pointer is rejected
+    let r_bad_r = compile("@kernel fn k(@buffer(0) @restrict x: f32) {}\n", v32)
+    assert !r_bad_r.ok
+
+    // -O3 enables aggressive __restrict without sticking on downgrade to -O2
+    let same = "@kernel fn k(@buffer(0) a: Device<f32>, @buffer(1) mut b: Device<f32>, @thread_position_in_grid i: u32) { b[i] = a[i] }"
+    assert expect_ok(same, o3).msl.contains("__restrict")
+    assert !expect_ok(same, o3.with_opt_level(2)).msl.contains("__restrict")
+}
+
+test "round 3 review regressions: M2/M3 aliasing, exits, shadowing, and pragmas" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o2 = v32.with_opt_level(2)
+    let o2_lines = Options { emit_line_directives: true, ..o2 }
+
+    // DeviceRef write blocks M2 hoist and M3 CSE
+    let r_ref = expect_ok(
+        "@kernel fn k(@buffer(0) src: Device<f32>, @buffer(1) mut r: DeviceRef<f32>, @buffer(2) mut out: Device<f32>) {\n    for k in 0u..4u {\n        let v = src[0u]\n        r = v + 1.0\n    }\n    let a = src[0u]\n    r = 99.0\n    let b = src[0u]\n    out[0u] = a + b\n}\n",
+        o2,
+    )
+    assert !r_ref.msl.contains("_bm_li_")
+    assert !r_ref.msl.contains("_bm_ld_")
+
+    // *(&dst[0]) write blocks M2 hoist and M3 CSE
+    let r_addr = expect_ok(
+        "@kernel fn k(@buffer(0) src: Device<f32>, @buffer(1) mut dst: Device<f32>, @buffer(2) mut out: Device<f32>) {\n    for k in 0u..4u {\n        let v = src[0u]\n        *(&dst[0u]) = v + 1.0\n    }\n    let a = src[0u]\n    *(&dst[0u]) = 99.0\n    let b = src[0u]\n    out[0u] = a + b\n}\n",
+        o2,
+    )
+    assert !r_addr.msl.contains("_bm_li_")
+    assert !r_addr.msl.contains("_bm_ld_")
+
+    // Shadowed ConstantBuf parameter blocks M2 hoist and M3 CSE
+    let r_shad = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut buf: Device<f32>, @buffer(2) mut out: Device<f32>, @buffer(3) cond: Constant<bool>) {\n    if cond {\n        let src = buf\n        for k in 0u..4u {\n            let v = src[0u]\n            buf[0u] = v + 1.0\n            out[k] = v\n        }\n        let a = src[0u]\n        buf[0u] = 99.0\n        let b = src[0u]\n        out[0u] = a + b\n    }\n}\n",
+        o2,
+    )
+    assert !r_shad.msl.contains("_bm_li_")
+    assert !r_shad.msl.contains("_bm_ld_")
+
+    // Address-taken index (including &({ i })) blocks M2 hoist and M3 CSE
+    let r_ati = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut out: Device<f32>) {\n    let i: u32 = 0u\n    let p = &i\n    for k in 0u..4u {\n        out[k] = src[i]\n        *p = k + 1u\n    }\n    let a = src[i]\n    *p = 0u\n    let b = src[i]\n    out[0u] = a + b\n}\n",
+        o2,
+    )
+    assert !r_ati.msl.contains("_bm_li_")
+    assert !r_ati.msl.contains("_bm_ld_")
+
+    let r_ati_blk = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut out: Device<f32>) {\n    let i: u32 = 0u\n    for k in 0u..4u {\n        out[k] = src[i]\n        let p = &({ i })\n        *p = k + 1u\n    }\n}\n",
+        o2,
+    )
+    assert !r_ati_blk.msl.contains("_bm_li_")
+
+    // Intra-statement exit in Binary/ArrayLit blocks M2 hoist and M3 CSE
+    let r_exit_bin = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut dst: Device<f32>, @buffer(2) n: Constant<u32>, @thread_position_in_grid i: u32) {\n    for k in 0u..4u {\n        let x = (if i >= n {\n            if i >= n { return }\n            0.0\n        } else { 1.0 }) + src[i]\n        dst[k] = x\n    }\n}\n",
+        o2,
+    )
+    assert !r_exit_bin.msl.contains("_bm_li_")
+
+    let r_exit_arr = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut dst: Device<f32>, @buffer(2) n: Constant<u32>, @thread_position_in_grid i: u32) {\n    let g = [if i >= n {\n        if i >= n { return }\n        0.0\n    } else { 1.0 }, src[i]]\n    dst[0u] = g[0u] + src[i]\n}\n",
+        o2,
+    )
+    assert !r_exit_arr.msl.contains("_bm_ld_")
+
+    // Pointer-field index src[idx_p.i] blocks M2 hoist and M3 CSE
+    let r_pf = expect_ok(
+        "struct Idx { i: u32 }\n@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) idx_p: Device<Idx>, @buffer(2) mut dst: Device<Idx>, @buffer(3) mut out: Device<f32>) {\n    for k in 0u..4u {\n        out[k] = src[idx_p.i]\n        dst[0u].i = k + 1u\n    }\n    let a = src[idx_p.i]\n    dst[0u].i = 0u\n    let b = src[idx_p.i]\n    out[0u] = a + b\n}\n",
+        o2,
+    )
+    assert !r_pf.msl.contains("_bm_li_")
+    assert !r_pf.msl.contains("_bm_ld_")
+
+    // Constant<Device<f32>> is not hoisted across mut Device<f32> write
+    let r_cd = expect_ok(
+        "@kernel fn k(@buffer(0) src: Constant<Device<f32>>, @buffer(1) mut dst: Device<f32>, @buffer(2) mut out: Device<f32>) {\n    for k in 0u..4u {\n        let v = src[0u]\n        dst[0u] = v + 1.0\n        out[k] = v\n    }\n}\n",
+        o2,
+    )
+    assert !r_cd.msl.contains("_bm_li_")
+
+    // Potentially infinite while loop blocks M2 hoist
+    let r_wh = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut out: Device<f32>, @buffer(2) n: Constant<u32>, @thread_position_in_grid i: u32) {\n    for k in 0u..4u {\n        while i >= n {}\n        out[k] = src[i]\n    }\n}\n",
+        o2,
+    )
+    assert !r_wh.msl.contains("_bm_li_")
+
+    // #pragma unroll 4 is not split from for by hoisted temp or #line, and #pragma nounroll is not duplicated
+    let r_pu = expect_ok(
+        "@kernel fn k(@buffer(0) src: ConstantBuf<f32>, @buffer(1) mut out: Device<f32>) {\n    #pragma unroll 4\n    for k in 0u..4u { out[k] = src[0u] }\n}\n",
+        o2_lines,
+    )
+    assert r_pu.msl.contains("#pragma unroll 4\n    for (")
+    assert !r_pu.msl.contains("#pragma clang loop")
+
+    let r_pnu = expect_ok(
+        "@kernel fn k(@buffer(0) a: Device<f32>, @buffer(1) mut out: Device<f32>, @thread_position_in_grid i: u32) {\n    let s: f32 = 0.0\n    #pragma nounroll\n    for k in 0u..4u { s += a[k] }\n    out[i] = s\n}\n",
+        o2,
+    )
+    assert !r_pnu.msl.contains("#pragma clang loop")
+}
+
+test "round 3 review regressions: chips, roofline, sticky options, and headers" {
+    let m1 = ChipModel.M1.spec()
+    assert m1.dram_bw_gbps_x10 == 683
+    assert m1.has_mesh_shaders
+    assert ChipModel.M4Pro.spec().dram_bw_gbps_x10 == 2731
+
+    let a20p = ChipModel.A20Pro.spec()
+    assert a20p.mem_bus_bits == 96
+    assert a20p.dram_bw_gbps_x10 == 1152
+    assert a20p.gpu_cores == 7
+
+    assert parse_chip_model("m1(7-core)") is .Some(.M1_7c)
+    assert parse_chip_model("Apple A14 Bionic (4-core GPU)") is .Some(.A14)
+    assert parse_gpu_family("Apple M3 Ultra") is .Some(.Apple(9))
+
+    assert detect_chip_model("Intel(R) Core(TM) m3-7Y32 CPU @ 1.10GHz", 0) is .None
+    assert detect_chip_model("Apple M6 Pro", 20) is .None
+    assert detect_chip_model("Apple M4 Ultra", 80) is .None
+
+    let base = Options.default().with_version(.Metal3_2)
+    assert base.with_chip(.M5).with_chip(.M1).gpu_family is .Apple(7)
+    assert base.with_chip(.M5).with_chip(.Any).gpu_family is .Any
+    assert base.with_gpu_family(.Apple(10)).with_chip(.M1).gpu_family is .Apple(10)
+
+    let synth = ChipSpec { max_regs_per_thread_32b: 0, ..m1 }
+    assert synth.max_concurrent_tgs_per_core(32, 0, std.u64.MAX) == 0
+
+    // 0-byte compute kernel classifies as compute_fp32 (not dram_bandwidth)
+    let j_comp = r3_analyze_json(
+        "@kernel fn k(@thread_position_in_grid i: u32) {\n    let x = i.to_f32() * 2.0 + 1.0\n    let _ = x * x\n}\n",
+        base.with_chip(.M3),
+    )
+    assert j_comp.contains("\"compute_fp32\"")
+
+    // M5 Max dual-die atomic mentions Fusion Architecture; M3 Ultra mentions UltraFusion
+    let at_src = "@kernel fn k(@buffer(0) mut ctr: Device<Atomic<u32>>) { let _ = atomic_fetch_add_explicit(mut ctr[0u], 1u, .Relaxed) }"
+    assert r3_analyze_json(at_src, base.with_chip(.M5Max)).contains("Fusion Architecture")
+    assert r3_analyze_json(at_src, base.with_chip(.M3Ultra)).contains("UltraFusion")
+
+    // @host_name with newline does not break out of Blood header comment
+    let r_hn = expect_ok("@kernel @host_name(\"a\\nb\") fn k() {}\n", base)
+    assert !r_hn.blood_header.contains("// entry: a\nb")
+}
+
+priv fn r4_assert_fmt_raw(id: str, want_raw: u64) needs { std.r#test.Asserts } {
+    if lookup_quant_format(id) is .Some(spec) {
+        assert spec.mtl_tensor_dtype_raw == want_raw
+    } else {
+        assert false
+    }
+}
+
+priv fn r4_assert_fmt_min_os(id: str, want_os: u32) needs { std.r#test.Asserts } {
+    if lookup_quant_format(id) is .Some(spec) {
+        assert spec.min_macos_os == want_os
+    } else {
+        assert false
+    }
+}
+
+priv fn r4_helper_bounds(msl: str, marker: str) -> (u64, u64) needs { std.r#test.Asserts } {
+    let start_opt: Option<u64> = try { .Some(msl.find(marker)?) } catch { NotFound { .. } => .None }
+    let .Some(start) = start_opt else {
+        assert marker == "missing helper"
+        return (0, 0)
+    }
+    let end_opt: Option<u64> = try { .Some(msl.find_from("\n}\n", start)?) } catch { NotFound { .. } => .None }
+    (start, end_opt ?? msl.len())
+}
+
+priv fn r4_helper_contains(msl: str, marker: str, needle: str) -> bool needs { std.r#test.Asserts } {
+    let bounds = r4_helper_bounds(msl, marker)
+    let hit_opt: Option<u64> = try { .Some(msl.find_from(needle, bounds.0)?) } catch { NotFound { .. } => .None }
+    if hit_opt is .Some(hit) {
+        hit + needle.len() <= bounds.1
+    } else {
+        false
+    }
+}
+
+priv fn r4_helper_inf_returns_255(msl: str, marker: str) -> bool needs { std.r#test.Asserts } {
+    let bounds = r4_helper_bounds(msl, marker)
+    let cmp_opt: Option<u64> = try { .Some(msl.find_from(">= 0x7F800000u", bounds.0)?) } catch { NotFound { .. } => .None }
+    let .Some(cmp_pos) = cmp_opt else { return false }
+    if cmp_pos >= bounds.1 { return false }
+    let semi_opt: Option<u64> = try { .Some(msl.find_from(";", cmp_pos)?) } catch { NotFound { .. } => .None }
+    let .Some(semi_pos) = semi_opt else { return false }
+    if semi_pos >= bounds.1 { return false }
+    let ret_opt: Option<u64> = try { .Some(msl.find_from("255u", cmp_pos)?) } catch { NotFound { .. } => .None }
+    if ret_opt is .Some(ret_pos) {
+        ret_pos < semi_pos
+    } else {
+        false
+    }
+}
+
+priv fn r4_analyze(src: str, opts: Options) -> Vec<KernelMemReport> needs { std.r#test.Asserts } {
+    let parsed = parse(src)
+    let init: Vec<Diagnostic> = []
+    for d in parsed.diagnostics {
+        init.push(d.clone())
+    }
+    let checked = check_ast(move parsed.ast, move init, opts)
+    if has_errors(checked.diagnostics) {
+        let msg = format_diagnostics("analyze.blood", src, checked.diagnostics)
+        assert msg == ""
+    }
+    assert !has_errors(checked.diagnostics)
+    let applied: Vec<str> = []
+    analyze_module_memory(checked, applied)
+}
+
+test "quant format database covers all 25 formats and Apple9/10/11 hardware mapping" {
+    let fmts = all_quant_formats()
+    assert fmts.len() == 25
+
+    r4_assert_fmt_raw("f32", 3)
+    r4_assert_fmt_raw("f16", 16)
+    r4_assert_fmt_raw("bf16", 121)
+    r4_assert_fmt_raw("i8", 45)
+    r4_assert_fmt_raw("u8", 49)
+    r4_assert_fmt_raw("int4", 143)
+    r4_assert_fmt_raw("uint4", 144)
+    r4_assert_fmt_raw("int2", 150)
+    r4_assert_fmt_raw("uint2", 149)
+    r4_assert_fmt_raw("fp8_e4m3", 142)
+    r4_assert_fmt_raw("fp8_e5m2", 141)
+    r4_assert_fmt_raw("fp8_ue8m0", 145)
+    r4_assert_fmt_raw("fp4_e2m1", 148)
+    r4_assert_fmt_raw("mxfp4", 148)
+    r4_assert_fmt_raw("mxfp8", 142)
+    r4_assert_fmt_raw("nvfp4", 148)
+    assert lookup_quant_format("unknown_quant_fmt") is .None
+
+    let m6 = ChipModel.M6.spec()
+    let m5 = ChipModel.M5.spec()
+    let m3 = ChipModel.M3.spec()
+    let m3u = ChipModel.M3Ultra.spec()
+    let m1 = ChipModel.M1.spec()
+    assert m6.has_native_fp8
+    assert ChipModel.A20.spec().has_native_fp8
+    assert ChipModel.A20Pro.spec().has_native_fp8
+    assert !m5.has_native_fp8
+    assert !m3u.has_native_fp8
+    assert !m1.has_native_fp8
+
+    assert quant_hw_mapping("mxfp8_e4m3", m6).backend == "neural_accelerator_fp8"
+    assert quant_hw_mapping("mxfp8_e4m3", m5).backend == "neural_accelerator"
+    assert quant_hw_mapping("mxfp8_e4m3", m3).backend == "simdgroup_matrix"
+    assert quant_hw_mapping("nvfp4", m5).backend == "unpack_then_neural_accelerator"
+    assert quant_hw_mapping("nvfp4", m6).backend == "unpack_then_neural_accelerator"
+    assert quant_hw_mapping("nvfp8_e4m3", m6).backend == "epilogue_scaled_neural_accelerator_fp8"
+
+    let tbl = format_quant_table(m6)
+    assert tbl.contains("mxfp4") && tbl.contains("nvfp4") && tbl.contains("neural_accelerator_fp8")
+    let _ = std.json.format_pretty(format_quant_json(m6))?
+}
+
+test "first-class OCP MX tensor shorthands desugar to UE8M0 block-32 and NVFP gives clear error" {
+    let v41 = Options.default().with_version(.Metal4_1)
+    let mx_src = """
+    @kernel fn k_mx(
+        @buffer(0) a4: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+        @buffer(1) a8: Tensor<Device<Mxfp8>, Dextents<i32, 2>>,
+        @buffer(2) a5: Tensor<Device<Mxfp8E5m2>, Dextents<i32, 2>>,
+        @buffer(3) i8t: Tensor<Device<Mxint8>, Dextents<i32, 2>>,
+        @buffer(4) i4t: Tensor<Device<Mxint4>, Dextents<i32, 2>>,
+        @buffer(5) i2t: Tensor<Device<Mxint2>, Dextents<i32, 2>>,
+        @buffer(6) mut out: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const d32 = matmul2d_descriptor(32, 32, 32, false, true)
+        let op: MatMul2d<d32, ExecutionSimdgroup>
+        op.run(a4, a4, out)
+        let _ = a8
+        let _ = a5
+        let _ = i8t
+        let _ = i4t
+        let _ = i2t
+    }
+    """
+    let r_mx = expect_ok(mx_src, v41)
+    let want_bw = "tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>"
+    assert r_mx.msl.contains("tensor<device metal_fp4_e2m1_format, dextents<int, 2>, tensor_handle, $want_bw>")
+    assert r_mx.msl.contains("tensor<device metal_fp8_e4m3_format, dextents<int, 2>, tensor_handle, $want_bw>")
+    assert r_mx.msl.contains("tensor<device metal_fp8_e5m2_format, dextents<int, 2>, tensor_handle, $want_bw>")
+    assert r_mx.msl.contains("tensor<device int8_t, dextents<int, 2>, tensor_handle, $want_bw>")
+    assert r_mx.msl.contains("tensor<device int4b_format, dextents<int, 2>, tensor_handle, $want_bw>")
+    assert r_mx.msl.contains("tensor<device int2b_format, dextents<int, 2>, tensor_handle, $want_bw>")
+    assert r_mx.reflection_json.contains("\"quantization\": \"mxfp4\"")
+
+    let nv4_src = "@kernel fn k(@buffer(0) a: Tensor<Device<Nvfp4>, Dextents<i32, 2>>) { let _ = a }\n"
+    let r_nv4 = compile(nv4_src, v41)
+    assert !r_nv4.ok
+    assert has_diag_code(r_nv4, "nvfp_not_native_plane")
+    let nv4_msg = format_diagnostics("nv4.blood", nv4_src, r_nv4.diagnostics)
+    assert nv4_msg.contains("UE8M0") || nv4_msg.contains("Fp8Ue8m0")
+    expect_err("@kernel fn k(@buffer(0) a: Tensor<Device<Nvfp8>, Dextents<i32, 2>>) { let _ = a }\n", v41, "nvfp_not_native_plane")
+}
+
+test "MPP Conv2d dtype validation, slice, Dextents/TensorBlockwise ctors, and SimdgroupMatrix" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    let conv_ok = """
+    @kernel fn k_conv_ok(
+        @buffer(0) a16: Tensor<Device<f16>, Dextents<i32, 4>>,
+        @buffer(1) w16: Tensor<Device<f16>, Dextents<i32, 4>>,
+        @buffer(2) mut d16: Tensor<Device<f16>, Dextents<i32, 4>>,
+        @buffer(3) abf: Tensor<Device<bf16>, Dextents<i32, 4>>,
+        @buffer(4) wbf: Tensor<Device<bf16>, Dextents<i32, 4>>,
+        @buffer(5) mut df32: Tensor<Device<f32>, Dextents<i32, 4>>,
+        @buffer(6) ai8: Tensor<Device<i8>, Dextents<i32, 4>>,
+        @buffer(7) wi8: Tensor<Device<i8>, Dextents<i32, 4>>,
+        @buffer(8) mut di32: Tensor<Device<i32>, Dextents<i32, 4>>,
+    ) {
+        const desc = convolution2d_descriptor(Vec4<i32>(16, 8, 8, 1), Vec4<i32>(16, 8, 8, 1), Vec2<i32>(3, 3))
+        let conv: Conv2d<desc, ExecutionSimdgroups<4>>
+        conv.run(a16, w16, d16)
+        conv.run(abf, wbf, df32)
+        conv.run(ai8, wi8, di32)
+    }
+    """
+    let _ = expect_ok(conv_ok, v41)
+
+    let conv_fp8 = """
+    @kernel fn k(
+        @buffer(0) a: Tensor<Device<Fp8E4m3>, Dextents<i32, 4>>,
+        @buffer(1) w: Tensor<Device<Fp8E4m3>, Dextents<i32, 4>>,
+        @buffer(2) mut d: Tensor<Device<f32>, Dextents<i32, 4>>,
+    ) {
+        const desc = convolution2d_descriptor(Vec4<i32>(16, 8, 8, 1), Vec4<i32>(16, 8, 8, 1), Vec2<i32>(3, 3))
+        let conv: Conv2d<desc, ExecutionSimdgroups<4>>
+        conv.run(a, w, d)
+    }
+    """
+    expect_err(conv_fp8, v41, "mpp_unsupported_dtypes")
+
+    let conv_scaled = """
+    @kernel fn k(
+        @buffer(0) a: Tensor<Device<i8>, Dextents<i32, 4>>,
+        @buffer(1) w: Tensor<Device<i8>, Dextents<i32, 4>, TensorHandle, TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1, 1, 1>>,
+        @buffer(2) mut d: Tensor<Device<f32>, Dextents<i32, 4>>,
+    ) {
+        const desc = convolution2d_descriptor(Vec4<i32>(16, 8, 8, 1), Vec4<i32>(16, 8, 8, 1), Vec2<i32>(3, 3))
+        let conv: Conv2d<desc, ExecutionSimdgroups<4>>
+        conv.run(a, w, d)
+    }
+    """
+    expect_err(conv_scaled, v41, "mpp_scaled_operand")
+
+    let conv_const = """
+    @kernel fn k(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 4>>,
+        @buffer(1) w: Tensor<Constant<f16>, Dextents<i32, 4>>,
+        @buffer(2) mut d: Tensor<Device<f16>, Dextents<i32, 4>>,
+    ) {
+        const desc = convolution2d_descriptor(Vec4<i32>(16, 8, 8, 1), Vec4<i32>(16, 8, 8, 1), Vec2<i32>(3, 3))
+        let conv: Conv2d<desc, ExecutionSimdgroups<4>>
+        conv.run(a, w, d)
+    }
+    """
+    expect_err(conv_const, v41, "mpp_constant_operand")
+
+    let ctors_src = """
+    @kernel fn k_ctors(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) mut scales: Device<u8>,
+        @buffer(2) u4t: Tensor<Device<UInt4b>, Dextents<i32, 2>>,
+        @buffer(3) u2t: Tensor<Device<UInt2b>, Dextents<i32, 2>>,
+        @buffer(4) mut out: Device<Packed4<u8>>,
+    ) {
+        let sl = a.slice<32, 32>(0, 0)
+        let ext = Dextents<i32, 2>(32, 32)
+        let bw = TensorBlockwise<TensorPlaneScales, Device<Fp8Ue8m0>, 32, 1>(scales)
+        let v4 = Vec4<f32>(1.0, -2.0, 3.0, 4.0)
+        let pk = pack<i8>(v4)
+        out[0u] = as_type<Packed4<u8>>(pk.as_storage_type())
+        let _ = sl
+        let _ = ext
+        let _ = bw
+        let _ = u4t
+        let _ = u2t
+    }
+    """
+    let r_ct = expect_ok(ctors_src, v41)
+    assert r_ct.msl.contains("slice<32, 32>(0, 0)")
+    assert r_ct.msl.contains("dextents<int, 2>(32, 32)")
+    assert r_ct.msl.contains("tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>(scales)")
+    assert r_ct.msl.contains("uint4b_format") && r_ct.msl.contains("uint2b_format")
+
+    expect_err(
+        "@kernel fn k(@buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>) { let _ = a.static_slice<32, 32>(0, 0) }\n",
+        v41,
+        "tensor_use_slice",
+    )
+
+    expect_err("@kernel fn k() { let m: SimdgroupMatrix<i32, 8, 8>\n let _ = m }\n", v32, "invalid_simdgroup_matrix_elem")
+    expect_err("@kernel fn k() { let m: SimdgroupMatrix<f16, 16, 16>\n let _ = m }\n", v32, "invalid_simdgroup_matrix_dim")
+}
+
+test "quant helper built-ins emit clean MSL helpers on demand" {
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    let r_plain = expect_ok("@kernel fn k(@buffer(0) mut out: Device<f32>) { out[0u] = 1.0 }\n", v41)
+    assert !r_plain.msl.contains("_bm_ue8m0_to_f32")
+    assert !r_plain.msl.contains("#include <metal_packed_numeric>")
+
+    let r_ue = expect_ok("@kernel fn k(@buffer(0) mut out: Device<f32>) { out[0u] = ue8m0_to_f32(127u8) }\n", v41)
+    assert r_ue.msl.contains("_bm_ue8m0_to_f32")
+    assert !r_ue.msl.contains("_bm_nvfp4_unpack16_f16")
+
+    let r_nv = expect_ok(
+        "@kernel fn k(@buffer(0) q: Device<PackedVec<u8, 8>>, @buffer(1) mut out: Device<f16>) {\n    let v = nvfp4_unpack16_f16(q[0u], 0x38u8)\n    out[0u] = v[0u]\n}\n",
+        v41,
+    )
+    assert r_nv.msl.contains("_bm_nvfp4_unpack16_f16")
+    assert r_nv.msl.contains("#include <metal_packed_numeric>")
+
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(example_path("examples/quantized_nvfp_mxfp.blood"))?
+        let r_ex = expect_ok(text, v41)
+        assert r_ex.diagnostics.is_empty()
+        assert r_ex.msl.contains("gemm_mxfp4")
+        assert r_ex.msl.contains("gemm_nvfp4")
+        assert r_ex.msl.contains("quant_helpers_roundtrip")
+    }
+}
+
+test "roofline analyzer computes accurate MatMul2d traffic, FLOPs, and quant findings" {
+    let v41_m5 = Options.default().with_version(.Metal4_1).with_chip(.M5)
+    let v41_m6 = Options.default().with_version(.Metal4_1).with_chip(.M6)
+
+    let mx4_src = """
+    @kernel fn gemm_mxfp4(
+        @buffer(0) a: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 32, false, true)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let bf16_src = """
+    @kernel fn gemm_bf16(
+        @buffer(0) a: Tensor<Device<bf16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<bf16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 32, false, true)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_mx4 = r4_analyze(mx4_src, v41_m5)
+    let rep_bf16 = r4_analyze(bf16_src, v41_m5)
+    assert rep_mx4.len() == 1 && rep_bf16.len() == 1
+    assert rep_mx4[0].matrix_ops > 0
+    assert rep_mx4[0].bytes_read > 0
+    assert rep_mx4[0].bytes_read < rep_bf16[0].bytes_read
+
+    let mx8_src = """
+    @kernel fn gemm_mxfp8(
+        @buffer(0) a: Tensor<Device<Mxfp8E4m3>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<Mxfp8E4m3>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 32, false, true)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_mx8_m5 = r4_analyze(mx8_src, v41_m5)
+    let rep_mx8_m6 = r4_analyze(mx8_src, v41_m6)
+    assert rep_mx8_m5.len() == 1 && rep_mx8_m6.len() == 1
+    assert rep_mx8_m5[0].hw_backend == "neural_accelerator"
+    assert rep_mx8_m6[0].hw_backend == "neural_accelerator_fp8"
+
+    let thr_src = """
+    @kernel fn k_thr(
+        @buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 4>>,
+        @buffer(1) b: Tensor<Device<f16>, Extents<i32, 4, 16>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Extents<i32, 4, 4>>,
+    ) {
+        const desc = matmul2d_descriptor(4, 4, 16)
+        let op: MatMul2d<desc, ExecutionThread>
+        op.run(a, b, c)
+    }
+    """
+    let j_thr = r3_analyze_json(thr_src, v41_m5)
+    assert j_thr.contains("\"matmul2d_thread_scope_in_compute\"")
+}
+
+test "round 4 review regressions: int8 traits, packed 4.1 gate, mxuint, quant MSL, and arg checks" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let v40 = Options.default().with_version(.Metal4_0)
+    let v41 = Options.default().with_version(.Metal4_1)
+
+    // Critical #1: C++17 integer traits compile on Metal 3.2 and keep int8_t distinct from char.
+    let tr_src = """
+    @kernel fn k_traits(@buffer(0) mut out: Device<u32>) {
+        let a = is_signed_v<int8_t>
+        let b = is_integral_v<uint8_t>
+        let c = is_same_v<char, int8_t>
+        out[0u] = (a && b && !c) ? 1u : 0u
+    }
+    """
+    let r_tr = expect_ok(tr_src, v32)
+    assert r_tr.msl.contains("is_signed_v<int8_t>")
+    assert r_tr.msl.contains("is_integral_v<uint8_t>")
+    assert r_tr.msl.contains("is_same_v<char, int8_t>")
+
+    // PackedNumeric<i8, 4> and PackedInt8b<4> require Metal 4.1 (rejected on Metal 4.0).
+    expect_err("@kernel fn k() { let p: PackedNumeric<i8, 4>\n let _ = p }\n", v40, "version_required")
+    expect_err("@kernel fn k() { let p: PackedInt8b<4>\n let _ = p }\n", v40, "version_required")
+
+    // High #6: mxuint* formats accumulate in f32 and carry min_macos_os == 270000.
+    let m3 = ChipModel.M3.spec()
+    let m5 = ChipModel.M5.spec()
+    let m6 = ChipModel.M6.spec()
+    for id in ["mxuint8", "mxuint4", "mxuint2"] {
+        assert quant_hw_mapping(id, m3).preferred_accum == "f32"
+        assert quant_hw_mapping(id, m5).preferred_accum == "f32"
+        assert quant_hw_mapping(id, m6).preferred_accum == "f32"
+        r4_assert_fmt_min_os(id, 270000)
+    }
+
+    // High #4/5 & Medium #1/2: emitted quant helper MSL invariants.
+    let qh_src = """
+    @kernel fn k_qh(
+        @buffer(0) q: Device<PackedVec<u8, 8>>,
+        @buffer(1) mut out_p: Device<PackedVec<u8, 8>>,
+        @buffer(2) mut out_u: Device<u8>,
+    ) {
+        let v = mxfp4_unpack16_f16(q[0u], 128u8)
+        out_p[0u] = mxfp4_pack16_f16(v, 128u8)
+        out_u[0u] = nvfp4_compute_scale_e4m3(12.0, 1.0)
+        out_u[1u] = mx_shared_exp_ue8m0(12.0, 2i32)
+        out_u[2u] = f32_to_ue8m0(1.5)
+    }
+    """
+    let r_qh = expect_ok(qh_src, v41)
+    assert r4_helper_contains(r_qh.msl, "_bm_mxfp4_unpack16_f16(packed_vec", "unpack<float>")
+    assert r4_helper_contains(r_qh.msl, "_bm_mxfp4_pack16_f16(vec", "254u -")
+    assert !r4_helper_contains(r_qh.msl, "_bm_mxfp4_pack16_f16(vec", "1.0f / s")
+    assert !r4_helper_contains(r_qh.msl, "_bm_nvfp4_compute_scale_e4m3(float", "isnan(")
+    assert r4_helper_inf_returns_255(r_qh.msl, "_bm_mx_shared_exp_ue8m0(float")
+    assert r4_helper_inf_returns_255(r_qh.msl, "_bm_f32_to_ue8m0(float")
+
+    // Medium #3: quant helper argument type checks reject mismatched element/packed vector types.
+    expect_err(
+        "@kernel fn k(@buffer(0) v: Device<Vec<f32, 16>>, @buffer(1) mut out: Device<PackedVec<u8, 8>>) { out[0u] = nvfp4_pack16_f16(v[0u], 0x38u8) }\n",
+        v41,
+        "type_mismatch",
+    )
+    expect_err(
+        "@kernel fn k(@buffer(0) q: Device<Vec<u8, 8>>, @buffer(1) mut out: Device<Vec<f16, 16>>) { out[0u] = nvfp4_unpack16_f16(q[0u], 0x38u8) }\n",
+        v41,
+        "type_mismatch",
+    )
+    expect_err(
+        "@kernel fn k(@buffer(0) v: Device<Vec<i32, 4>>, @buffer(1) mut out: Device<u8>) { out[0u] = pack_int2x4(v[0u]) }\n",
+        v41,
+        "type_mismatch",
+    )
+
+    // Medium #6: Nvfp4 passed to MatMul2d.run reports nvfp_not_native_plane without cascading mpp_unsupported_dtypes.
+    let nv_mm_src = """
+    @kernel fn k_nv_mm(
+        @buffer(0) a: Tensor<Device<Nvfp4>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<Nvfp4>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 32, false, true)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let r_nv_mm = compile(nv_mm_src, v41)
+    assert !r_nv_mm.ok
+    assert has_diag_code(r_nv_mm, "nvfp_not_native_plane")
+    assert !has_diag_code(r_nv_mm, "mpp_unsupported_dtypes")
+}
+
+test "round 4 review regressions: per-kernel desc scoping and MatMul2d traffic accounting" {
+    let v41_m5 = Options.default().with_version(.Metal4_1).with_chip(.M5)
+
+    // High #3: two kernels sharing `const desc` name report distinct matrix_ops (K=32 is 2x K=16).
+    let two_src = """
+    @kernel fn gemm_k32(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 32)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    @kernel fn gemm_k16(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 16)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_two = r4_analyze(two_src, v41_m5)
+    assert rep_two.len() == 2
+    assert rep_two[0].fn_name == "gemm_k32" && rep_two[1].fn_name == "gemm_k16"
+    assert rep_two[1].matrix_ops > 0
+    assert rep_two[0].matrix_ops == rep_two[1].matrix_ops * 2
+
+    // Medium #4: Threadgroup<f16> MatMul2d inputs do not count as global bytes_read.
+    let tg_mm_src = """
+    @kernel fn k_tg_mm(@buffer(0) mut c: Tensor<Device<f32>, Extents<i32, 16, 16>>) {
+        @threadgroup let tg_a: [f16; 256]
+        @threadgroup let tg_b: [f16; 256]
+        let t_a = Tensor<Threadgroup<f16>, Extents<i32, 16, 16>, TensorInline>(tg_a, Extents<i32, 16, 16>())
+        let t_b = Tensor<Threadgroup<f16>, Extents<i32, 16, 16>, TensorInline>(tg_b, Extents<i32, 16, 16>())
+        const desc = matmul2d_descriptor(16, 16, 16)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(t_a, t_b, c)
+    }
+    """
+    let rep_tg = r4_analyze(tg_mm_src, v41_m5)
+    assert rep_tg.len() == 1
+    assert rep_tg[0].matrix_ops > 0
+    assert rep_tg[0].bytes_read == 0
+
+    // Medium #4: MultiplyAccumulate reads the Device destination tensor C, raising bytes_read vs Multiply.
+    let mul_src = """
+    @kernel fn k_mul(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 16, false, false, false, .Multiply)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let mac_src = """
+    @kernel fn k_mac(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(32, 32, 16, false, false, false, .MultiplyAccumulate)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_mul = r4_analyze(mul_src, v41_m5)
+    let rep_mac = r4_analyze(mac_src, v41_m5)
+    assert rep_mul.len() == 1 && rep_mac.len() == 1
+    assert rep_mac[0].bytes_read > rep_mul[0].bytes_read
+}
+
+priv fn r5_analyze_render(src: str, opts: Options) -> Vec<StageRenderReport> needs { std.r#test.Asserts } {
+    let parsed = parse(src)
+    let init: Vec<Diagnostic> = []
+    for d in parsed.diagnostics {
+        init.push(d.clone())
+    }
+    let checked = check_ast(move parsed.ast, move init, opts)
+    if has_errors(checked.diagnostics) {
+        let msg = format_diagnostics("render_analyze.blood", src, checked.diagnostics)
+        assert msg == ""
+    }
+    assert !has_errors(checked.diagnostics)
+    analyze_module_render(checked)
+}
+
+priv fn r5_has_finding(reports: Vec<StageRenderReport>, code: str) -> bool {
+    for rep in reports {
+        for f in rep.findings {
+            if f.code == code { return true }
+        }
+    }
+    false
+}
+
+priv fn r5_find_report_idx(reports: Vec<StageRenderReport>, fn_name: str) -> Option<u64> {
+    for i in 0..reports.len() {
+        if reports[i].fn_name == fn_name { return .Some(i) }
+    }
+    .None
+}
+
+test "MTLPixelFormat database and TBDR tile budget planner" {
+    let fmts = all_mtl_pixel_formats()
+    assert fmts.len() > 20
+
+    if lookup_mtl_pixel_format("rgba8unorm") is .Some(pf) {
+        assert pf.raw == 70 && pf.bytes_per_block == 4
+        assert !pf.is_hdr && !pf.is_depth && !pf.is_compressed && !pf.deprecated_macos_27
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("rgb10a2unorm") is .Some(pf) {
+        assert pf.raw == 90 && pf.bytes_per_block == 4
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("rg11b10float") is .Some(pf) {
+        assert pf.raw == 92 && pf.bytes_per_block == 4 && pf.is_hdr
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("rg11b10f") is .Some(pf) {
+        assert pf.raw == 92 && pf.is_hdr
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("depth32float") is .Some(pf) {
+        assert pf.raw == 252 && pf.bytes_per_block == 4 && pf.is_depth && !pf.deprecated_macos_27
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("depth24unorm_stencil8") is .Some(pf) {
+        assert pf.raw == 255 && pf.deprecated_macos_27 && pf.is_depth
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("x24_stencil8") is .Some(pf) {
+        assert pf.raw == 262 && pf.deprecated_macos_27
+    } else {
+        assert false
+    }
+    if lookup_mtl_pixel_format("bc7_rgbaunorm") is .Some(pf) {
+        assert pf.raw == 152 && pf.is_compressed
+    } else {
+        assert false
+    }
+    assert lookup_mtl_pixel_format("nonexistent_pixel_format") is .None
+
+    let m1 = ChipModel.M1.spec()
+    let m3u = ChipModel.M3Ultra.spec()
+    let gbuf = ["rgba8unorm", "rg11b10f", "rgb10a2unorm", "depth32float"]
+
+    let b1_m1 = compute_tile_budget(gbuf, 1, m1)
+    assert b1_m1.ok
+    assert b1_m1.color_bytes_per_sample == 12 && b1_m1.depth_bytes_per_sample == 4
+    assert b1_m1.imageblock_sample_bytes_est == 16
+    assert b1_m1.bytes_per_pixel_msaa == 16
+    assert b1_m1.fits_32x32 && b1_m1.fits_32x16 && b1_m1.fits_16x16
+    assert b1_m1.recommended_tile_w == 32 && b1_m1.recommended_tile_h == 32
+    assert b1_m1.dram_saved_mb_1440p_x10 > 0
+    assert b1_m1.dram_saved_mb_4k_x10 > b1_m1.dram_saved_mb_1440p_x10
+    assert b1_m1.deprecated_formats.is_empty()
+
+    let b4_m1 = compute_tile_budget(gbuf, 4, m1)
+    let b4_m3u = compute_tile_budget(gbuf, 4, m3u)
+    assert b4_m1.ok && b4_m3u.ok
+    assert b4_m1.bytes_per_pixel_msaa == 64
+    assert !b4_m1.fits_32x32 && b4_m1.fits_32x16 && b4_m1.fits_16x16
+    assert b4_m1.recommended_tile_w == 32 && b4_m1.recommended_tile_h == 16
+    assert b4_m3u.fits_32x32 && b4_m3u.recommended_tile_w == 32 && b4_m3u.recommended_tile_h == 32
+
+    let b_dep = compute_tile_budget(["rgba8unorm", "depth24unorm_stencil8"], 1, m1)
+    assert !b_dep.deprecated_formats.is_empty()
+
+    assert !compute_tile_budget(["bc7_rgbaunorm"], 1, m1).ok
+    assert compute_tile_budget(["r32uint"], 1, m1).ok
+    assert !compute_tile_budget(["r32uint"], 4, m1).ok
+    assert !compute_tile_budget(["rgba8unorm"], 3, m1).ok
+    assert !compute_tile_budget(["rgba8unorm"], 0, m1).ok
+}
+
+test "render helper built-ins emit on demand and validate strict types" {
+    let v20 = Options.default().with_version(.Metal2_0)
+    let v23 = Options.default().with_version(.Metal2_3)
+    let v32 = Options.default().with_version(.Metal3_2)
+
+    let r_plain = expect_ok("@kernel fn k(@buffer(0) mut out: Device<f32>) { out[0u] = 1.0 }\n", v32)
+    assert !r_plain.msl.contains("_bm_oct_")
+    assert !r_plain.msl.contains("_bm_pack_")
+    assert !r_plain.msl.contains("_bm_visbuf_")
+    assert !r_plain.msl.contains("_bm_morton2d_")
+    assert !r_plain.msl.contains("_bm_simd_compact_")
+
+    let r_oct = expect_ok("@kernel fn k(@buffer(0) mut out: Device<Vec3<f32>>) { out[0u] = oct_decode_f16(oct_encode_f16(Vec3<f32>(0.0, 0.0, 1.0))) }\n", v32)
+    assert r_oct.msl.contains("_bm_oct_encode_f16") && r_oct.msl.contains("_bm_oct_decode_f16")
+    assert !r_oct.msl.contains("_bm_visbuf_") && !r_oct.msl.contains("_bm_morton2d_")
+
+    let r_pack = expect_ok("@kernel fn k(@buffer(0) mut out: Device<Vec3<f32>>) { out[0u] = unpack_rg11b10f(pack_rg11b10f(Vec3<f32>(1.0))) + unpack_rgb9e5(pack_rgb9e5(Vec3<f32>(1.0))) }\n", v32)
+    assert r_pack.msl.contains("_bm_pack_rg11b10f") && r_pack.msl.contains("_bm_unpack_rgb9e5")
+    assert !r_pack.msl.contains("_bm_oct_") && !r_pack.msl.contains("_bm_simd_compact_")
+
+    let r_vb = expect_ok("@kernel fn k(@buffer(0) mut out: Device<u32>) { let v = visbuf_pack(1u, 2u)\n out[0u] = visbuf_cluster(v) + visbuf_prim(v) }\n", v32)
+    assert r_vb.msl.contains("_bm_visbuf_pack") && !r_vb.msl.contains("_bm_oct_")
+
+    let r_cull = expect_ok("""
+    @kernel fn k(@buffer(0) mut out: Device<u32>) {
+        let p = Vec4<f32>(1.0, 0.0, 0.0, 1.0)
+        let a = sphere_outside_plane(Vec4<f32>(0.0, 0.0, 0.0, 1.0), p)
+        let b = aabb_outside_plane(Vec3<f32>(-1.0), Vec3<f32>(1.0), p)
+        let c = cone_backface_culled(Vec3<f32>(0.0), Vec4<f32>(0.0, 0.0, 1.0, 0.5), Vec3<f32>(0.0, 0.0, 5.0))
+        let m = hiz_mip_level(Vec4<f32>(0.0, 0.0, 0.25, 0.25), Vec2<f32>(64.0))
+        let xy = morton2d_decode(morton2d_encode(3u, 4u))
+        out[0u] = (a || b || c || m > 0.0) ? xy.x : xy.y
+    }
+    """, v32)
+    assert r_cull.msl.contains("_bm_sphere_outside_plane") && r_cull.msl.contains("_bm_morton2d_encode")
+    assert !r_cull.msl.contains("_bm_pack_rgb9e5")
+
+    let r_sc = expect_ok("@kernel fn k(@buffer(0) mut out: Device<u32>) { out[0u] = simd_compact_rank(true) + simd_compact_count(true) }\n", v23)
+    assert r_sc.msl.contains("_bm_simd_compact_rank") && r_sc.msl.contains("_bm_simd_compact_count")
+    assert !r_sc.msl.contains("_bm_oct_")
+
+    expect_err("@kernel fn k(@buffer(0) mut out: Device<Vec2<f16>>) { out[0u] = oct_encode_f16(Vec<f16, 3>(1.0f16)) }\n", v32, "type_mismatch")
+    expect_err("@kernel fn k(@buffer(0) mut out: Device<u32>) { out[0u] = visbuf_pack(1u) }\n", v32, "arity_mismatch")
+    expect_err("@kernel fn k(@buffer(0) mut out: Device<u32>) { out[0u] = simd_compact_rank(true) }\n", v20, "version_required")
+}
+
+test "fast-render optimizer R1-R7 rewrites and safe-math guards" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o2 = v32.with_opt_level(2)
+    let o2_safe = Options { math_mode: .Safe, ..o2 }
+    let o2_inv = Options { preserve_invariance: true, ..o2 }
+    let o2_ez = Options { auto_early_z: true, ..o2 }
+
+    let math_src = """
+    @kernel fn k_opt(
+        @buffer(0) inp: Device<f32>,
+        @buffer(1) vecs: Device<Vec3<f32>>,
+        @buffer(2) mut out: Device<f32>,
+    ) {
+        let x = inp[0u]
+        let y = inp[1u]
+        let a = inp[2u]
+        let b = inp[3u]
+        let c = inp[4u]
+        let v = vecs[0u]
+        out[0u] = clamp(x, 0.0, 1.0)
+        out[1u] = 1.0 / sqrt(x)
+        out[2u] = pow(x, 0.5)
+        out[3u] = pow(x, -0.5)
+        out[4u] = pow(x, 1.0)
+        out[5u] = pow(x, 2.0)
+        out[6u] = pow(2.0, y)
+        out[7u] = mix(a, b, 0.0)
+        out[8u] = mix(a, b, 1.0)
+        out[9u] = length(v) * length(v)
+        out[10u] = a * b - c
+        out[11u] = c - a * b
+        out[12u] = pow(x + 1.0, 2.0)
+    }
+    """
+    let r_o2 = expect_ok(math_src, o2)
+    assert r_o2.msl.contains("::metal::saturate(x)")
+    assert r_o2.msl.contains("::metal::rsqrt(x)")
+    assert r_o2.msl.contains("::metal::sqrt(x)")
+    assert !r_o2.msl.contains("pow(x, 1.0")
+    assert !r_o2.msl.contains("pow(x, 2.0") && r_o2.msl.contains("x * x")
+    assert r_o2.msl.contains("::metal::exp2(y)")
+    assert !r_o2.msl.contains("mix(a, b, 0.0") && !r_o2.msl.contains("mix(a, b, 1.0")
+    assert r_o2.msl.contains("::metal::dot(v, v)")
+    assert r_o2.msl.contains("::metal::fma(")
+    assert r_o2.msl.contains("pow(")
+
+    for guarded in [expect_ok(math_src, v32), expect_ok(math_src, o2_safe), expect_ok(math_src, o2_inv)] {
+        assert !guarded.msl.contains("saturate(")
+        assert !guarded.msl.contains("rsqrt(")
+        assert !guarded.msl.contains("exp2(")
+        assert !guarded.msl.contains("dot(v, v)")
+        assert !guarded.msl.contains("::metal::fma(")
+    }
+
+    let cfn_src = "const fn cf(x: f32, a: f32, b: f32, c: f32) -> f32 { clamp(x, 0.0, 1.0) + (a * b - c) + pow(2.0, x) }\n"
+    let r_cf = expect_ok(cfn_src, o2)
+    assert !r_cf.msl.contains("saturate(") && !r_cf.msl.contains("exp2(") && !r_cf.msl.contains("::metal::fma(")
+
+    let pure_frag = "@fragment fn f_pure() -> Vec4<f32> { Vec4<f32>(1.0) }\n"
+    assert !expect_ok(pure_frag, v32).msl.contains("early_fragment_tests")
+    assert expect_ok(pure_frag, o2).msl.contains("early_fragment_tests")
+
+    let disc_frag = "@fragment fn f_disc(@buffer(0) x: Constant<f32>) -> Vec4<f32> { if x < 0.0 { discard_fragment() }\n Vec4<f32>(1.0) }\n"
+    assert !expect_ok(disc_frag, o2_ez).msl.contains("early_fragment_tests")
+
+    let depth_frag = "struct DOut { @color(0) pub c: Vec4<f32>, @depth(any) pub d: f32 }\n@fragment fn f_depth() -> DOut { DOut { c: Vec4<f32>(1.0), d: 0.5 } }\n"
+    assert !expect_ok(depth_frag, o2_ez).msl.contains("early_fragment_tests")
+
+    let side_frag = "@fragment fn f_side(@buffer(0) mut b: Device<u32>) -> Vec4<f32> { b[0u] = 1u\n Vec4<f32>(1.0) }\n"
+    assert !expect_ok(side_frag, o2).msl.contains("early_fragment_tests")
+    assert expect_ok(side_frag, o2_ez).msl.contains("early_fragment_tests")
+}
+
+test "uniformity warns on divergent implicit-LOD texture sample" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let hdr = """
+    struct Fin { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    const S: Sampler = Sampler.new(coord: .Normalized, address: .ClampToEdge, filter: .Linear)
+    """
+
+    let div_imp = expect_ok("$hdr@fragment fn f(@stage_in input: Fin, @texture(0) t: Texture2d<f32>) -> Vec4<f32> {\n    if input.uv.x > 0.5 { return t.sample(S, input.uv) }\n    Vec4<f32>(0.0)\n}\n", v32)
+    assert has_warn_code(div_imp, "divergent_implicit_lod")
+
+    let div_lvl = expect_ok("$hdr@fragment fn f(@stage_in input: Fin, @texture(0) t: Texture2d<f32>) -> Vec4<f32> {\n    if input.uv.x > 0.5 { return t.sample(S, input.uv, level(0.0)) }\n    Vec4<f32>(0.0)\n}\n", v32)
+    assert !has_warn_code(div_lvl, "divergent_implicit_lod")
+
+    let div_grad = expect_ok("$hdr@fragment fn f(@stage_in input: Fin, @texture(0) t: Texture2d<f32>) -> Vec4<f32> {\n    let g = gradient2d(Vec2<f32>(0.01), Vec2<f32>(0.01))\n    if input.uv.x > 0.5 { return t.sample(S, input.uv, g) }\n    Vec4<f32>(0.0)\n}\n", v32)
+    assert !has_warn_code(div_grad, "divergent_implicit_lod")
+
+    let div_bias = expect_ok("$hdr@fragment fn f(@stage_in input: Fin, @texture(0) t: Texture2d<f32>) -> Vec4<f32> {\n    if input.uv.x > 0.5 { return t.sample(S, input.uv, bias(1.0)) }\n    Vec4<f32>(0.0)\n}\n", v32)
+    assert has_warn_code(div_bias, "divergent_implicit_lod")
+
+    let unif_imp = expect_ok("$hdr@fragment fn f(@stage_in input: Fin, @buffer(0) flag: Constant<f32>, @texture(0) t: Texture2d<f32>) -> Vec4<f32> {\n    if flag > 0.0 { return t.sample(S, input.uv) }\n    Vec4<f32>(0.0)\n}\n", v32)
+    assert !has_warn_code(unif_imp, "divergent_implicit_lod")
+}
+
+test "TBDR render analyzer findings, reflection render_perf, and header constants" {
+    let opts = Options.default().with_version(.Metal3_2).with_chip(.M3Ultra)
+    let src = """
+    const S: Sampler = Sampler.new(coord: .Normalized, address: .ClampToEdge, filter: .Linear)
+    struct DOut { @color(0) pub c: Vec4<f32>, @depth(any) pub d: f32 }
+    struct BigV {
+        @position pub p: Vec4<f32>
+        pub v0: Vec4<f32>
+        pub v1: Vec4<f32>
+        pub v2: Vec4<f32>
+        pub v3: Vec4<f32>
+        pub v4: Vec4<f32>
+        pub v5: Vec4<f32>
+        pub v6: Vec4<f32>
+        pub v7: Vec4<f32>
+    }
+    struct PadV {
+        @position pub p: Vec4<f32>
+        @flat pub a: u8
+        pub b: Vec4<f32>
+        @flat pub c: u8
+        pub d: Vec3<f32>
+        @flat pub e: u8
+        pub f: Vec4<f32>
+    }
+    struct WideOut {
+        @color(0) pub c0: Vec4<f32>
+        @color(1) pub c1: Vec4<f32>
+        @color(2) pub c2: Vec4<f32>
+        @color(3) pub c3: Vec4<f32>
+        @color(4) pub c4: Vec4<f32>
+        @color(5) pub c5: Vec4<f32>
+    }
+    struct MV { @position pub p: Vec4<f32> }
+    struct MP { @flat pub id: u32 }
+    struct BigPay { pub data: [u32; 3072] }
+
+    @fragment fn f_disc(@position p: Vec4<f32>, @texture(0) t: Texture2d<f32>) -> Vec4<f32> {
+        let c = t.sample(S, p.xy * 0.01)
+        if c.w < 0.5 { discard_fragment() }
+        c
+    }
+    @fragment fn f_depth() -> DOut { DOut { c: Vec4<f32>(1.0), d: 0.5 } }
+    @fragment fn f_side(@buffer(0) mut b: Device<u32>) -> Vec4<f32> {
+        b[0u] = 1u
+        Vec4<f32>(1.0)
+    }
+    @fragment fn f_sample(@sample_id sid: u32) -> Vec4<f32> { Vec4<f32>(sid.to_f32()) }
+    @fragment fn f_heavy(@buffer(0) x: Constant<Vec4<f32>>) -> Vec4<f32> {
+        let a = x * 1.1 + 0.2
+        let b = a * 1.2 - 0.3
+        let c = b * 1.3 + 0.4
+        let d = c * 1.4 - 0.5
+        let e = d * 1.5 + 0.6
+        let f = e * 1.6 - 0.7
+        let g = f * 1.7 + 0.8
+        let h = g * 1.8 - 0.9
+        h * x + a + b + c + d + e + f + g
+    }
+    @vertex fn v_big() -> BigV {
+        let z = Vec4<f32>(0.0)
+        BigV { p: Vec4<f32>(0.0, 0.0, 0.0, 1.0), v0: z, v1: z, v2: z, v3: z, v4: z, v5: z, v6: z, v7: z }
+    }
+    @fragment fn f_big(@stage_in input: BigV) -> Vec4<f32> { input.v0 + input.v7 }
+    @vertex fn v_pad() -> PadV {
+        PadV { p: Vec4<f32>(0.0, 0.0, 0.0, 1.0), a: 1u8, b: Vec4<f32>(0.0), c: 2u8, d: Vec3<f32>(0.0), e: 3u8, f: Vec4<f32>(0.0) }
+    }
+    @fragment fn f_pad(@stage_in input: PadV) -> Vec4<f32> { input.b + input.f }
+    @fragment fn f_wide() -> WideOut {
+        let z = Vec4<f32>(1.0)
+        WideOut { c0: z, c1: z, c2: z, c3: z, c4: z, c5: z }
+    }
+    @object fn o_bad(
+        @payload mut pay: ObjectData<BigPay>,
+        @buffer(0) mut ctr: Device<Atomic<u32>>,
+        mut mgp: MeshGridProperties,
+    ) {
+        pay.data[0u] = atomic_fetch_add_explicit(mut ctr[0u], 1u, .Relaxed)
+        mgp.set_threadgroups_per_grid(Vec3<u32>(1u, 1u, 1u))
+    }
+    @mesh fn m_big(
+        @payload pay: ObjectData<BigPay>,
+        mut out: Mesh<MV, MP, 192, 256, Triangle>,
+    ) {
+        out.set_primitive_count(0u)
+        let _ = pay.data[0u]
+    }
+    @kernel fn k_rt(
+        @buffer(0) accel: InstanceAccelerationStructure,
+        @buffer(1) mut out: Device<f32>,
+    ) {
+        let r = Ray(Vec3<f32>(0.0), Vec3<f32>(0.0, 0.0, 1.0), 0.01, 100.0)
+        let isect: Intersector<triangle_data, instancing>
+        let res = isect.intersect(r, accel, 0xFFu)
+        out[0u] = res.distance
+    }
+    """
+    let reports = r5_analyze_render(src, opts)
+    for code in [
+        "frag_breaks_hsr_discard",
+        "frag_breaks_hsr_depth_write",
+        "frag_side_effect_missing_early_z",
+        "frag_late_discard_after_tex",
+        "frag_per_sample_shading_rate",
+        "frag_f32_heavy_shading",
+        "stage_varying_oversized",
+        "stage_varying_padding_waste",
+        "tile_memory_pressure",
+        "mesh_oversized_meshlet",
+        "mesh_oversized_payload",
+        "object_atomic_without_simd_compact",
+        "rt_intersector_missing_hints",
+    ] {
+        assert r5_has_finding(reports, code)
+    }
+
+    if r5_find_report_idx(reports, "f_disc") is .Some(i) { assert reports[i].breaks_hsr } else { assert false }
+    if r5_find_report_idx(reports, "f_sample") is .Some(i) { assert reports[i].per_sample_shading } else { assert false }
+    if r5_find_report_idx(reports, "f_wide") is .Some(i) {
+        assert reports[i].est_tile_bytes_per_sample >= 96 && !reports[i].msaa4x_fits_32kb
+    } else {
+        assert false
+    }
+    if r5_find_report_idx(reports, "v_big") is .Some(i) { assert reports[i].varying_bytes >= 128 } else { assert false }
+    if r5_find_report_idx(reports, "v_pad") is .Some(i) { assert reports[i].varying_padding_bytes > 0 } else { assert false }
+
+    let res = expect_ok(src, opts)
+    assert res.reflection_json.contains("\"render_perf\"")
+    assert res.blood_header.contains("TARGET_CHIP_TILE_MEM_MAX_BYTES")
+    assert res.blood_header.contains("TARGET_CHIP_HAS_HW_RAYTRACING")
+    assert res.blood_header.contains("FN_F_DISC_BREAKS_HSR")
+    assert !res.blood_header.contains("FN_V_BIG_BREAKS_HSR")
+    assert res.blood_header.contains("FN_F_SAMPLE_PER_SAMPLE_SHADING")
+    assert res.blood_header.contains("FN_V_BIG_VARYING_BYTES")
+    assert res.blood_header.contains("FN_F_WIDE_EST_TILE_BPS")
+    assert res.blood_header.contains("FN_F_WIDE_MSAA4X_FITS_32KB")
+}
+
+priv fn r5_fn_header_body(msl: str, name: str) -> (str, str) needs { std.r#test.Asserts } {
+    let needle = " $name("
+    let hit_opt: Option<u64> = try { .Some(msl.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(hit) = hit_opt else {
+        assert name == "missing fn in MSL"
+        return ("", "")
+    }
+    let line_start: u64 = hit
+    while line_start > 0 && msl.byte(line_start - 1) != '\n' {
+        line_start -= 1
+    }
+    while line_start > 0 {
+        let prev_end = line_start - 1
+        let prev_start = prev_end
+        while prev_start > 0 && msl.byte(prev_start - 1) != '\n' {
+            prev_start -= 1
+        }
+        let prev_v: view str = msl[prev_start..prev_end]
+        if prev_v.trim().starts_with("[[") {
+            line_start = prev_start
+        } else {
+            break
+        }
+    }
+    let open_opt: Option<u64> = try { .Some(msl.find_from("{", hit + needle.len())?) } catch { NotFound { .. } => .None }
+    let .Some(open_idx) = open_opt else {
+        assert name == "missing opening brace"
+        return ("", "")
+    }
+    let depth: u64 = 0
+    let close_end: u64 = msl.len()
+    let i = open_idx
+    while i < msl.len() {
+        let ch = msl.byte(i)
+        if ch == '{' {
+            depth += 1
+        } else if ch == '}' {
+            depth -= 1
+            if depth == 0 {
+                close_end = i + 1
+                break
+            }
+        }
+        i += 1
+    }
+    assert depth == 0
+    let hdr_v: view str = msl[line_start..open_idx]
+    let body_v: view str = msl[open_idx..close_end]
+    (hdr_v.to_owned(), body_v.to_owned())
+}
+
+test "fast_rendering_tbdr example compiles at O0, O2, and O3 fast-render" {
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o2 = v32.with_opt_level(2)
+    let o3_fast = Options { opt_level: 3, math_mode: .Fast, fp32_functions: .Fast, auto_early_z: true, fast_render: true, ..v32 }
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text(example_path("examples/fast_rendering_tbdr.blood"))?
+        let r0 = expect_ok(text, v32)
+        let r2 = expect_ok(text, o2)
+        let r3 = expect_ok(text, o3_fast)
+        assert r0.msl.contains("tbdr_deferred_light_frag")
+        assert r0.msl.contains("compact_gbuffer_frag")
+        assert r0.msl.contains("compact_dram_deferred_light_frag")
+        assert r0.msl.contains("render_helpers_roundtrip")
+        let fm2 = r5_fn_header_body(r2.msl, "fast_math_frag")
+        assert fm2.0.contains("early_fragment_tests")
+        assert r3.reflection_json.contains("\"render_perf\"")
+        let fm3 = r5_fn_header_body(r3.msl, "fast_math_frag")
+        assert fm3.0.contains("early_fragment_tests")
+        assert fm3.1.contains("::metal::saturate(")
+        assert fm3.1.contains("::metal::rsqrt(")
+        assert fm3.1.contains("::metal::exp2(")
+        assert fm3.1.contains("::metal::dot(")
+        assert fm3.1.contains("::metal::fma(")
+        assert !fm3.1.contains("mix(")
+        assert !fm3.1.contains("pow(")
+    }
+}
+
+test "round 5 review regressions: R7 soundness, ::metal:: qualification, morton2d 2.0, strict scalars" {
+    let v20 = Options.default().with_version(.Metal2_0)
+    let v20_ios = Options { platform: .IOS, ..v20 }
+    let v32 = Options.default().with_version(.Metal3_2)
+    let o1 = v32.with_opt_level(1)
+    let o2 = v32.with_opt_level(2)
+    let o2_ez = Options { auto_early_z: true, ..o2 }
+    let o2_log = Options { enable_logging: true, ..o2 }
+    let o2_prec = Options { fp32_functions: .Precise, ..o2 }
+    let o2_rel = Options { math_mode: .Relaxed, ..o2 }
+
+    // Critical #1 (R7 soundness): DeviceRef write, extern call, os_log, and assert block auto early_fragment_tests.
+    let ref_frag = "@fragment fn f_ref(@buffer(0) mut out: DeviceRef<f32>) -> Vec4<f32> { out = 1.0\n Vec4<f32>(1.0) }\n"
+    assert !expect_ok(ref_frag, o2).msl.contains("early_fragment_tests")
+
+    let ext_frag = "extern fn ext_side(x: f32) -> f32\n@fragment fn f_ext(@buffer(0) x: Constant<f32>) -> Vec4<f32> { let v: f32 = x\n Vec4<f32>(ext_side(v)) }\n"
+    assert !expect_ok(ext_frag, o2_ez).msl.contains("early_fragment_tests")
+
+    let log_frag = "@fragment fn f_log() -> Vec4<f32> { os_log_default.log(\"hi\")\n Vec4<f32>(1.0) }\n"
+    assert !expect_ok(log_frag, o2_log).msl.contains("early_fragment_tests")
+
+    let assert_frag = "@fragment fn f_assert(@buffer(0) x: Constant<f32>) -> Vec4<f32> { let v: f32 = x\n assert(v >= 0.0)\n Vec4<f32>(1.0) }\n"
+    assert !expect_ok(assert_frag, o2).msl.contains("early_fragment_tests")
+
+    // Critical #2 (shadowing): rewritten calls are always `::metal::`-qualified.
+    let sh_dot = "@kernel fn k_sh_dot(@buffer(0) v: Device<Vec3<f32>>, @buffer(1) mut out: Device<f32>) { let dot: f32 = 1.0\n let u = v[0u]\n out[0u] = dot + length(u) * length(u) }\n"
+    let sh_dot_b = r5_fn_header_body(expect_ok(sh_dot, o1).msl, "k_sh_dot").1
+    assert sh_dot_b.contains("::metal::dot(")
+    assert !sh_dot_b.replace("::metal::dot(", "").contains("dot(")
+
+    let sh_sat = "fn saturate(x: f32) -> f32 { let _ = x\n 0.0 }\n@kernel fn k_sh_sat(@buffer(0) a: Device<f32>, @buffer(1) mut out: Device<f32>) { let x = a[0u]\n out[0u] = clamp(x, 0.0, 1.0) }\n"
+    let sh_sat_b = r5_fn_header_body(expect_ok(sh_sat, o1).msl, "k_sh_sat").1
+    assert sh_sat_b.contains("::metal::saturate(")
+    assert !sh_sat_b.replace("::metal::saturate(", "").contains("saturate(")
+
+    // High #3: morton2d compiles on Metal 2.0 (macOS & iOS) without emitting simd_compact helpers.
+    let m2_src = "@kernel fn k_m2(@buffer(0) mut out: Device<u32>, @thread_position_in_grid x: u32) { out[x] = morton2d_encode(x, x) }\n"
+    for opt20 in [v20, v20_ios] {
+        let r_m2 = expect_ok(m2_src, opt20)
+        assert r_m2.msl.contains("_bm_morton2d_encode")
+        assert !r_m2.msl.contains("_bm_simd_compact_rank")
+    }
+
+    // High #6: fp32_functions=precise suppresses f32 rsqrt while allowing saturate; relaxed skips R1-R5 but keeps R6 fma.
+    let prec_src = "@kernel fn k_p(@buffer(0) a: Device<f32>, @buffer(1) mut out: Device<f32>) { let x = a[0u]\n let y = a[1u]\n let z = a[2u]\n out[0u] = 1.0 / sqrt(x) + clamp(x, 0.0, 1.0) + (x * y - z) }\n"
+    let prec_b = r5_fn_header_body(expect_ok(prec_src, o2_prec).msl, "k_p").1
+    assert !prec_b.contains("rsqrt(") && prec_b.contains("::metal::saturate(")
+    let rel_b = r5_fn_header_body(expect_ok(prec_src, o2_rel).msl, "k_p").1
+    assert !rel_b.contains("saturate(") && !rel_b.contains("rsqrt(") && rel_b.contains("::metal::fma(")
+
+    // Medium #11: strict scalar checks reject float-to-int and narrowing integer literals.
+    expect_err("@kernel fn k(@buffer(0) mut out: Device<u32>) { out[0u] = visbuf_pack(1.5, 2.7) }\n", v32, "type_mismatch")
+    expect_err("@kernel fn k(@buffer(0) mut out: Device<Vec3<f32>>) { out[0u] = oct_decode_unorm8x2(999999u) }\n", v32, "type_mismatch")
+
+    // Medium #9: sparse_sample_compare inside non-uniform fragment branch warns divergent_implicit_lod.
+    let ssc_src = """
+    struct Fin { @position pub p: Vec4<f32>, pub uv: Vec2<f32> }
+    @fragment fn f_ssc(@stage_in input: Fin, @texture(0) dtex: Depth2d<f32>, @sampler(0) s: Sampler) -> Vec4<f32> {
+        if input.uv.x > 0.5 {
+            let sc = dtex.sparse_sample_compare(s, input.uv, 0.5)
+            return Vec4<f32>(sc.value())
+        }
+        Vec4<f32>(0.0)
+    }
+    """
+    assert has_warn_code(expect_ok(ssc_src, v32), "divergent_implicit_lod")
+
+    // Medium #12: mtl_pixel_format_for_type rejects malformed angle brackets and maps Vec<f16, 4> to RGBA16Float.
+    assert mtl_pixel_format_for_type("rg11b10f<") is .None
+    assert mtl_pixel_format_for_type("rg11b10f<>") is .None
+    if mtl_pixel_format_for_type("Vec<f16, 4>") is .Some(pf) {
+        assert pf.raw == 115
+    } else {
+        assert false
+    }
+
+    // Medium #10: FMA contraction at -O2 still counts toward f32_ops in analyze_module_render.
+    let fma_src = "@fragment fn f_fma(@buffer(0) a: Constant<f32>, @buffer(1) b: Constant<f32>, @buffer(2) c: Constant<f32>) -> Vec4<f32> { let x: f32 = a\n let y: f32 = b\n let z: f32 = c\n Vec4<f32>(x * y + z) }\n"
+    let parsed = parse(fma_src)
+    let init: Vec<Diagnostic> = []
+    let checked = check_ast(move parsed.ast, move init, o2)
+    assert !has_errors(checked.diagnostics)
+    optimize_checked(mut checked)
+    let _ = optimize_render_checked(mut checked)
+    let fma_reps = analyze_module_render(checked)
+    if r5_find_report_idx(fma_reps, "f_fma") is .Some(i) {
+        assert fma_reps[i].f32_ops > 0
+    } else {
+        assert false
+    }
+
+    // Meshlet threshold > 126 primitives (126 OK, 127 oversized).
+    let m_ok = r5_analyze_render("struct V { @position pub p: Vec4<f32> }\nstruct P { @flat pub id: u32 }\n@mesh fn m(mut o: Mesh<V, P, 64, 126, Triangle>) { o.set_primitive_count(0u) }\n", v32)
+    assert !r5_has_finding(m_ok, "mesh_oversized_meshlet")
+    let m_over = r5_analyze_render("struct V { @position pub p: Vec4<f32> }\nstruct P { @flat pub id: u32 }\n@mesh fn m(mut o: Mesh<V, P, 64, 127, Triangle>) { o.set_primitive_count(0u) }\n", v32)
+    assert r5_has_finding(m_over, "mesh_oversized_meshlet")
+}
+
+test "matrix roofline ridge helpers and MatMul2d classification" {
+    assert VERSION == "0.9.1"
+
+    let m3u = ChipModel.M3Ultra.spec()
+    assert m3u.dram_ridge_fp32_x10() == 349
+    assert m3u.dram_ridge_fp16_x10() == 699
+    assert m3u.dram_ridge_matrix_fp16_x10() == 699
+    assert m3u.dram_ridge_matrix_fp8_x10() == 699
+    assert m3u.slc_ridge_fp16_x10() == m3u.slc_ridge_matrix_fp16_x10()
+    assert m3u.l2_ridge_fp16_x10() == m3u.l2_ridge_matrix_fp16_x10()
+    assert m3u.slc_ridge_matrix_fp8_x10() == m3u.slc_ridge_matrix_fp16_x10()
+    assert m3u.l2_ridge_matrix_fp8_x10() == m3u.l2_ridge_matrix_fp16_x10()
+
+    let m5m = ChipModel.M5Max.spec()
+    assert m5m.dram_ridge_fp32_x10() == 270
+    assert m5m.dram_ridge_fp16_x10() == 540
+    assert m5m.dram_ridge_matrix_fp16_x10() == 1080
+    assert m5m.dram_ridge_matrix_fp8_x10() == 1080
+    assert m5m.slc_ridge_fp16_x10() == 332
+    assert m5m.l2_ridge_fp16_x10() == 80
+    assert m5m.slc_ridge_matrix_fp16_x10() == 664
+    assert m5m.slc_ridge_matrix_fp8_x10() == 664
+    assert m5m.l2_ridge_matrix_fp16_x10() == 160
+    assert m5m.l2_ridge_matrix_fp8_x10() == 160
+    assert m5m.dram_ridge_matrix_fp16_x10() > m5m.dram_ridge_fp16_x10()
+    assert m5m.dram_ridge_fp16_x10() > m5m.dram_ridge_fp32_x10()
+
+    let m6 = ChipModel.M6.spec()
+    assert m6.dram_ridge_matrix_fp16_x10() == 1188
+    assert m6.dram_ridge_matrix_fp8_x10() == 2376
+    assert m6.slc_ridge_matrix_fp16_x10() == 579
+    assert m6.slc_ridge_matrix_fp8_x10() == 1159
+    assert m6.l2_ridge_matrix_fp16_x10() == 160
+    assert m6.l2_ridge_matrix_fp8_x10() == 320
+    assert m6.dram_ridge_matrix_fp8_x10() > m6.dram_ridge_matrix_fp16_x10()
+
+    let v41_m5m = Options.default().with_version(.Metal4_1).with_chip(.M5Max)
+    let v41_m6 = Options.default().with_version(.Metal4_1).with_chip(.M6)
+
+    // AI = 85.33 FLOP/B: above M5 Max FP32 (27.0) and FP16 (54.0) ridges, below FP16 matrix ridge (108.0).
+    let low_ai_src = """
+    @kernel fn gemm_f16_mid(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(256, 256, 512)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_mid = r4_analyze(low_ai_src, v41_m5m)
+    assert rep_mid.len() == 1
+    assert rep_mid[0].dram_ridge_x10 == m5m.dram_ridge_matrix_fp16_x10()
+    assert rep_mid[0].arithmetic_intensity_x100 >= m5m.dram_ridge_fp32_x10() * 10
+    assert rep_mid[0].arithmetic_intensity_x100 < m5m.dram_ridge_matrix_fp16_x10() * 10
+    assert rep_mid[0].bottleneck is .DramBandwidth
+
+    // AI = 32.00 FLOP/B: above M5 Max FP32 ridge (27.0) and matrix L2 ridge (16.0), below matrix SLC ridge (66.4).
+    let slc_ai_src = """
+    @kernel fn gemm_f16_slc(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(128, 128, 128)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_slc = r4_analyze(slc_ai_src, v41_m5m)
+    assert rep_slc.len() == 1
+    assert rep_slc[0].dram_ridge_x10 == m5m.dram_ridge_matrix_fp16_x10()
+    assert rep_slc[0].bottleneck is .SlcBandwidth
+
+    // AI = 128.00 FLOP/B: above M5 Max FP16 matrix ridge (108.0).
+    let high_ai_src = """
+    @kernel fn gemm_f16_high(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(512, 512, 512)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_high = r4_analyze(high_ai_src, v41_m5m)
+    assert rep_high.len() == 1
+    assert rep_high[0].dram_ridge_x10 == m5m.dram_ridge_matrix_fp16_x10()
+    assert rep_high[0].bottleneck is .ComputeMatrix
+
+    // MXFP8 uses FP8 matrix ridge only when chip.has_native_fp8 is true (M6), else FP16 matrix ridge (M5 Max).
+    let mx8_src = """
+    @kernel fn gemm_mxfp8_mid(
+        @buffer(0) a: Tensor<Device<Mxfp8E4m3>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<Mxfp8E4m3>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(256, 256, 512, false, true)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_mx8_m5m = r4_analyze(mx8_src, v41_m5m)
+    let rep_mx8_m6 = r4_analyze(mx8_src, v41_m6)
+    assert rep_mx8_m5m.len() == 1 && rep_mx8_m6.len() == 1
+    assert rep_mx8_m5m[0].dram_ridge_x10 == m5m.dram_ridge_matrix_fp16_x10()
+    assert rep_mx8_m5m[0].bottleneck is .ComputeMatrix
+    assert rep_mx8_m6[0].dram_ridge_x10 == m6.dram_ridge_matrix_fp8_x10()
+    assert rep_mx8_m6[0].bottleneck is .DramBandwidth
+
+    // Non-FP8 quantized kernel (MXFP4) on M6 stays on the FP16 matrix ridge.
+    let mx4_src = """
+    @kernel fn gemm_mxfp4_m6(
+        @buffer(0) a: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<Mxfp4>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    ) {
+        const desc = matmul2d_descriptor(256, 256, 512, false, true)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_mx4_m6 = r4_analyze(mx4_src, v41_m6)
+    assert rep_mx4_m6.len() == 1
+    assert rep_mx4_m6[0].dram_ridge_x10 == m6.dram_ridge_matrix_fp16_x10()
+
+    // FP16 MatMul2d calling an FP8 helper stays on the FP16 matrix ridge on M6.
+    let f16_fp8_helper_src = """
+    @kernel fn gemm_f16_with_fp8_helper(
+        @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+        @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+        @buffer(3) mut s: Device<f32>,
+    ) {
+        s[0] = fp8_e4m3_to_f32(0x38u8)
+        const desc = matmul2d_descriptor(256, 256, 512)
+        let op: MatMul2d<desc, ExecutionSimdgroup>
+        op.run(a, b, c)
+    }
+    """
+    let rep_f16_helper_m6 = r4_analyze(f16_fp8_helper_src, v41_m6)
+    assert rep_f16_helper_m6.len() == 1
+    assert rep_f16_helper_m6[0].quant_formats.contains("fp8_e4m3")
+    assert rep_f16_helper_m6[0].dram_ridge_x10 == m6.dram_ridge_matrix_fp16_x10()
+}
+
+test "mpp_validate_linear_layout rejects zero dims and accepts deployment_os 0" {
+    let zero_m = MatMulDescInfo {
+        m: .Some(0)
+        n: .Some(16)
+        k: .Some(16)
+        k_is_dynamic: false
+        transpose_left: false
+        transpose_right: false
+        relaxed_precision: false
+        is_accumulate: false
+    }
+    let errs_m0 = mpp_validate_linear_layout("dest", .Some(zero_m), "execution_simdgroup", 270300, .Some("half"))
+    assert errs_m0.len() == 1 && errs_m0[0].0 == "mpp_linear_layout"
+
+    let zero_k = MatMulDescInfo {
+        m: .Some(32)
+        n: .Some(16)
+        k: .Some(0)
+        k_is_dynamic: false
+        transpose_left: false
+        transpose_right: false
+        relaxed_precision: false
+        is_accumulate: false
+    }
+    let errs_k0 = mpp_validate_linear_layout("left", .Some(zero_k), "execution_simdgroup", 270300, .Some("half"))
+    assert errs_k0.len() == 1 && errs_k0[0].0 == "mpp_linear_layout"
+
+    let zero_n = MatMulDescInfo {
+        m: .Some(32)
+        n: .Some(0)
+        k: .Some(16)
+        k_is_dynamic: false
+        transpose_left: false
+        transpose_right: false
+        relaxed_precision: false
+        is_accumulate: false
+    }
+    let errs_n0 = mpp_validate_linear_layout("dest", .Some(zero_n), "execution_simdgroup", 270300, .Some("half"))
+    assert errs_n0.len() == 1 && errs_n0[0].0 == "mpp_linear_layout"
+
+    let ok_desc = MatMulDescInfo {
+        m: .Some(32)
+        n: .Some(16)
+        k: .Some(16)
+        k_is_dynamic: false
+        transpose_left: false
+        transpose_right: false
+        relaxed_precision: false
+        is_accumulate: false
+    }
+    assert mpp_validate_linear_layout("dest", .Some(ok_desc), "execution_simdgroup", 0, .Some("half")).is_empty()
+    let errs_old_os = mpp_validate_linear_layout("dest", .Some(ok_desc), "execution_simdgroup", 270000, .Some("half"))
+    assert errs_old_os.len() == 1 && errs_old_os[0].0 == "deployment_target_required"
+}

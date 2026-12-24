@@ -1,0 +1,521 @@
+namespace blood_metal
+
+/// Index into `Ast.types`.
+@derive(Copy, Eq, Show)
+pub struct TypeExprId {
+    pub idx: u64
+}
+
+/// Index into `Ast.exprs`.
+@derive(Copy, Eq, Show)
+pub struct ExprId {
+    pub idx: u64
+}
+
+/// Index into `Ast.stmts`.
+@derive(Copy, Eq, Show)
+pub struct StmtId {
+    pub idx: u64
+}
+
+/// Index into `Ast.blocks`.
+@derive(Copy, Eq, Show)
+pub struct BlockId {
+    pub idx: u64
+}
+
+/// Attribute argument: `0`, `name`, `"str"`, or `key: value`.
+@derive(Eq, Show)
+pub enum AttrArg {
+    Ident { name: str, span: Span }
+    Int { raw: str, value: u64, span: Span }
+    Str { value: str, span: Span }
+    Named { key: str, value: str, span: Span }
+}
+
+/// Leading `@name` or `@name(args...)` attribute.
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str
+    pub args: Vec<AttrArg>
+    pub span: Span
+}
+
+/// Generic argument inside `<...>`: a type, qualifier/value name, or integer count.
+@derive(Copy, Eq, Show)
+pub enum TypeArg {
+    Type(TypeExprId)
+    Int { value: u64, span: Span }
+}
+
+/// Generic type or non-type parameter (`<T, const N: u32>`).
+@derive(Eq, Show)
+pub struct TypeParamDecl {
+    pub name: str
+    pub is_const: bool
+    pub const_ty: Option<TypeExprId>
+    pub span: Span
+}
+
+/// Syntactic type expression.
+@derive(Eq, Show)
+pub enum TypeExprKind {
+    Unit
+    Named { name: str, args: Vec<TypeArg>, member: Option<str> }
+    Array { elem: TypeExprId, len_expr: str, len_val: Option<u64> }
+    FnType { params: Vec<TypeExprId>, ret: Option<TypeExprId> }
+    DeclType(ExprId)
+}
+
+@derive(Eq, Show)
+pub struct TypeExpr {
+    pub kind: TypeExprKind
+    pub span: Span
+}
+
+/// Unary operator.
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Neg
+    Not
+    BitNot
+    Deref
+    AddrOf
+}
+
+/// Binary operator.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+/// Assignment operator.
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+}
+
+/// Call argument, optionally annotated with `mut`, `move`, or `name:`.
+@derive(Eq, Show)
+pub struct CallArg {
+    pub label: Option<str>
+    pub is_mut: bool
+    pub expr: ExprId
+    pub span: Span
+}
+
+/// Field initializer in a struct literal.
+@derive(Eq, Show)
+pub struct FieldInit {
+    pub name: str
+    pub expr: ExprId
+    pub span: Span
+}
+
+/// Pattern in a `match` arm.
+@derive(Eq, Show)
+pub enum Pattern {
+    Wildcard { span: Span }
+    Int { raw: str, neg: bool, span: Span }
+    Bool { value: bool, span: Span }
+    Variant { enum_name: Option<str>, variant: str, bindings: Vec<str> = [], field_bindings: Vec<(str, str)> = [], span: Span }
+    Or { alts: Vec<Pattern>, span: Span }
+}
+
+/// Single arm of a `match` expression.
+@derive(Eq, Show)
+pub struct MatchArm {
+    pub pattern: Pattern
+    pub guard: Option<ExprId>
+    pub body: ExprId
+    pub span: Span
+}
+
+/// State initializer of Blood's `loop (i: u32 = 0, acc = 0.0) { ... }`.
+@derive(Eq, Show)
+pub struct LoopBinding {
+    pub name: str
+    pub ty: Option<TypeExprId>
+    pub init: ExprId
+    pub span: Span
+}
+
+/// Parameter of a brace lambda (Metal 3.2+, MSL §1.5.4).
+@derive(Eq, Show)
+pub struct LambdaParam {
+    pub name: str
+    pub is_mut: bool
+    pub ty: Option<TypeExprId>
+    pub span: Span
+}
+
+/// Expression node stored in `Ast.exprs`.
+@derive(Eq, Show)
+pub enum ExprKind {
+    Error
+    Unit
+    BoolLit { value: bool }
+    IntLit { raw: str }
+    FloatLit { raw: str }
+    StringLit { value: str }
+    Ident { name: str }
+    DotVariant { name: str }
+    Path { parts: Vec<str> }
+    TypeMember { base: TypeExprId, member: str }
+    VarTemplate { name: str, type_args: Vec<TypeArg> }
+    Tuple { elems: Vec<ExprId> }
+    Unary { op: UnOp, expr: ExprId }
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId }
+    Ternary { cond: ExprId, then_expr: ExprId, else_expr: ExprId }
+    Call { callee: ExprId, type_args: Vec<TypeArg>, args: Vec<CallArg> }
+    MethodCall { receiver: ExprId, method: str, type_args: Vec<TypeArg>, args: Vec<CallArg> }
+    Field { receiver: ExprId, name: str }
+    Index { receiver: ExprId, indices: Vec<ExprId> }
+    StructLit { name: str, fields: Vec<FieldInit>, rest: Option<ExprId> }
+    VariantStructLit { enum_name: Option<str>, variant: str, fields: Vec<FieldInit> }
+    ArrayLit { elems: Vec<ExprId> }
+    ArrayRepeat { value: ExprId, count_expr: str, count_val: Option<u64> }
+    Block(BlockId)
+    If { cond: ExprId, then_block: BlockId, else_expr: Option<ExprId> }
+    Match { scrutinee: ExprId, arms: Vec<MatchArm> }
+    Loop { bindings: Vec<LoopBinding>, body: BlockId }
+    Lambda { params: Vec<LambdaParam>, ret_ty: Option<TypeExprId>, body: ExprId }
+}
+
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: Span
+}
+
+/// Statement node stored in `Ast.stmts`.
+@derive(Eq, Show)
+pub enum StmtKind {
+    Let { attrs: Vec<Attr>, is_const: bool, name: str, ty: Option<TypeExprId>, init: Option<ExprId> }
+    Assign { attrs: Vec<Attr>, op: AssignOp, target: ExprId, value: ExprId }
+    Expr { attrs: Vec<Attr>, expr: ExprId }
+    Return { value: Option<ExprId> }
+    Break { value: Option<ExprId> }
+    Continue { args: Vec<ExprId> }
+    While { cond: ExprId, body: BlockId }
+    DoWhile { body: BlockId, cond: ExprId }
+    For { var: str, start: ExprId, end: ExprId, inclusive: bool, body: BlockId }
+    ForEach { var: str, iter: ExprId, body: BlockId }
+    LetElse { pattern: Pattern, init: ExprId, else_block: BlockId }
+    StaticAssert { cond: ExprId, message: str }
+    Pragma { text: str }
+}
+
+@derive(Eq, Show)
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: Span
+}
+
+/// Lexical block with zero or more statements and an optional tail expression.
+@derive(Eq, Show)
+pub struct Block {
+    pub stmts: Vec<StmtId>
+    pub tail: Option<ExprId>
+    pub span: Span
+}
+
+/// Struct or union field declaration.
+@derive(Eq, Show)
+pub struct FieldDecl {
+    pub attrs: Vec<Attr>
+    pub is_pub: bool
+    pub is_mut: bool
+    pub name: str
+    pub ty: TypeExprId
+    pub default_val: Option<ExprId>
+    pub span: Span
+}
+
+/// Struct declaration (optionally generic via `<T, ...>`).
+@derive(Eq, Show)
+pub struct StructDecl {
+    pub attrs: Vec<Attr>
+    pub is_pub: bool
+    pub is_class: bool = false
+    pub is_specialization: bool = false
+    pub name: str
+    pub type_params: Vec<TypeParamDecl>
+    pub spec_args: Vec<TypeArg> = []
+    pub fields: Vec<FieldDecl>
+    pub span: Span
+}
+
+/// Union declaration (MSL §2.12).
+@derive(Eq, Show)
+pub struct UnionDecl {
+    pub attrs: Vec<Attr>
+    pub is_pub: bool
+    pub name: str
+    pub fields: Vec<FieldDecl>
+    pub span: Span
+}
+
+/// Enum variant declaration (unit, tuple-payload, or struct-payload variant).
+@derive(Eq, Show)
+pub struct EnumVariant {
+    pub name: str
+    pub value: Option<i64>
+    pub has_payload: bool
+    pub payload_tuple: Vec<TypeExprId> = []
+    pub payload_struct: Vec<FieldDecl> = []
+    pub span: Span
+}
+
+/// Enum declaration.
+@derive(Eq, Show)
+pub struct EnumDecl {
+    pub attrs: Vec<Attr>
+    pub is_pub: bool
+    pub is_tagged: bool = false
+    pub name: str
+    pub variants: Vec<EnumVariant>
+    pub span: Span
+}
+
+/// Method signature declared inside a `trait` block.
+@derive(Eq, Show)
+pub struct TraitMethodSig {
+    pub name: str
+    pub has_self: bool
+    pub param_count: u64
+    pub span: Span
+}
+
+/// Trait declaration checked against `impl Trait for Type` blocks.
+@derive(Eq, Show)
+pub struct TraitDecl {
+    pub name: str
+    pub methods: Vec<TraitMethodSig>
+    pub span: Span
+}
+
+/// Recorded `impl Trait for Type` obligation checked during type-checking.
+@derive(Eq, Show)
+pub struct ImplCheck {
+    pub trait_name: str
+    pub target_type: str
+    pub method_names: Vec<str>
+    pub span: Span
+}
+
+/// Type alias declaration (optionally generic).
+@derive(Eq, Show)
+pub struct TypeAliasDecl {
+    pub is_pub: bool
+    pub name: str
+    pub type_params: Vec<TypeParamDecl>
+    pub target: TypeExprId
+    pub span: Span
+}
+
+/// Program-scope `const` declaration (regular, `static`, `extern`, `@function_constant`, or global).
+@derive(Eq, Show)
+pub struct ConstDecl {
+    pub attrs: Vec<Attr>
+    pub is_pub: bool
+    pub is_static: bool
+    pub is_extern: bool
+    pub name: str
+    pub ty: TypeExprId
+    pub init: Option<ExprId>
+    pub span: Span
+}
+
+/// Function parameter.
+@derive(Eq, Show)
+pub struct ParamDecl {
+    pub attrs: Vec<Attr>
+    pub is_mut: bool
+    pub is_move: bool
+    pub name: str
+    pub ty: TypeExprId
+    pub default_val: Option<ExprId>
+    pub span: Span
+}
+
+/// Function declaration (body is `.None` for `extern fn` declarations, §5.3).
+@derive(Eq, Show)
+pub struct FnDecl {
+    pub attrs: Vec<Attr>
+    pub is_pub: bool
+    pub is_static: bool = false
+    pub is_const: bool = false
+    pub is_extern: bool
+    pub is_specialization: bool = false
+    pub owner_type: Option<str> = .None
+    pub owner_struct_idx: Option<u64> = .None
+    pub owner_type_params: Vec<TypeParamDecl> = []
+    pub name: str
+    pub type_params: Vec<TypeParamDecl>
+    pub spec_args: Vec<TypeArg> = []
+    pub params: Vec<ParamDecl>
+    pub ret_ty: Option<TypeExprId>
+    pub body: Option<BlockId>
+    pub span: Span
+}
+
+/// Explicit template instantiation (MSL §5.1.11).
+@derive(Eq, Show)
+pub struct InstantiateDecl {
+    pub attrs: Vec<Attr>
+    pub fn_name: str
+    pub type_args: Vec<TypeArg>
+    pub span: Span
+}
+
+/// Top-level `static_assert(cond, "msg")`.
+@derive(Eq, Show)
+pub struct StaticAssertDecl {
+    pub cond: ExprId
+    pub message: str
+    pub span: Span
+}
+
+/// Top-level module item.
+@derive(Copy, Eq, Show)
+pub enum Item {
+    Struct(u64)
+    Union(u64)
+    Enum(u64)
+    TypeAlias(u64)
+    Const(u64)
+    Fn(u64)
+    Instantiate(u64)
+    StaticAssert(u64)
+    Pragma(u64)
+}
+
+/// Parsed AST with flat arena storage.
+pub struct Ast {
+    pub namespace_parts: Vec<str>
+    pub types: Vec<TypeExpr>
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub blocks: Vec<Block>
+    pub structs: Vec<StructDecl>
+    pub unions: Vec<UnionDecl>
+    pub enums: Vec<EnumDecl>
+    pub traits: Vec<TraitDecl> = []
+    pub impls: Vec<ImplCheck> = []
+    pub aliases: Vec<TypeAliasDecl>
+    pub consts: Vec<ConstDecl>
+    pub fns: Vec<FnDecl>
+    pub instantiations: Vec<InstantiateDecl>
+    pub static_asserts: Vec<StaticAssertDecl>
+    pub pragmas: Vec<str>
+    pub items: Vec<Item>
+}
+
+pub fn Ast.new() -> Ast {
+    Ast {
+        namespace_parts: []
+        types: []
+        exprs: []
+        stmts: []
+        blocks: []
+        structs: []
+        unions: []
+        enums: []
+        traits: []
+        impls: []
+        aliases: []
+        consts: []
+        fns: []
+        instantiations: []
+        static_asserts: []
+        pragmas: []
+        items: []
+    }
+}
+
+pub fn Ast.add_type(mut ast: Ast, move kind: TypeExprKind, span: Span) -> TypeExprId {
+    let idx = ast.types.len()
+    ast.types.push(TypeExpr { kind, span })
+    TypeExprId { idx }
+}
+
+pub fn Ast.add_expr(mut ast: Ast, move kind: ExprKind, span: Span) -> ExprId {
+    let idx = ast.exprs.len()
+    ast.exprs.push(Expr { kind, span })
+    ExprId { idx }
+}
+
+pub fn Ast.add_stmt(mut ast: Ast, move kind: StmtKind, span: Span) -> StmtId {
+    let idx = ast.stmts.len()
+    ast.stmts.push(Stmt { kind, span })
+    StmtId { idx }
+}
+
+pub fn Ast.add_block(mut ast: Ast, move block: Block) -> BlockId {
+    let idx = ast.blocks.len()
+    ast.blocks.push(move block)
+    BlockId { idx }
+}
+
+pub fn find_attr(attrs: [Attr], name: str) -> Option<u64> {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn has_attr(attrs: [Attr], name: str) -> bool {
+    find_attr(attrs, name).is_some()
+}
+
+priv fn pat_collect_bindings_rec(pat: Pattern, mut out: Vec<str>, depth: u64) {
+    if depth > 256 { return }
+    match pat {
+        .Variant { bindings, field_bindings, .. } => {
+            for b in bindings {
+                if b != "_" { out.push(b.clone()) }
+            }
+            for fb in field_bindings {
+                if fb.1 != "_" { out.push(fb.1.clone()) }
+            }
+        }
+        .Or { alts, .. } => {
+            for a in alts { pat_collect_bindings_rec(a, mut out, depth + 1) }
+        }
+        _ => ()
+    }
+}
+
+priv fn pat_collect_bindings(pat: Pattern, mut out: Vec<str>) {
+    pat_collect_bindings_rec(pat, mut out, 0)
+}

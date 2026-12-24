@@ -1,0 +1,737 @@
+namespace blood_metal
+
+priv struct VertexAttrInfo {
+    name: str
+    index: u64
+    offset: u64
+    size: u64
+    msl_type: str
+    mtl_vertex_format: str
+    mtl_vertex_format_raw: u64
+    mtl_data_type: str
+    mtl_data_type_raw: u64
+}
+
+priv struct VertexRasterSummary {
+    rasterization_enabled: bool
+    is_post_tessellation: bool
+    patch_type_name: str
+    patch_type_raw: u64
+    patch_control_point_count: u64
+    attrs: Vec<VertexAttrInfo>
+    vertex_stride: u64
+    uses_vertex_amplification: bool
+    writes_invariant_position: bool
+    writes_point_size: bool
+    writes_clip_distance: bool
+    clip_distance_count: u64
+    writes_render_target_array_index: bool
+    writes_viewport_array_index: bool
+}
+
+priv struct MeshRasterInfo {
+    topology: str
+    max_vertices: u64
+    max_primitives: u64
+    indices_per_primitive: u64
+    max_indices: u64
+}
+
+priv struct ImageblockRasterInfo {
+    explicit_layout: bool
+    struct_name: str
+    size: u64
+    align: u64
+}
+
+priv struct FragColorInInfo {
+    index: u64
+    name: str
+    msl_type: str
+    mtl_data_type: str
+    mtl_data_type_raw: u64
+}
+
+priv struct FragColorOutInfo {
+    index: u64
+    blend_index: u64
+    name: str
+    msl_type: str
+    mtl_data_type: str
+    mtl_data_type_raw: u64
+}
+
+priv struct FragVaryingInfo {
+    name: str
+    key: str
+    msl_type: str
+    interpolation: str
+}
+
+priv struct FragRasterSummary {
+    early_fragment_tests: bool
+    post_depth_coverage: bool
+    uses_discard: bool
+    uses_barycentrics: bool
+    uses_vertex_amplification: bool
+    uses_pull_model_interpolation: bool
+    uses_vertex_value: bool
+    uses_dual_source_blending: bool
+    raster_order_groups: Vec<str>
+    color_inputs: Vec<FragColorInInfo>
+    color_outputs: Vec<FragColorOutInfo>
+    depth_output: Option<str>
+    writes_stencil: bool
+    writes_sample_mask: bool
+    reads_imageblock_data: bool
+    writes_imageblock_data: bool
+    stage_in_varyings: Vec<FragVaryingInfo>
+}
+
+@derive(Copy)
+priv struct ModuleRasterCaps {
+    needs_barycentrics: bool
+    needs_rog: bool
+    needs_pull_model: bool
+    needs_vrr: bool
+}
+
+priv fn j_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" })
+}
+
+priv fn rr_attr_u64(attrs: [Attr], name: str) -> Option<u64> {
+    if find_attr(attrs, name) is .Some(ai) {
+        if attrs[ai].args.len() == 1 {
+            return match attrs[ai].args[0] {
+                .Int { value, .. } => .Some(value)
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn fn_is_tile_shader(cm: CheckedModule, info: FnInfo) -> bool {
+    if !(info.stage is .Kernel) { return false }
+    for p in info.params {
+        if cm.ts.nodes[p.ty.idx] is .Imageblock { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fn_find_imageblock_info(cm: CheckedModule, info: FnInfo) -> Option<ImageblockRasterInfo> {
+    for p in info.params {
+        if cm.ts.nodes[p.ty.idx] is .Imageblock { struct_ty, explicit_layout } {
+            let sname = format_msl_type(cm.ts, struct_ty)
+            let lay = type_layout(cm.ts, struct_ty) ?? Layout { size: 0, align: 0 }
+            return .Some(ImageblockRasterInfo {
+                explicit_layout
+                struct_name: sname
+                size: lay.size
+                align: lay.align
+            })
+        }
+    }
+    .None
+}
+
+priv fn fn_find_mesh_info(cm: CheckedModule, info: FnInfo) -> Option<MeshRasterInfo> {
+    for p in info.params {
+        if cm.ts.nodes[p.ty.idx] is .Mesh { max_verts, max_prims, topology, .. } {
+            let ipp: u64 = if topology == "point" {
+                1
+            } else if topology == "line" {
+                2
+            } else {
+                3
+            }
+            return .Some(MeshRasterInfo {
+                topology: topology.clone()
+                max_vertices: max_verts
+                max_primitives: max_prims
+                indices_per_primitive: ipp
+                max_indices: max_prims * ipp
+            })
+        }
+    }
+    .None
+}
+
+priv fn fn_find_payload_ty(cm: CheckedModule, info: FnInfo) -> Option<TyId> {
+    for p in info.params {
+        if p.binding is .Payload {
+            return match cm.ts.nodes[p.ty.idx] {
+                .Ptr { elem, .. } => .Some(elem)
+                _ => .Some(p.ty)
+            }
+        }
+    }
+    .None
+}
+
+priv fn fn_payload_layout(cm: CheckedModule, info: FnInfo) -> Layout {
+    if fn_find_payload_ty(cm, info) is .Some(pt) {
+        type_layout(cm.ts, pt) ?? Layout { size: 0, align: 0 }
+    } else {
+        Layout { size: 0, align: 0 }
+    }
+}
+
+priv fn fn_uses_vrr(cm: CheckedModule, info: FnInfo) -> bool {
+    for p in info.params {
+        match cm.ts.nodes[p.ty.idx] {
+            .RasterRateMapData | .RasterRateMapDecoder => return true
+            .Ptr { elem, .. } => {
+                if cm.ts.nodes[elem.idx] is .RasterRateMapData | .RasterRateMapDecoder {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn fn_uses_barycentrics(cm: CheckedModule, info: FnInfo) -> bool {
+    for p in info.params {
+        if p.binding is .Builtin { name } {
+            if name == "barycentric_coord" { return true }
+        }
+        if p.binding is .StageIn {
+            if cm.ts.nodes[p.ty.idx] is .Struct { decl_idx, .. } {
+                for fd in cm.ast.structs[decl_idx].fields {
+                    if has_attr(fd.attrs, "barycentric_coord") { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fn_uses_amplification(info: FnInfo) -> bool {
+    for p in info.params {
+        if p.binding is .Builtin { name } {
+            if name == "amplification_id" || name == "amplification_count" { return true }
+        }
+    }
+    false
+}
+
+priv fn fn_uses_pull_model(cm: CheckedModule, info: FnInfo) -> bool {
+    for p in info.params {
+        if cm.ts.nodes[p.ty.idx] is .Interpolant { .. } { return true }
+        if p.binding is .StageIn {
+            if cm.ts.nodes[p.ty.idx] is .Struct { decl_idx, .. } {
+                for fty in cm.struct_field_tys[decl_idx] {
+                    if cm.ts.nodes[fty.idx] is .Interpolant { .. } { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fn_uses_vertex_value(cm: CheckedModule, info: FnInfo) -> bool {
+    for p in info.params {
+        if cm.ts.nodes[p.ty.idx] is .VertexValue(_) { return true }
+        if p.binding is .StageIn {
+            if cm.ts.nodes[p.ty.idx] is .Struct { decl_idx, .. } {
+                for fty in cm.struct_field_tys[decl_idx] {
+                    if cm.ts.nodes[fty.idx] is .VertexValue(_) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fn_collect_rogs(info: FnInfo) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for p in info.params {
+        if p.raster_order_group is .Some(rg) {
+            if seen.insert(rg.clone()) {
+                out.push(rg.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn fn_collect_int_rogs(info: FnInfo) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for rg in fn_collect_rogs(info) {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(rg)?) } catch {
+            Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if parsed is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn rr_struct_has_field_rog(cm: CheckedModule, ty: TyId) -> bool {
+    if cm.ts.nodes[ty.idx] is .Struct { decl_idx, .. } {
+        for fd in cm.ast.structs[decl_idx].fields {
+            if has_attr(fd.attrs, "raster_order_group") { return true }
+        }
+    }
+    false
+}
+
+priv fn fn_vertex_raster_summary(cm: CheckedModule, info: FnInfo) -> VertexRasterSummary {
+    let is_patch = info.patch_kind.is_some()
+    let pt = mtl_patch_type(info.patch_kind)
+    let attrs: Vec<VertexAttrInfo> = []
+    let stride: u64 = 0
+    if !is_patch {
+        for p in info.params {
+            if !(p.binding is .StageIn) { continue }
+            if cm.ts.nodes[p.ty.idx] is .Struct { decl_idx, .. } {
+                let sd = cm.ast.structs[decl_idx].clone()
+                let sl = cm.ts.structs[decl_idx].clone()
+                stride = sl.size
+                if sl.fields.len() == sd.fields.len() && cm.struct_field_tys[decl_idx].len() == sd.fields.len() {
+                    for fi in 0..sd.fields.len() {
+                        if rr_attr_u64(sd.fields[fi].attrs, "attribute") is .Some(idx) {
+                            let fty = cm.struct_field_tys[decl_idx][fi]
+                            let vf = mtl_vertex_format(cm.ts, fty)
+                            let dt = mtl_data_type(cm.ts, fty)
+                            attrs.push(VertexAttrInfo {
+                                name: sl.fields[fi].name.clone()
+                                index: idx
+                                offset: sl.fields[fi].offset
+                                size: sl.fields[fi].size
+                                msl_type: sl.fields[fi].msl_type.clone()
+                                mtl_vertex_format: vf.0
+                                mtl_vertex_format_raw: vf.1
+                                mtl_data_type: dt.0
+                                mtl_data_type_raw: dt.1
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let writes_inv = false
+    let writes_ps = false
+    let writes_cd = false
+    let cd_count: u64 = 0
+    let writes_rt = false
+    let writes_vp = false
+    if cm.ts.nodes[info.ret_ty.idx] is .Struct { decl_idx, .. } {
+        let sd = cm.ast.structs[decl_idx].clone()
+        for fi in 0..sd.fields.len() {
+            let fd = sd.fields[fi].clone()
+            if has_attr(fd.attrs, "invariant") { writes_inv = true }
+            if has_attr(fd.attrs, "point_size") { writes_ps = true }
+            if has_attr(fd.attrs, "clip_distance") {
+                writes_cd = true
+                let fty = cm.struct_field_tys[decl_idx][fi]
+                cd_count += match cm.ts.nodes[fty.idx] {
+                    .Array { len, .. } => len
+                    _ => 1
+                }
+            }
+            if has_attr(fd.attrs, "render_target_array_index") { writes_rt = true }
+            if has_attr(fd.attrs, "viewport_array_index") { writes_vp = true }
+        }
+    }
+    VertexRasterSummary {
+        rasterization_enabled: info.ret_ty != cm.ts.ty_void
+        is_post_tessellation: is_patch
+        patch_type_name: pt.0
+        patch_type_raw: pt.1
+        patch_control_point_count: info.patch_count ?? 0
+        attrs
+        vertex_stride: stride
+        uses_vertex_amplification: fn_uses_amplification(info)
+        writes_invariant_position: writes_inv
+        writes_point_size: writes_ps
+        writes_clip_distance: writes_cd
+        clip_distance_count: cd_count
+        writes_render_target_array_index: writes_rt
+        writes_viewport_array_index: writes_vp
+    }
+}
+
+priv fn fn_frag_raster_summary(cm: CheckedModule, info: FnInfo) -> FragRasterSummary {
+    let pdc = false
+    let reads_ib = false
+    let color_inputs: Vec<FragColorInInfo> = []
+    let varyings: Vec<FragVaryingInfo> = []
+    for p in info.params {
+        if p.post_depth_coverage { pdc = true }
+        match p.binding {
+            .Color { index, index_expr: .None } => {
+                let dt = mtl_data_type(cm.ts, p.ty)
+                color_inputs.push(FragColorInInfo {
+                    index
+                    name: p.name.clone()
+                    msl_type: format_msl_type(cm.ts, p.ty)
+                    mtl_data_type: dt.0
+                    mtl_data_type_raw: dt.1
+                })
+            }
+            .ImageblockData { .. } => { reads_ib = true }
+            .StageIn => {
+                if cm.ts.nodes[p.ty.idx] is .Struct { decl_idx, .. } {
+                    let sd = cm.ast.structs[decl_idx].clone()
+                    for fi in 0..sd.fields.len() {
+                        let fd = sd.fields[fi].clone()
+                        let is_bi = has_attr(fd.attrs, "position") || has_attr(fd.attrs, "front_facing")
+                            || has_attr(fd.attrs, "point_coord") || has_attr(fd.attrs, "primitive_id")
+                            || has_attr(fd.attrs, "sample_id") || has_attr(fd.attrs, "sample_mask")
+                            || has_attr(fd.attrs, "barycentric_coord") || has_attr(fd.attrs, "color")
+                            || has_attr(fd.attrs, "render_target_array_index") || has_attr(fd.attrs, "viewport_array_index")
+                            || has_attr(fd.attrs, "point_size") || has_attr(fd.attrs, "clip_distance")
+                        if is_bi { continue }
+                        let key = c_attr_ident_arg(fd.attrs, "user") ?? fd.name.clone()
+                        let interp = "center_perspective"
+                        for a in fd.attrs {
+                            if is_interp_attr(a.name) { interp = a.name.clone() }
+                        }
+                        let fty = cm.struct_field_tys[decl_idx][fi]
+                        if cm.ts.nodes[fty.idx] is .Interpolant { .. } { interp = "interpolant" }
+                        if cm.ts.nodes[fty.idx] is .VertexValue(_) { interp = "vertex_value" }
+                        varyings.push(FragVaryingInfo {
+                            name: fd.name.clone()
+                            key
+                            msl_type: format_msl_type(cm.ts, fty)
+                            interpolation: interp
+                        })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let color_outputs: Vec<FragColorOutInfo> = []
+    let depth_out: Option<str> = .None
+    let writes_stencil = false
+    let writes_sm = false
+    let writes_ib = false
+    let dual_src = false
+    if info.ret_ty != cm.ts.ty_void {
+        if cm.ts.nodes[info.ret_ty.idx] is .Struct { decl_idx, .. } {
+            let sd = cm.ast.structs[decl_idx].clone()
+            for fi in 0..sd.fields.len() {
+                let fd = sd.fields[fi].clone()
+                let fty = cm.struct_field_tys[decl_idx][fi]
+                if has_attr(fd.attrs, "imageblock_data") {
+                    writes_ib = true
+                } else if has_attr(fd.attrs, "depth") {
+                    depth_out = .Some(c_attr_ident_arg(fd.attrs, "depth") ?? "any")
+                } else if has_attr(fd.attrs, "stencil") {
+                    writes_stencil = true
+                } else if has_attr(fd.attrs, "sample_mask") {
+                    writes_sm = true
+                } else if has_attr(fd.attrs, "color") {
+                    let cidx = rr_attr_u64(fd.attrs, "color") ?? 0
+                    let bidx = rr_attr_u64(fd.attrs, "index") ?? 0
+                    if bidx == 1 { dual_src = true }
+                    let dt = mtl_data_type(cm.ts, fty)
+                    color_outputs.push(FragColorOutInfo {
+                        index: cidx
+                        blend_index: bidx
+                        name: fd.name.clone()
+                        msl_type: format_msl_type(cm.ts, fty)
+                        mtl_data_type: dt.0
+                        mtl_data_type_raw: dt.1
+                    })
+                } else {
+                    let dt = mtl_data_type(cm.ts, fty)
+                    color_outputs.push(FragColorOutInfo {
+                        index: 0
+                        blend_index: 0
+                        name: fd.name.clone()
+                        msl_type: format_msl_type(cm.ts, fty)
+                        mtl_data_type: dt.0
+                        mtl_data_type_raw: dt.1
+                    })
+                }
+            }
+        } else if c_is_color_type(cm.ts, info.ret_ty) {
+            let dt = mtl_data_type(cm.ts, info.ret_ty)
+            color_outputs.push(FragColorOutInfo {
+                index: 0
+                blend_index: 0
+                name: "color0"
+                msl_type: format_msl_type(cm.ts, info.ret_ty)
+                mtl_data_type: dt.0
+                mtl_data_type_raw: dt.1
+            })
+        }
+    }
+
+    FragRasterSummary {
+        early_fragment_tests: info.early_fragment_tests
+        post_depth_coverage: pdc
+        uses_discard: info.uses_discard
+        uses_barycentrics: fn_uses_barycentrics(cm, info)
+        uses_vertex_amplification: fn_uses_amplification(info)
+        uses_pull_model_interpolation: fn_uses_pull_model(cm, info)
+        uses_vertex_value: fn_uses_vertex_value(cm, info)
+        uses_dual_source_blending: dual_src
+        raster_order_groups: fn_collect_rogs(info)
+        color_inputs
+        color_outputs
+        depth_output: depth_out
+        writes_stencil
+        writes_sample_mask: writes_sm
+        reads_imageblock_data: reads_ib
+        writes_imageblock_data: writes_ib
+        stage_in_varyings: varyings
+    }
+}
+
+priv fn module_raster_caps(cm: CheckedModule) -> ModuleRasterCaps {
+    let bary = false
+    let rog = false
+    let pull = cm.headers.interpolate
+    let vrr = false
+    for info in cm.fn_infos {
+        if !stage_is_qualified(info.stage) { continue }
+        if (info.stage is .Fragment) && fn_uses_barycentrics(cm, info) { bary = true }
+        if fn_collect_rogs(info).len() > 0 { rog = true }
+        if fn_uses_pull_model(cm, info) { pull = true }
+        if fn_uses_vrr(cm, info) { vrr = true }
+        for p in info.params {
+            if p.binding is .ImageblockData { .. } && rr_struct_has_field_rog(cm, p.ty) { rog = true }
+        }
+        if (info.stage is .Fragment) && cm.ts.nodes[info.ret_ty.idx] is .Struct { decl_idx, .. } {
+            let sd = cm.ast.structs[decl_idx].clone()
+            for fi in 0..sd.fields.len() {
+                if has_attr(sd.fields[fi].attrs, "imageblock_data") && rr_struct_has_field_rog(cm, cm.struct_field_tys[decl_idx][fi]) {
+                    rog = true
+                }
+            }
+        }
+    }
+    ModuleRasterCaps {
+        needs_barycentrics: bary
+        needs_rog: rog
+        needs_pull_model: pull
+        needs_vrr: vrr
+    }
+}
+
+/// Appends the `"raster": { ... }` JSON object onto a qualified graphics or tile entry point.
+priv fn emit_raster_fn_json(mut b: std.bytes.Bytes, cm: CheckedModule, info: FnInfo) {
+    match info.stage {
+        .Vertex => {
+            let vs = fn_vertex_raster_summary(cm, info)
+            b.push_str(", \"raster\": {\"rasterization_enabled\": ")
+            j_bool(mut b, vs.rasterization_enabled)
+            b.push_str(", \"is_post_tessellation\": ")
+            j_bool(mut b, vs.is_post_tessellation)
+            b.push_str(", \"mtl_patch_type\": ")
+            j_str(mut b, vs.patch_type_name)
+            b.push_str(", \"mtl_patch_type_raw\": ")
+            b.push_u64(vs.patch_type_raw)
+            b.push_str(", \"patch_control_point_count\": ")
+            b.push_u64(vs.patch_control_point_count)
+            b.push_str(", \"vertex_stride\": ")
+            b.push_u64(vs.vertex_stride)
+            b.push_str(", \"vertex_attributes\": [")
+            for i in 0..vs.attrs.len() {
+                let a = vs.attrs[i].clone()
+                if i > 0 { b.push_str(", ") }
+                b.push_str("{\"name\": ")
+                j_str(mut b, a.name)
+                b.push_str(", \"index\": ")
+                b.push_u64(a.index)
+                b.push_str(", \"offset\": ")
+                b.push_u64(a.offset)
+                b.push_str(", \"size\": ")
+                b.push_u64(a.size)
+                b.push_str(", \"type\": ")
+                j_str(mut b, a.msl_type)
+                b.push_str(", \"mtl_vertex_format\": ")
+                j_str(mut b, a.mtl_vertex_format)
+                b.push_str(", \"mtl_vertex_format_raw\": ")
+                b.push_u64(a.mtl_vertex_format_raw)
+                b.push_str(", \"mtl_data_type\": ")
+                j_str(mut b, a.mtl_data_type)
+                b.push_str(", \"mtl_data_type_raw\": ")
+                b.push_u64(a.mtl_data_type_raw)
+                b.push_byte('}')
+            }
+            b.push_str("], \"uses_vertex_amplification\": ")
+            j_bool(mut b, vs.uses_vertex_amplification)
+            b.push_str(", \"writes_invariant_position\": ")
+            j_bool(mut b, vs.writes_invariant_position)
+            b.push_str(", \"writes_point_size\": ")
+            j_bool(mut b, vs.writes_point_size)
+            b.push_str(", \"writes_clip_distance\": ")
+            j_bool(mut b, vs.writes_clip_distance)
+            b.push_str(", \"clip_distance_count\": ")
+            b.push_u64(vs.clip_distance_count)
+            b.push_str(", \"writes_render_target_array_index\": ")
+            j_bool(mut b, vs.writes_render_target_array_index)
+            b.push_str(", \"writes_viewport_array_index\": ")
+            j_bool(mut b, vs.writes_viewport_array_index)
+            b.push_byte('}')
+        }
+        .Object => {
+            let play = fn_payload_layout(cm, info)
+            b.push_str(", \"raster\": {")
+            if info.max_tg_per_mesh is .Some(mg) {
+                b.push_str("\"max_total_threadgroups_per_mesh_grid\": ")
+                b.push_u64(mg)
+                b.push_str(", ")
+            } else {
+                b.push_str("\"max_total_threadgroups_per_mesh_grid\": null, ")
+            }
+            if fn_find_payload_ty(cm, info) is .Some(pt) {
+                b.push_str("\"payload_type\": ")
+                j_str(mut b, format_msl_type(cm.ts, pt))
+            } else {
+                b.push_str("\"payload_type\": null")
+            }
+            b.push_str(", \"payload_size\": ")
+            b.push_u64(play.size)
+            b.push_str(", \"payload_align\": ")
+            b.push_u64(play.align)
+            b.push_str(", \"uses_vertex_amplification\": ")
+            j_bool(mut b, fn_uses_amplification(info))
+            b.push_byte('}')
+        }
+        .Mesh => {
+            let play = fn_payload_layout(cm, info)
+            b.push_str(", \"raster\": {")
+            if fn_find_mesh_info(cm, info) is .Some(mi) {
+                let tc = mtl_primitive_topology_class(mi.topology)
+                b.push_str("\"topology\": ")
+                j_str(mut b, mi.topology)
+                b.push_str(", \"mtl_primitive_topology_class\": ")
+                j_str(mut b, tc.0)
+                b.push_str(", \"mtl_primitive_topology_class_raw\": ")
+                b.push_u64(tc.1)
+                b.push_str(", \"max_vertices\": ")
+                b.push_u64(mi.max_vertices)
+                b.push_str(", \"max_primitives\": ")
+                b.push_u64(mi.max_primitives)
+                b.push_str(", \"indices_per_primitive\": ")
+                b.push_u64(mi.indices_per_primitive)
+                b.push_str(", \"max_indices\": ")
+                b.push_u64(mi.max_indices)
+            } else {
+                b.push_str("\"topology\": null")
+            }
+            b.push_str(", \"payload_size\": ")
+            b.push_u64(play.size)
+            b.push_str(", \"uses_vertex_amplification\": ")
+            j_bool(mut b, fn_uses_amplification(info))
+            b.push_byte('}')
+        }
+        .Fragment => {
+            let fs = fn_frag_raster_summary(cm, info)
+            b.push_str(", \"raster\": {\"early_fragment_tests\": ")
+            j_bool(mut b, fs.early_fragment_tests)
+            b.push_str(", \"post_depth_coverage\": ")
+            j_bool(mut b, fs.post_depth_coverage)
+            b.push_str(", \"uses_discard\": ")
+            j_bool(mut b, fs.uses_discard)
+            b.push_str(", \"uses_barycentrics\": ")
+            j_bool(mut b, fs.uses_barycentrics)
+            b.push_str(", \"uses_vertex_amplification\": ")
+            j_bool(mut b, fs.uses_vertex_amplification)
+            b.push_str(", \"uses_pull_model_interpolation\": ")
+            j_bool(mut b, fs.uses_pull_model_interpolation)
+            b.push_str(", \"uses_vertex_value\": ")
+            j_bool(mut b, fs.uses_vertex_value)
+            b.push_str(", \"uses_dual_source_blending\": ")
+            j_bool(mut b, fs.uses_dual_source_blending)
+            b.push_str(", \"raster_order_groups\": [")
+            for i in 0..fs.raster_order_groups.len() {
+                if i > 0 { b.push_str(", ") }
+                j_str(mut b, fs.raster_order_groups[i])
+            }
+            b.push_str("], \"color_inputs\": [")
+            for i in 0..fs.color_inputs.len() {
+                let ci = fs.color_inputs[i].clone()
+                if i > 0 { b.push_str(", ") }
+                b.push_str("{\"index\": ")
+                b.push_u64(ci.index)
+                b.push_str(", \"name\": ")
+                j_str(mut b, ci.name)
+                b.push_str(", \"type\": ")
+                j_str(mut b, ci.msl_type)
+                b.push_str(", \"mtl_data_type\": ")
+                j_str(mut b, ci.mtl_data_type)
+                b.push_str(", \"mtl_data_type_raw\": ")
+                b.push_u64(ci.mtl_data_type_raw)
+                b.push_byte('}')
+            }
+            b.push_str("], \"color_outputs\": [")
+            for i in 0..fs.color_outputs.len() {
+                let co = fs.color_outputs[i].clone()
+                if i > 0 { b.push_str(", ") }
+                b.push_str("{\"index\": ")
+                b.push_u64(co.index)
+                b.push_str(", \"blend_index\": ")
+                b.push_u64(co.blend_index)
+                b.push_str(", \"name\": ")
+                j_str(mut b, co.name)
+                b.push_str(", \"type\": ")
+                j_str(mut b, co.msl_type)
+                b.push_str(", \"mtl_data_type\": ")
+                j_str(mut b, co.mtl_data_type)
+                b.push_str(", \"mtl_data_type_raw\": ")
+                b.push_u64(co.mtl_data_type_raw)
+                b.push_byte('}')
+            }
+            b.push_str("], \"depth_output\": ")
+            if fs.depth_output is .Some(dm) {
+                j_str(mut b, dm)
+            } else {
+                b.push_str("null")
+            }
+            b.push_str(", \"writes_stencil\": ")
+            j_bool(mut b, fs.writes_stencil)
+            b.push_str(", \"writes_sample_mask\": ")
+            j_bool(mut b, fs.writes_sample_mask)
+            b.push_str(", \"reads_imageblock_data\": ")
+            j_bool(mut b, fs.reads_imageblock_data)
+            b.push_str(", \"writes_imageblock_data\": ")
+            j_bool(mut b, fs.writes_imageblock_data)
+            b.push_str(", \"stage_in_varyings\": [")
+            for i in 0..fs.stage_in_varyings.len() {
+                let sv = fs.stage_in_varyings[i].clone()
+                if i > 0 { b.push_str(", ") }
+                b.push_str("{\"name\": ")
+                j_str(mut b, sv.name)
+                b.push_str(", \"key\": ")
+                j_str(mut b, sv.key)
+                b.push_str(", \"type\": ")
+                j_str(mut b, sv.msl_type)
+                b.push_str(", \"interpolation\": ")
+                j_str(mut b, sv.interpolation)
+                b.push_byte('}')
+            }
+            b.push_str("]}")
+        }
+        .Kernel => {
+            if fn_find_imageblock_info(cm, info) is .Some(ib) {
+                b.push_str(", \"raster\": {\"is_tile_shader\": true, \"imageblock_layout\": ")
+                j_str(mut b, if ib.explicit_layout { "explicit" } else { "implicit" })
+                b.push_str(", \"imageblock_type\": ")
+                j_str(mut b, ib.struct_name)
+                b.push_str(", \"imageblock_size\": ")
+                b.push_u64(ib.size)
+                b.push_str(", \"imageblock_align\": ")
+                b.push_u64(ib.align)
+                b.push_byte('}')
+            }
+        }
+        _ => ()
+    }
+}

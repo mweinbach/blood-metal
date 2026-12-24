@@ -1,0 +1,2893 @@
+namespace blood_metal_graph
+
+/// One SSA operation node inside a `Graph`.
+///
+/// Primary output metadata lives in `meta` (slot `0`). Multi-output ops populate
+/// `aux_metas` with metadata for slots `1..` (projected via `Op.TupleGet { index }`).
+@derive(Eq, Show)
+pub struct Node {
+    pub id: NodeId
+    pub op: Op
+    pub inputs: Vec<NodeId>
+    pub meta: TensorMeta
+    pub name: str
+    pub remat_region: u32 = 0
+    pub aux_output_idx: u8 = 0
+    pub aux_metas: Vec<TensorMeta> = []
+    pub control_deps: Vec<NodeId> = []
+}
+
+/// Persistent mutable state slot attached to a `Graph` (KV cache, recurrence, or conv shift).
+@derive(Eq, Show)
+pub struct StateDesc {
+    pub slot: u32
+    pub name: str
+    pub meta: TensorMeta
+    pub read_node: NodeId
+    pub write_node: NodeId
+}
+
+/// SSA computation DAG for inference, speculative verification, and training.
+pub struct Graph {
+    pub name: str
+    pub nodes: Vec<Node>
+    pub inputs: Vec<NodeId>
+    pub params: Vec<NodeId>
+    pub states: Vec<StateDesc>
+    pub outputs: Vec<NodeId>
+    pub param_index: Map<str, NodeId>
+    pub next_remat_id: u32
+    pub active_remat: u32
+    pub remat_stack: Vec<u32> = []
+}
+
+/// Creates an empty `Graph` with the given name.
+pub fn Graph.new(name: str) -> Graph {
+    Graph {
+        name: name.clone()
+        nodes: []
+        inputs: []
+        params: []
+        states: []
+        outputs: []
+        param_index: Map.new()
+        next_remat_id: 1
+        active_remat: 0
+        remat_stack: []
+    }
+}
+
+/// Returns the total number of nodes in `g`.
+pub fn Graph.node_count(g: Graph) -> u64 {
+    g.nodes.len()
+}
+
+/// Returns a cloned copy of the primary output `Shape` of `id`.
+pub fn Graph.shape_of(g: Graph, id: NodeId) -> Shape {
+    g.nodes[id.to_u64()].meta.shape.clone()
+}
+
+/// Returns the primary output `DType` of `id`.
+pub fn Graph.dtype_of(g: Graph, id: NodeId) -> DType {
+    g.nodes[id.to_u64()].meta.dtype
+}
+
+/// Returns whether `id` requires gradient tracking.
+pub fn Graph.requires_grad_of(g: Graph, id: NodeId) -> bool {
+    g.nodes[id.to_u64()].meta.requires_grad
+}
+
+/// Looks up a named parameter `NodeId` in `g.param_index`.
+pub fn Graph.lookup_param(g: Graph, name: str) -> Option<NodeId> {
+    if g.param_index.get_view(name) is .Some(v) {
+        return .Some(NodeId { idx: v.idx })
+    }
+    .None
+}
+
+/// Appends a single-output node to `g` and returns its assigned `NodeId`.
+pub fn Graph.add_node(mut g: Graph, move op: Op, move inputs: Vec<NodeId>, move meta: TensorMeta, name: str) -> NodeId {
+    let id = NodeId.new(g.nodes.len().to_u32())
+    let rgn = g.active_remat
+    g.nodes.push(Node {
+        id
+        op
+        inputs
+        meta
+        name: name.clone()
+        remat_region: rgn
+        aux_output_idx: 0
+        aux_metas: []
+    })
+    id
+}
+
+/// Appends a multi-output node with auxiliary slot metadata (`slots 1..`) to `g`.
+pub fn Graph.add_node_aux(
+    mut g: Graph,
+    move op: Op,
+    move inputs: Vec<NodeId>,
+    move meta: TensorMeta,
+    move aux_metas: Vec<TensorMeta>,
+    name: str,
+) -> NodeId {
+    let id = NodeId.new(g.nodes.len().to_u32())
+    let rgn = g.active_remat
+    g.nodes.push(Node {
+        id
+        op
+        inputs
+        meta
+        name: name.clone()
+        remat_region: rgn
+        aux_output_idx: 0
+        aux_metas
+    })
+    id
+}
+
+priv fn gr_any_grad(g: Graph, ids: [NodeId]) -> bool {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id.is_some() && id.to_u64() < g.nodes.len() && g.nodes[id.to_u64()].meta.requires_grad {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gr_inter_meta(dtype: DType, shape: Shape, req_grad: bool) -> TensorMeta {
+    let m = TensorMeta.contiguous(dtype, shape, .Intermediate)
+    TensorMeta.with_grad(m, req_grad)
+}
+
+priv fn gr_broadcast_or_fallback(a: Shape, b: Shape) -> Shape {
+    try { a.broadcast_with(b)? } catch {
+        GraphError { .. } => if a.rank() >= b.rank() { a.clone() } else { b.clone() }
+    }
+}
+
+priv fn gr_norm_axis_clamped(axis: i32, rank: u64) -> u64 {
+    if rank == 0 { return 0 }
+    let r = rank.to_i64()
+    let a = axis.to_i64()
+    let n = if a < 0 { a + r } else { a }
+    if n < 0 { return 0 }
+    if n >= r { return rank - 1 }
+    n.to_u64()
+}
+
+priv fn gr_matmul_shape(a: Shape, b: Shape, trans_a: bool, trans_b: bool) -> Shape {
+    let ra = a.rank()
+    let rb = b.rank()
+    if ra == 0 || rb == 0 { return Shape.scalar() }
+    let out: Vec<u64> = []
+    if ra >= 2 && rb >= 2 {
+        let ba_len = ra - 2
+        let bb_len = rb - 2
+        let bo_len = if ba_len >= bb_len { ba_len } else { bb_len }
+        for i in 0..bo_len {
+            let da: u64 = if i < bo_len - ba_len { 1 } else { a.dims[i - (bo_len - ba_len)] }
+            let db: u64 = if i < bo_len - bb_len { 1 } else { b.dims[i - (bo_len - bb_len)] }
+            out.push(if da >= db { da } else { db })
+        }
+        let m = if trans_a { a.dims[ra - 1] } else { a.dims[ra - 2] }
+        let n = if trans_b { b.dims[rb - 2] } else { b.dims[rb - 1] }
+        out.push(m)
+        out.push(n)
+    } else if ra == 1 && rb >= 2 {
+        for i in 0..(rb - 2) {
+            out.push(b.dims[i])
+        }
+        let n = if trans_b { b.dims[rb - 2] } else { b.dims[rb - 1] }
+        out.push(n)
+    } else if ra >= 2 && rb == 1 {
+        for i in 0..(ra - 2) {
+            out.push(a.dims[i])
+        }
+        out.push(if trans_a { a.dims[ra - 1] } else { a.dims[ra - 2] })
+    } else {
+        out.push(1)
+    }
+    Shape { dims: out }
+}
+
+priv fn gr_u32_vec(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn gr_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+priv fn gr_id_vec(xs: [NodeId]) -> Vec<NodeId> {
+    let out: Vec<NodeId> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i]) }
+    out
+}
+
+// Sources
+
+/// Adds a runtime graph input node.
+pub fn Graph.input(mut g: Graph, name: str, dtype: DType, shape: Shape) -> NodeId {
+    let meta = TensorMeta.contiguous(dtype, shape, .Input)
+    let id = g.add_node(.Input, [], move meta, name)
+    g.inputs.push(id)
+    id
+}
+
+/// Adds a trainable or frozen unquantized parameter node (indexed by `name` when non-empty).
+pub fn Graph.param(mut g: Graph, name: str, dtype: DType, shape: Shape, requires_grad: bool) -> NodeId {
+    g.param_named(name, dtype, shape, .None, requires_grad)
+}
+
+/// Adds or reuses a named parameter node with optional `QuantSpec`, indexed in `g.param_index`.
+pub fn Graph.param_named(
+    mut g: Graph,
+    name: str,
+    dtype: DType,
+    shape: Shape,
+    quant: QuantSpec,
+    requires_grad: bool,
+) -> NodeId {
+    if !name.is_empty() {
+        if g.param_index.get_view(name) is .Some(existing) {
+            return NodeId { idx: existing.idx }
+        }
+    }
+    let m0 = TensorMeta.contiguous(dtype, shape, .Param)
+    let m1 = TensorMeta.with_quant(m0, quant)
+    let meta = TensorMeta.with_grad(m1, requires_grad)
+    let id = g.add_node(.Param, [], move meta, name)
+    g.params.push(id)
+    if !name.is_empty() {
+        g.param_index.insert(name.clone(), id)
+    }
+    id
+}
+
+/// Declares a persistent mutable state slot and returns `(state_slot, read_node_id)`.
+pub fn Graph.state(
+    mut g: Graph,
+    name: str,
+    dtype: DType,
+    shape: Shape,
+    kind: StateKind,
+    rollback: RollbackPolicy,
+) -> (u32, NodeId) {
+    let slot = g.states.len().to_u32()
+    let strides = shape.is_contiguous_strides()
+    let meta = TensorMeta {
+        dtype
+        shape: shape.clone()
+        strides
+        layout: .RowMajor
+        quant: .None
+        requires_grad: false
+        role: .State
+        state_kind: .Some(kind)
+        rollback
+        needs_zero_offset: false
+        sym_dims: []
+    }
+    let meta_desc = meta.clone()
+    let read_id = g.add_node(.StateRead { state_slot: slot }, [], move meta, name)
+    g.states.push(StateDesc {
+        slot
+        name: name.clone()
+        meta: meta_desc
+        read_node: read_id
+        write_node: NO_NODE
+    })
+    (slot, read_id)
+}
+
+/// Adds an `F32` scalar constant node.
+pub fn Graph.const_f32(mut g: Graph, val: f32) -> NodeId {
+    g.const_scalar(f32_to_bits(val).to_u64(), .F32)
+}
+
+/// Adds a scalar floating constant narrowed to `DType.F32` (Metal's highest float precision).
+pub fn Graph.const_f64(mut g: Graph, val: f64) -> NodeId {
+    g.const_scalar(f32_to_bits(val.to_f32()).to_u64(), .F32)
+}
+
+/// Adds a raw bit-encoded scalar constant node of type `dtype`.
+pub fn Graph.const_scalar(mut g: Graph, value_bits: u64, dtype: DType) -> NodeId {
+    let meta = TensorMeta.contiguous(dtype, Shape.scalar(), .Const)
+    g.add_node(.ConstScalar { value_bits, dtype }, [], move meta, "")
+}
+
+/// Adds a constant-filled tensor node of `dtype` and `shape`.
+pub fn Graph.fill(mut g: Graph, value_bits: u64, dtype: DType, shape: Shape) -> NodeId {
+    let meta = TensorMeta.contiguous(dtype, shape, .Const)
+    g.add_node(.Fill { value_bits, dtype }, [], move meta, "")
+}
+
+// Elementwise / reductions / tuple projection
+
+/// Applies a unary elementwise op to `x`.
+pub fn Graph.unary(mut g: Graph, kind: UnaryOp, x: NodeId) -> NodeId {
+    let dt: DType = if kind is .LogicalNot | .IsFinite { .Bool } else { g.dtype_of(x) }
+    let sh = g.shape_of(x)
+    let req = g.requires_grad_of(x) && !(kind is .LogicalNot | .IsFinite | .Floor | .Ceil | .Round | .Sign)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.Unary(kind), [x], move meta, "")
+}
+
+/// Applies a broadcast binary elementwise op to `a` and `b`.
+pub fn Graph.binary(mut g: Graph, kind: BinaryOp, a: NodeId, b: NodeId) -> NodeId {
+    let sa = g.shape_of(a)
+    let sb = g.shape_of(b)
+    let out_sh = gr_broadcast_or_fallback(sa, sb)
+    let dt: DType = if binary_op_is_cmp(kind) { .Bool } else { g.dtype_of(a) }
+    let req = gr_any_grad(g, [a, b]) && !binary_op_is_cmp(kind)
+    let meta = gr_inter_meta(dt, out_sh, req)
+    g.add_node(.Binary(kind), [a, b], move meta, "")
+}
+
+/// Elementwise addition `a + b`.
+pub fn Graph.add(mut g: Graph, a: NodeId, b: NodeId) -> NodeId { g.binary(.Add, a, b) }
+/// Elementwise subtraction `a - b`.
+pub fn Graph.sub(mut g: Graph, a: NodeId, b: NodeId) -> NodeId { g.binary(.Sub, a, b) }
+/// Elementwise multiplication `a * b`.
+pub fn Graph.mul(mut g: Graph, a: NodeId, b: NodeId) -> NodeId { g.binary(.Mul, a, b) }
+/// Elementwise division `a / b`.
+pub fn Graph.div(mut g: Graph, a: NodeId, b: NodeId) -> NodeId { g.binary(.Div, a, b) }
+/// Elementwise negation `-x`.
+pub fn Graph.neg(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Neg, x) }
+/// Elementwise exponential `exp(x)`.
+pub fn Graph.exp(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Exp, x) }
+/// Elementwise natural logarithm `ln(x)`.
+pub fn Graph.ln(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Ln, x) }
+/// Elementwise base-2 logarithm `log2(x)`.
+pub fn Graph.log2(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Log2, x) }
+/// Elementwise base-10 logarithm `log10(x)`.
+pub fn Graph.log10(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Log10, x) }
+/// Elementwise finiteness predicate returning `DType.Bool`.
+pub fn Graph.is_finite(mut g: Graph, x: NodeId) -> NodeId { g.unary(.IsFinite, x) }
+/// Elementwise two-argument arctangent `atan2(y, x)`.
+pub fn Graph.atan2(mut g: Graph, y: NodeId, x: NodeId) -> NodeId { g.binary(.Atan2, y, x) }
+/// Elementwise square root `sqrt(x)`.
+pub fn Graph.sqrt(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Sqrt, x) }
+/// Elementwise reciprocal square root `1 / sqrt(x)`.
+pub fn Graph.rsqrt(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Rsqrt, x) }
+/// Elementwise logistic sigmoid.
+pub fn Graph.sigmoid(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Sigmoid, x) }
+/// Elementwise SiLU (Swish).
+pub fn Graph.silu(mut g: Graph, x: NodeId) -> NodeId { g.unary(.SiLU, x) }
+/// Elementwise GeLU.
+pub fn Graph.gelu(mut g: Graph, x: NodeId) -> NodeId { g.unary(.GeLU, x) }
+/// Elementwise hyperbolic tangent.
+pub fn Graph.tanh(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Tanh, x) }
+/// Elementwise ReLU.
+pub fn Graph.relu(mut g: Graph, x: NodeId) -> NodeId { g.unary(.ReLU, x) }
+/// Elementwise square `x * x`.
+pub fn Graph.square(mut g: Graph, x: NodeId) -> NodeId { g.unary(.Square, x) }
+
+/// Elementwise clamp `min(max(x, lo), hi)`.
+pub fn Graph.clamp(mut g: Graph, x: NodeId, lo: f32, hi: f32) -> NodeId {
+    let dt = g.dtype_of(x)
+    let sh = g.shape_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.UnaryClamp { lo_bits: f32_to_bits(lo), hi_bits: f32_to_bits(hi) }, [x], move meta, "")
+}
+
+/// Elementwise affine scale-and-bias `x * scale + bias`.
+pub fn Graph.scale_bias(mut g: Graph, x: NodeId, scale: f32, bias: f32) -> NodeId {
+    let dt = g.dtype_of(x)
+    let sh = g.shape_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.UnaryScaleBias { scale_bits: f32_to_bits(scale), bias_bits: f32_to_bits(bias) }, [x], move meta, "")
+}
+
+/// Elementwise conditional selection `where(cond, a, b)`.
+pub fn Graph.where_op(mut g: Graph, cond: NodeId, a: NodeId, b: NodeId) -> NodeId {
+    let sc = g.shape_of(cond)
+    let sa = g.shape_of(a)
+    let sb = g.shape_of(b)
+    let s1 = gr_broadcast_or_fallback(sa, sb)
+    let out_sh = gr_broadcast_or_fallback(sc, s1)
+    let dt = g.dtype_of(a)
+    let req = gr_any_grad(g, [a, b])
+    let meta = gr_inter_meta(dt, out_sh, req)
+    g.add_node(.Where, [cond, a, b], move meta, "")
+}
+
+/// Casts tensor `x` to element type `to`.
+pub fn Graph.cast(mut g: Graph, x: NodeId, to: DType) -> NodeId {
+    let sh = g.shape_of(x)
+    let req = g.requires_grad_of(x) && to.is_float()
+    let meta = gr_inter_meta(to, sh, req)
+    g.add_node(.Cast { to }, [x], move meta, "")
+}
+
+/// Softmax along `axis` (negative axes count from the end).
+pub fn Graph.softmax(mut g: Graph, x: NodeId, axis: i32) -> NodeId {
+    let dt = g.dtype_of(x)
+    let sh = g.shape_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.Softmax { axis }, [x], move meta, "")
+}
+
+/// Reduces `x` along `axis` using `kind`.
+pub fn Graph.reduce(mut g: Graph, kind: ReduceOp, x: NodeId, axis: i32, keep_dim: bool) -> NodeId {
+    let sh = g.shape_of(x)
+    let r = sh.rank()
+    let ax = gr_norm_axis_clamped(axis, r)
+    let dims: Vec<u64> = []
+    for i in 0..r {
+        if i == ax {
+            if keep_dim { dims.push(1) }
+        } else {
+            dims.push(sh.dims[i])
+        }
+    }
+    let dt: DType = match kind {
+        .ArgMax | .ArgMin => .I32
+        .Any | .All => .Bool
+        _ => g.dtype_of(x)
+    }
+    let req = g.requires_grad_of(x) && !(kind is .ArgMax | .ArgMin | .Any | .All)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    g.add_node(.Reduce { kind, axis, keep_dim }, [x], move meta, "")
+}
+
+/// Top-`k` selection along `axis`. Slot `0` is values; slot `1` (`tuple_get(id, 1)`) is `I32` indices.
+pub fn Graph.topk(mut g: Graph, x: NodeId, k: u32, axis: i32, largest: bool) -> NodeId {
+    let sh = g.shape_of(x)
+    let r = sh.rank()
+    let ax = gr_norm_axis_clamped(axis, r)
+    let dims: Vec<u64> = sh.dims.clone()
+    if r > 0 { dims[ax] = k.to_u64() }
+    let out_sh = Shape { dims }
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let val_meta = gr_inter_meta(dt, out_sh, req)
+    let idx_meta = gr_inter_meta(.I32, out_sh, false)
+    g.add_node_aux(.TopK { k, axis, largest }, [x], move val_meta, [idx_meta], "")
+}
+
+/// Projects output slot `index` from a multi-output node `src`.
+pub fn Graph.tuple_get(mut g: Graph, src: NodeId, index: u8) -> NodeId {
+    let src_u64 = src.to_u64()
+    let meta: TensorMeta = if index == 0 {
+        g.nodes[src_u64].meta.clone()
+    } else {
+        let aux_i = (index - 1).to_u64()
+        if aux_i < g.nodes[src_u64].aux_metas.len() {
+            g.nodes[src_u64].aux_metas[aux_i].clone()
+        } else {
+            g.nodes[src_u64].meta.clone()
+        }
+    }
+    let id = NodeId.new(g.nodes.len().to_u32())
+    let rgn = g.active_remat
+    g.nodes.push(Node {
+        id
+        op: .TupleGet { index }
+        inputs: [src]
+        meta
+        name: ""
+        remat_region: rgn
+        aux_output_idx: index
+        aux_metas: []
+    })
+    id
+}
+
+/// Projects output slot `index` from `src` with an explicit `TensorMeta`.
+pub fn Graph.tuple_get_meta(mut g: Graph, src: NodeId, index: u8, meta: TensorMeta) -> NodeId {
+    let id = NodeId.new(g.nodes.len().to_u32())
+    let rgn = g.active_remat
+    g.nodes.push(Node {
+        id
+        op: .TupleGet { index }
+        inputs: [src]
+        meta: meta.clone()
+        name: ""
+        remat_region: rgn
+        aux_output_idx: index
+        aux_metas: []
+    })
+    id
+}
+
+// Linear / matrix
+
+/// Matrix multiply `a @ b` (emits `LinearQ` for 2D/2D and `BatchMatMul` otherwise).
+pub fn Graph.matmul(mut g: Graph, a: NodeId, b: NodeId) -> NodeId {
+    let sa = g.shape_of(a)
+    let sb = g.shape_of(b)
+    if sa.rank() == 2 && sb.rank() == 2 {
+        let attr = LinearQAttr { trans_a: false, trans_b: false, has_bias: false, quant: .None, has_scales: false, has_qbias: false, accum_dtype: .F32 }
+        return g.linear_q(a, b, .None, .None, .None, attr)
+    }
+    g.bmm(a, b, false, false)
+}
+
+/// Dense linear projection `x @ w^T + bias` (`w` has shape `[out_features, in_features]`).
+pub fn Graph.linear(mut g: Graph, x: NodeId, w: NodeId, bias: Option<NodeId>) -> NodeId {
+    let has_bias = bias.is_some()
+    let attr = LinearQAttr.dense(has_bias)
+    g.linear_q(x, w, .None, .None, bias, attr)
+}
+
+/// Dense or quantized linear projection.
+///
+/// Optional inputs are appended in order `[x, w, scales?, qbias?, bias?]` and `attr`
+/// flags `has_scales`, `has_qbias`, and `has_bias` are synchronized with the options.
+pub fn Graph.linear_q(
+    mut g: Graph,
+    x: NodeId,
+    w: NodeId,
+    scales: Option<NodeId>,
+    qbias: Option<NodeId>,
+    bias: Option<NodeId>,
+    attr: LinearQAttr,
+) -> NodeId {
+    let sx = g.shape_of(x)
+    let sw = g.shape_of(w)
+    let out_sh = gr_matmul_shape(sx, sw, attr.trans_a, attr.trans_b)
+    let ins: Vec<NodeId> = [x, w]
+    if scales is .Some(s) { ins.push(s) }
+    if qbias is .Some(qb) { ins.push(qb) }
+    if bias is .Some(b) { ins.push(b) }
+    let req = gr_any_grad(g, ins)
+    let dt = g.dtype_of(x)
+    let meta = gr_inter_meta(dt, out_sh, req)
+    let fixed = LinearQAttr {
+        trans_a: attr.trans_a
+        trans_b: attr.trans_b
+        has_bias: bias.is_some()
+        quant: attr.quant
+        has_scales: scales.is_some()
+        has_qbias: qbias.is_some()
+        accum_dtype: attr.accum_dtype
+    }
+    g.add_node(.LinearQ(fixed), move ins, move meta, "")
+}
+
+/// Batched matrix multiply with optional transpose flags on the innermost two axes.
+pub fn Graph.bmm(mut g: Graph, a: NodeId, b: NodeId, trans_a: bool, trans_b: bool) -> NodeId {
+    let sa = g.shape_of(a)
+    let sb = g.shape_of(b)
+    let out_sh = gr_matmul_shape(sa, sb, trans_a, trans_b)
+    let dt = g.dtype_of(a)
+    let req = gr_any_grad(g, [a, b])
+    let meta = gr_inter_meta(dt, out_sh, req)
+    g.add_node(.BatchMatMul { trans_a, trans_b }, [a, b], move meta, "")
+}
+
+/// MoE grouped quantized/dense matmul (`x: [tokens, K]`, `w: [E, N, K]` if `trans_b` else `[E, K, N]`).
+pub fn Graph.grouped_matmul_q(
+    mut g: Graph,
+    x: NodeId,
+    w: NodeId,
+    offsets: NodeId,
+    scales: Option<NodeId>,
+    trans_b: bool,
+    quant: QuantSpec,
+    num_experts: u32,
+) -> NodeId {
+    g.grouped_matmul_q_with_qbias(x, w, offsets, scales, .None, trans_b, quant, num_experts)
+}
+
+/// MoE grouped quantized/dense matmul with optional per-group quantization bias (e.g. `MlxAffine`).
+///
+/// Input ordering: `[x, w, offsets, scales?, qbias?]`.
+pub fn Graph.grouped_matmul_q_with_qbias(
+    mut g: Graph,
+    x: NodeId,
+    w: NodeId,
+    offsets: NodeId,
+    scales: Option<NodeId>,
+    qbias: Option<NodeId>,
+    trans_b: bool,
+    quant: QuantSpec,
+    num_experts: u32,
+) -> NodeId {
+    let sx = g.shape_of(x)
+    let sw = g.shape_of(w)
+    let tokens = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let out_n: u64 = if sw.rank() >= 3 {
+        if trans_b { sw.dims[1] } else { sw.dims[2] }
+    } else if sw.rank() == 2 {
+        if trans_b { sw.dims[0] } else { sw.dims[1] }
+    } else {
+        1
+    }
+    let ins: Vec<NodeId> = [x, w, offsets]
+    if scales is .Some(s) {
+        ins.push(s)
+        if qbias is .Some(qb) { ins.push(qb) }
+    } else if qbias is .Some(qb) {
+        ins.push(qb)
+    }
+    let req = gr_any_grad(g, [x, w])
+    let dt = g.dtype_of(x)
+    let meta = gr_inter_meta(dt, Shape.d2(tokens, out_n), req)
+    g.add_node(.GroupedMatMulQ { trans_b, quant, num_experts }, move ins, move meta, "")
+}
+
+// Indexing / memory
+
+/// Embedding table lookup `weight[indices]`.
+pub fn Graph.embedding(mut g: Graph, weight: NodeId, indices: NodeId) -> NodeId {
+    let sw = g.shape_of(weight)
+    let si = g.shape_of(indices)
+    let dims: Vec<u64> = si.dims.clone()
+    if sw.rank() >= 2 { dims.push(sw.dims[sw.rank() - 1]) }
+    let dt = g.dtype_of(weight)
+    let req = g.requires_grad_of(weight)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    g.add_node(.Embedding, [weight, indices], move meta, "")
+}
+
+/// Gathers slices from `src` along `axis` indexed by `indices`.
+pub fn Graph.gather(mut g: Graph, src: NodeId, indices: NodeId, axis: u32) -> NodeId {
+    let ss = g.shape_of(src)
+    let si = g.shape_of(indices)
+    let ax = axis.to_u64()
+    let dims: Vec<u64> = []
+    for i in 0..ss.rank() {
+        if i == ax {
+            for j in 0..si.rank() { dims.push(si.dims[j]) }
+        } else {
+            dims.push(ss.dims[i])
+        }
+    }
+    let dt = g.dtype_of(src)
+    let req = g.requires_grad_of(src)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    g.add_node(.Gather { axis }, [src, indices], move meta, "")
+}
+
+/// Scatters and adds `src` into `dst` along `axis` at `indices`.
+pub fn Graph.scatter_add(mut g: Graph, dst: NodeId, indices: NodeId, src: NodeId, axis: u32) -> NodeId {
+    let sd = g.shape_of(dst)
+    let dt = g.dtype_of(dst)
+    let req = gr_any_grad(g, [dst, src])
+    let meta = gr_inter_meta(dt, sd, req)
+    g.add_node(.ScatterAdd { axis }, [dst, indices, src], move meta, "")
+}
+
+/// Updates a KV cache slice along `axis` using `positions` and returns the updated cache view.
+pub fn Graph.kv_cache_update(mut g: Graph, cache: NodeId, new_kv: NodeId, positions: NodeId, axis: u32) -> NodeId {
+    let sc = g.shape_of(cache)
+    let dt = g.dtype_of(cache)
+    let meta = gr_inter_meta(dt, sc, false)
+    g.add_node(.KVCacheUpdate { axis }, [cache, new_kv, positions], move meta, "")
+}
+
+// Norms
+
+/// RMSNorm (optionally with `weight` when `attr.kind != .RmsUnit`).
+pub fn Graph.rmsnorm(mut g: Graph, x: NodeId, weight: Option<NodeId>, attr: NormAttr) -> NodeId {
+    let sh = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let ins: Vec<NodeId> = [x]
+    if weight is .Some(w) { ins.push(w) }
+    let req = gr_any_grad(g, ins)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.RMSNorm(attr), move ins, move meta, "")
+}
+
+/// Gated RMSNorm (used by GatedDeltaNet and Mamba-2 outputs).
+pub fn Graph.rmsnorm_gated(mut g: Graph, x: NodeId, gate: NodeId, weight: Option<NodeId>, attr: NormAttr) -> NodeId {
+    let sh = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let ins: Vec<NodeId> = [x, gate]
+    if weight is .Some(w) { ins.push(w) }
+    let req = gr_any_grad(g, ins)
+    let meta = gr_inter_meta(dt, sh, req)
+    let fixed = NormAttr { kind: attr.kind, eps_bits: attr.eps_bits, has_gate: true, gate_silu: attr.gate_silu }
+    g.add_node(.RMSNormGated(fixed), move ins, move meta, "")
+}
+
+/// Fused residual add + RMSNorm. Slot `0` = normalized output; slot `1` = `x + residual`.
+pub fn Graph.residual_rmsnorm(mut g: Graph, x: NodeId, residual: NodeId, weight: Option<NodeId>, attr: NormAttr) -> NodeId {
+    let sh = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let ins: Vec<NodeId> = [x, residual]
+    if weight is .Some(w) { ins.push(w) }
+    let req = gr_any_grad(g, ins)
+    let norm_meta = gr_inter_meta(dt, sh, req)
+    let res_meta = gr_inter_meta(dt, sh, gr_any_grad(g, [x, residual]))
+    g.add_node_aux(.ResidualRmsNorm(attr), move ins, move norm_meta, [res_meta], "")
+}
+
+/// LayerNorm along the innermost axis.
+pub fn Graph.layernorm(mut g: Graph, x: NodeId, weight: Option<NodeId>, bias: Option<NodeId>, eps: f32) -> NodeId {
+    let sh = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let ins: Vec<NodeId> = [x]
+    if weight is .Some(w) { ins.push(w) }
+    if bias is .Some(b) { ins.push(b) }
+    let req = gr_any_grad(g, ins)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.LayerNorm { eps_bits: f32_to_bits(eps), has_bias: bias.is_some() }, move ins, move meta, "")
+}
+
+/// L2 normalization along the innermost axis.
+pub fn Graph.l2norm(mut g: Graph, x: NodeId, eps: f32) -> NodeId {
+    let sh = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.L2Norm { eps_bits: f32_to_bits(eps) }, [x], move meta, "")
+}
+
+// Attention / positional / recurrence
+
+/// Applies Rotary Positional Embeddings (RoPE) to `x` using `positions`.
+pub fn Graph.rope(mut g: Graph, x: NodeId, positions: NodeId, attr: RopeAttr) -> NodeId {
+    let sh = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.RoPE(attr), [x, positions], move meta, "")
+}
+
+/// Scaled dot-product attention (`q: [B, Hq, Tq, Dqk]`, `k: [B, Hkv, Tk, Dqk]`, `v: [B, Hkv, Tk, Dv]`).
+///
+/// When `attr.return_lse` is `true`, slot `1` holds `lse` (`F32`, `[B, Hq, Tq]`).
+pub fn Graph.sdpa(
+    mut g: Graph,
+    q: NodeId,
+    k: NodeId,
+    v: NodeId,
+    mask: Option<NodeId>,
+    sinks: Option<NodeId>,
+    sparse_idx: Option<NodeId>,
+    attr: SdpaAttr,
+) -> NodeId {
+    let sq = g.shape_of(q)
+    let sv = g.shape_of(v)
+    let b = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+    let hq = if sq.rank() >= 2 { sq.dims[1] } else { attr.num_q_heads.to_u64() }
+    let tq = if sq.rank() >= 3 { sq.dims[2] } else { 1 }
+    let dv = if sv.rank() >= 4 { sv.dims[3] } else { attr.head_dim_v.to_u64() }
+    let ins: Vec<NodeId> = [q, k, v]
+    if mask is .Some(m) { ins.push(m) }
+    if sinks is .Some(s) { ins.push(s) }
+    if sparse_idx is .Some(si) { ins.push(si) }
+    let req = gr_any_grad(g, [q, k, v]) || (if sinks is .Some(s) { g.requires_grad_of(s) } else { false })
+    let dt = g.dtype_of(q)
+    let out_meta = gr_inter_meta(dt, Shape.d4(b, hq, tq, dv), req)
+    let fixed = SdpaAttr {
+        num_q_heads: attr.num_q_heads
+        num_kv_heads: attr.num_kv_heads
+        head_dim_qk: attr.head_dim_qk
+        head_dim_v: attr.head_dim_v
+        scale_bits: attr.scale_bits
+        window: attr.window
+        chunk_size: attr.chunk_size
+        softcap_bits: attr.softcap_bits
+        pos_temp_beta_bits: attr.pos_temp_beta_bits
+        valid_kv_len: attr.valid_kv_len
+        mask_kind: attr.mask_kind
+        has_sinks: sinks.is_some()
+        has_mask_tensor: mask.is_some()
+        has_sparse_idx: sparse_idx.is_some()
+        is_gated_out: attr.is_gated_out
+        return_lse: attr.return_lse
+    }
+    if fixed.return_lse {
+        let lse_meta = gr_inter_meta(.F32, Shape.d3(b, hq, tq), false)
+        return g.add_node_aux(.SDPA(fixed), move ins, move out_meta, [lse_meta], "")
+    }
+    g.add_node(.SDPA(fixed), move ins, move out_meta, "")
+}
+
+/// Multi-head Latent Attention (DeepSeek-V2/V3 MLA).
+pub fn Graph.mla_attend(
+    mut g: Graph,
+    q_nope: NodeId,
+    q_pe: NodeId,
+    kv_latent: NodeId,
+    k_pe: NodeId,
+    w_uk_uv: NodeId,
+    attr: MlaAttr,
+) -> NodeId {
+    let sq = g.shape_of(q_nope)
+    let b = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+    let tq = if sq.rank() >= 3 { sq.dims[2] } else { 1 }
+    let out_sh = Shape.d4(b, attr.num_heads.to_u64(), tq, attr.d_v.to_u64())
+    let dt = g.dtype_of(q_nope)
+    let req = gr_any_grad(g, [q_nope, q_pe, kv_latent, k_pe, w_uk_uv])
+    let meta = gr_inter_meta(dt, out_sh, req)
+    g.add_node(.MLAAttend(attr), [q_nope, q_pe, kv_latent, k_pe, w_uk_uv], move meta, "")
+}
+
+/// Short causal depthwise 1D convolution. When `state` is present, slot `1` holds updated shift state.
+pub fn Graph.causal_conv1d(
+    mut g: Graph,
+    x: NodeId,
+    weight: NodeId,
+    bias: Option<NodeId>,
+    state: Option<NodeId>,
+    attr: Conv1dAttr,
+) -> NodeId {
+    let sx = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let ins: Vec<NodeId> = [x, weight]
+    if bias is .Some(b) { ins.push(b) }
+    if state is .Some(st) { ins.push(st) }
+    let req = gr_any_grad(g, ins)
+    let out_meta = gr_inter_meta(dt, sx, req)
+    let fixed = Conv1dAttr {
+        kernel_size: attr.kernel_size
+        groups: attr.groups
+        has_bias: bias.is_some()
+        use_silu: attr.use_silu
+    }
+    if state is .Some(st) {
+        let st_meta = gr_inter_meta(g.dtype_of(st), g.shape_of(st), g.requires_grad_of(st))
+        return g.add_node_aux(.CausalConv1d(fixed), move ins, move out_meta, [st_meta], "")
+    }
+    g.add_node(.CausalConv1d(fixed), move ins, move out_meta, "")
+}
+
+/// Structured state-space duality (Mamba-2 / RetNet / LightningAttn) recurrence.
+///
+/// Slot `0` = output `[B, Hv, T, Dv]`; slot `1` = updated state (`F32`, `[B, Hv, Dk, Dv]`).
+pub fn Graph.recurrence_ssd(
+    mut g: Graph,
+    x: NodeId,
+    dt_a: NodeId,
+    b_mat: NodeId,
+    c_mat: NodeId,
+    state: Option<NodeId>,
+    attr: RecurrenceAttr,
+) -> NodeId {
+    let sx = g.shape_of(x)
+    let b = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let t = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let ins: Vec<NodeId> = [x, dt_a, b_mat, c_mat]
+    if state is .Some(st) { ins.push(st) }
+    let req = gr_any_grad(g, ins)
+    let dt = g.dtype_of(x)
+    let out_meta = gr_inter_meta(dt, Shape.d4(b, attr.num_v_heads.to_u64(), t, attr.head_dim_v.to_u64()), req)
+    let st_sh = Shape.d4(b, attr.num_v_heads.to_u64(), attr.head_dim_k.to_u64(), attr.head_dim_v.to_u64())
+    let st_meta = gr_inter_meta(.F32, st_sh, req)
+    let fixed = RecurrenceAttr {
+        kind: attr.kind
+        num_k_heads: attr.num_k_heads
+        num_v_heads: attr.num_v_heads
+        head_dim_k: attr.head_dim_k
+        head_dim_v: attr.head_dim_v
+        chunk_size: attr.chunk_size
+        l2_norm_qk: attr.l2_norm_qk
+        is_decode: attr.is_decode
+        is_verify: attr.is_verify
+        has_alpha: false
+        has_state: state.is_some()
+        layout_bht: attr.layout_bht
+    }
+    g.add_node_aux(.RecurrenceSSD(fixed), move ins, move out_meta, [st_meta], "")
+}
+
+/// Gated DeltaNet / KDA / RWKV-7 linear-attention recurrence.
+///
+/// Slot `0` = output `[B, Hv, T, Dv]`; slot `1` = updated state (`F32`, `[B, Hv, Dk, Dv]`).
+pub fn Graph.recurrence_delta(
+    mut g: Graph,
+    q: NodeId,
+    k: NodeId,
+    v: NodeId,
+    beta: NodeId,
+    alpha: Option<NodeId>,
+    state: Option<NodeId>,
+    attr: RecurrenceAttr,
+) -> NodeId {
+    let sq = g.shape_of(q)
+    let b = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+    let t = if sq.rank() >= 3 { sq.dims[2] } else { 1 }
+    let ins: Vec<NodeId> = [q, k, v, beta]
+    if alpha is .Some(a) { ins.push(a) }
+    if state is .Some(st) { ins.push(st) }
+    let req = gr_any_grad(g, ins)
+    let dt = g.dtype_of(q)
+    let out_meta = gr_inter_meta(dt, Shape.d4(b, attr.num_v_heads.to_u64(), t, attr.head_dim_v.to_u64()), req)
+    let st_sh = Shape.d4(b, attr.num_v_heads.to_u64(), attr.head_dim_k.to_u64(), attr.head_dim_v.to_u64())
+    let st_meta = gr_inter_meta(.F32, st_sh, req)
+    let fixed = RecurrenceAttr {
+        kind: attr.kind
+        num_k_heads: attr.num_k_heads
+        num_v_heads: attr.num_v_heads
+        head_dim_k: attr.head_dim_k
+        head_dim_v: attr.head_dim_v
+        chunk_size: attr.chunk_size
+        l2_norm_qk: attr.l2_norm_qk
+        is_decode: attr.is_decode
+        is_verify: attr.is_verify
+        has_alpha: alpha.is_some()
+        has_state: state.is_some()
+        layout_bht: attr.layout_bht
+    }
+    g.add_node_aux(.RecurrenceDelta(fixed), move ins, move out_meta, [st_meta], "")
+}
+
+// MoE
+
+/// MoE top-`k` router. Slot `0` = weights (`F32`, `[..., top_k]`); slot `1` = indices (`I32`, `[..., top_k]`).
+pub fn Graph.router_topk(mut g: Graph, logits: NodeId, bias: Option<NodeId>, attr: RouterAttr) -> NodeId {
+    let sl = g.shape_of(logits)
+    let dims: Vec<u64> = []
+    if sl.rank() > 0 {
+        for i in 0..(sl.rank() - 1) { dims.push(sl.dims[i]) }
+    }
+    dims.push(attr.top_k.to_u64())
+    let out_sh = Shape { dims }
+    let ins: Vec<NodeId> = [logits]
+    if bias is .Some(b) { ins.push(b) }
+    let req = gr_any_grad(g, ins)
+    let w_meta = gr_inter_meta(.F32, out_sh, req)
+    let i_meta = gr_inter_meta(.I32, out_sh, false)
+    let fixed = RouterAttr {
+        num_experts: attr.num_experts
+        top_k: attr.top_k
+        score_kind: attr.score_kind
+        num_groups: attr.num_groups
+        topk_groups: attr.topk_groups
+        has_bias: bias.is_some()
+        renorm: attr.renorm
+        route_scale_bits: attr.route_scale_bits
+    }
+    g.add_node_aux(.RouterTopK(fixed), move ins, move w_meta, [i_meta], "")
+}
+
+/// MoE token dispatch/permutation.
+///
+/// Slot `0` = permuted tokens `[N*k, D]`; slot `1` = expert offsets (`I32`, `[E+1]`);
+/// slot `2` = gather indices (`I32`, `[N*k]`).
+pub fn Graph.moe_dispatch(mut g: Graph, x: NodeId, indices: NodeId, attr: MoeAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let d = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let nk = n * attr.top_k.to_u64()
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let tok_meta = gr_inter_meta(dt, Shape.d2(nk, d), req)
+    let off_meta = gr_inter_meta(.I32, Shape.d1(attr.num_experts.to_u64() + 1), false)
+    let gath_meta = gr_inter_meta(.I32, Shape.d1(nk), false)
+    g.add_node_aux(.MoEDispatch(attr), [x, indices], move tok_meta, [off_meta, gath_meta], "")
+}
+
+/// MoE weighted scatter-combine returning `[out_tokens, D]`.
+pub fn Graph.moe_combine(
+    mut g: Graph,
+    expert_out: NodeId,
+    weights: NodeId,
+    gather_idx: NodeId,
+    out_tokens: u64,
+    attr: MoeAttr,
+) -> NodeId {
+    let se = g.shape_of(expert_out)
+    let d = if se.rank() >= 2 { se.dims[1] } else { 1 }
+    let dt = g.dtype_of(expert_out)
+    let req = gr_any_grad(g, [expert_out, weights])
+    let meta = gr_inter_meta(dt, Shape.d2(out_tokens, d), req)
+    g.add_node(.MoECombine(attr), [expert_out, weights, gather_idx], move meta, "")
+}
+
+// Activations
+
+/// Fused gated linear unit `act(gate) * up`.
+pub fn Graph.gated_glu(mut g: Graph, gate: NodeId, up: NodeId, attr: GluAttr) -> NodeId {
+    let sh = g.shape_of(gate)
+    let dt = g.dtype_of(gate)
+    let req = gr_any_grad(g, [gate, up])
+    let meta = gr_inter_meta(dt, sh, req)
+    g.add_node(.GatedGLU(attr), [gate, up], move meta, "")
+}
+
+/// SwiGLU `silu(gate) * up`.
+pub fn Graph.swiglu(mut g: Graph, gate: NodeId, up: NodeId) -> NodeId {
+    g.gated_glu(gate, up, GluAttr { kind: .SwiGlu })
+}
+
+/// GeGLU `gelu(gate) * up`.
+pub fn Graph.geglu(mut g: Graph, gate: NodeId, up: NodeId) -> NodeId {
+    g.gated_glu(gate, up, GluAttr { kind: .GeGlu })
+}
+
+// Views / shape manipulation
+
+/// Reshapes `x` to `shape` (preserving element count).
+pub fn Graph.reshape(mut g: Graph, x: NodeId, shape: Shape) -> NodeId {
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, shape, req)
+    g.add_node(.Reshape, [x], move meta, "")
+}
+
+/// Permutes axes of `x` according to `perm`.
+pub fn Graph.transpose(mut g: Graph, x: NodeId, perm: [u32]) -> NodeId {
+    let sx = g.shape_of(x)
+    let dims: Vec<u64> = Vec.with_capacity(perm.len())
+    for i in 0..perm.len() {
+        let p = perm[i].to_u64()
+        dims.push(if p < sx.rank() { sx.dims[p] } else { 1 })
+    }
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    let pv = gr_u32_vec(perm)
+    g.add_node(.Transpose { perm: pv }, [x], move meta, "")
+}
+
+/// Swaps the last two axes of `x` (no-op reshape for rank < 2).
+pub fn Graph.transpose_2d(mut g: Graph, x: NodeId) -> NodeId {
+    let sx = g.shape_of(x)
+    let r = sx.rank()
+    if r < 2 { return g.reshape(x, sx) }
+    let perm: Vec<u32> = Vec.with_capacity(r)
+    for i in 0..r { perm.push(i.to_u32()) }
+    perm[r - 2] = (r - 1).to_u32()
+    perm[r - 1] = (r - 2).to_u32()
+    g.transpose(x, perm)
+}
+
+/// Strided slice along every axis of `x` (clamping `starts`/`ends` to `x`'s dimensions).
+pub fn Graph.slice(mut g: Graph, x: NodeId, starts: [u64], ends: [u64], steps: [u64]) -> NodeId {
+    let sx = g.shape_of(x)
+    let r = sx.rank()
+    let dims: Vec<u64> = Vec.with_capacity(r)
+    let sv: Vec<u64> = Vec.with_capacity(r)
+    let ev: Vec<u64> = Vec.with_capacity(r)
+    let pv: Vec<u64> = Vec.with_capacity(r)
+    for i in 0..r {
+        let dim = sx.dims[i]
+        let raw_st = if i < starts.len() { starts[i] } else { 0 }
+        let st = if raw_st <= dim { raw_st } else { dim }
+        let raw_en = if i < ends.len() { ends[i] } else { dim }
+        let en = if raw_en <= dim { raw_en } else { dim }
+        let sp = if i < steps.len() && steps[i] > 0 { steps[i] } else { 1 }
+        let len: u64 = if en > st { ((en - st - 1) / sp) + 1 } else { 0 }
+        dims.push(len)
+        sv.push(st)
+        ev.push(en)
+        pv.push(sp)
+    }
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    g.add_node(.Slice { starts: sv, ends: ev, steps: pv }, [x], move meta, "")
+}
+
+/// Concatenates `inputs` along `axis`.
+pub fn Graph.concat(mut g: Graph, inputs: [NodeId], axis: u32) -> NodeId {
+    if inputs.is_empty() {
+        return g.const_f32(0.0)
+    }
+    let s0 = g.shape_of(inputs[0])
+    let dt = g.dtype_of(inputs[0])
+    let ax = axis.to_u64()
+    let dims: Vec<u64> = s0.dims.clone()
+    if ax < dims.len() {
+        for i in 1..inputs.len() {
+            let si = g.shape_of(inputs[i])
+            if ax < si.rank() { dims[ax] += si.dims[ax] }
+        }
+    }
+    let req = gr_any_grad(g, inputs)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    let iv = gr_id_vec(inputs)
+    g.add_node(.Concat { axis }, move iv, move meta, "")
+}
+
+/// Pads `x` before and after each axis with constant `value_bits`.
+pub fn Graph.pad(mut g: Graph, x: NodeId, before: [u64], after: [u64], value_bits: u64) -> NodeId {
+    g.pad_with_mode(x, .Constant, before, after, value_bits)
+}
+
+/// Pads `x` before and after each axis using `mode` (`value_bits` is used for `.Constant`).
+pub fn Graph.pad_with_mode(
+    mut g: Graph,
+    x: NodeId,
+    mode: PadMode,
+    before: [u64],
+    after: [u64],
+    value_bits: u64,
+) -> NodeId {
+    let sx = g.shape_of(x)
+    let dims: Vec<u64> = Vec.with_capacity(sx.rank())
+    for i in 0..sx.rank() {
+        let bf = if i < before.len() { before[i] } else { 0 }
+        let af = if i < after.len() { after[i] } else { 0 }
+        dims.push(sx.dims[i] + bf + af)
+    }
+    let dt = g.dtype_of(x)
+    let req = g.requires_grad_of(x)
+    let meta = gr_inter_meta(dt, Shape { dims }, req)
+    let bv = gr_u64_vec(before)
+    let av = gr_u64_vec(after)
+    g.add_node(.Pad { mode, before: bv, after: av, value_bits }, [x], move meta, "")
+}
+
+/// Reverses elements of `x` along each axis listed in `axes`.
+pub fn Graph.flip(mut g: Graph, x: NodeId, axes: [u32]) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(x), g.shape_of(x), g.requires_grad_of(x))
+    g.add_node(.Flip { axes: gr_u32_vec(axes) }, [x], move meta, "")
+}
+
+/// Inclusive/exclusive, forward/reverse cumulative sum along `axis`.
+pub fn Graph.cumsum(mut g: Graph, x: NodeId, axis: i32, exclusive: bool, reverse: bool) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(x), g.shape_of(x), g.requires_grad_of(x))
+    g.add_node(.CumSum { axis, exclusive, reverse }, [x], move meta, "")
+}
+
+/// `k`-th order statistic (`0 <= k < axis_len`) along `axis`.
+///
+/// Slot `0` is values; slot `1` (`tuple_get(id, 1)`) is `I32` indices along `axis`.
+pub fn Graph.order_stat(mut g: Graph, x: NodeId, axis: i32, k: u64, keep_dim: bool) -> NodeId {
+    let sx = g.shape_of(x)
+    let r = sx.rank()
+    let ax = gr_norm_axis_clamped(axis, r)
+    let dims: Vec<u64> = []
+    for i in 0..r {
+        if i == ax {
+            if keep_dim { dims.push(1) }
+        } else {
+            dims.push(sx.dims[i])
+        }
+    }
+    let out_sh = Shape { dims }
+    let val_meta = gr_inter_meta(g.dtype_of(x), out_sh, g.requires_grad_of(x))
+    let idx_meta = gr_inter_meta(.I32, out_sh, false)
+    g.add_node_aux(.OrderStat { axis, k, keep_dim }, [x], move val_meta, [idx_meta], "")
+}
+
+/// Lower median along `axis` (`k = (axis_len - 1) / 2`).
+pub fn Graph.median(mut g: Graph, x: NodeId, axis: i32, keep_dim: bool) -> NodeId {
+    let sx = g.shape_of(x)
+    let ax = gr_norm_axis_clamped(axis, sx.rank())
+    let ax_len = if sx.rank() > 0 { sx.dims[ax] } else { 0 }
+    let k = if ax_len > 0 { (ax_len - 1) / 2 } else { 0 }
+    g.order_stat(x, axis, k, keep_dim)
+}
+
+/// Linear-interpolated quantile `q in [0, 1]` along `axis` using `OrderStat`.
+///
+/// Builds on `OrderStat` (which orders `NaN` values last). When `q` is `NaN`, returns
+/// a `NaN`-filled tensor of the reduced output shape (matching `torch.quantile`).
+pub fn Graph.quantile(mut g: Graph, x: NodeId, q: f64, axis: i32, keep_dim: bool) -> NodeId {
+    let sx = g.shape_of(x)
+    let ax = gr_norm_axis_clamped(axis, sx.rank())
+    let ax_len = if sx.rank() > 0 { sx.dims[ax] } else { 0 }
+    if std.f64.is_nan(q) {
+        let dims: Vec<u64> = []
+        for i in 0..sx.rank() {
+            if i == ax {
+                if keep_dim { dims.push(1) }
+            } else {
+                dims.push(sx.dims[i])
+            }
+        }
+        let dt = g.dtype_of(x)
+        let bits: u64 = if dt.is_float() {
+            encode_scalar_bits(f64_from_bits(0x7FF8_0000_0000_0000), dt)
+        } else {
+            0
+        }
+        return g.fill(bits, dt, Shape { dims })
+    }
+    if ax_len <= 1 {
+        return g.order_stat(x, axis, 0, keep_dim)
+    }
+    let qc = if q < 0.0 { 0.0 } else if q > 1.0 { 1.0 } else { q }
+    let pos = qc * (ax_len - 1).to_f64()
+    let lo_f = std.f64.floor(pos)
+    let lo = lo_f.to_u64()
+    let hi = if lo + 1 < ax_len { lo + 1 } else { ax_len - 1 }
+    let frac = pos - lo_f
+    let v_lo = g.order_stat(x, axis, lo, keep_dim)
+    if lo == hi || frac == 0.0 {
+        return v_lo
+    }
+    let v_hi = g.order_stat(x, axis, hi, keep_dim)
+    let dt = g.dtype_of(x)
+    let c_frac = g.const_scalar(encode_scalar_bits(frac, dt), dt)
+    g.add(v_lo, g.mul(g.sub(v_hi, v_lo), c_frac))
+}
+
+// Spatial / Vision / Signal processing
+
+/// 2D NCHW convolution (`x: [N, Ci, H, W]`, `w: [Co, Ci / groups, Kh, Kw]`, optional `bias: [Co]`).
+///
+/// Synchronizes `attr.has_bias` with `bias.is_some()`.
+pub fn Graph.conv2d(mut g: Graph, x: NodeId, w: NodeId, bias: Option<NodeId>, attr: Conv2dAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let sw = g.shape_of(w)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let ih = if sx.rank() >= 3 { sx.dims[2] } else { 0 }
+    let iw = if sx.rank() >= 4 { sx.dims[3] } else { 0 }
+    let co = if sw.rank() >= 1 { sw.dims[0] } else { 1 }
+    let kh = if sw.rank() >= 3 { sw.dims[2] } else { 0 }
+    let kw = if sw.rank() >= 4 { sw.dims[3] } else { 0 }
+    let oh = try { conv2d_output_dim(ih, kh, attr.stride_h, attr.pad_h, attr.dilation_h)? } catch { GraphError { .. } => 0 }
+    let ow = try { conv2d_output_dim(iw, kw, attr.stride_w, attr.pad_w, attr.dilation_w)? } catch { GraphError { .. } => 0 }
+    let ins: Vec<NodeId> = [x, w]
+    if bias is .Some(b) { ins.push(b) }
+    let req = gr_any_grad(g, ins)
+    let fixed = Conv2dAttr {
+        stride_h: attr.stride_h
+        stride_w: attr.stride_w
+        pad_h: attr.pad_h
+        pad_w: attr.pad_w
+        dilation_h: attr.dilation_h
+        dilation_w: attr.dilation_w
+        groups: attr.groups
+        has_bias: bias.is_some()
+    }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape.d4(n, co, oh, ow), req)
+    g.add_node(.Conv2d(fixed), move ins, move meta, "")
+}
+
+/// 2D NCHW pooling (`[N, C, H, W] -> [N, C, Oh, Ow]`).
+///
+/// For `attr.kind == .Max`, slot `0` is values and slot `1` (`tuple_get(id, 1)`) is `I32`
+/// flat argmax indices (`iy * W + ix`).
+pub fn Graph.pool2d(mut g: Graph, x: NodeId, attr: Pool2dAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let ih = if sx.rank() >= 3 { sx.dims[2] } else { 0 }
+    let iw = if sx.rank() >= 4 { sx.dims[3] } else { 0 }
+    let oh = try { pool2d_output_dim(ih, attr.kernel_h, attr.stride_h, attr.pad_h, attr.ceil_mode)? } catch { GraphError { .. } => 0 }
+    let ow = try { pool2d_output_dim(iw, attr.kernel_w, attr.stride_w, attr.pad_w, attr.ceil_mode)? } catch { GraphError { .. } => 0 }
+    let out_sh = Shape.d4(n, c, oh, ow)
+    let val_meta = gr_inter_meta(g.dtype_of(x), out_sh, g.requires_grad_of(x))
+    if attr.kind is .Max {
+        let idx_meta = gr_inter_meta(.I32, out_sh, false)
+        return g.add_node_aux(.Pool2d(attr), [x], move val_meta, [idx_meta], "")
+    }
+    g.add_node(.Pool2d(attr), [x], move val_meta, "")
+}
+
+/// 2D NCHW average pooling with default `ceil_mode = false`, `count_include_pad = true`.
+pub fn Graph.avg_pool2d(
+    mut g: Graph,
+    x: NodeId,
+    kernel_h: u32,
+    kernel_w: u32,
+    stride_h: u32,
+    stride_w: u32,
+    pad_h: u32,
+    pad_w: u32,
+) -> NodeId {
+    g.pool2d(x, Pool2dAttr { kind: .Avg, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w })
+}
+
+/// 2D NCHW max pooling (`ceil_mode = false`). Returns slot `0`; use `tuple_get(id, 1)` for `I32` indices.
+pub fn Graph.max_pool2d(
+    mut g: Graph,
+    x: NodeId,
+    kernel_h: u32,
+    kernel_w: u32,
+    stride_h: u32,
+    stride_w: u32,
+    pad_h: u32,
+    pad_w: u32,
+) -> NodeId {
+    g.pool2d(x, Pool2dAttr { kind: .Max, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w })
+}
+
+/// 2D NCHW spatial resize (`[N, C, H, W] -> [N, C, attr.out_h, attr.out_w]`).
+pub fn Graph.resize2d(mut g: Graph, x: NodeId, attr: Resize2dAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape.d4(n, c, attr.out_h.to_u64(), attr.out_w.to_u64()), g.requires_grad_of(x))
+    g.add_node(.Resize2d(attr), [x], move meta, "")
+}
+
+/// 2D NCHW grid sampling (`x: [N, C, H, W]`, `grid: [N, Ho, Wo, 2]` -> `[N, C, Ho, Wo]`).
+pub fn Graph.grid_sample2d(mut g: Graph, x: NodeId, grid: NodeId, attr: GridSample2dAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let sg = g.shape_of(grid)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let ho = if sg.rank() >= 2 { sg.dims[1] } else { 0 }
+    let wo = if sg.rank() >= 3 { sg.dims[2] } else { 0 }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape.d4(n, c, ho, wo), gr_any_grad(g, [x, grid]))
+    g.add_node(.GridSample2d(attr), [x, grid], move meta, "")
+}
+
+/// 2D real-to-complex FFT (`[..., H, W] -> [..., H, W / 2 + 1, 2]`).
+pub fn Graph.rfft2(mut g: Graph, x: NodeId, norm: FftNorm) -> NodeId {
+    let sx = g.shape_of(x)
+    let r = sx.rank()
+    let dims: Vec<u64> = []
+    if r >= 2 {
+        for i in 0..(r - 1) { dims.push(sx.dims[i]) }
+        dims.push(sx.dims[r - 1] / 2 + 1)
+        dims.push(2)
+    }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape { dims }, g.requires_grad_of(x))
+    g.add_node(.Rfft2 { norm }, [x], move meta, "")
+}
+
+/// 2D complex-to-real inverse FFT (`[..., H, W_spec, 2] -> [..., H, out_w]`).
+pub fn Graph.irfft2(mut g: Graph, x: NodeId, norm: FftNorm, out_w: u32) -> NodeId {
+    let sx = g.shape_of(x)
+    let r = sx.rank()
+    let dims: Vec<u64> = []
+    if r >= 3 {
+        for i in 0..(r - 2) { dims.push(sx.dims[i]) }
+        dims.push(out_w.to_u64())
+    }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape { dims }, g.requires_grad_of(x))
+    g.add_node(.Irfft2 { norm, out_w }, [x], move meta, "")
+}
+
+/// Extracts sliding 2D patches (`[N, C, H, W] -> [N, C * Kh * Kw, Oh * Ow]`, matching `F.unfold`).
+pub fn Graph.unfold2d(mut g: Graph, x: NodeId, attr: Patch2dAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let ih = if sx.rank() >= 3 { sx.dims[2] } else { 0 }
+    let iw = if sx.rank() >= 4 { sx.dims[3] } else { 0 }
+    let kh = attr.kernel_h.to_u64()
+    let kw = attr.kernel_w.to_u64()
+    let oh = try { conv2d_output_dim(ih, kh, attr.stride_h, attr.pad_h, attr.dilation_h)? } catch { GraphError { .. } => 0 }
+    let ow = try { conv2d_output_dim(iw, kw, attr.stride_w, attr.pad_w, attr.dilation_w)? } catch { GraphError { .. } => 0 }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape.d3(n, c * kh * kw, oh * ow), g.requires_grad_of(x))
+    g.add_node(.Unfold2d(attr), [x], move meta, "")
+}
+
+/// Combines sliding 2D patches (`[N, C * Kh * Kw, Oh * Ow] -> [N, C, out_h, out_w]`, matching `F.fold`).
+pub fn Graph.fold2d(mut g: Graph, x: NodeId, out_h: u64, out_w: u64, attr: Patch2dAttr) -> NodeId {
+    let sx = g.shape_of(x)
+    let n = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let ckk = if sx.rank() >= 2 { sx.dims[1] } else { 0 }
+    let kk = attr.kernel_h.to_u64() * attr.kernel_w.to_u64()
+    let c = if kk > 0 { ckk / kk } else { 0 }
+    let meta = gr_inter_meta(g.dtype_of(x), Shape.d4(n, c, out_h, out_w), g.requires_grad_of(x))
+    g.add_node(.Fold2d(attr), [x], move meta, "")
+}
+
+/// Materializes a contiguous copy of `x`.
+pub fn Graph.copy_tensor(mut g: Graph, x: NodeId) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(x), g.shape_of(x), g.requires_grad_of(x))
+    g.add_node(.Copy, [x], move meta, "")
+}
+
+/// Broadcasts `x` to explicit `shape`.
+pub fn Graph.broadcast_to(mut g: Graph, x: NodeId, shape: Shape) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(x), shape, g.requires_grad_of(x))
+    g.add_node(.BroadcastTo, [x], move meta, "")
+}
+
+// Loss / training / optimizer / state write
+
+/// Mean cross-entropy loss (`F32` scalar) over `logits: [..., V]` and integer `targets: [...]`.
+pub fn Graph.cross_entropy(mut g: Graph, logits: NodeId, targets: NodeId, attr: CrossEntropyAttr) -> NodeId {
+    let req = g.requires_grad_of(logits)
+    let meta = gr_inter_meta(.F32, Shape.scalar(), req)
+    g.add_node(.CrossEntropy(attr), [logits, targets], move meta, "loss")
+}
+
+/// Vocab-chunked fused linear + cross-entropy loss (`F32` scalar).
+pub fn Graph.chunked_cross_entropy(
+    mut g: Graph,
+    hidden: NodeId,
+    lm_head_w: NodeId,
+    targets: NodeId,
+    attr: CrossEntropyAttr,
+) -> NodeId {
+    let req = gr_any_grad(g, [hidden, lm_head_w])
+    let meta = gr_inter_meta(.F32, Shape.scalar(), req)
+    g.add_node(.ChunkedCrossEntropy(attr), [hidden, lm_head_w, targets], move meta, "loss")
+}
+
+/// Fused AdamW parameter update. Slot `0` = param, `1` = `m`, `2` = `v`.
+pub fn Graph.adamw_step(mut g: Graph, param: NodeId, grad: NodeId, m: NodeId, v: NodeId, attr: AdamWAttr) -> NodeId {
+    let pm = gr_inter_meta(g.dtype_of(param), g.shape_of(param), false)
+    let mm = gr_inter_meta(g.dtype_of(m), g.shape_of(m), false)
+    let vm = gr_inter_meta(g.dtype_of(v), g.shape_of(v), false)
+    g.add_node_aux(.AdamWStep(attr), [param, grad, m, v], move pm, [mm, vm], "")
+}
+
+/// Fused SGD(W) parameter update. When `momentum` is present, slot `1` = updated velocity.
+pub fn Graph.sgdw_step(mut g: Graph, param: NodeId, grad: NodeId, momentum: Option<NodeId>, attr: SgdWAttr) -> NodeId {
+    let pm = gr_inter_meta(g.dtype_of(param), g.shape_of(param), false)
+    if momentum is .Some(mom) {
+        let mm = gr_inter_meta(g.dtype_of(mom), g.shape_of(mom), false)
+        return g.add_node_aux(.SgdWStep(attr), [param, grad, mom], move pm, [mm], "")
+    }
+    g.add_node(.SgdWStep(attr), [param, grad], move pm, "")
+}
+
+/// Accumulates `grad` into `accum`.
+pub fn Graph.grad_accum(mut g: Graph, accum: NodeId, grad: NodeId) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(accum), g.shape_of(accum), false)
+    g.add_node(.GradAccum, [accum, grad], move meta, "")
+}
+
+/// Stops gradient propagation through `x`.
+pub fn Graph.detach(mut g: Graph, x: NodeId) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(x), g.shape_of(x), false)
+    g.add_node(.Detach, [x], move meta, "")
+}
+
+/// Marks the beginning of an activation rematerialization (checkpoint) region.
+pub fn Graph.remat_begin(mut g: Graph, x: NodeId) -> NodeId {
+    let rid = g.next_remat_id
+    g.next_remat_id += 1
+    g.remat_stack.push(rid)
+    g.active_remat = rid
+    let meta = gr_inter_meta(g.dtype_of(x), g.shape_of(x), g.requires_grad_of(x))
+    g.add_node(.RematBegin { region_id: rid }, [x], move meta, "")
+}
+
+/// Marks the end of the currently active activation rematerialization region.
+pub fn Graph.remat_end(mut g: Graph, x: NodeId) -> NodeId {
+    let rid: u32 = if !g.remat_stack.is_empty() {
+        let last = g.remat_stack.len() - 1
+        let top = g.remat_stack[last]
+        g.remat_stack.truncate(last)
+        top
+    } else {
+        g.active_remat
+    }
+    g.active_remat = if !g.remat_stack.is_empty() {
+        g.remat_stack[g.remat_stack.len() - 1]
+    } else {
+        0
+    }
+    let meta = gr_inter_meta(g.dtype_of(x), g.shape_of(x), g.requires_grad_of(x))
+    g.add_node(.RematEnd { region_id: rid }, [x], move meta, "")
+}
+
+/// Writes `value` back into persistent state `slot` and records the write node on `g.states[slot]`.
+pub fn Graph.state_write(mut g: Graph, slot: u32, value: NodeId) -> NodeId {
+    let meta = gr_inter_meta(g.dtype_of(value), g.shape_of(value), false)
+    let id = g.add_node(.StateWrite { state_slot: slot }, [value], move meta, "")
+    let s_idx = slot.to_u64()
+    if s_idx < g.states.len() {
+        g.states[s_idx].write_node = id
+    }
+    id
+}
+
+/// Marks `id` as a graph output (idempotent).
+pub fn Graph.mark_output(mut g: Graph, id: NodeId) {
+    if !g.outputs.contains(id) {
+        g.outputs.push(id)
+    }
+}
+
+/// Marks every node in `ids` as a graph output.
+pub fn Graph.mark_outputs(mut g: Graph, ids: [NodeId]) {
+    for i in 0..ids.len() {
+        g.mark_output(ids[i])
+    }
+}
+
+/// Recomputes `meta.requires_grad` (and float `aux_metas` flags) in topological order
+/// from source/parameter nodes, respecting `ad_input_is_diff`.
+pub fn Graph.propagate_requires_grad(mut g: Graph) {
+    let n = g.nodes.len()
+    let order = try { toposort(g)? } catch {
+        GraphError { .. } => {
+            let fb: Vec<NodeId> = Vec.with_capacity(n)
+            for k in 0..n { fb.push(NodeId.new(k.to_u32())) }
+            fb
+        }
+    }
+    for k in 0..order.len() {
+        let iu = order[k].to_u64()
+        let op_cp = g.nodes[iu].op.clone()
+        if op_cp is .Input | .Param | .StateRead { .. } | .ConstScalar { .. } | .Fill { .. } {
+            continue
+        }
+        let req = false
+        if op_cp is .TupleGet { index } {
+            if g.nodes[iu].inputs.len() == 1 {
+                let src_id = g.nodes[iu].inputs[0]
+                if src_id.is_some() && src_id.to_u64() < n {
+                    let src = src_id.to_u64()
+                    if index == 0 {
+                        req = g.nodes[src].meta.requires_grad
+                    } else {
+                        let ai = (index - 1).to_u64()
+                        if ai < g.nodes[src].aux_metas.len() {
+                            req = g.nodes[src].aux_metas[ai].requires_grad
+                        }
+                    }
+                }
+            }
+        } else if g.nodes[iu].meta.dtype.is_float() {
+            for j in 0..g.nodes[iu].inputs.len() {
+                let inp = g.nodes[iu].inputs[j]
+                if inp.is_some() && inp.to_u64() < n
+                    && ad_input_is_diff(op_cp, j)
+                    && g.nodes[inp.to_u64()].meta.requires_grad
+                {
+                    req = true
+                    break
+                }
+            }
+        }
+        g.nodes[iu].meta.requires_grad = req
+        let aux_len = g.nodes[iu].aux_metas.len()
+        for ai in 0..aux_len {
+            let is_flt = g.nodes[iu].aux_metas[ai].dtype.is_float()
+            let aux_req: bool = if is_flt {
+                match op_cp {
+                    .ResidualRmsNorm(_) => {
+                        let a0 = g.nodes[iu].inputs.len() >= 1 && g.nodes[iu].inputs[0].is_some()
+                            && g.nodes[iu].inputs[0].to_u64() < n
+                            && g.nodes[g.nodes[iu].inputs[0].to_u64()].meta.requires_grad
+                        let a1 = g.nodes[iu].inputs.len() >= 2 && g.nodes[iu].inputs[1].is_some()
+                            && g.nodes[iu].inputs[1].to_u64() < n
+                            && g.nodes[g.nodes[iu].inputs[1].to_u64()].meta.requires_grad
+                        a0 || a1
+                    }
+                    .SDPA(_) => false
+                    _ => req
+                }
+            } else {
+                false
+            }
+            g.nodes[iu].aux_metas[ai].requires_grad = aux_req
+        }
+    }
+}
+
+/// Sets `requires_grad` on the named parameter `name` and re-propagates downstream flags.
+/// Returns `true` if `name` was found in `g.param_index`.
+pub fn Graph.set_param_requires_grad(mut g: Graph, name: str, req: bool) -> bool {
+    if g.lookup_param(name) is .Some(pid) {
+        if pid.is_some() && pid.to_u64() < g.nodes.len() {
+            g.nodes[pid.to_u64()].meta.requires_grad = req
+            g.propagate_requires_grad()
+            return true
+        }
+    }
+    false
+}
+
+/// Sets `requires_grad = false` on every parameter in `g` and re-propagates downstream flags.
+pub fn Graph.freeze_all_params(mut g: Graph) {
+    for i in 0..g.params.len() {
+        let pid = g.params[i]
+        if pid.is_some() && pid.to_u64() < g.nodes.len() {
+            g.nodes[pid.to_u64()].meta.requires_grad = false
+        }
+    }
+    g.propagate_requires_grad()
+}
+
+// Validation and analysis passes
+
+/// Returns `users[i]` containing every `NodeId` that consumes node `i`.
+pub fn compute_users(g: Graph) -> Vec<Vec<NodeId>> {
+    let n = g.nodes.len()
+    let users: Vec<Vec<NodeId>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        users.push([])
+    }
+    for i in 0..n {
+        let uid = g.nodes[i].id
+        for j in 0..g.nodes[i].inputs.len() {
+            let inp = g.nodes[i].inputs[j]
+            if inp.is_some() && inp.to_u64() < n {
+                users[inp.to_u64()].push(uid)
+            }
+        }
+    }
+    users
+}
+
+/// Computes a deterministic topological ordering of `g` using Kahn's algorithm.
+/// Fails with `GraphError` (`kind == "cycle"`) if `g` contains a cycle.
+pub fn toposort(g: Graph) -> Vec<NodeId> fails { GraphError } {
+    let n = g.nodes.len()
+    let indeg: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let deg: u32 = 0
+        for j in 0..g.nodes[i].inputs.len() {
+            let inp = g.nodes[i].inputs[j]
+            if inp.is_none() || inp.to_u64() >= n {
+                fail graph_err("invalid_node", "node %$i references out-of-range input ${inp.idx}")
+            }
+            deg += 1
+        }
+        for j in 0..g.nodes[i].control_deps.len() {
+            let dep = g.nodes[i].control_deps[j]
+            if dep.is_none() || dep.to_u64() >= n {
+                fail graph_err("invalid_node", "node %$i references out-of-range control_dep ${dep.idx}")
+            }
+            deg += 1
+        }
+        indeg.push(deg)
+    }
+    let users = compute_users(g)
+    for i in 0..n {
+        let uid = g.nodes[i].id
+        for j in 0..g.nodes[i].control_deps.len() {
+            let dep = g.nodes[i].control_deps[j]
+            users[dep.to_u64()].push(uid)
+        }
+    }
+    let queue: Vec<NodeId> = Vec.with_capacity(n)
+    for i in 0..n {
+        if indeg[i] == 0 {
+            queue.push(g.nodes[i].id)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let cur_u = cur.to_u64()
+        for j in 0..users[cur_u].len() {
+            let u = users[cur_u][j]
+            let uu = u.to_u64()
+            if indeg[uu] > 0 {
+                indeg[uu] -= 1
+                if indeg[uu] == 0 {
+                    queue.push(u)
+                }
+            }
+        }
+    }
+    if queue.len() != n {
+        fail graph_err("cycle", "graph '${g.name}' contains a cycle (sorted ${queue.len()} of $n nodes)")
+    }
+    queue
+}
+
+priv fn gr_in_valid(g: Graph, nd: Node, j: u64) -> bool {
+    j < nd.inputs.len() && nd.inputs[j].is_some() && nd.inputs[j].to_u64() < g.nodes.len()
+}
+
+/// Validates structural IR invariants of `g` and returns all detected `GraphError`s.
+pub fn verify_graph_ir(g: Graph) -> Vec<GraphError> {
+    let errs: Vec<GraphError> = []
+    let n = g.nodes.len()
+
+    for i in 0..n {
+        let nd = g.nodes[i]
+        if nd.id.to_u64() != i {
+            errs.push(graph_err("node_id", "node at index $i has mismatched id ${nd.id.idx}"))
+        }
+        for j in 0..nd.inputs.len() {
+            let inp = nd.inputs[j]
+            if inp.is_none() || inp.to_u64() >= n {
+                errs.push(graph_err("invalid_input", "node %$i input $j is invalid (${inp.idx})"))
+            }
+        }
+        for j in 0..nd.control_deps.len() {
+            let dep = nd.control_deps[j]
+            if dep.is_none() || dep.to_u64() >= n {
+                errs.push(graph_err("invalid_control_dep", "node %$i control_dep $j is invalid (${dep.idx})"))
+            }
+        }
+        match nd.op {
+            .TupleGet { index } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "TupleGet %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else {
+                    let p = nd.inputs[0]
+                    if p.is_some() && p.to_u64() < n && index > 0 {
+                        let aux_len = g.nodes[p.to_u64()].aux_metas.len()
+                        if (index - 1).to_u64() >= aux_len {
+                            errs.push(graph_err("tuple_index", "TupleGet %$i index $index exceeds parent aux outputs ($aux_len)"))
+                        }
+                    }
+                }
+            }
+            .Transpose { perm } => {
+                if nd.inputs.len() == 1 && nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let r = g.nodes[nd.inputs[0].to_u64()].meta.shape.rank()
+                    if perm.len() != r {
+                        errs.push(graph_err("transpose", "Transpose %$i perm len ${perm.len()} != input rank $r"))
+                    } else {
+                        let seen: Vec<bool> = Vec.with_capacity(r)
+                        for _ in 0..r { seen.push(false) }
+                        for k in 0..r {
+                            let pk = perm[k].to_u64()
+                            if pk >= r || seen[pk] {
+                                errs.push(graph_err("transpose", "Transpose %$i perm is not a valid permutation of 0..$r"))
+                                break
+                            }
+                            seen[pk] = true
+                        }
+                    }
+                }
+            }
+            .Softmax { axis } => {
+                if nd.inputs.len() == 1 && nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let r = g.nodes[nd.inputs[0].to_u64()].meta.shape.rank()
+                    let _ = try { let _ = normalize_axis(axis, r)? } catch {
+                        e => errs.push(move e)
+                    }
+                }
+            }
+            .Reduce { axis, .. } => {
+                if nd.inputs.len() == 1 && nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let r = g.nodes[nd.inputs[0].to_u64()].meta.shape.rank()
+                    let _ = try { let _ = normalize_axis(axis, r)? } catch {
+                        e => errs.push(move e)
+                    }
+                }
+            }
+            .Reshape => {
+                if nd.inputs.len() == 1 && nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let in_n = g.nodes[nd.inputs[0].to_u64()].meta.shape.numel()
+                    let out_n = nd.meta.shape.numel()
+                    if in_n != out_n {
+                        errs.push(graph_err("reshape", "Reshape %$i numel mismatch: $in_n vs $out_n"))
+                    }
+                }
+            }
+            .SDPA(attr) => {
+                if attr.num_kv_heads == 0 || (attr.num_q_heads % attr.num_kv_heads) != 0 {
+                    errs.push(graph_err("sdpa", "SDPA %$i invalid GQA head ratio ${attr.num_q_heads}/${attr.num_kv_heads}"))
+                }
+            }
+            .StateRead { state_slot } => {
+                if state_slot.to_u64() >= g.states.len() {
+                    errs.push(graph_err("state_slot", "StateRead %$i references out-of-range state slot $state_slot"))
+                }
+            }
+            .StateWrite { state_slot } => {
+                if state_slot.to_u64() >= g.states.len() {
+                    errs.push(graph_err("state_slot", "StateWrite %$i references out-of-range state slot $state_slot"))
+                }
+            }
+            .Binary(_) => {
+                if nd.inputs.len() == 2 {
+                    let a = nd.inputs[0]
+                    let b = nd.inputs[1]
+                    if a.is_some() && a.to_u64() < n && b.is_some() && b.to_u64() < n {
+                        let _ = try { let _ = g.nodes[a.to_u64()].meta.shape.broadcast_with(g.nodes[b.to_u64()].meta.shape)? } catch {
+                            e => errs.push(graph_err("broadcast", "Binary %$i: ${e.message}"))
+                        }
+                    }
+                }
+            }
+            .Slice { starts, ends, steps } => {
+                if nd.inputs.len() == 1 && nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    for d in 0..sx.rank() {
+                        let dim = sx.dims[d]
+                        let st = if d < starts.len() { starts[d] } else { 0 }
+                        let en = if d < ends.len() { ends[d] } else { dim }
+                        let sp = if d < steps.len() { steps[d] } else { 1 }
+                        if sp == 0 {
+                            errs.push(graph_err("slice", "Slice %$i axis $d has step 0"))
+                        }
+                        if st > en || en > dim {
+                            errs.push(graph_err("slice", "Slice %$i axis $d bounds [$st, $en) invalid for dim $dim"))
+                        }
+                    }
+                }
+            }
+            .SliceBackward { starts, steps } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "SliceBackward %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let sd = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sx = nd.meta.shape
+                    if sd.rank() != sx.rank() {
+                        errs.push(graph_err("slice_backward", "SliceBackward %$i rank mismatch ${sd.rank()} vs ${sx.rank()}"))
+                    } else {
+                        for d in 0..sx.rank() {
+                            let sp = if d < steps.len() { steps[d] } else { 1 }
+                            if sp == 0 {
+                                errs.push(graph_err("slice_backward", "SliceBackward %$i axis $d has step 0"))
+                                continue
+                            }
+                            let st = if d < starts.len() { starts[d] } else { 0 }
+                            let dim = sx.dims[d]
+                            let out_d = sd.dims[d]
+                            if out_d > 0 {
+                                if st >= dim || (out_d - 1) > (dim - 1 - st) / sp {
+                                    errs.push(graph_err("slice_backward", "SliceBackward %$i axis $d range (start=$st, len=$out_d, step=$sp) exceeds dim $dim"))
+                                }
+                            } else if st > dim {
+                                errs.push(graph_err("slice_backward", "SliceBackward %$i axis $d start $st exceeds dim $dim"))
+                            }
+                        }
+                    }
+                }
+            }
+            .Pad { mode, before, after, .. } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Pad %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if so.rank() != sx.rank() {
+                        errs.push(graph_err("pad", "Pad %$i rank mismatch ${sx.rank()} vs ${so.rank()}"))
+                    } else {
+                        for d in 0..sx.rank() {
+                            let dim = sx.dims[d]
+                            let bf = if d < before.len() { before[d] } else { 0 }
+                            let af = if d < after.len() { after[d] } else { 0 }
+                            if mode is .Reflect {
+                                if (bf > 0 || af > 0) && (dim == 0 || bf >= dim || af >= dim) {
+                                    errs.push(graph_err("pad", "Pad %$i Reflect axis $d requires before ($bf) and after ($af) < dim ($dim)"))
+                                }
+                            } else if mode is .Replicate {
+                                if bf + af > 0 && dim == 0 {
+                                    errs.push(graph_err("pad", "Pad %$i Replicate axis $d requires dim >= 1"))
+                                }
+                            }
+                            if so.dims[d] != dim + bf + af {
+                                errs.push(graph_err("pad", "Pad %$i axis $d out dim ${so.dims[d]} != ${dim + bf + af}"))
+                            }
+                        }
+                    }
+                }
+            }
+            .PadBackward { mode, before, after } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "PadBackward %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if nd.inputs[0].is_some() && nd.inputs[0].to_u64() < n {
+                    let sd = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sx = nd.meta.shape
+                    if sd.rank() != sx.rank() {
+                        errs.push(graph_err("pad_backward", "PadBackward %$i rank mismatch ${sd.rank()} vs ${sx.rank()}"))
+                    } else {
+                        for d in 0..sx.rank() {
+                            let dim = sx.dims[d]
+                            let bf = if d < before.len() { before[d] } else { 0 }
+                            let af = if d < after.len() { after[d] } else { 0 }
+                            if mode is .Reflect {
+                                if (bf > 0 || af > 0) && (dim == 0 || bf >= dim || af >= dim) {
+                                    errs.push(graph_err("pad_backward", "PadBackward %$i Reflect axis $d requires before ($bf) and after ($af) < dim ($dim)"))
+                                }
+                            } else if mode is .Replicate {
+                                if bf + af > 0 && dim == 0 {
+                                    errs.push(graph_err("pad_backward", "PadBackward %$i Replicate axis $d requires dim >= 1"))
+                                }
+                            }
+                            if sd.dims[d] != dim + bf + af {
+                                errs.push(graph_err("pad_backward", "PadBackward %$i axis $d dy dim ${sd.dims[d]} != ${dim + bf + af}"))
+                            }
+                        }
+                    }
+                }
+            }
+            .Conv2d(attr) => {
+                let exp_in: u64 = if attr.has_bias { 3 } else { 2 }
+                if nd.inputs.len() != exp_in {
+                    errs.push(graph_err("arity", "Conv2d %$i expects $exp_in inputs (has_bias=${attr.has_bias}), got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) && gr_in_valid(g, nd, 1) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sw = g.nodes[nd.inputs[1].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if sx.rank() != 4 || sw.rank() != 4 || so.rank() != 4 {
+                        errs.push(graph_err("conv2d", "Conv2d %$i expects 4D NCHW tensors"))
+                    } else if attr.groups == 0 || attr.stride_h == 0 || attr.stride_w == 0 || attr.dilation_h == 0 || attr.dilation_w == 0 {
+                        errs.push(graph_err("conv2d", "Conv2d %$i stride, dilation, and groups must be >= 1"))
+                    } else {
+                        let gc = attr.groups.to_u64()
+                        let ci = sx.dims[1]
+                        let co = sw.dims[0]
+                        if (ci % gc) != 0 || (co % gc) != 0 || sw.dims[1] != ci / gc {
+                            errs.push(graph_err("conv2d", "Conv2d %$i invalid channel/group dimensions ci=$ci co=$co groups=$gc"))
+                        } else {
+                            let _ = try {
+                                let oh = conv2d_output_dim(sx.dims[2], sw.dims[2], attr.stride_h, attr.pad_h, attr.dilation_h)?
+                                let ow = conv2d_output_dim(sx.dims[3], sw.dims[3], attr.stride_w, attr.pad_w, attr.dilation_w)?
+                                if so.dims[0] != sx.dims[0] || so.dims[1] != co || so.dims[2] != oh || so.dims[3] != ow {
+                                    errs.push(graph_err("conv2d", "Conv2d %$i output shape ${so.format()} != [${sx.dims[0]}, $co, $oh, $ow]"))
+                                }
+                            } catch {
+                                e => errs.push(graph_err("conv2d", "Conv2d %$i: ${e.message}"))
+                            }
+                        }
+                        if attr.has_bias && gr_in_valid(g, nd, 2) {
+                            let sb = g.nodes[nd.inputs[2].to_u64()].meta.shape
+                            if sb.rank() != 1 || sb.dims[0] != co {
+                                errs.push(graph_err("conv2d", "Conv2d %$i bias shape ${sb.format()} != [$co]"))
+                            }
+                        }
+                    }
+                }
+            }
+            .Conv2dBackward(attr) => {
+                if nd.inputs.len() != 3 {
+                    errs.push(graph_err("arity", "Conv2dBackward %$i expects 3 inputs [dy, x, w], got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) && gr_in_valid(g, nd, 1) && gr_in_valid(g, nd, 2) {
+                    let sdy = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sx = g.nodes[nd.inputs[1].to_u64()].meta.shape
+                    let sw = g.nodes[nd.inputs[2].to_u64()].meta.shape
+                    let sdx = nd.meta.shape
+                    if sdy.rank() != 4 || sx.rank() != 4 || sw.rank() != 4 || sdx.rank() != 4 {
+                        errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i expects 4D NCHW tensors"))
+                    } else if sdx != sx {
+                        errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i dx shape ${sdx.format()} != x shape ${sx.format()}"))
+                    } else if attr.groups == 0 || attr.stride_h == 0 || attr.stride_w == 0 || attr.dilation_h == 0 || attr.dilation_w == 0 {
+                        errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i stride, dilation, and groups must be >= 1"))
+                    } else {
+                        let gc = attr.groups.to_u64()
+                        let ci = sx.dims[1]
+                        let co = sw.dims[0]
+                        if (ci % gc) != 0 || (co % gc) != 0 || sw.dims[1] != ci / gc {
+                            errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i invalid channel/group dimensions"))
+                        } else {
+                            let _ = try {
+                                let oh = conv2d_output_dim(sx.dims[2], sw.dims[2], attr.stride_h, attr.pad_h, attr.dilation_h)?
+                                let ow = conv2d_output_dim(sx.dims[3], sw.dims[3], attr.stride_w, attr.pad_w, attr.dilation_w)?
+                                if sdy.dims[0] != sx.dims[0] || sdy.dims[1] != co || sdy.dims[2] != oh || sdy.dims[3] != ow {
+                                    errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i dy shape ${sdy.format()} != [${sx.dims[0]}, $co, $oh, $ow]"))
+                                }
+                            } catch {
+                                e => errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i: ${e.message}"))
+                            }
+                        }
+                        let need_aux: u64 = if attr.has_bias { 2 } else { 1 }
+                        if nd.aux_metas.len() < need_aux {
+                            errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i expects at least $need_aux aux outputs, got ${nd.aux_metas.len()}"))
+                        } else if nd.aux_metas[0].shape != sw {
+                            errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i dw aux shape ${nd.aux_metas[0].shape.format()} != w shape ${sw.format()}"))
+                        } else if attr.has_bias && nd.aux_metas[1].shape != Shape.d1(co) {
+                            errs.push(graph_err("conv2d_backward", "Conv2dBackward %$i db aux shape ${nd.aux_metas[1].shape.format()} != [$co]"))
+                        }
+                    }
+                }
+            }
+            .Pool2d(attr) => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Pool2d %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if sx.rank() != 4 || so.rank() != 4 {
+                        errs.push(graph_err("pool2d", "Pool2d %$i expects 4D NCHW tensors"))
+                    } else {
+                        let _ = try {
+                            let oh = pool2d_output_dim(sx.dims[2], attr.kernel_h, attr.stride_h, attr.pad_h, attr.ceil_mode)?
+                            let ow = pool2d_output_dim(sx.dims[3], attr.kernel_w, attr.stride_w, attr.pad_w, attr.ceil_mode)?
+                            if so.dims[0] != sx.dims[0] || so.dims[1] != sx.dims[1] || so.dims[2] != oh || so.dims[3] != ow {
+                                errs.push(graph_err("pool2d", "Pool2d %$i output shape ${so.format()} != [${sx.dims[0]}, ${sx.dims[1]}, $oh, $ow]"))
+                            }
+                        } catch {
+                            e => errs.push(graph_err("pool2d", "Pool2d %$i: ${e.message}"))
+                        }
+                        if (attr.kind is .Max) && (nd.aux_metas.is_empty() || nd.aux_metas[0].shape != so) {
+                            errs.push(graph_err("pool2d", "Max Pool2d %$i requires aux slot 1 matching output shape"))
+                        }
+                    }
+                }
+            }
+            .Pool2dBackward(attr) => {
+                let exp_in: u64 = if attr.kind is .Max { 2 } else { 1 }
+                if nd.inputs.len() != exp_in {
+                    errs.push(graph_err("arity", "Pool2dBackward %$i expects $exp_in inputs, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sdy = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sdx = nd.meta.shape
+                    if sdy.rank() != 4 || sdx.rank() != 4 {
+                        errs.push(graph_err("pool2d_backward", "Pool2dBackward %$i expects 4D NCHW tensors"))
+                    } else {
+                        let _ = try {
+                            let oh = pool2d_output_dim(sdx.dims[2], attr.kernel_h, attr.stride_h, attr.pad_h, attr.ceil_mode)?
+                            let ow = pool2d_output_dim(sdx.dims[3], attr.kernel_w, attr.stride_w, attr.pad_w, attr.ceil_mode)?
+                            if sdy.dims[0] != sdx.dims[0] || sdy.dims[1] != sdx.dims[1] || sdy.dims[2] != oh || sdy.dims[3] != ow {
+                                errs.push(graph_err("pool2d_backward", "Pool2dBackward %$i dy shape ${sdy.format()} != [${sdx.dims[0]}, ${sdx.dims[1]}, $oh, $ow]"))
+                            }
+                        } catch {
+                            e => errs.push(graph_err("pool2d_backward", "Pool2dBackward %$i: ${e.message}"))
+                        }
+                        if (attr.kind is .Max) && gr_in_valid(g, nd, 1) && g.nodes[nd.inputs[1].to_u64()].meta.shape != sdy {
+                            errs.push(graph_err("pool2d_backward", "Max Pool2dBackward %$i indices shape must match dy"))
+                        }
+                    }
+                }
+            }
+            .Resize2d(attr) => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Resize2d %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if sx.rank() != 4 || so.rank() != 4 {
+                        errs.push(graph_err("resize2d", "Resize2d %$i expects 4D NCHW tensors"))
+                    } else if sx.dims[2] == 0 || sx.dims[3] == 0 || attr.out_h == 0 || attr.out_w == 0 {
+                        errs.push(graph_err("resize2d", "Resize2d %$i spatial dims must be >= 1"))
+                    } else if so.dims[0] != sx.dims[0] || so.dims[1] != sx.dims[1] || so.dims[2] != attr.out_h.to_u64() || so.dims[3] != attr.out_w.to_u64() {
+                        errs.push(graph_err("resize2d", "Resize2d %$i output shape ${so.format()} mismatch"))
+                    }
+                }
+            }
+            .Resize2dBackward(attr) => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Resize2dBackward %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sdy = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sdx = nd.meta.shape
+                    if sdy.rank() != 4 || sdx.rank() != 4 {
+                        errs.push(graph_err("resize2d_backward", "Resize2dBackward %$i expects 4D NCHW tensors"))
+                    } else if sdx.dims[2] == 0 || sdx.dims[3] == 0 || attr.out_h == 0 || attr.out_w == 0 {
+                        errs.push(graph_err("resize2d_backward", "Resize2dBackward %$i spatial dims must be >= 1"))
+                    } else if sdy.dims[0] != sdx.dims[0] || sdy.dims[1] != sdx.dims[1] || sdy.dims[2] != attr.out_h.to_u64() || sdy.dims[3] != attr.out_w.to_u64() {
+                        errs.push(graph_err("resize2d_backward", "Resize2dBackward %$i dy shape ${sdy.format()} mismatch"))
+                    }
+                }
+            }
+            .GridSample2d(_) => {
+                if nd.inputs.len() != 2 {
+                    errs.push(graph_err("arity", "GridSample2d %$i expects 2 inputs [x, grid], got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) && gr_in_valid(g, nd, 1) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sg = g.nodes[nd.inputs[1].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if sx.rank() != 4 || sg.rank() != 4 || so.rank() != 4 {
+                        errs.push(graph_err("grid_sample2d", "GridSample2d %$i expects 4D tensors"))
+                    } else if sg.dims[0] != sx.dims[0] || sg.dims[3] != 2 {
+                        errs.push(graph_err("grid_sample2d", "GridSample2d %$i grid shape ${sg.format()} must be [N, Ho, Wo, 2]"))
+                    } else if sg.dims[1] > 0 && sg.dims[2] > 0 && (sx.dims[2] == 0 || sx.dims[3] == 0) {
+                        errs.push(graph_err("grid_sample2d", "GridSample2d %$i input spatial dims must be >= 1 when output is non-empty"))
+                    } else if so.dims[0] != sx.dims[0] || so.dims[1] != sx.dims[1] || so.dims[2] != sg.dims[1] || so.dims[3] != sg.dims[2] {
+                        errs.push(graph_err("grid_sample2d", "GridSample2d %$i output shape ${so.format()} mismatch"))
+                    }
+                }
+            }
+            .GridSample2dBackward(_) => {
+                if nd.inputs.len() != 3 {
+                    errs.push(graph_err("arity", "GridSample2dBackward %$i expects 3 inputs [dy, x, grid], got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) && gr_in_valid(g, nd, 1) && gr_in_valid(g, nd, 2) {
+                    let sdy = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let sx = g.nodes[nd.inputs[1].to_u64()].meta.shape
+                    let sg = g.nodes[nd.inputs[2].to_u64()].meta.shape
+                    if sdy.rank() != 4 || sx.rank() != 4 || sg.rank() != 4 {
+                        errs.push(graph_err("grid_sample2d_backward", "GridSample2dBackward %$i expects 4D tensors"))
+                    } else if nd.meta.shape != sx || sg.dims[0] != sx.dims[0] || sg.dims[3] != 2
+                        || sdy.dims[0] != sx.dims[0] || sdy.dims[1] != sx.dims[1] || sdy.dims[2] != sg.dims[1] || sdy.dims[3] != sg.dims[2]
+                    {
+                        errs.push(graph_err("grid_sample2d_backward", "GridSample2dBackward %$i shape mismatch"))
+                    } else if sg.dims[1] > 0 && sg.dims[2] > 0 && (sx.dims[2] == 0 || sx.dims[3] == 0) {
+                        errs.push(graph_err("grid_sample2d_backward", "GridSample2dBackward %$i input spatial dims must be >= 1 when output is non-empty"))
+                    } else if nd.aux_metas.is_empty() || nd.aux_metas[0].shape != sg {
+                        errs.push(graph_err("grid_sample2d_backward", "GridSample2dBackward %$i requires aux slot 1 matching grid shape"))
+                    }
+                }
+            }
+            .Rfft2 { .. } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Rfft2 %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    let r = sx.rank()
+                    if r < 2 || sx.dims[r - 2] == 0 || sx.dims[r - 1] == 0 {
+                        errs.push(graph_err("rfft2", "Rfft2 %$i requires rank >= 2 with H >= 1 and W >= 1"))
+                    } else if so.rank() != r + 1 || so.dims[r - 1] != sx.dims[r - 1] / 2 + 1 || so.dims[r] != 2 {
+                        errs.push(graph_err("rfft2", "Rfft2 %$i output shape ${so.format()} invalid for input ${sx.format()}"))
+                    } else {
+                        for d in 0..(r - 1) {
+                            if so.dims[d] != sx.dims[d] {
+                                errs.push(graph_err("rfft2", "Rfft2 %$i output shape ${so.format()} leading dim mismatch at axis $d"))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .Irfft2 { out_w, .. } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Irfft2 %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    let r = sx.rank()
+                    let w = out_w.to_u64()
+                    if r < 3 || sx.dims[r - 1] != 2 || sx.dims[r - 3] == 0 {
+                        errs.push(graph_err("irfft2", "Irfft2 %$i requires rank >= 3, last dim == 2, and H >= 1"))
+                    } else if w == 0 || (w / 2 + 1) != sx.dims[r - 2] {
+                        errs.push(graph_err("irfft2", "Irfft2 %$i out_w=$w incompatible with W_spec=${sx.dims[r - 2]}"))
+                    } else if so.rank() != r - 1 || so.dims[r - 2] != w {
+                        errs.push(graph_err("irfft2", "Irfft2 %$i output shape ${so.format()} invalid"))
+                    } else {
+                        for d in 0..(r - 2) {
+                            if so.dims[d] != sx.dims[d] {
+                                errs.push(graph_err("irfft2", "Irfft2 %$i output shape ${so.format()} leading dim mismatch at axis $d"))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .OrderStat { axis, k, keep_dim } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "OrderStat %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let _ = try {
+                        let ax = normalize_axis(axis, sx.rank())?
+                        if k >= sx.dims[ax] {
+                            errs.push(graph_err("order_stat", "OrderStat %$i k=$k >= axis length ${sx.dims[ax]}"))
+                        }
+                        let exp_dims: Vec<u64> = []
+                        for d in 0..sx.rank() {
+                            if d == ax {
+                                if keep_dim { exp_dims.push(1) }
+                            } else {
+                                exp_dims.push(sx.dims[d])
+                            }
+                        }
+                        let exp_sh = Shape { dims: exp_dims }
+                        if nd.meta.shape != exp_sh {
+                            errs.push(graph_err("order_stat", "OrderStat %$i output shape ${nd.meta.shape.format()} != ${exp_sh.format()}"))
+                        }
+                        if nd.aux_metas.is_empty() || nd.aux_metas[0].shape != exp_sh {
+                            errs.push(graph_err("order_stat", "OrderStat %$i requires aux slot 1 matching output shape"))
+                        }
+                    } catch {
+                        e => errs.push(move e)
+                    }
+                }
+            }
+            .Flip { axes } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Flip %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let r = sx.rank()
+                    let seen: Vec<bool> = Vec.with_capacity(r)
+                    for _ in 0..r { seen.push(false) }
+                    for ai in 0..axes.len() {
+                        let a = axes[ai].to_u64()
+                        if a >= r || seen[a] {
+                            errs.push(graph_err("flip", "Flip %$i invalid or duplicate axis $a for rank $r"))
+                            break
+                        }
+                        seen[a] = true
+                    }
+                    if nd.meta.shape != sx {
+                        errs.push(graph_err("flip", "Flip %$i output shape ${nd.meta.shape.format()} != ${sx.format()}"))
+                    }
+                }
+            }
+            .CumSum { axis, .. } => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "CumSum %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let _ = try { let _ = normalize_axis(axis, sx.rank())? } catch {
+                        e => errs.push(move e)
+                    }
+                    if nd.meta.shape != sx {
+                        errs.push(graph_err("cumsum", "CumSum %$i output shape ${nd.meta.shape.format()} != ${sx.format()}"))
+                    }
+                }
+            }
+            .Unfold2d(attr) => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Unfold2d %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if sx.rank() != 4 || so.rank() != 3 {
+                        errs.push(graph_err("unfold2d", "Unfold2d %$i expects 4D input and 3D output"))
+                    } else {
+                        let _ = try {
+                            let kh = attr.kernel_h.to_u64()
+                            let kw = attr.kernel_w.to_u64()
+                            let oh = conv2d_output_dim(sx.dims[2], kh, attr.stride_h, attr.pad_h, attr.dilation_h)?
+                            let ow = conv2d_output_dim(sx.dims[3], kw, attr.stride_w, attr.pad_w, attr.dilation_w)?
+                            if so.dims[0] != sx.dims[0] || so.dims[1] != sx.dims[1] * kh * kw || so.dims[2] != oh * ow {
+                                errs.push(graph_err("unfold2d", "Unfold2d %$i output shape ${so.format()} mismatch"))
+                            }
+                        } catch {
+                            e => errs.push(graph_err("unfold2d", "Unfold2d %$i: ${e.message}"))
+                        }
+                    }
+                }
+            }
+            .Fold2d(attr) => {
+                if nd.inputs.len() != 1 {
+                    errs.push(graph_err("arity", "Fold2d %$i expects 1 input, got ${nd.inputs.len()}"))
+                } else if gr_in_valid(g, nd, 0) {
+                    let sx = g.nodes[nd.inputs[0].to_u64()].meta.shape
+                    let so = nd.meta.shape
+                    if sx.rank() != 3 || so.rank() != 4 {
+                        errs.push(graph_err("fold2d", "Fold2d %$i expects 3D input and 4D output"))
+                    } else {
+                        let _ = try {
+                            let kh = attr.kernel_h.to_u64()
+                            let kw = attr.kernel_w.to_u64()
+                            let oh = conv2d_output_dim(so.dims[2], kh, attr.stride_h, attr.pad_h, attr.dilation_h)?
+                            let ow = conv2d_output_dim(so.dims[3], kw, attr.stride_w, attr.pad_w, attr.dilation_w)?
+                            if sx.dims[0] != so.dims[0] || sx.dims[1] != so.dims[1] * kh * kw || sx.dims[2] != oh * ow {
+                                errs.push(graph_err("fold2d", "Fold2d %$i input shape ${sx.format()} mismatch"))
+                            }
+                        } catch {
+                            e => errs.push(graph_err("fold2d", "Fold2d %$i: ${e.message}"))
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    for i in 0..g.inputs.len() {
+        let id = g.inputs[i]
+        if id.is_none() || id.to_u64() >= n {
+            errs.push(graph_err("invalid_input", "graph input entry $i out of range (${id.idx})"))
+        }
+    }
+    for i in 0..g.params.len() {
+        let id = g.params[i]
+        if id.is_none() || id.to_u64() >= n {
+            errs.push(graph_err("invalid_param", "graph param entry $i out of range (${id.idx})"))
+        }
+    }
+    for i in 0..g.outputs.len() {
+        let id = g.outputs[i]
+        if id.is_none() || id.to_u64() >= n {
+            errs.push(graph_err("invalid_output", "graph output entry $i out of range (${id.idx})"))
+        }
+    }
+    for i in 0..g.states.len() {
+        let st = g.states[i]
+        if st.slot.to_u64() != i {
+            errs.push(graph_err("state_slot", "state '${st.name}' slot ${st.slot} != index $i"))
+        }
+        if st.read_node.is_none() || st.read_node.to_u64() >= n {
+            errs.push(graph_err("state_read", "state '${st.name}' has invalid read_node"))
+        }
+        if st.write_node.is_some() && st.write_node.to_u64() >= n {
+            errs.push(graph_err("state_write", "state '${st.name}' has invalid write_node"))
+        }
+    }
+    if g.active_remat != 0 || !g.remat_stack.is_empty() {
+        errs.push(graph_err("remat", "unclosed rematerialization region ${g.active_remat}"))
+    }
+    let _ = try { let _ = toposort(g)? } catch {
+        e => errs.push(move e)
+    }
+    errs
+}
+
+/// Validates IR invariants plus `CompileMode`-specific constraints (including sliding-window
+/// KV-cache capacity and speculative rollback policies under `InferenceVerify`).
+pub fn verify_graph_for_mode(g: Graph, mode: CompileMode) -> Vec<GraphError> {
+    let errs = verify_graph_ir(g)
+    if mode is .InferenceVerify { k_spec } {
+        if k_spec == 0 {
+            errs.push(graph_err("verify_mode", "InferenceVerify requires k_spec >= 1"))
+        }
+        for i in 0..g.states.len() {
+            let st = g.states[i]
+            match st.meta.state_kind {
+                .Some(.KVCache { window, .. }) => {
+                    if window > 0 {
+                        let r = st.meta.shape.rank()
+                        let cap: u64 = if r >= 4 {
+                            st.meta.shape.dims[2]
+                        } else if r >= 2 {
+                            st.meta.shape.dims[1]
+                        } else {
+                            0
+                        }
+                        let need = window.to_u64() + k_spec.to_u64()
+                        if cap < need {
+                            errs.push(graph_err("swa_ring", "SWA KV state '${st.name}' capacity $cap < window ($window) + k_spec ($k_spec)"))
+                        }
+                    }
+                }
+                .Some(.RecurrentState) | .Some(.ConvShiftState { .. }) => {
+                    if k_spec > 1 && st.meta.rollback is .None {
+                        errs.push(graph_err("rollback", "state '${st.name}' needs a RollbackPolicy for k_spec=$k_spec"))
+                    }
+                }
+                _ => ()
+            }
+            if k_spec > 1 {
+                if st.meta.rollback is .SnapshotRing(depth) {
+                    if depth < k_spec {
+                        errs.push(graph_err("rollback", "state '${st.name}' SnapshotRing depth $depth < k_spec ($k_spec)"))
+                    }
+                }
+            }
+        }
+    } else if mode is .InferenceDecode | .InferencePrefill {
+        for i in 0..g.states.len() {
+            let st = g.states[i]
+            if st.meta.state_kind is .Some(.KVCache { window, .. }) {
+                if window > 0 {
+                    let r = st.meta.shape.rank()
+                    let cap: u64 = if r >= 4 {
+                        st.meta.shape.dims[2]
+                    } else if r >= 2 {
+                        st.meta.shape.dims[1]
+                    } else {
+                        0
+                    }
+                    if cap < window.to_u64() {
+                        errs.push(graph_err("swa_ring", "SWA KV state '${st.name}' capacity $cap < window ($window)"))
+                    }
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Returns a compacted copy of `g` retaining only nodes reachable from `outputs` and
+/// `StateWrite` nodes (remapping `inputs`, `params`, `states`, `outputs`, and `param_index`).
+pub fn dce(g: Graph) -> Graph {
+    let n = g.nodes.len()
+    let live: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { live.push(false) }
+
+    let stack: Vec<NodeId> = []
+    for i in 0..g.outputs.len() {
+        let id = g.outputs[i]
+        if id.is_some() && id.to_u64() < n && !live[id.to_u64()] {
+            live[id.to_u64()] = true
+            stack.push(id)
+        }
+    }
+    for i in 0..g.states.len() {
+        let wn = g.states[i].write_node
+        if wn.is_some() && wn.to_u64() < n && !live[wn.to_u64()] {
+            live[wn.to_u64()] = true
+            stack.push(wn)
+        }
+    }
+    for i in 0..n {
+        if g.nodes[i].op is .StateWrite { .. } && !live[i] {
+            live[i] = true
+            stack.push(g.nodes[i].id)
+        }
+    }
+
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        let cu = cur.to_u64()
+        for j in 0..g.nodes[cu].inputs.len() {
+            let inp = g.nodes[cu].inputs[j]
+            if inp.is_some() && inp.to_u64() < n && !live[inp.to_u64()] {
+                live[inp.to_u64()] = true
+                stack.push(inp)
+            }
+        }
+        for j in 0..g.nodes[cu].control_deps.len() {
+            let dep = g.nodes[cu].control_deps[j]
+            if dep.is_some() && dep.to_u64() < n && !live[dep.to_u64()] {
+                live[dep.to_u64()] = true
+                stack.push(dep)
+            }
+        }
+        if g.nodes[cu].op is .StateWrite { state_slot } {
+            let si = state_slot.to_u64()
+            if si < g.states.len() {
+                let rn = g.states[si].read_node
+                if rn.is_some() && rn.to_u64() < n && !live[rn.to_u64()] {
+                    live[rn.to_u64()] = true
+                    stack.push(rn)
+                }
+            }
+        }
+    }
+
+    let remap: Vec<NodeId> = Vec.with_capacity(n)
+    let out = Graph.new(g.name)
+    out.next_remat_id = g.next_remat_id
+    out.active_remat = g.active_remat
+    out.remat_stack = g.remat_stack.clone()
+    for i in 0..n {
+        if live[i] {
+            let nid = NodeId.new(out.nodes.len().to_u32())
+            remap.push(nid)
+            let old = g.nodes[i]
+            let new_ins: Vec<NodeId> = Vec.with_capacity(old.inputs.len())
+            for j in 0..old.inputs.len() {
+                new_ins.push(old.inputs[j])
+            }
+            let new_cdeps: Vec<NodeId> = Vec.with_capacity(old.control_deps.len())
+            for j in 0..old.control_deps.len() {
+                new_cdeps.push(old.control_deps[j])
+            }
+            out.nodes.push(Node {
+                id: nid
+                op: old.op.clone()
+                inputs: new_ins
+                meta: old.meta.clone()
+                name: old.name.clone()
+                remat_region: old.remat_region
+                aux_output_idx: old.aux_output_idx
+                aux_metas: old.aux_metas.clone()
+                control_deps: new_cdeps
+            })
+        } else {
+            remap.push(NO_NODE)
+        }
+    }
+    for i in 0..out.nodes.len() {
+        for j in 0..out.nodes[i].inputs.len() {
+            let old_in = out.nodes[i].inputs[j]
+            out.nodes[i].inputs[j] = remap[old_in.to_u64()]
+        }
+        for j in 0..out.nodes[i].control_deps.len() {
+            let old_dep = out.nodes[i].control_deps[j]
+            out.nodes[i].control_deps[j] = remap[old_dep.to_u64()]
+        }
+    }
+    for i in 0..g.inputs.len() {
+        let r = remap[g.inputs[i].to_u64()]
+        if r.is_some() { out.inputs.push(r) }
+    }
+    for i in 0..g.params.len() {
+        let r = remap[g.params[i].to_u64()]
+        if r.is_some() {
+            out.params.push(r)
+            let nm = out.nodes[r.to_u64()].name
+            if !nm.is_empty() {
+                out.param_index.insert(nm.clone(), r)
+            }
+        }
+    }
+    for i in 0..g.outputs.len() {
+        let r = remap[g.outputs[i].to_u64()]
+        if r.is_some() { out.outputs.push(r) }
+    }
+    let ns = g.states.len()
+    let state_live: Vec<bool> = Vec.with_capacity(ns)
+    let first_live_read: Vec<NodeId> = Vec.with_capacity(ns)
+    let last_live_write: Vec<NodeId> = Vec.with_capacity(ns)
+    let slot_remap: Vec<u32> = Vec.with_capacity(ns)
+    for _ in 0..ns {
+        state_live.push(false)
+        first_live_read.push(NO_NODE)
+        last_live_write.push(NO_NODE)
+        slot_remap.push(NO_NODE_IDX)
+    }
+    for i in 0..n {
+        if !live[i] { continue }
+        match g.nodes[i].op {
+            .StateRead { state_slot } => {
+                let si = state_slot.to_u64()
+                if si < ns {
+                    state_live[si] = true
+                    if first_live_read[si].is_none() { first_live_read[si] = remap[i] }
+                }
+            }
+            .StateWrite { state_slot } => {
+                let si = state_slot.to_u64()
+                if si < ns {
+                    state_live[si] = true
+                    last_live_write[si] = remap[i]
+                }
+            }
+            _ => ()
+        }
+    }
+    for i in 0..ns {
+        let st = g.states[i]
+        let rr = if st.read_node.is_some() && st.read_node.to_u64() < n { remap[st.read_node.to_u64()] } else { NO_NODE }
+        let rw = if st.write_node.is_some() && st.write_node.to_u64() < n { remap[st.write_node.to_u64()] } else { NO_NODE }
+        let final_rr = if rr.is_some() { rr } else { first_live_read[i] }
+        let final_rw = if rw.is_some() { rw } else { last_live_write[i] }
+        if state_live[i] || final_rr.is_some() || final_rw.is_some() {
+            let new_slot = out.states.len().to_u32()
+            slot_remap[i] = new_slot
+            out.states.push(StateDesc {
+                slot: new_slot
+                name: st.name.clone()
+                meta: st.meta.clone()
+                read_node: final_rr
+                write_node: final_rw
+            })
+        }
+    }
+    for i in 0..out.nodes.len() {
+        let updated: Option<Op> = match out.nodes[i].op {
+            .StateRead { state_slot } => {
+                let si = state_slot.to_u64()
+                if si < slot_remap.len() && slot_remap[si] != NO_NODE_IDX {
+                    .Some(.StateRead { state_slot: slot_remap[si] })
+                } else { .None }
+            }
+            .StateWrite { state_slot } => {
+                let si = state_slot.to_u64()
+                if si < slot_remap.len() && slot_remap[si] != NO_NODE_IDX {
+                    .Some(.StateWrite { state_slot: slot_remap[si] })
+                } else { .None }
+            }
+            _ => .None
+        }
+        if updated is .Some(new_op) {
+            out.nodes[i].op = new_op
+        }
+    }
+    out
+}
+
+priv fn gr_op_is_distinct_source(op: Op) -> bool {
+    op is .Input | .Param | .StateRead { .. }
+}
+
+priv fn gr_cse_key(nd: Node, remapped_ins: [NodeId], remapped_cdeps: [NodeId]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.text.show(nd.op))
+    h.update("|")
+    h.update(nd.meta.dtype.short_name())
+    h.update("|")
+    h.update(nd.meta.shape.format())
+    let rg: u32 = if nd.meta.requires_grad { 1 } else { 0 }
+    let zo: u32 = if nd.meta.needs_zero_offset { 1 } else { 0 }
+    h.update("|g$rg|z$zo|")
+    h.update(std.text.show(nd.meta.layout))
+    h.update("|")
+    h.update(std.text.show(nd.meta.quant))
+    h.update("|st:")
+    for i in 0..nd.meta.strides.len() {
+        h.update("${nd.meta.strides[i]},")
+    }
+    h.update("|aux:")
+    h.update(std.text.show(nd.aux_metas))
+    h.update("|r${nd.remat_region}|in:")
+    for i in 0..remapped_ins.len() {
+        h.update("${remapped_ins[i].idx},")
+    }
+    h.update("|cd:")
+    for i in 0..remapped_cdeps.len() {
+        h.update("${remapped_cdeps[i].idx},")
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Eliminates duplicate pure non-source nodes with identical op, shape, dtype, metadata,
+/// remat region, inputs, and control dependencies. Returns `(compacted_graph, eliminated_count)`.
+pub fn cse(g: Graph) -> (Graph, u64) {
+    let n = g.nodes.len()
+    let order = try { toposort(g)? } catch {
+        GraphError { .. } => {
+            let fallback: Vec<NodeId> = Vec.with_capacity(n)
+            for i in 0..n { fallback.push(NodeId.new(i.to_u32())) }
+            fallback
+        }
+    }
+    let remap: Vec<NodeId> = Vec.with_capacity(n)
+    for _ in 0..n { remap.push(NO_NODE) }
+    let table: Map<str, NodeId> = Map.new()
+    let out = Graph.new(g.name)
+    out.next_remat_id = g.next_remat_id
+    out.active_remat = g.active_remat
+    out.remat_stack = g.remat_stack.clone()
+    let eliminated: u64 = 0
+
+    for k in 0..order.len() {
+        let old_id = order[k]
+        let old = g.nodes[old_id.to_u64()]
+        let new_ins: Vec<NodeId> = Vec.with_capacity(old.inputs.len())
+        for j in 0..old.inputs.len() {
+            new_ins.push(remap[old.inputs[j].to_u64()])
+        }
+        let new_cdeps: Vec<NodeId> = Vec.with_capacity(old.control_deps.len())
+        for j in 0..old.control_deps.len() {
+            new_cdeps.push(remap[old.control_deps[j].to_u64()])
+        }
+        let can_merge = op_is_pure(old.op) && !gr_op_is_distinct_source(old.op)
+        if can_merge {
+            let key = gr_cse_key(old, new_ins, new_cdeps)
+            if table.get_view(key) is .Some(hit) {
+                let hit_id = NodeId { idx: hit.idx }
+                let cand = out.nodes[hit_id.to_u64()]
+                if cand.op == old.op
+                    && cand.meta.dtype == old.meta.dtype
+                    && cand.meta.shape == old.meta.shape
+                    && cand.meta.requires_grad == old.meta.requires_grad
+                    && cand.meta.layout == old.meta.layout
+                    && cand.meta.strides == old.meta.strides
+                    && cand.meta.quant == old.meta.quant
+                    && cand.meta.needs_zero_offset == old.meta.needs_zero_offset
+                    && cand.aux_metas == old.aux_metas
+                    && cand.remat_region == old.remat_region
+                    && cand.inputs == new_ins
+                    && cand.control_deps == new_cdeps
+                {
+                    remap[old_id.to_u64()] = hit_id
+                    eliminated += 1
+                    continue
+                }
+            }
+            let nid = NodeId.new(out.nodes.len().to_u32())
+            remap[old_id.to_u64()] = nid
+            out.nodes.push(Node {
+                id: nid
+                op: old.op.clone()
+                inputs: new_ins
+                meta: old.meta.clone()
+                name: old.name.clone()
+                remat_region: old.remat_region
+                aux_output_idx: old.aux_output_idx
+                aux_metas: old.aux_metas.clone()
+                control_deps: new_cdeps
+            })
+            table.insert(move key, nid)
+        } else {
+            let nid = NodeId.new(out.nodes.len().to_u32())
+            remap[old_id.to_u64()] = nid
+            out.nodes.push(Node {
+                id: nid
+                op: old.op.clone()
+                inputs: new_ins
+                meta: old.meta.clone()
+                name: old.name.clone()
+                remat_region: old.remat_region
+                aux_output_idx: old.aux_output_idx
+                aux_metas: old.aux_metas.clone()
+                control_deps: new_cdeps
+            })
+        }
+    }
+
+    for i in 0..g.inputs.len() { out.inputs.push(remap[g.inputs[i].to_u64()]) }
+    for i in 0..g.params.len() {
+        let r = remap[g.params[i].to_u64()]
+        out.params.push(r)
+        let nm = out.nodes[r.to_u64()].name
+        if !nm.is_empty() { out.param_index.insert(nm.clone(), r) }
+    }
+    for i in 0..g.outputs.len() { out.outputs.push(remap[g.outputs[i].to_u64()]) }
+    for i in 0..g.states.len() {
+        let st = g.states[i]
+        out.states.push(StateDesc {
+            slot: st.slot
+            name: st.name.clone()
+            meta: st.meta.clone()
+            read_node: if st.read_node.is_some() { remap[st.read_node.to_u64()] } else { NO_NODE }
+            write_node: if st.write_node.is_some() { remap[st.write_node.to_u64()] } else { NO_NODE }
+        })
+    }
+    (out, eliminated)
+}
+
+priv fn gr_eval_unary_f32(u: UnaryOp, x: f32) -> Option<f32> {
+    match u {
+        .Neg => .Some(-x)
+        .Abs => .Some(std.f32.abs(x))
+        .Exp => .Some(std.f32.exp(x))
+        .Exp2 => .Some(std.f32.exp2(x))
+        .Ln => if x > 0.0 { .Some(std.f32.ln(x)) } else { .None }
+        .Log2 => if x > 0.0 { .Some((std.f64.ln(x.to_f64()) / 0.69314718055994530942).to_f32()) } else { .None }
+        .Log10 => if x > 0.0 { .Some((std.f64.ln(x.to_f64()) / 2.30258509299404568402).to_f32()) } else { .None }
+        .Sqrt => if x >= 0.0 { .Some(std.f32.sqrt(x)) } else { .None }
+        .Rsqrt => if x > 0.0 { .Some(1.0 / std.f32.sqrt(x)) } else { .None }
+        .Recip => if x != 0.0 { .Some(1.0 / x) } else { .None }
+        .Square => .Some(x * x)
+        .Sin => .Some(std.f32.sin(x))
+        .Cos => .Some(std.f32.cos(x))
+        .Tanh => .Some(std.f32.tanh(x))
+        .Sigmoid => .Some(1.0 / (1.0 + std.f32.exp(-x)))
+        .SiLU => {
+            if std.f32.is_nan(x) {
+                .Some(x)
+            } else if x >= 0.0 {
+                .Some(x / (1.0 + std.f32.exp(-x)))
+            } else {
+                let e = std.f32.exp(x)
+                if e == 0.0 { .Some(0.0) } else { .Some(x * (e / (1.0 + e))) }
+            }
+        }
+        .ReLU => if std.f32.is_nan(x) { .Some(x) } else if x > 0.0 { .Some(x) } else { .Some(0.0) }
+        .Softplus => if std.f32.is_nan(x) { .Some(x) } else if x > 20.0 { .Some(x) } else { .Some(std.f32.ln(1.0 + std.f32.exp(x))) }
+        .Floor => .Some(std.f32.floor(x))
+        .Ceil => .Some(std.f32.ceil(x))
+        .Round => .Some(std.f32.round(x))
+        .Sign => if std.f32.is_nan(x) { .Some(x) } else if x > 0.0 { .Some(1.0) } else if x < 0.0 { .Some(-1.0) } else { .Some(0.0) }
+        .Erf => .Some(std.f32.erf(x))
+        _ => .None
+    }
+}
+
+priv fn gr_eval_binary_f32(b: BinaryOp, a: f32, c: f32) -> Option<f32> {
+    match b {
+        .Add => .Some(a + c)
+        .Sub => .Some(a - c)
+        .Mul => .Some(a * c)
+        .Div => if c != 0.0 { .Some(a / c) } else { .None }
+        .Max => .Some(std.f32.max(a, c))
+        .Min => .Some(std.f32.min(a, c))
+        .Pow => .Some(std.f32.pow(a, c))
+        _ => .None
+    }
+}
+
+/// Folds scalar `ConstScalar` unary, binary, clamp, scale-bias, and cast operations.
+/// Returns `(rewritten_graph, folded_count)`.
+pub fn const_fold(g: Graph) -> (Graph, u64) {
+    let n = g.nodes.len()
+    let out = Graph.new(g.name)
+    out.next_remat_id = g.next_remat_id
+    out.active_remat = g.active_remat
+    out.remat_stack = g.remat_stack.clone()
+    for i in 0..n { out.nodes.push(g.nodes[i].clone()) }
+    for i in 0..g.inputs.len() { out.inputs.push(g.inputs[i]) }
+    for i in 0..g.params.len() { out.params.push(g.params[i]) }
+    for i in 0..g.outputs.len() { out.outputs.push(g.outputs[i]) }
+    for i in 0..g.states.len() { out.states.push(g.states[i].clone()) }
+    let pkeys = g.param_index.keys_view()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if g.param_index.get_view(k) is .Some(v) {
+            out.param_index.insert(k.clone(), NodeId { idx: v.idx })
+        }
+    }
+
+    let vals: Vec<Option<(u64, DType)>> = Vec.with_capacity(n)
+    for _ in 0..n { vals.push(.None) }
+    let order = try { toposort(out)? } catch {
+        GraphError { .. } => return (out, 0)
+    }
+    let folded: u64 = 0
+
+    for k in 0..order.len() {
+        let idx = order[k].to_u64()
+        let existing_const: Option<(u64, DType)> = match out.nodes[idx].op {
+            .ConstScalar { value_bits, dtype } => .Some((value_bits, dtype))
+            _ => .None
+        }
+        if existing_const is .Some((value_bits, dtype)) {
+            vals[idx] = .Some((value_bits, dtype))
+            continue
+        }
+        if out.nodes[idx].meta.requires_grad || !out.nodes[idx].meta.shape.is_scalar() { continue }
+        let res: Option<(u64, DType)> = match out.nodes[idx].op {
+            .Unary(u) => {
+                if out.nodes[idx].inputs.len() == 1 && vals[out.nodes[idx].inputs[0].to_u64()] is .Some((bits, .F32)) {
+                    if gr_eval_unary_f32(u, f32_from_bits(bits.to_u32())) is .Some(v) {
+                        .Some((f32_to_bits(v).to_u64(), .F32))
+                    } else { .None }
+                } else { .None }
+            }
+            .Binary(b) => {
+                if out.nodes[idx].inputs.len() == 2
+                    && vals[out.nodes[idx].inputs[0].to_u64()] is .Some((ba, .F32))
+                    && vals[out.nodes[idx].inputs[1].to_u64()] is .Some((bb, .F32))
+                {
+                    if gr_eval_binary_f32(b, f32_from_bits(ba.to_u32()), f32_from_bits(bb.to_u32())) is .Some(v) {
+                        .Some((f32_to_bits(v).to_u64(), .F32))
+                    } else { .None }
+                } else { .None }
+            }
+            .UnaryClamp { lo_bits, hi_bits } => {
+                let lo = f32_from_bits(lo_bits)
+                let hi = f32_from_bits(hi_bits)
+                if lo <= hi && out.nodes[idx].inputs.len() == 1 && vals[out.nodes[idx].inputs[0].to_u64()] is .Some((bits, .F32)) {
+                    let v = std.f32.clamp(f32_from_bits(bits.to_u32()), lo, hi)
+                    .Some((f32_to_bits(v).to_u64(), .F32))
+                } else { .None }
+            }
+            .UnaryScaleBias { scale_bits, bias_bits } => {
+                if out.nodes[idx].inputs.len() == 1 && vals[out.nodes[idx].inputs[0].to_u64()] is .Some((bits, .F32)) {
+                    let v = f32_from_bits(bits.to_u32()) * f32_from_bits(scale_bits) + f32_from_bits(bias_bits)
+                    .Some((f32_to_bits(v).to_u64(), .F32))
+                } else { .None }
+            }
+            .Cast { to } => {
+                if out.nodes[idx].inputs.len() == 1 && vals[out.nodes[idx].inputs[0].to_u64()] is .Some((bits, src_dt)) {
+                    match (src_dt, to) {
+                        (.F32, .F16) => .Some((f32_to_f16_bits(f32_from_bits(bits.to_u32())).to_u64(), .F16))
+                        (.F32, .BF16) => .Some((f32_to_bf16_bits(f32_from_bits(bits.to_u32())).to_u64(), .BF16))
+                        (.F16, .F32) => .Some((f32_to_bits(f16_bits_to_f32(bits.to_u16())).to_u64(), .F32))
+                        (.BF16, .F32) => .Some((f32_to_bits(bf16_bits_to_f32(bits.to_u16())).to_u64(), .F32))
+                        (.F32, .F32) => .Some((bits, .F32))
+                        (.I32, .I64) => .Some((bits.to_i32().to_i64().to_u64(), .I64))
+                        (.I64, .I32) => .Some((bits.to_i64().to_i32().to_u32().to_u64(), .I32))
+                        _ => .None
+                    }
+                } else { .None }
+            }
+            _ => .None
+        }
+        if res is .Some((value_bits, dtype)) {
+            out.nodes[idx].op = .ConstScalar { value_bits, dtype }
+            out.nodes[idx].inputs = []
+            out.nodes[idx].meta = TensorMeta.contiguous(dtype, Shape.scalar(), .Const)
+            vals[idx] = .Some((value_bits, dtype))
+            folded += 1
+        }
+    }
+    (out, folded)
+}
+
+/// Computes a deterministic 64-hex-char BLAKE3 fingerprint over `g`'s topology, ops, and metadata.
+pub fn graph_fingerprint(g: Graph) -> str {
+    let h = std.hash.Blake3.new()
+    h.update("bmg-ir-v1|")
+    h.update(g.name)
+    h.update("|n=${g.nodes.len()}|")
+    let order = try { toposort(g)? } catch {
+        GraphError { .. } => {
+            let fallback: Vec<NodeId> = Vec.with_capacity(g.nodes.len())
+            for i in 0..g.nodes.len() { fallback.push(NodeId.new(i.to_u32())) }
+            fallback
+        }
+    }
+    for i in 0..order.len() {
+        let nd = g.nodes[order[i].to_u64()]
+        h.update("%${nd.id.idx}=")
+        h.update(std.text.show(nd.op))
+        h.update(":")
+        h.update(nd.meta.dtype.short_name())
+        h.update(nd.meta.shape.format())
+        h.update(":")
+        h.update(std.text.show(nd.meta.quant))
+        h.update(":r${nd.remat_region}(")
+        for j in 0..nd.inputs.len() {
+            h.update("${nd.inputs[j].idx},")
+        }
+        h.update(");")
+    }
+    h.update("in:")
+    for i in 0..g.inputs.len() { h.update("${g.inputs[i].idx},") }
+    h.update("out:")
+    for i in 0..g.outputs.len() { h.update("${g.outputs[i].idx},") }
+    h.update("st:")
+    for i in 0..g.states.len() {
+        let st = g.states[i]
+        h.update("${st.slot}:${st.read_node.idx}->${st.write_node.idx},")
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Formats `g` as human-readable SSA IR text.
+pub fn dump_ir(g: Graph) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("graph \"${g.name}\" (${g.nodes.len()} nodes, ${g.params.len()} params, ${g.states.len()} states, ${g.outputs.len()} outputs)\n")
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        b.push_str("  %${nd.id.idx} = ${op_name(nd.op)}(")
+        for j in 0..nd.inputs.len() {
+            if j > 0 { b.push_str(", ") }
+            b.push_str("%${nd.inputs[j].idx}")
+        }
+        b.push_str(") : ${nd.meta.dtype.short_name()}${nd.meta.shape.format()}")
+        if nd.meta.requires_grad { b.push_str(" [grad]") }
+        if nd.remat_region != 0 { b.push_str(" [remat=${nd.remat_region}]") }
+        if !nd.name.is_empty() { b.push_str(" // ${nd.name}") }
+        b.push_str("\n")
+    }
+    b.push_str("  outputs: [")
+    for i in 0..g.outputs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str("%${g.outputs[i].idx}")
+    }
+    b.push_str("]\n")
+    std.text.Builder.finish(move b)
+}
+
+/// Formats `g` as a valid Mermaid `flowchart TD` diagram.
+pub fn dump_mermaid(g: Graph) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("flowchart TD\n")
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        let safe_name = nd.name.replace("\"", "'")
+        b.push_str("  n${nd.id.idx}[\"%${nd.id.idx}: ${op_name(nd.op)} ${nd.meta.dtype.short_name()}${nd.meta.shape.format()}")
+        if !safe_name.is_empty() { b.push_str(" ($safe_name)") }
+        b.push_str("\"]\n")
+    }
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        for j in 0..nd.inputs.len() {
+            b.push_str("  n${nd.inputs[j].idx} --> n${nd.id.idx}\n")
+        }
+    }
+    std.text.Builder.finish(move b)
+}

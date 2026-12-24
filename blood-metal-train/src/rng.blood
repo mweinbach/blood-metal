@@ -1,0 +1,482 @@
+namespace blood_metal_train
+
+priv const RNG_TWO_PI: f64 = 6.283185307179586476925286766559
+priv const RNG_HALF_LN_TWO_PI: f64 = 0.9189385332046727417803297364056
+priv const RNG_INV_2_53: f64 = 1.0 / 9007199254740992.0
+priv const RNG_INV_2_24: f32 = 1.0 / 16777216.0
+priv const RNG_PTRS_MAX_ITERS: u64 = 1_000_000
+
+/// Deterministic `Xoshiro256++` pseudo-random number generator with SplitMix64 seeding and
+/// cached Box-Muller normal draws.
+@derive(Copy, Show)
+pub struct SeededRng {
+    pub s0: u64
+    pub s1: u64
+    pub s2: u64
+    pub s3: u64
+    priv has_spare: bool
+    priv spare: f64
+}
+
+@overflow(wrap)
+priv fn rng_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn rng_rotl_u64(x: u64, k: u32) -> u64 {
+    (x << k) | (x >> (64 - k))
+}
+
+@overflow(wrap)
+priv fn rng_splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn rng_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn rng_log_factorial(k: u64) -> f64 {
+    if k <= 1 {
+        return 0.0
+    }
+    if k < 10 {
+        let acc: f64 = 0.0
+        for i in 2u64..=k {
+            acc += std.f64.ln(i.to_f64())
+        }
+        return acc
+    }
+    let x = k.to_f64()
+    let inv_x = 1.0 / x
+    let inv_x2 = inv_x * inv_x
+    let inv_x3 = inv_x2 * inv_x
+    let inv_x5 = inv_x3 * inv_x2
+    let inv_x7 = inv_x5 * inv_x2
+    RNG_HALF_LN_TWO_PI
+        + (x + 0.5) * std.f64.ln(x)
+        - x
+        + inv_x / 12.0
+        - inv_x3 / 360.0
+        + inv_x5 / 1260.0
+        - inv_x7 / 1680.0
+}
+
+/// Creates a new `SeededRng` initialized from `seed` via SplitMix64.
+pub fn SeededRng.new(seed: u64) -> SeededRng {
+    let st = seed
+    let s0 = rng_splitmix64(mut st)
+    let s1 = rng_splitmix64(mut st)
+    let s2 = rng_splitmix64(mut st)
+    let s3 = rng_splitmix64(mut st)
+    let safe_s0 = if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 { 1 } else { s0 }
+    SeededRng {
+        s0: safe_s0
+        s1
+        s2
+        s3
+        has_spare: false
+        spare: 0.0
+    }
+}
+
+/// Advances the `Xoshiro256++` state and returns the next pseudo-random `u64`.
+pub fn SeededRng.next_u64(mut r: SeededRng) -> u64 {
+    let result = rng_add_u64(rng_rotl_u64(rng_add_u64(r.s0, r.s3), 23), r.s0)
+    let t = r.s1 << 17
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+    r.s2 = r.s2 ^ t
+    r.s3 = rng_rotl_u64(r.s3, 45)
+    result
+}
+
+/// Returns a uniform `f64` in `[0.0, 1.0)` with 53 bits of precision.
+pub fn SeededRng.next_f64(mut r: SeededRng) -> f64 {
+    (r.next_u64() >> 11).to_f64() * RNG_INV_2_53
+}
+
+/// Returns a uniform `f32` in `[0.0, 1.0)` with 24 bits of precision.
+pub fn SeededRng.next_f32(mut r: SeededRng) -> f32 {
+    (r.next_u64() >> 40).to_f32() * RNG_INV_2_24
+}
+
+/// Returns a uniform `f64` in `[lo, hi)` (returns `lo` when `hi <= lo`).
+pub fn SeededRng.uniform_f64(mut r: SeededRng, lo: f64, hi: f64) -> f64 {
+    if hi <= lo {
+        return lo
+    }
+    lo + (hi - lo) * r.next_f64()
+}
+
+/// Returns a uniform `f32` in `[lo, hi)` (returns `lo` when `hi <= lo`).
+pub fn SeededRng.uniform_f32(mut r: SeededRng, lo: f32, hi: f32) -> f32 {
+    if hi <= lo {
+        return lo
+    }
+    lo + (hi - lo) * r.next_f32()
+}
+
+/// Returns a standard normal `N(0, 1)` `f64` via the Box-Muller transform with spare caching.
+pub fn SeededRng.next_normal_f64(mut r: SeededRng) -> f64 {
+    if r.has_spare {
+        r.has_spare = false
+        return r.spare
+    }
+    let u1 = r.next_f64()
+    let u2 = r.next_f64()
+    let safe_u1 = if u1 < 1.0e-300 { 1.0e-300 } else { u1 }
+    let mag = std.f64.sqrt(-2.0 * std.f64.ln(safe_u1))
+    let theta = RNG_TWO_PI * u2
+    r.spare = mag * std.f64.sin(theta)
+    r.has_spare = true
+    mag * std.f64.cos(theta)
+}
+
+/// Returns a standard normal `N(0, 1)` `f32`.
+pub fn SeededRng.next_normal_f32(mut r: SeededRng) -> f32 {
+    r.next_normal_f64().to_f32()
+}
+
+/// Returns an unbiased uniform `u64` in `[lo, hi)` (returns `lo` when `hi <= lo`).
+pub fn SeededRng.randint(mut r: SeededRng, lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        return lo
+    }
+    let range = hi - lo
+    if range == 1 {
+        return lo
+    }
+    // `range >= 2`, so `std.u64.MAX - range + 1` is overflow-free and yields `2^64 mod range`.
+    let zone = (std.u64.MAX - range + 1) % range
+    while true {
+        let x = r.next_u64()
+        if x >= zone {
+            return lo + (x % range)
+        }
+    }
+    lo
+}
+
+/// Samples a `Poisson(lambda)` count using Knuth's exact algorithm for `lambda < 30.0`
+/// and Hörmann's PTRS transformed-rejection algorithm for `lambda >= 30.0`.
+///
+/// Returns `0` for non-positive or non-finite `lambda`.
+pub fn SeededRng.poisson(mut r: SeededRng, lambda: f64) -> u64 {
+    if !std.f64.is_finite(lambda) || lambda <= 0.0 {
+        return 0
+    }
+    if lambda < 30.0 {
+        let limit = std.f64.exp(-lambda)
+        let k: u64 = 0
+        let p: f64 = 1.0
+        while true {
+            p *= r.next_f64()
+            if p <= limit {
+                return k
+            }
+            k += 1
+        }
+        return k
+    }
+    // Guard large rates where `k * ln(lambda) - ln(k!)` loses precision in `f64`.
+    if lambda >= 1.0e8 {
+        let approx = std.f64.round(lambda + std.f64.sqrt(lambda) * r.next_normal_f64())
+        if !std.f64.is_finite(approx) || approx <= 0.0 {
+            return 0
+        }
+        if approx >= 1.8e19 {
+            return 18_000_000_000_000_000_000
+        }
+        return approx.to_u64()
+    }
+    let slam = std.f64.sqrt(lambda)
+    let loglam = std.f64.ln(lambda)
+    let b = 0.931 + 2.53 * slam
+    let a = -0.059 + 0.02483 * b
+    let inv_alpha = 1.1239 + 1.1328 / (b - 3.4)
+    let ln_inv_alpha = std.f64.ln(inv_alpha)
+    let vr = 0.9277 - 3.6224 / (b - 2.0)
+
+    for _ in 0..RNG_PTRS_MAX_ITERS {
+        let u = r.next_f64() - 0.5
+        let v = r.next_f64()
+        let us = 0.5 - rng_abs_f64(u)
+        if us <= 0.0 {
+            continue
+        }
+        let k_f = std.f64.floor((2.0 * a / us + b) * u + lambda + 0.43)
+        if !std.f64.is_finite(k_f) || k_f < 0.0 || k_f >= 1.8e19 {
+            continue
+        }
+        let k = k_f.to_u64()
+        if us >= 0.07 && v <= vr {
+            return k
+        }
+        if us < 0.013 && v > us {
+            continue
+        }
+        if v <= 0.0 {
+            continue
+        }
+        let lhs = std.f64.ln(v) + ln_inv_alpha - std.f64.ln(a / (us * us) + b)
+        let rhs = -lambda + k_f * loglam - rng_log_factorial(k)
+        if lhs <= rhs {
+            return k
+        }
+    }
+    std.f64.round(lambda).to_u64()
+}
+
+/// Performs an in-place unbiased Fisher-Yates shuffle on `xs`.
+pub fn SeededRng.shuffle_u64(mut r: SeededRng, mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n < 2 {
+        return
+    }
+    let i = n - 1
+    while i > 0 {
+        let j = r.randint(0, i + 1)
+        if i != j {
+            let tmp = xs[i]
+            xs[i] = xs[j]
+            xs[j] = tmp
+        }
+        i -= 1
+    }
+}
+
+/// Draws an index in `0..weights.len()` proportional to non-negative finite `weights`.
+///
+/// Fails if `weights` is empty, contains a negative or non-finite entry, or sums to `0`.
+pub fn SeededRng.weighted_choice(mut r: SeededRng, weights: [f64]) -> u64 fails { TrainError } {
+    if weights.is_empty() {
+        fail train_err("rng", "weighted_choice requires non-empty weights")
+    }
+    let total: f64 = 0.0
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if !std.f64.is_finite(w) || w < 0.0 {
+            fail train_err("rng", "weighted_choice weight at index $i must be finite and >= 0")
+        }
+        total += w
+    }
+    if !std.f64.is_finite(total) || total <= 0.0 {
+        fail train_err("rng", "weighted_choice total weight must be finite and > 0")
+    }
+    let target = r.next_f64() * total
+    let acc: f64 = 0.0
+    let last_pos: u64 = 0
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if w > 0.0 {
+            last_pos = i
+            acc += w
+            if target < acc {
+                return i
+            }
+        }
+    }
+    last_pos
+}
+
+/// Derives an independent deterministic child PRNG stream and advances `r`.
+pub fn SeededRng.split(mut r: SeededRng) -> SeededRng {
+    let a = r.next_u64()
+    let b = r.next_u64()
+    let mixed = rng_add_u64(a ^ rng_rotl_u64(b, 31), 0x9E37_79B9_7F4A_7C15)
+    SeededRng.new(mixed)
+}
+
+/// Generates `group_size` Gaussian noise vectors of dimension `dim` with standard deviation
+/// `std_dev` using antithetic pairs `(+z, -z)` (and one independent draw when `group_size`
+/// is odd).
+pub fn antithetic_gaussian(mut r: SeededRng, group_size: u64, dim: u64, std_dev: f64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(group_size)
+    let pairs = group_size / 2
+    for _ in 0..pairs {
+        let pos: Vec<f32> = Vec.with_capacity(dim)
+        let neg: Vec<f32> = Vec.with_capacity(dim)
+        for _ in 0..dim {
+            let z = r.next_normal_f64() * std_dev
+            pos.push(z.to_f32())
+            neg.push((-z).to_f32())
+        }
+        out.push(move pos)
+        out.push(move neg)
+    }
+    if (group_size & 1) == 1 {
+        let last: Vec<f32> = Vec.with_capacity(dim)
+        for _ in 0..dim {
+            last.push((r.next_normal_f64() * std_dev).to_f32())
+        }
+        out.push(move last)
+    }
+    out
+}
+
+priv fn rng_householder_qr_impl(
+    a: [f64],
+    rows: u64,
+    cols: u64,
+    flip_haar_signs: bool,
+) -> Vec<f64> fails { TrainError } {
+    let expected = try { std.u64.checked_mul(rows, cols)? } catch {
+        std.Overflow { .. } => fail train_err("linalg", "householder_qr_q dimensions overflow")
+    }
+    if a.len() != expected {
+        fail train_err("linalg", "householder_qr_q expected $expected elements for ${rows}x${cols}, got ${a.len()}")
+    }
+    let k = if rows < cols { rows } else { cols }
+    if rows == 0 || k == 0 {
+        return []
+    }
+    let r_mat: Vec<f64> = Vec.with_capacity(expected)
+    for i in 0..expected {
+        r_mat.push(a[i])
+    }
+    let v_cols: Vec<Vec<f64>> = Vec.with_capacity(k)
+    let betas: Vec<f64> = Vec.with_capacity(k)
+    let diag_signs: Vec<f64> = Vec.with_capacity(k)
+
+    for j in 0..k {
+        let x0 = r_mat[j * cols + j]
+        let tail_sq: f64 = 0.0
+        for i in (j + 1)..rows {
+            let val = r_mat[i * cols + j]
+            tail_sq += val * val
+        }
+        let norm_sq = x0 * x0 + tail_sq
+        let norm = std.f64.sqrt(norm_sq)
+        if !std.f64.is_finite(norm) || norm <= 1.0e-15 {
+            let empty_v: Vec<f64> = []
+            v_cols.push(move empty_v)
+            betas.push(0.0)
+            diag_signs.push(0.0)
+            continue
+        }
+        let alpha = if x0 >= 0.0 { -norm } else { norm }
+        let v0 = x0 - alpha
+        let v_len = rows - j
+        let v: Vec<f64> = Vec.with_capacity(v_len)
+        v.push(v0)
+        for i in (j + 1)..rows {
+            v.push(r_mat[i * cols + j])
+        }
+        let v_norm_sq = v0 * v0 + tail_sq
+        let beta = 2.0 / v_norm_sq
+        for c in j..cols {
+            let dot: f64 = 0.0
+            for t in 0..v_len {
+                dot += v[t] * r_mat[(j + t) * cols + c]
+            }
+            let scale = beta * dot
+            for t in 0..v_len {
+                let idx = (j + t) * cols + c
+                r_mat[idx] -= scale * v[t]
+            }
+        }
+        v_cols.push(move v)
+        betas.push(beta)
+        diag_signs.push(if alpha < 0.0 { -1.0 } else { 1.0 })
+    }
+
+    let q_len = rows * k
+    let q: Vec<f64> = Vec.with_capacity(q_len)
+    for _ in 0..q_len {
+        q.push(0.0)
+    }
+    for i in 0..k {
+        q[i * k + i] = 1.0
+    }
+    let j = k
+    while j > 0 {
+        j -= 1
+        let beta = betas[j]
+        if beta == 0.0 {
+            continue
+        }
+        let v_len = rows - j
+        for c in j..k {
+            let dot: f64 = 0.0
+            for t in 0..v_len {
+                dot += v_cols[j][t] * q[(j + t) * k + c]
+            }
+            let scale = beta * dot
+            for t in 0..v_len {
+                let idx = (j + t) * k + c
+                q[idx] -= scale * v_cols[j][t]
+            }
+        }
+    }
+    if flip_haar_signs {
+        for c in 0..k {
+            if diag_signs[c] < 0.0 {
+                for row in 0..rows {
+                    let idx = row * k + c
+                    q[idx] = -q[idx]
+                }
+            }
+        }
+    }
+    q
+}
+
+/// Computes the thin/full orthonormal factor `Q` of shape `rows x min(rows, cols)` (row-major)
+/// via numerically stable Householder reflections with zero-norm column guards.
+pub fn householder_qr_q(a: [f64], rows: u64, cols: u64) -> Vec<f64> fails { TrainError } {
+    rng_householder_qr_impl(a, rows, cols, false)?
+}
+
+/// Draws `count` Gaussian vectors of dimension `dim` with standard deviation `std_dev` whose
+/// blocks of `min(remaining, dim)` are mutually orthogonal with exact `N(0, std_dev^2 I)`
+/// marginals (Mezzadri Haar-signed Householder QR scaled by independent `chi_dim` norms).
+pub fn orthogonal_gaussian(
+    mut r: SeededRng,
+    count: u64,
+    dim: u64,
+    std_dev: f64,
+) -> Vec<Vec<f32>> fails { TrainError } {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(count)
+    if dim == 0 {
+        for _ in 0..count {
+            let empty_row: Vec<f32> = []
+            out.push(move empty_row)
+        }
+        return out
+    }
+    let rem = count
+    while rem > 0 {
+        let blk = if rem < dim { rem } else { dim }
+        let n_elems = try { std.u64.checked_mul(dim, blk)? } catch {
+            std.Overflow { .. } => fail train_err("linalg", "orthogonal_gaussian block size overflow")
+        }
+        let a: Vec<f64> = Vec.with_capacity(n_elems)
+        for _ in 0..n_elems {
+            a.push(r.next_normal_f64())
+        }
+        let q = rng_householder_qr_impl(a, dim, blk, true)?
+        for j in 0..blk {
+            let chi_sq: f64 = 0.0
+            for _ in 0..dim {
+                let g = r.next_normal_f64()
+                chi_sq += g * g
+            }
+            let scale = std.f64.sqrt(chi_sq) * std_dev
+            let row: Vec<f32> = Vec.with_capacity(dim)
+            for d in 0..dim {
+                row.push((q[d * blk + j] * scale).to_f32())
+            }
+            out.push(move row)
+        }
+        rem -= blk
+    }
+    out
+}

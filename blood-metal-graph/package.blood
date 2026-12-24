@@ -1,0 +1,7 @@
+Package {
+    name: "blood_metal_graph"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "blood_metal", source: .Path { path: "../blood-metal" } }
+    ]
+}

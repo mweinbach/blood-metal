@@ -1,0 +1,517 @@
+namespace blood_metal_graph
+
+// Top-level ergonomic compilation, training-step, artifact export, and reporting API
+// for `blood-metal-graph` (pure Blood, zero FFI, zero `std.sys.*`).
+
+/// Semantic version of `blood-metal-graph`.
+pub const VERSION: str = "0.1.0"
+
+/// End-to-end compilation output ready for Metal GPU execution or `.bmdl` serialization.
+pub struct CompiledPlan {
+    pub name: str
+    pub fingerprint: str
+    pub chip_id: str
+    pub chip_name: str
+    pub gpu_gen: u16
+    pub mode: CompileMode
+    pub graph: Graph
+    pub original_op_count: u64
+    pub cse_eliminated: u64
+    pub const_folded: u64
+    pub egraph_stats: EGraphStats
+    pub fusion: FusionPlan
+    pub arena: ArenaPlan
+    pub cost: CostSummary
+    pub codegen: CodegenResult
+    pub layer3_errors: Vec<GraphError>
+}
+
+/// Configuration controlling optimization passes, MSL lowering, arena alignment, and verification.
+pub struct CompileOptions {
+    pub mode: CompileMode = .InferenceDecode
+    pub opt: OptConfig = OptConfig.default_infer()
+    pub compile_msl: bool = true
+    pub arena_alignment: u64 = 256
+    pub run_layer3_verify: bool = true
+}
+
+/// Preset for single-token autoregressive decode (`InferenceDecode`, `-O2`, MSL enabled).
+pub fn CompileOptions.infer_decode() -> CompileOptions {
+    CompileOptions {
+        mode: .InferenceDecode
+        opt: OptConfig.default_infer()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+}
+
+/// Preset for batched prompt prefill (`InferencePrefill`, `-O2`, MSL enabled).
+pub fn CompileOptions.infer_prefill() -> CompileOptions {
+    CompileOptions {
+        mode: .InferencePrefill
+        opt: OptConfig.default_infer()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+}
+
+/// Preset for forward + backward + optimizer training steps (`TrainStep`, safe FP rewrites).
+pub fn CompileOptions.train() -> CompileOptions {
+    CompileOptions {
+        mode: .TrainStep
+        opt: OptConfig.default_train()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+}
+
+/// Preset for fast fusion/arena/cost planning without invoking `blood_metal.compile`.
+pub fn CompileOptions.fast_plan_only() -> CompileOptions {
+    CompileOptions {
+        mode: .InferenceDecode
+        opt: OptConfig.default_infer()
+        compile_msl: false
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+}
+
+priv fn lib_empty_egraph_stats() -> EGraphStats {
+    EGraphStats {
+        iters: 0
+        eclasses: 0
+        enodes: 0
+        rewrites_applied: 0
+        rules_applied: []
+        saturated: true
+    }
+}
+
+priv fn lib_count_exec_ops(g: Graph) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.nodes.len() {
+        let op = g.nodes[i].op
+        if !(op is .Input | .Param | .StateRead { .. } | .ConstScalar { .. }
+            | .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. })
+        {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn lib_mode_str(mode: CompileMode) -> str {
+    match mode {
+        .InferencePrefill => "infer_prefill"
+        .InferenceDecode => "infer_decode"
+        .InferenceVerify { k_spec } => "infer_verify_k$k_spec"
+        .TrainStep => "train_step"
+        .Eval => "eval"
+    }
+}
+
+priv fn lib_tier_str(tier: ExecTier) -> str {
+    match tier {
+        .SingleEncoderMultiDispatch => "single_encoder_multi_dispatch"
+        .LayerMixerMegakernel => "layer_mixer_megakernel"
+        .BoundedPersistentMegakernel => "bounded_persistent_megakernel"
+    }
+}
+
+priv fn lib_binding_kind_str(k: BindingKind) -> str {
+    match k {
+        .NodeSlot => "node"
+        .Scratch => "scratch"
+        .InlineParams => "params"
+        .TensorNodeSlot => "tensor"
+        .TensorScratchSlot => "tensor_scratch"
+    }
+}
+
+priv fn lib_hex_nib(v: u8) -> u8 {
+    let x = v & 0xF
+    if x < 10 { 48 + x } else { 87 + x }
+}
+
+priv fn lib_push_json_str(mut b: std.text.Builder, s: str) {
+    let raw = std.bytes.Bytes.with_capacity(s.len() + 2)
+    raw.push_byte(34)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            raw.push_str("\\\"")
+        } else if ch == 92 {
+            raw.push_str("\\\\")
+        } else if ch == 8 {
+            raw.push_str("\\b")
+        } else if ch == 12 {
+            raw.push_str("\\f")
+        } else if ch == 10 {
+            raw.push_str("\\n")
+        } else if ch == 13 {
+            raw.push_str("\\r")
+        } else if ch == 9 {
+            raw.push_str("\\t")
+        } else if ch < 0x20 {
+            raw.push_str("\\u00")
+            raw.push_byte(lib_hex_nib(ch >> 4))
+            raw.push_byte(lib_hex_nib(ch & 0xF))
+        } else {
+            raw.push_byte(ch)
+        }
+    }
+    raw.push_byte(34)
+    let encoded = try { raw.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+    b.push_str(encoded)
+}
+
+priv fn lib_encode_plan_json(plan: CompiledPlan) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"version\":")
+    lib_push_json_str(mut b, VERSION)
+    b.push_str(",\"max_metal\":[")
+    b.push_u64(plan.codegen.max_metal_major.to_u64())
+    b.push_str(",")
+    b.push_u64(plan.codegen.max_metal_minor.to_u64())
+    b.push_str("],\"arena_bytes\":")
+    b.push_u64(plan.arena.total_arena_bytes)
+    b.push_str(",\"scratches\":[")
+    for i in 0..plan.codegen.scratches.len() {
+        let sc = plan.codegen.scratches[i]
+        if i > 0 { b.push_str(",") }
+        b.push_str("{\"idx\":")
+        b.push_u64(sc.idx.to_u64())
+        b.push_str(",\"name\":")
+        lib_push_json_str(mut b, sc.name)
+        b.push_str(",\"bytes\":")
+        b.push_u64(sc.bytes)
+        b.push_str(",\"zero_init\":")
+        b.push_str(if sc.zero_init { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("],\"dispatches\":[")
+    for i in 0..plan.codegen.dispatches.len() {
+        let ds = plan.codegen.dispatches[i]
+        if i > 0 { b.push_str(",") }
+        b.push_str("{\"step\":")
+        b.push_u64(ds.step_idx.to_u64())
+        b.push_str(",\"group\":")
+        b.push_u64(ds.group_id.to_u64())
+        b.push_str(",\"kernel\":")
+        b.push_u64(ds.kernel_id.to_u64())
+        b.push_str(",\"grid\":[")
+        b.push_u64(ds.grid_x.to_u64())
+        b.push_str(",")
+        b.push_u64(ds.grid_y.to_u64())
+        b.push_str(",")
+        b.push_u64(ds.grid_z.to_u64())
+        b.push_str("],\"tg\":[")
+        b.push_u64(ds.tg_x.to_u64())
+        b.push_str(",")
+        b.push_u64(ds.tg_y.to_u64())
+        b.push_str(",")
+        b.push_u64(ds.tg_z.to_u64())
+        b.push_str("],\"barrier\":")
+        b.push_str(if ds.barrier_after { "true" } else { "false" })
+        b.push_str(",\"zero_out\":")
+        b.push_str(if ds.zero_outputs_before { "true" } else { "false" })
+        b.push_str(",\"bindings\":[")
+        for bi in 0..ds.bindings.len() {
+            let bd = ds.bindings[bi]
+            if bi > 0 { b.push_str(",") }
+            b.push_str("{\"s\":")
+            b.push_u64(bd.slot.to_u64())
+            b.push_str(",\"k\":")
+            lib_push_json_str(mut b, lib_binding_kind_str(bd.kind))
+            b.push_str(",\"w\":")
+            b.push_str(if bd.is_write { "true" } else { "false" })
+            b.push_str("}")
+        }
+        b.push_str("],\"params_len\":")
+        b.push_u64(ds.param_words.len())
+        b.push_str("}")
+    }
+    b.push_str("],\"persistent_tasks\":")
+    b.push_u64(plan.codegen.persistent_tasks.len())
+    b.push_str(",\"persistent_kernel_id\":")
+    if plan.codegen.persistent_kernel_id is .Some(pkid) {
+        b.push_u64(pkid.to_u64())
+    } else {
+        b.push_str("null")
+    }
+    b.push_str("}")
+    std.text.Builder.finish(move b)
+}
+
+/// Verifies, optimizes, fuses, plans memory, estimates cost, validates Layer 3 schedule
+/// invariants, and lowers `g` into a `CompiledPlan` targeting `chip`.
+pub fn compile_graph(g: Graph, chip: blood_metal.ChipSpec, opts: CompileOptions) -> CompiledPlan fails { GraphError } {
+    let init_errs = verify_graph_for_mode(g, opts.mode)
+    if !init_errs.is_empty() {
+        fail init_errs[0].clone()
+    }
+
+    let original_op_count = lib_count_exec_ops(g)
+    let cur = g.clone()
+    let const_folded: u64 = 0
+    let cse_eliminated: u64 = 0
+    let eg_stats = lib_empty_egraph_stats()
+
+    if opts.opt.opt_level >= 1 {
+        let (g_cf, cf_cnt) = const_fold(cur)
+        const_folded = cf_cnt
+        let (g_cse, cse_cnt) = cse(g_cf)
+        cse_eliminated = cse_cnt
+        cur = dce(g_cse)
+        if opts.opt.enable_egraph {
+            let (g_eg, stats) = optimize_egraph(cur, chip, opts.opt)
+            cur = g_eg
+            eg_stats = stats
+        }
+    }
+
+    let fusion = partition_and_fuse(cur, chip, opts.mode, opts.opt)?
+    let arena = plan_arena(cur, fusion, opts.arena_alignment)
+    if fusion.persistent.enabled {
+        add_persistent_arena_war_edges(mut fusion, arena)
+    }
+    let cost = estimate_graph_cost(cur, fusion, chip)
+    let layer3_errors = verify_schedule_layer3(cur, fusion, arena, chip)
+    if opts.run_layer3_verify && !layer3_errors.is_empty() {
+        fail layer3_errors[0].clone()
+    }
+
+    let codegen = generate_code(cur, fusion, arena, chip, opts.opt.opt_level, opts.compile_msl)?
+    if opts.compile_msl {
+        for i in 0..codegen.kernels.len() {
+            let ck = codegen.kernels[i]
+            if !ck.compile_ok {
+                if ck.is_persistent && codegen.persistent_tasks.is_empty() {
+                    codegen.persistent_kernel_id = .None
+                    continue
+                }
+                let first_diag = if ck.diagnostics.is_empty() {
+                    "unknown blood_metal compile failure"
+                } else {
+                    ck.diagnostics[0]
+                }
+                fail graph_err("shader_compile", "kernel '${ck.entry}' failed blood_metal.compile: $first_diag")
+            }
+        }
+    }
+
+    let fp = graph_fingerprint(cur)
+    CompiledPlan {
+        name: cur.name.clone()
+        fingerprint: fp
+        chip_id: chip.id.clone()
+        chip_name: chip.name.clone()
+        gpu_gen: chip.gpu_gen
+        mode: opts.mode
+        graph: cur
+        original_op_count
+        cse_eliminated
+        const_folded
+        egraph_stats: eg_stats
+        fusion
+        arena
+        cost
+        codegen
+        layer3_errors
+    }
+}
+
+/// Builds a forward + backward + optimizer training-step graph via `build_train_step`
+/// and compiles it for `chip` under `CompileMode.TrainStep`.
+pub fn compile_train_step(
+    fwd: Graph,
+    loss: NodeId,
+    chip: blood_metal.ChipSpec,
+    train_cfg: TrainConfig,
+    opts: CompileOptions,
+) -> (TrainPlan, CompiledPlan) fails { GraphError } {
+    let tp = build_train_step(fwd, loss, train_cfg)?
+    let train_opts = CompileOptions {
+        mode: .TrainStep
+        opt: opts.opt.clone()
+        compile_msl: opts.compile_msl
+        arena_alignment: opts.arena_alignment
+        run_layer3_verify: opts.run_layer3_verify
+    }
+    let compiled = compile_graph(tp.graph, chip, train_opts)?
+    (tp, compiled)
+}
+
+/// Builds a forward + backward + optimizer training-step graph with per-parameter
+/// `(lr, weight_decay)` overrides and trailing auxiliary outputs via
+/// `build_train_step_grouped`, then compiles it for `chip` under `CompileMode.TrainStep`.
+pub fn compile_train_step_grouped(
+    fwd: Graph,
+    loss: NodeId,
+    aux_outputs: [NodeId],
+    chip: blood_metal.ChipSpec,
+    train_cfg: TrainConfig,
+    param_overrides: Map<str, (f32, f32)>,
+    opts: CompileOptions,
+) -> (TrainPlan, CompiledPlan) fails { GraphError } {
+    let tp = build_train_step_grouped(fwd, loss, aux_outputs, train_cfg, param_overrides)?
+    let train_opts = CompileOptions {
+        mode: .TrainStep
+        opt: opts.opt.clone()
+        compile_msl: opts.compile_msl
+        arena_alignment: opts.arena_alignment
+        run_layer3_verify: opts.run_layer3_verify
+    }
+    let compiled = compile_graph(tp.graph, chip, train_opts)?
+    (tp, compiled)
+}
+
+/// Packages a `CompiledPlan` into a self-contained, serializable `BmdlBundle`.
+pub fn export_bmdl(plan: CompiledPlan, toolchain_version: str) -> BmdlBundle {
+    let weights: Vec<WeightManifestEntry> = []
+    for i in 0..plan.graph.params.len() {
+        let pid = plan.graph.params[i]
+        if pid.is_some() && pid.to_u64() < plan.graph.nodes.len() {
+            let nd = plan.graph.nodes[pid.to_u64()]
+            weights.push(WeightManifestEntry {
+                name: nd.name.clone()
+                dtype: nd.meta.dtype
+                shape: nd.meta.shape.dims.clone()
+                quant: std.text.show(nd.meta.quant)
+                bytes: nd.meta.byte_size()
+                requires_grad: nd.meta.requires_grad
+            })
+        }
+    }
+
+    let kernels: Vec<KernelBlob> = []
+    for i in 0..plan.codegen.kernels.len() {
+        let ck = plan.codegen.kernels[i]
+        kernels.push(KernelBlob {
+            name: ck.name.clone()
+            entry: ck.entry.clone()
+            msl: ck.msl.clone()
+            metallib: []
+            tg_x: ck.tg_x
+            tg_y: ck.tg_y
+            tg_z: ck.tg_z
+            grid_x: ck.grid_x
+            grid_y: ck.grid_y
+            grid_z: ck.grid_z
+            static_tg_bytes: ck.static_tg_bytes
+            is_persistent: ck.is_persistent
+        })
+    }
+
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("bmg_version", VERSION.clone())
+    metadata.insert("chip_name", plan.chip_name.clone())
+    metadata.insert("gpu_gen", "${plan.gpu_gen}")
+    metadata.insert("max_metal", "${plan.codegen.max_metal_major}.${plan.codegen.max_metal_minor}")
+    metadata.insert("dispatch_count", "${plan.codegen.dispatches.len()}")
+    metadata.insert("scratch_count", "${plan.codegen.scratches.len()}")
+    metadata.insert("persistent_tasks", "${plan.codegen.persistent_tasks.len()}")
+    if plan.codegen.persistent_kernel_id is .Some(pkid) {
+        metadata.insert("persistent_kernel_id", "$pkid")
+    }
+
+    BmdlBundle {
+        model_name: plan.name.clone()
+        fingerprint: plan.fingerprint.clone()
+        chip_id: plan.chip_id.clone()
+        toolchain_version: toolchain_version.clone()
+        mode_str: lib_mode_str(plan.mode)
+        tier_str: lib_tier_str(plan.fusion.tier)
+        graph_ir: dump_ir(plan.graph)
+        total_arena_bytes: plan.arena.total_arena_bytes
+        original_op_count: plan.original_op_count
+        fused_group_count: plan.fusion.fused_group_count
+        rules_applied_count: plan.egraph_stats.rewrites_applied
+        weights
+        kernels
+        plan_json: lib_encode_plan_json(plan)
+        metadata
+    }
+}
+
+/// Formats a concise multi-line human-readable compilation report for `plan`.
+pub fn format_compile_report(plan: CompiledPlan) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("=== blood-metal-graph ")
+    b.push_str(VERSION)
+    b.push_str(" compile report ===\n")
+    b.push_str("graph: ")
+    b.push_str(plan.name)
+    b.push_str(" (fp=")
+    b.push_str(plan.fingerprint)
+    b.push_str(")\n")
+    b.push_str("target: ")
+    b.push_str(plan.chip_name)
+    b.push_str(" [")
+    b.push_str(plan.chip_id)
+    b.push_str(", gpu_gen=")
+    b.push_u64(plan.gpu_gen.to_u64())
+    b.push_str("] mode=")
+    b.push_str(lib_mode_str(plan.mode))
+    b.push_str(" tier=")
+    b.push_str(lib_tier_str(plan.fusion.tier))
+    b.push_str("\n")
+    b.push_str("ops: ")
+    b.push_u64(plan.original_op_count)
+    b.push_str(" orig -> ")
+    b.push_u64(plan.fusion.fused_group_count)
+    b.push_str(" groups (const_fold=")
+    b.push_u64(plan.const_folded)
+    b.push_str(", cse=")
+    b.push_u64(plan.cse_eliminated)
+    b.push_str(", egraph_rewrites=")
+    b.push_u64(plan.egraph_stats.rewrites_applied.to_u64())
+    b.push_str(")\n")
+    b.push_str("codegen: ")
+    b.push_u64(plan.codegen.kernels.len())
+    b.push_str(" unique kernels, ")
+    b.push_u64(plan.codegen.dispatches.len())
+    b.push_str(" dispatches, ")
+    b.push_u64(plan.codegen.scratches.len())
+    b.push_str(" scratches, metal=")
+    b.push_u64(plan.codegen.max_metal_major.to_u64())
+    b.push_str(".")
+    b.push_u64(plan.codegen.max_metal_minor.to_u64())
+    if plan.codegen.persistent_kernel_id is .Some(pkid) {
+        b.push_str(", persistent_kid=")
+        b.push_u64(pkid.to_u64())
+        b.push_str(" (tasks=")
+        b.push_u64(plan.codegen.persistent_tasks.len())
+        b.push_str(")")
+    }
+    b.push_str("\n")
+    b.push_str("arena: ")
+    b.push_u64(plan.arena.total_arena_bytes)
+    b.push_str(" B (naive=")
+    b.push_u64(plan.arena.naive_peak_bytes)
+    b.push_str(" B, savings=")
+    b.push_u64(plan.arena.savings_x100)
+    b.push_str("%, zero_off_forced=")
+    b.push_u64(plan.arena.zero_offset_forced_count.to_u64())
+    b.push_str(")\n")
+    b.push_str("cost: ")
+    b.push_u64(plan.cost.total_time_ns)
+    b.push_str(" ns (barriers=")
+    b.push_u64(plan.cost.barrier_count)
+    b.push_str(", ")
+    b.push_u64(plan.cost.total_barrier_ns)
+    b.push_str(" ns), flops=")
+    b.push_u64(plan.cost.total_flops)
+    b.push_str(", bytes=")
+    b.push_u64(plan.cost.total_bytes)
+    b.push_str("\n")
+    b.push_str("layer3_errors: ")
+    b.push_u64(plan.layer3_errors.len())
+    b.push_str(", warnings: ")
+    b.push_u64(plan.codegen.warnings.len())
+    b.push_str("\n")
+    std.text.Builder.finish(move b)
+}

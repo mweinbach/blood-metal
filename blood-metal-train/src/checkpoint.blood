@@ -1,0 +1,471 @@
+namespace blood_metal_train
+
+/// Tracks the best observed scalar value and step for a named metric, ignoring `NaN` values.
+@derive(Show)
+pub struct BestTracker {
+    pub metric: str
+    pub maximize: bool
+    pub has_best: bool
+    pub best_value: f64
+    pub best_step: u32
+}
+
+/// Creates a `BestTracker` for `metric` optimizing toward higher values when `maximize` is `true`.
+pub fn BestTracker.new(metric: str, maximize: bool) -> BestTracker {
+    BestTracker {
+        metric: metric.clone()
+        maximize
+        has_best: false
+        best_value: 0.0
+        best_step: 0
+    }
+}
+
+/// Records `value` at `step` and returns `true` when it strictly improves upon the prior best.
+///
+/// `NaN` observations are ignored and always return `false`.
+pub fn BestTracker.update(mut t: BestTracker, step: u32, value: f64) -> bool {
+    if std.f64.is_nan(value) {
+        return false
+    }
+    if !t.has_best {
+        t.has_best = true
+        t.best_value = value
+        t.best_step = step
+        return true
+    }
+    let better = if t.maximize { value > t.best_value } else { value < t.best_value }
+    if better {
+        t.best_value = value
+        t.best_step = step
+        return true
+    }
+    false
+}
+
+/// Comparison policy applied by a `GateRule`.
+@derive(Copy, Eq, Show)
+pub enum GateMode {
+    MinValue
+    MaxValue
+    MaxDropFromBaseline
+    MaxIncreaseFromBaseline
+}
+
+/// Single metric acceptance gate rule.
+@derive(Show)
+pub struct GateRule {
+    pub metric: str
+    pub mode: GateMode
+    pub threshold: f64
+}
+
+/// Outcome of evaluating one `GateRule`.
+@derive(Show)
+pub struct GateCheckResult {
+    pub metric: str
+    pub passed: bool
+    pub candidate: f64
+    pub reference: f64
+    pub delta: f64
+    pub message: str
+}
+
+/// Aggregated result of `evaluate_gate`.
+@derive(Show)
+pub struct GateReport {
+    pub passed: bool
+    pub checks: Vec<GateCheckResult>
+}
+
+/// Formats `r` as a human-readable multi-line summary.
+pub fn GateReport.format(r: GateReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(64 + r.checks.len() * 64)
+    b.push_str(if r.passed { "GATE PASS" } else { "GATE FAIL" })
+    for i in 0..r.checks.len() {
+        let c = r.checks[i]
+        b.push_str(if c.passed { "\n  [PASS] " } else { "\n  [FAIL] " })
+        b.push_str(c.metric)
+        b.push_str(": ")
+        b.push_str(c.message)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "GATE REPORT" }
+}
+
+/// Evaluates every rule in `rules` against `candidate` and `baseline` metric maps.
+///
+/// Missing metrics or `NaN` values fail cleanly without trapping.
+pub fn evaluate_gate(
+    rules: [GateRule],
+    candidate: Map<str, f64>,
+    baseline: Map<str, f64>,
+) -> GateReport {
+    let checks: Vec<GateCheckResult> = Vec.with_capacity(rules.len())
+    let all_passed = true
+    for i in 0..rules.len() {
+        let rule = rules[i]
+        if std.f64.is_nan(rule.threshold) {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone()
+                passed: false
+                candidate: 0.0
+                reference: rule.threshold
+                delta: 0.0
+                message: "gate threshold is NaN"
+            })
+            continue
+        }
+        let cand_opt = candidate.lookup(rule.metric)
+        let .Some(cand_v) = cand_opt else {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone()
+                passed: false
+                candidate: 0.0
+                reference: rule.threshold
+                delta: 0.0
+                message: "missing candidate metric"
+            })
+            continue
+        }
+        if std.f64.is_nan(cand_v) {
+            all_passed = false
+            checks.push(GateCheckResult {
+                metric: rule.metric.clone()
+                passed: false
+                candidate: cand_v
+                reference: rule.threshold
+                delta: 0.0
+                message: "candidate metric is NaN"
+            })
+            continue
+        }
+        match rule.mode {
+            .MinValue => {
+                let delta = cand_v - rule.threshold
+                let ok = cand_v >= rule.threshold
+                if !ok { all_passed = false }
+                let op = if ok { ">=" } else { "<" }
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone()
+                    passed: ok
+                    candidate: cand_v
+                    reference: rule.threshold
+                    delta
+                    message: "candidate=$cand_v $op min=${rule.threshold} (delta=$delta)"
+                })
+            }
+            .MaxValue => {
+                let delta = cand_v - rule.threshold
+                let ok = cand_v <= rule.threshold
+                if !ok { all_passed = false }
+                let op = if ok { "<=" } else { ">" }
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone()
+                    passed: ok
+                    candidate: cand_v
+                    reference: rule.threshold
+                    delta
+                    message: "candidate=$cand_v $op max=${rule.threshold} (delta=$delta)"
+                })
+            }
+            .MaxDropFromBaseline => {
+                let base_opt = baseline.lookup(rule.metric)
+                let .Some(base_v) = base_opt else {
+                    all_passed = false
+                    checks.push(GateCheckResult {
+                        metric: rule.metric.clone()
+                        passed: false
+                        candidate: cand_v
+                        reference: 0.0
+                        delta: 0.0
+                        message: "missing baseline metric"
+                    })
+                    continue
+                }
+                if std.f64.is_nan(base_v) {
+                    all_passed = false
+                    checks.push(GateCheckResult {
+                        metric: rule.metric.clone()
+                        passed: false
+                        candidate: cand_v
+                        reference: base_v
+                        delta: 0.0
+                        message: "baseline metric is NaN"
+                    })
+                    continue
+                }
+                let delta = cand_v - base_v
+                let drop = base_v - cand_v
+                let ok = !std.f64.is_nan(drop) && drop <= rule.threshold
+                if !ok { all_passed = false }
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone()
+                    passed: ok
+                    candidate: cand_v
+                    reference: base_v
+                    delta
+                    message: "candidate=$cand_v baseline=$base_v drop=$drop (max_drop=${rule.threshold})"
+                })
+            }
+            .MaxIncreaseFromBaseline => {
+                let base_opt = baseline.lookup(rule.metric)
+                let .Some(base_v) = base_opt else {
+                    all_passed = false
+                    checks.push(GateCheckResult {
+                        metric: rule.metric.clone()
+                        passed: false
+                        candidate: cand_v
+                        reference: 0.0
+                        delta: 0.0
+                        message: "missing baseline metric"
+                    })
+                    continue
+                }
+                if std.f64.is_nan(base_v) {
+                    all_passed = false
+                    checks.push(GateCheckResult {
+                        metric: rule.metric.clone()
+                        passed: false
+                        candidate: cand_v
+                        reference: base_v
+                        delta: 0.0
+                        message: "baseline metric is NaN"
+                    })
+                    continue
+                }
+                let delta = cand_v - base_v
+                let ok = !std.f64.is_nan(delta) && delta <= rule.threshold
+                if !ok { all_passed = false }
+                checks.push(GateCheckResult {
+                    metric: rule.metric.clone()
+                    passed: ok
+                    candidate: cand_v
+                    reference: base_v
+                    delta
+                    message: "candidate=$cand_v baseline=$base_v increase=$delta (max_increase=${rule.threshold})"
+                })
+            }
+        }
+    }
+    GateReport { passed: all_passed, checks }
+}
+
+/// Structured scalar metric snapshot logged to a JSONL file.
+pub struct MetricRecord {
+    pub phase: str
+    pub step: u32
+    pub wall_ms: u64
+    pub metrics: Map<str, f64>
+}
+
+priv fn chk_hex_nib(v: u8) -> u8 {
+    let x = v & 0x0F
+    if x < 10 { 48 + x } else { 87 + x }
+}
+
+priv fn chk_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 8 {
+            b.push_str("\\b")
+        } else if ch == 12 {
+            b.push_str("\\f")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else if ch < 0x20 {
+            b.push_str("\\u00")
+            b.push_byte(chk_hex_nib(ch >> 4))
+            b.push_byte(chk_hex_nib(ch & 0x0F))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34)
+}
+
+priv fn chk_sorted_str_keys(raw_keys: [str]) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(raw_keys.len())
+    for i in 0..raw_keys.len() {
+        keys.push(raw_keys[i].clone())
+    }
+    if keys.len() >= 2 {
+        keys.sort_by { a, b => a.cmp(b) }
+    }
+    keys
+}
+
+/// Formats `rec` as a single RFC 8259 JSON line (without a trailing newline) with sorted,
+/// deterministic metric keys. Non-finite floats serialize as `null`.
+pub fn format_metric_jsonl_line(rec: MetricRecord) -> str {
+    let b = std.bytes.Bytes.with_capacity(96 + rec.metrics.len() * 32)
+    b.push_str("{\"phase\":")
+    chk_push_json_str(mut b, rec.phase)
+    b.push_str(",\"step\":")
+    b.push_u64(rec.step.to_u64())
+    b.push_str(",\"wall_ms\":")
+    b.push_u64(rec.wall_ms)
+    b.push_str(",\"metrics\":{")
+    let keys = chk_sorted_str_keys(rec.metrics.keys_view())
+    for i in 0..keys.len() {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        let k = keys[i]
+        chk_push_json_str(mut b, k)
+        b.push_byte(':')
+        if rec.metrics.lookup(k) is .Some(v) {
+            if std.f64.is_finite(v) {
+                b.push_str("$v")
+            } else {
+                b.push_str("null")
+            }
+        } else {
+            b.push_str("null")
+        }
+    }
+    b.push_str("}}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Appends one formatted `MetricRecord` JSON line (terminated by `\n`) to `path`, creating
+/// the file if it does not yet exist.
+pub fn append_metric_jsonl(
+    path: str,
+    rec: MetricRecord,
+) needs { std.sys.Fs } fails { TrainError } {
+    let line = format_metric_jsonl_line(rec)
+    let payload = "$line\n"
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        e => fail wrap_io_err("check metric log '$path'", e)
+    }
+    if exists {
+        let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Append)? } catch {
+            e => fail wrap_io_err("open metric log '$path'", e)
+        }
+        defer { std.sys.Fs.close_quiet(move fd) }
+        try { std.sys.Fs.write_all(fd, payload)? } catch {
+            e => fail wrap_io_err("append metric log '$path'", e)
+        }
+    } else {
+        try { std.sys.write_text(path, payload)? } catch {
+            e => fail wrap_io_err("write metric log '$path'", e)
+        }
+    }
+}
+
+/// Returns clones of `tensors` whose names match none of `exclude_prefixes` and none of
+/// `exclude_contains` (useful for stripping optimizer states or training-only probes).
+pub fn filter_tensors_by_prefix(
+    tensors: Vec<blood_metal_graph.SafeTensorWrite>,
+    exclude_prefixes: [str],
+    exclude_contains: [str],
+) -> Vec<blood_metal_graph.SafeTensorWrite> {
+    let out: Vec<blood_metal_graph.SafeTensorWrite> = Vec.with_capacity(tensors.len())
+    for i in 0..tensors.len() {
+        let t = tensors[i]
+        let drop = false
+        for pi in 0..exclude_prefixes.len() {
+            if t.name.starts_with(exclude_prefixes[pi]) {
+                drop = true
+                break
+            }
+        }
+        if !drop {
+            for ci in 0..exclude_contains.len() {
+                if t.name.contains(exclude_contains[ci]) {
+                    drop = true
+                    break
+                }
+            }
+        }
+        if !drop {
+            out.push(blood_metal_graph.SafeTensorWrite {
+                name: t.name.clone()
+                dtype: t.dtype
+                shape: t.shape.clone()
+                data: t.data.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Loads a JSON string-to-string map from `path` for resumable pipeline run state.
+pub fn load_run_state(path: str) -> Map<str, str> needs { std.sys.Fs } fails { TrainError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: ep, .. } => {
+            if ep.is_empty() {
+                fail train_err("io", "read run state '$path': I/O error")
+            } else {
+                fail train_err("io", "read run state '$path': I/O error on '$ep'")
+            }
+        }
+        std.Malformed { .. } => fail train_err("run_state", "run state '$path' is not valid UTF-8")
+    }
+    let root = try { blood_metal_graph.parse_json(text)? } catch {
+        e => fail wrap_graph_err("parse run state '$path'", e)
+    }
+    let out: Map<str, str> = Map.new()
+    match root {
+        .Obj(m) => {
+            let keys = m.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if m.get_view(k) is .Some(v) {
+                    let .Some(s) = v.as_str() else {
+                        fail train_err("run_state", "run state '$path' key '$k' must be a string")
+                    }
+                    out.insert(k.clone(), move s)
+                }
+            }
+        }
+        _ => fail train_err("run_state", "run state '$path' root must be a JSON object")
+    }
+    out
+}
+
+/// Persists `state` as a deterministic key-sorted JSON object at `path`.
+pub fn save_run_state(
+    path: str,
+    state: Map<str, str>,
+) needs { std.sys.Fs } fails { TrainError } {
+    let keys = chk_sorted_str_keys(state.keys_view())
+    let b = std.bytes.Bytes.with_capacity(16 + keys.len() * 32)
+    b.push_str("{")
+    for i in 0..keys.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_str("\n  ")
+        let k = keys[i]
+        chk_push_json_str(mut b, k)
+        b.push_str(": ")
+        if state.get_view(k) is .Some(v) {
+            chk_push_json_str(mut b, v)
+        } else {
+            b.push_str("\"\"")
+        }
+    }
+    if keys.is_empty() {
+        b.push_str("}\n")
+    } else {
+        b.push_str("\n}\n")
+    }
+    let text = try { b.to_str()? } catch {
+        std.Malformed { .. } => fail train_err("run_state", "failed to encode run state UTF-8")
+    }
+    try { std.sys.write_text(path, text)? } catch {
+        e => fail wrap_io_err("write run state '$path'", e)
+    }
+}

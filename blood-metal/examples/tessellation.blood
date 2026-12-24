@@ -1,0 +1,54 @@
+namespace shaders.tessellation
+
+// Post-tessellation vertex shader with PatchControlPoint + fragment Interpolant (MSL §2.18, §5.2.2).
+
+pub struct ControlPoint {
+    @attribute(0) pub position: Vec3<f32>
+    @attribute(1) pub uv: Vec2<f32>
+}
+
+pub struct PatchIn {
+    pub control_points: PatchControlPoint<ControlPoint>
+}
+
+pub struct TessVertOut {
+    @position pub clip_pos: Vec4<f32>
+    pub uv: Vec2<f32>
+    @flat pub patch_id: u32
+}
+
+pub struct TessFragIn {
+    @position pub clip_pos: Vec4<f32>
+    pub uv: Interpolant<Vec2<f32>, Perspective>
+    @flat pub patch_id: u32
+}
+
+@patch(quad, 4)
+@vertex
+pub fn quad_tess_vertex(
+    @stage_in patch: PatchIn,
+    @position_in_patch uv: Vec2<f32>,
+    @patch_id pid: u32,
+) -> TessVertOut {
+    let p0 = mix(patch.control_points[0].position, patch.control_points[1].position, uv.x)
+    let p1 = mix(patch.control_points[3].position, patch.control_points[2].position, uv.x)
+    let pos = mix(p0, p1, uv.y)
+
+    let u0 = mix(patch.control_points[0].uv, patch.control_points[1].uv, uv.x)
+    let u1 = mix(patch.control_points[3].uv, patch.control_points[2].uv, uv.x)
+    let interp_uv = mix(u0, u1, uv.y)
+
+    TessVertOut {
+        clip_pos: Vec4<f32>(pos, 1.0)
+        uv: interp_uv
+        patch_id: pid
+    }
+}
+
+@fragment
+pub fn quad_tess_fragment(@stage_in input: TessFragIn) -> Vec4<f32> {
+    let c = input.uv.interpolate_at_center()
+    let off = input.uv.interpolate_at_offset(Vec2<f32>(0.25, 0.25))
+    let avg = (c + off) * 0.5
+    Vec4<f32>(avg, 0.5, 1.0)
+}

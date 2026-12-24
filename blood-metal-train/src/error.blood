@@ -1,0 +1,28 @@
+namespace blood_metal_train
+
+/// Error returned by `blood-metal-train` codecs, PRNG helpers, dataset loaders, and
+/// checkpoint/run-state utilities.
+@derive(Eq, Show)
+pub struct TrainError {
+    pub kind: str
+    pub message: str
+}
+
+/// Constructs a `TrainError` from borrowed category `kind` and human-readable `message`.
+pub fn train_err(kind: str, message: str) -> TrainError {
+    TrainError { kind: kind.clone(), message: message.clone() }
+}
+
+/// Converts a `std.sys.IoError` into a `TrainError` with surrounding context `ctx`.
+pub fn wrap_io_err(ctx: str, e: std.sys.IoError) -> TrainError {
+    if e.path.is_empty() {
+        train_err("io", "$ctx: I/O error")
+    } else {
+        train_err("io", "$ctx: I/O error on '${e.path}'")
+    }
+}
+
+/// Converts a `blood_metal_graph.GraphError` into a `TrainError` with surrounding context `ctx`.
+pub fn wrap_graph_err(ctx: str, e: blood_metal_graph.GraphError) -> TrainError {
+    train_err("graph", "$ctx [${e.kind}]: ${e.message}")
+}

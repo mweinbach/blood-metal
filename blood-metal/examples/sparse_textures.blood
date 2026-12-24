@@ -1,0 +1,40 @@
+namespace shaders.sparse_textures
+
+// Sparse textures, Depth2d sample_compare, TextureBuffer, texture atomics,
+// gradient/level/bias, is_null_texture, and lod_clamp sampler (MSL §2.9, §2.10, §6.13).
+
+const CLAMPED_SAMP: Sampler = Sampler.new(
+    coord: .Normalized,
+    address: .ClampToEdge,
+    filter: .Linear,
+    mip_filter: .Linear,
+    lod_clamp: (0.0, 4.0),
+)
+
+@fragment
+pub fn sparse_and_depth(
+    @texture(0) sparse_tex: Texture2d<f32>,
+    @texture(1) shadow_tex: Depth2d<f32>,
+    @texture(2) tex_buf: TextureBuffer<f32, Read>,
+    @sampler(0) cmp_samp: Sampler,
+    @position pos: Vec4<f32>,
+) -> Vec4<f32> {
+    if is_null_texture(sparse_tex) {
+        return Vec4<f32>(0.0)
+    }
+    let uv = pos.xy * 0.01
+    let g = gradient2d(dfdx(uv), dfdy(uv))
+    let sc = sparse_tex.sparse_sample(CLAMPED_SAMP, uv, g)
+    let base = sc.resident() ? sc.value() : sparse_tex.sample(CLAMPED_SAMP, uv, bias(1.0))
+    let vis = shadow_tex.sample_compare(cmp_samp, uv, 0.5)
+    let buf_val = tex_buf.read(0u)
+    Vec4<f32>(base.rgb * vis + buf_val.rgb * 0.0, 1.0)
+}
+
+@kernel
+pub fn tex_atomic_inc(
+    @texture(0) img: Texture2d<u32, ReadWrite>,
+    @thread_position_in_grid tid: Vec2<u32>,
+) {
+    let _ = img.atomic_fetch_add(tid, Vec4<u32>(1u))
+}

@@ -1,0 +1,451 @@
+namespace shaders.fast_rendering_tbdr
+
+// Round 5 fast-rendering & TBDR showcase (MSL 3.2):
+// - Single-pass TBDR deferred shading via on-chip programmable blending (`@color(n)`)
+//   into compact `R32Uint` `memoryless` targets (octahedral snorm16x2 normal + RGB9E5 albedo),
+//   paired with a naive 2-pass DRAM `RGBA32Float` baseline for apples-to-apples comparison.
+// - Visibility-buffer write (`R32Uint`) and resolve with perspective-correct barycentrics.
+// - Object + Mesh culling (`sphere_outside_plane`, `cone_backface_culled`) compacted with
+//   `simd_compact_rank` / `simd_compact_count`.
+// - GPU-driven ICB culling and encoding (`icb_cull_and_encode`) via `@id(n)` argument buffer.
+// - Fast-render optimizer R1–R7 target (`fast_math_frag`, auto `[[early_fragment_tests]]` at `-O2+`).
+// - HSR/early-Z comparison (`overdraw_discard_frag` vs `overdraw_earlyz_frag`).
+// - Full roundtrip of all 22 on-demand `RenderHelper` built-ins (`render_helpers_roundtrip`).
+
+pub struct FsVert {
+    @position pub pos: Vec4<f32>
+    pub uv: Vec2<f32>
+}
+
+pub struct TbdrGBuffer {
+    @color(1) pub normal_oct: u32
+    @color(2) pub albedo_hdr: u32
+}
+
+pub struct CompactGBuffer {
+    @color(0) pub normal_oct: u32
+    @color(1) pub albedo_hdr: u32
+}
+
+pub struct NaiveGBuffer {
+    @color(0) pub normal: Vec4<f32>
+    @color(1) pub albedo: Vec4<f32>
+}
+
+pub struct CullPayload {
+    pub visible_indices: [u32; 4]
+    pub visible_count: u32
+}
+
+pub struct CullVert {
+    @position pub pos: Vec4<f32>
+}
+
+pub struct CullPrim {
+    pub color: Vec4<f16>
+}
+
+pub struct CullFragIn {
+    @position pub pos: Vec4<f32>
+    @flat pub color: Vec4<f16>
+}
+
+@repr(C)
+pub struct IcbArgs {
+    @id(0) pub cmd_buf: CommandBuffer
+    @id(1) pub mut visible_count: Device<Atomic<u32>>
+}
+
+@vertex
+pub fn fs_tri_vert(@vertex_id vid: u32) -> FsVert {
+    let x: f32 = (vid == 1u) ? 3.0 : -1.0
+    let y: f32 = (vid == 2u) ? 3.0 : -1.0
+    let uv = Vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5)
+    FsVert { pos: Vec4<f32>(x, y, 0.5, 1.0), uv }
+}
+
+@vertex
+pub fn fs_tri_depth_vert(
+    @vertex_id vid: u32,
+    @buffer(0) layer_z: Constant<f32>,
+) -> FsVert {
+    let x: f32 = (vid == 1u) ? 3.0 : -1.0
+    let y: f32 = (vid == 2u) ? 3.0 : -1.0
+    let uv = Vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5)
+    let z: f32 = layer_z
+    FsVert { pos: Vec4<f32>(x, y, z, 1.0), uv }
+}
+
+@fragment
+@early_fragment_tests
+pub fn tbdr_gbuffer_frag(@stage_in input: FsVert) -> TbdrGBuffer {
+    let n = normalize(Vec3<f32>(input.uv.x * 0.8 - 0.4, input.uv.y * 0.8 - 0.4, 1.0))
+    let albedo = Vec3<f32>(0.25 + input.uv.x * 0.5, 0.25 + input.uv.y * 0.5, 0.5)
+    TbdrGBuffer {
+        normal_oct: oct_encode_snorm16x2(n)
+        albedo_hdr: pack_rgb9e5(albedo)
+    }
+}
+
+@fragment
+@early_fragment_tests
+pub fn tbdr_deferred_light_frag(
+    @color(1) normal_oct: u32,
+    @color(2) albedo_hdr: u32,
+) -> Vec4<f16> {
+    let n = oct_decode_snorm16x2(normal_oct)
+    let albedo = unpack_rgb9e5(albedo_hdr)
+    let light_dir = normalize(Vec3<f32>(0.3, 0.6, 0.74))
+    let ndotl = max(dot(n, light_dir), 0.0)
+    let lit = albedo * (0.15 + 0.85 * ndotl)
+    Vec4<f16>(lit.x.to_f16(), lit.y.to_f16(), lit.z.to_f16(), 1.0f16)
+}
+
+@fragment
+@early_fragment_tests
+pub fn compact_gbuffer_frag(@stage_in input: FsVert) -> CompactGBuffer {
+    let n = normalize(Vec3<f32>(input.uv.x * 0.8 - 0.4, input.uv.y * 0.8 - 0.4, 1.0))
+    let albedo = Vec3<f32>(0.25 + input.uv.x * 0.5, 0.25 + input.uv.y * 0.5, 0.5)
+    CompactGBuffer {
+        normal_oct: oct_encode_snorm16x2(n)
+        albedo_hdr: pack_rgb9e5(albedo)
+    }
+}
+
+@fragment
+@early_fragment_tests
+pub fn compact_dram_deferred_light_frag(
+    @position pos: Vec4<f32>,
+    @texture(0) normal_oct: Texture2d<u32>,
+    @texture(1) albedo_hdr: Texture2d<u32>,
+) -> Vec4<f16> {
+    let coord = Vec2<u32>(pos.x.to_u32(), pos.y.to_u32())
+    let n = oct_decode_snorm16x2(normal_oct.read(coord).x)
+    let albedo = unpack_rgb9e5(albedo_hdr.read(coord).x)
+    let light_dir = normalize(Vec3<f32>(0.3, 0.6, 0.74))
+    let ndotl = max(dot(n, light_dir), 0.0)
+    let lit = albedo * (0.15 + 0.85 * ndotl)
+    Vec4<f16>(lit.x.to_f16(), lit.y.to_f16(), lit.z.to_f16(), 1.0f16)
+}
+
+@fragment
+pub fn naive_gbuffer_frag(@stage_in input: FsVert) -> NaiveGBuffer {
+    let n = normalize(Vec3<f32>(input.uv.x * 0.8 - 0.4, input.uv.y * 0.8 - 0.4, 1.0))
+    let albedo = Vec3<f32>(0.25 + input.uv.x * 0.5, 0.25 + input.uv.y * 0.5, 0.5)
+    NaiveGBuffer {
+        normal: Vec4<f32>(n, 1.0)
+        albedo: Vec4<f32>(albedo, 1.0)
+    }
+}
+
+@fragment
+pub fn naive_deferred_light_frag(
+    @position pos: Vec4<f32>,
+    @texture(0) normal_tex: Texture2d<f32>,
+    @texture(1) albedo_tex: Texture2d<f32>,
+) -> Vec4<f16> {
+    let coord = Vec2<u32>(pos.x.to_u32(), pos.y.to_u32())
+    let n = normal_tex.read(coord).xyz
+    let albedo = albedo_tex.read(coord).xyz
+    let light_dir = normalize(Vec3<f32>(0.3, 0.6, 0.74))
+    let ndotl = max(dot(n, light_dir), 0.0)
+    let lit = albedo * (0.15 + 0.85 * ndotl)
+    Vec4<f16>(lit.x.to_f16(), lit.y.to_f16(), lit.z.to_f16(), 1.0f16)
+}
+
+@fragment
+@early_fragment_tests
+pub fn visbuf_write_frag(@primitive_id pid: u32) -> u32 {
+    visbuf_pack(42u, pid)
+}
+
+@fragment
+@early_fragment_tests
+pub fn visbuf_resolve_frag(
+    @stage_in input: FsVert,
+    @texture(0) vb: Texture2d<u32>,
+) -> Vec4<f16> {
+    let coord = Vec2<u32>(input.pos.x.to_u32(), input.pos.y.to_u32())
+    let packed = vb.read(coord).x
+    let cluster = visbuf_cluster(packed)
+    let prim = visbuf_prim(packed)
+    let ndc = Vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0)
+    let bary = barycentric_persp_uv(
+        Vec4<f32>(-1.0, -1.0, 0.5, 1.0),
+        Vec4<f32>(3.0, -1.0, 0.5, 1.0),
+        Vec4<f32>(-1.0, 3.0, 0.5, 1.0),
+        ndc,
+    )
+    let ok: f16 = (cluster == 42u && prim == 0u) ? 1.0f16 : 0.0f16
+    Vec4<f16>(bary.x.to_f16(), bary.y.to_f16(), bary.z.to_f16(), ok)
+}
+
+@object
+@max_total_threadgroups_per_mesh_grid(4)
+pub fn cull_object(
+    @payload mut payload: ObjectData<CullPayload>,
+    mut props: MeshGridProperties,
+    @thread_index_in_threadgroup tid: u32,
+) {
+    // Assumes a single SIMD group (<= 32 threads); keep all lanes active through the SIMD collectives.
+    let in_bounds = tid < 4u
+    let spheres: [Vec4<f32>; 4] = [
+        Vec4<f32>(0.0, 0.0, 0.0, 0.5),
+        Vec4<f32>(-4.0, 0.0, 0.0, 0.5),
+        Vec4<f32>(0.0, 0.0, 0.0, 0.5),
+        Vec4<f32>(0.4, 0.0, 0.0, 0.5),
+    ]
+    let cones: [Vec4<f32>; 4] = [
+        Vec4<f32>(0.0, 0.0, 1.0, 0.5),
+        Vec4<f32>(0.0, 0.0, 1.0, 0.5),
+        Vec4<f32>(0.0, 0.0, -1.0, 0.5),
+        Vec4<f32>(0.0, 0.0, 1.0, 0.5),
+    ]
+    let plane = Vec4<f32>(1.0, 0.0, 0.0, 1.0)
+    let cam = Vec3<f32>(0.0, 0.0, 5.0)
+    let keep = false
+    if in_bounds {
+        let s = spheres[tid]
+        let c = cones[tid]
+        keep = !sphere_outside_plane(s, plane) && !cone_backface_culled(s.xyz, c, cam)
+    }
+    let rank = simd_compact_rank(keep)
+    let total = simd_compact_count(keep)
+    if !in_bounds {
+        return
+    }
+    if keep {
+        payload.visible_indices[rank] = tid
+    }
+    if tid == 0u {
+        payload.visible_count = total
+        props.set_threadgroups_per_grid(Vec3<u32>(total, 1u, 1u))
+    }
+}
+
+@mesh
+pub fn cull_mesh(
+    @payload payload: ObjectData<CullPayload>,
+    mut out: Mesh<CullVert, CullPrim, 3, 1, Triangle>,
+    @threadgroup_position_in_grid tgid: u32,
+    @thread_index_in_threadgroup tid: u32,
+) {
+    if tid == 0u {
+        let meshlet_id = payload.visible_indices[tgid]
+        let cx: f32 = (meshlet_id == 0u) ? -0.45 : 0.45
+        out.set_primitive_count(1u)
+        out.set_vertex(0u, CullVert { pos: Vec4<f32>(cx, 0.35, 0.5, 1.0) })
+        out.set_vertex(1u, CullVert { pos: Vec4<f32>(cx - 0.35, -0.35, 0.5, 1.0) })
+        out.set_vertex(2u, CullVert { pos: Vec4<f32>(cx + 0.35, -0.35, 0.5, 1.0) })
+        out.set_index(0u, 0)
+        out.set_index(1u, 1)
+        out.set_index(2u, 2)
+        out.set_primitive(0u, CullPrim { color: Vec4<f16>(0.0f16, 1.0f16, 0.0f16, 1.0f16) })
+    }
+}
+
+@fragment
+@early_fragment_tests
+pub fn cull_frag(@stage_in input: CullFragIn) -> Vec4<f16> {
+    input.color
+}
+
+@kernel
+pub fn icb_cull_and_encode(
+    @buffer(0) args: Constant<IcbArgs>,
+    @buffer(1) spheres: Device<Vec4<f32>>,
+    @buffer(2) plane: Constant<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    // Assumes a single SIMD group (<= 32 threads); keep all lanes active through the SIMD collectives.
+    let in_bounds = tid < 4u
+    let keep = false
+    if in_bounds {
+        let s = spheres[tid]
+        let rad = Vec3<f32>(s.w)
+        keep = !sphere_outside_plane(s, plane) && !aabb_outside_plane(s.xyz - rad, s.xyz + rad, plane)
+    }
+    let slot = simd_compact_rank(keep)
+    let total = simd_compact_count(keep)
+    if !in_bounds {
+        return
+    }
+    if keep {
+        let cmd = RenderCommand(args.cmd_buf, slot)
+        cmd.draw_primitives(.Triangle, 0u, 3u, 1u, 0u)
+    }
+    if tid >= total {
+        let dead = RenderCommand(args.cmd_buf, tid)
+        dead.reset()
+    }
+    if tid == 0u {
+        let _ = atomic_fetch_add_explicit(mut args.visible_count[0u], total, .Relaxed)
+    }
+}
+
+// Intentionally omits `@early_fragment_tests` so optimizer R7 inserts it automatically at `-O2+`.
+@fragment
+pub fn fast_math_frag(@stage_in input: FsVert) -> Vec4<f16> {
+    let acc = Vec3<f32>(0.0)
+    let uv = input.uv
+    for i in 0u..16u {
+        let fi = i.to_f32() * 0.0625
+        let x = uv.x + fi * 0.5 - 0.1
+        let y = uv.y * 0.5 + fi * 0.25
+        let d = 1.0 + uv.x * uv.x + fi
+        let v = Vec3<f32>(uv.x, uv.y, 0.25 + fi)
+        let c0 = clamp(x, 0.0, 1.0)
+        let inv = 1.0 / sqrt(d)
+        let sq = pow(c0, 2.0)
+        let rt = pow(d, 0.5)
+        let ex = pow(2.0, y)
+        let mx = mix(sq, rt, 0.0)
+        let l2 = length(v) * length(v)
+        let fm = ex * inv - 0.25
+        acc += Vec3<f32>(mx + c0 * 0.25, fm * 0.5, l2 * 0.25 + rt * 0.1)
+    }
+    let r = clamp(acc.x * 0.0625, 0.0, 1.0).to_f16()
+    let g = clamp(acc.y * 0.0625, 0.0, 1.0).to_f16()
+    let b = clamp(acc.z * 0.0625, 0.0, 1.0).to_f16()
+    Vec4<f16>(r, g, b, 1.0f16)
+}
+
+@fragment
+pub fn overdraw_discard_frag(
+    @stage_in input: FsVert,
+    @buffer(0) alpha_threshold: Constant<f32>,
+) -> Vec4<f16> {
+    let acc = Vec3<f32>(input.uv.x, input.uv.y, 0.25)
+    for i in 0u..16u {
+        let fi = i.to_f32() * 0.0625
+        let w = 0.92 + fi * 0.04
+        acc = Vec3<f32>(
+            acc.x * w + acc.y * 0.03 + 0.01,
+            acc.y * w + acc.z * 0.03 + 0.01,
+            acc.z * w + acc.x * 0.03 + 0.01,
+        )
+    }
+    if alpha_threshold < 0.0 {
+        discard_fragment()
+    }
+    let r = clamp(acc.x, 0.0, 1.0).to_f16()
+    let g = clamp(acc.y, 0.0, 1.0).to_f16()
+    let b = clamp(acc.z, 0.0, 1.0).to_f16()
+    Vec4<f16>(r, g, b, 1.0f16)
+}
+
+@fragment
+@early_fragment_tests
+pub fn overdraw_earlyz_frag(@stage_in input: FsVert) -> Vec4<f16> {
+    let acc = Vec3<f16>(input.uv.x.to_f16(), input.uv.y.to_f16(), 0.25f16)
+    for i in 0u..16u {
+        let fi = i.to_f16() * 0.0625f16
+        let w = 0.92f16 + fi * 0.04f16
+        acc = Vec3<f16>(
+            acc.x * w + acc.y * 0.03f16 + 0.01f16,
+            acc.y * w + acc.z * 0.03f16 + 0.01f16,
+            acc.z * w + acc.x * 0.03f16 + 0.01f16,
+        )
+    }
+    let r = clamp(acc.x, 0.0f16, 1.0f16)
+    let g = clamp(acc.y, 0.0f16, 1.0f16)
+    let b = clamp(acc.z, 0.0f16, 1.0f16)
+    Vec4<f16>(r, g, b, 1.0f16)
+}
+
+@kernel
+pub fn render_helpers_roundtrip(
+    @buffer(0) mut out_f32: Device<f32>,
+    @buffer(1) mut out_u32: Device<u32>,
+    @thread_index_in_threadgroup lane: u32,
+) {
+    let keep = (lane & 1u) == 0u
+    let rank = simd_compact_rank(keep)
+    let count = simd_compact_count(keep)
+    out_u32[16u + lane] = keep ? rank : 0xFFFFFFFFu
+
+    if lane == 0u {
+        out_u32[0u] = count
+
+        let n_pos = normalize(Vec3<f32>(0.3, -0.5, 0.8))
+        let n_neg = normalize(Vec3<f32>(-0.6, 0.2, -0.75))
+
+        let o16 = oct_decode_f16(oct_encode_f16(n_pos))
+        out_f32[0u] = o16.x
+        out_f32[1u] = o16.y
+        out_f32[2u] = o16.z
+
+        let os16 = oct_decode_snorm16x2(oct_encode_snorm16x2(n_neg))
+        out_f32[3u] = os16.x
+        out_f32[4u] = os16.y
+        out_f32[5u] = os16.z
+
+        let ou8 = oct_decode_unorm8x2(oct_encode_unorm8x2(n_pos))
+        out_f32[6u] = ou8.x
+        out_f32[7u] = ou8.y
+        out_f32[8u] = ou8.z
+
+        let rg11 = unpack_rg11b10f(pack_rg11b10f(Vec3<f32>(1.5, 2.25, 0.5)))
+        out_f32[9u] = rg11.x
+        out_f32[10u] = rg11.y
+        out_f32[11u] = rg11.z
+        out_u32[1u] = pack_rg11b10f(Vec3<f32>(0.0))
+
+        let rgb9 = unpack_rgb9e5(pack_rgb9e5(Vec3<f32>(1.5, 0.75, 3.0)))
+        out_f32[12u] = rgb9.x
+        out_f32[13u] = rgb9.y
+        out_f32[14u] = rgb9.z
+
+        let vb = visbuf_pack(42u, 7u)
+        out_u32[2u] = vb
+        out_u32[3u] = visbuf_cluster(vb)
+        out_u32[4u] = visbuf_prim(vb)
+
+        let bary = barycentric_persp_uv(
+            Vec4<f32>(-1.0, -1.0, 0.5, 1.0),
+            Vec4<f32>(3.0, -1.0, 0.5, 1.0),
+            Vec4<f32>(-1.0, 3.0, 0.5, 1.0),
+            Vec2<f32>(0.0, 0.0),
+        )
+        out_f32[15u] = bary.x
+        out_f32[16u] = bary.y
+        out_f32[17u] = bary.z
+
+        let bary_p = barycentric_persp_uv(
+            Vec4<f32>(-2.0, -2.0, 1.0, 2.0),
+            Vec4<f32>(3.0, -1.0, 0.5, 1.0),
+            Vec4<f32>(-1.0, 3.0, 0.5, 1.0),
+            Vec2<f32>(0.0, 0.0),
+        )
+        out_f32[18u] = bary_p.x
+        out_f32[19u] = bary_p.y
+        out_f32[20u] = bary_p.z
+
+        let bary_w0 = barycentric_persp_uv(
+            Vec4<f32>(-1.0, -1.0, 0.0, 0.0),
+            Vec4<f32>(3.0, -1.0, 0.5, 1.0),
+            Vec4<f32>(-1.0, 3.0, 0.5, 1.0),
+            Vec2<f32>(0.0, 0.0),
+        )
+        out_f32[23u] = bary_w0.x
+        out_f32[24u] = bary_w0.y
+        out_f32[25u] = bary_w0.z
+
+        let pl = Vec4<f32>(1.0, 0.0, 0.0, 1.0)
+        out_u32[5u] = sphere_outside_plane(Vec4<f32>(-3.0, 0.0, 0.0, 1.0), pl) ? 1u : 0u
+        out_u32[6u] = sphere_outside_plane(Vec4<f32>(0.0, 0.0, 0.0, 0.5), pl) ? 1u : 0u
+        out_u32[7u] = aabb_outside_plane(Vec3<f32>(-5.0, -1.0, -1.0), Vec3<f32>(-2.0, 1.0, 1.0), pl) ? 1u : 0u
+        out_u32[8u] = aabb_outside_plane(Vec3<f32>(-2.0, -1.0, -1.0), Vec3<f32>(1.0, 1.0, 1.0), pl) ? 1u : 0u
+        out_u32[9u] = cone_backface_culled(Vec3<f32>(0.0, 0.0, 0.0), Vec4<f32>(0.0, 0.0, 1.0, 0.5), Vec3<f32>(0.0, 0.0, -5.0)) ? 1u : 0u
+        out_u32[10u] = cone_backface_culled(Vec3<f32>(0.0, 0.0, 0.0), Vec4<f32>(0.0, 0.0, 1.0, 0.5), Vec3<f32>(0.0, 0.0, 5.0)) ? 1u : 0u
+
+        out_f32[21u] = hiz_mip_level(Vec4<f32>(0.0, 0.0, 0.0625, 0.0625), Vec2<f32>(256.0, 256.0))
+        out_f32[22u] = hiz_mip_level(Vec4<f32>(0.0, 0.0, 0.25, 0.25), Vec2<f32>(256.0, 256.0))
+
+        let m = morton2d_encode(5u, 3u)
+        let md = morton2d_decode(m)
+        out_u32[11u] = m
+        out_u32[12u] = md.x
+        out_u32[13u] = md.y
+    }
+}

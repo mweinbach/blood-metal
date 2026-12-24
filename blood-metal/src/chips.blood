@@ -1,0 +1,1299 @@
+namespace blood_metal
+
+/// Provenance and verification level of a hardware specification field.
+@derive(Copy, Eq, Show)
+pub enum SpecConfidence {
+    Official
+    Measured
+    Estimated
+}
+
+/// Canonical lowercase label for a `SpecConfidence` value.
+pub fn spec_confidence_str(c: SpecConfidence) -> str {
+    match c {
+        .Official => "official"
+        .Measured => "measured"
+        .Estimated => "estimated"
+    }
+}
+
+/// Specific Apple Silicon SoC and GPU core bin (M1–M6 and A14–A20).
+@derive(Copy, Eq, Show)
+pub enum ChipModel {
+    Any
+    M1_7c
+    M1
+    M1Pro_14c
+    M1Pro
+    M1Max_24c
+    M1Max
+    M1Ultra_48c
+    M1Ultra
+    M2_8c
+    M2
+    M2Pro_16c
+    M2Pro
+    M2Max_30c
+    M2Max
+    M2Ultra_60c
+    M2Ultra
+    M3_8c
+    M3
+    M3Pro_14c
+    M3Pro
+    M3Max_30c
+    M3Max
+    M3Ultra_60c
+    M3Ultra
+    M4
+    M4Pro_16c
+    M4Pro
+    M4Max_32c
+    M4Max
+    M5_8c
+    M5
+    M5Pro_16c
+    M5Pro
+    M5Max_32c
+    M5Max
+    M5Ultra_64c
+    M5Ultra
+    M6
+    A14
+    A15
+    A16
+    A17Pro
+    A18
+    A18Pro
+    A19
+    A19Pro
+    A20
+    A20Pro
+}
+
+/// Apple Silicon GPU microarchitecture, cache hierarchy, memory bandwidth, and feature spec.
+@derive(Eq, Show)
+pub struct ChipSpec {
+    pub model: ChipModel
+    pub id: str
+    pub name: str
+    pub family: GpuFamily
+    pub gpu_gen: u16
+    pub gpu_arch: str
+    pub node: str
+    pub year: u16
+    pub die_count: u8
+    pub gpu_cores: u32
+    pub eus_per_core: u32
+    pub alus_per_core: u32
+    pub simd_width: u32
+    pub gpu_clock_mhz: u32
+    pub max_threads_per_tg: u32
+    pub max_resident_threads_per_core: u32
+    pub max_regs_per_thread_32b: u32
+    pub uniform_regs_32b: u32
+    pub reg_file_bytes_per_core: u64
+    pub tg_mem_max_per_tg_bytes: u64
+    pub tg_mem_phys_per_core_bytes: u64
+    pub tile_mem_max_bytes: u64
+    pub l1_data_bytes_per_core: u64
+    pub cache_line_bytes: u64
+    pub cache_sector_bytes: u64
+    pub constant_cache_bytes: u64
+    pub gpu_l2_bytes: u64
+    pub slc_bytes: u64
+    pub mem_type: str
+    pub mem_bus_bits: u32
+    pub dram_bw_gbps_x10: u64
+    pub dram_bw_quoted_gbps: u64
+    pub dram_bw_sustained_gbps: u64
+    pub l2_bw_bytes_per_cycle_per_core: u32
+    pub slc_bw_gbps: u64
+    pub fp32_ops_per_cycle_per_core: u32
+    pub fp16_ops_per_cycle_per_core: u32
+    pub matrix_fp16_ops_per_cycle_per_core: u32
+    pub matrix_bf16_ops_per_cycle_per_core: u32
+    /// Estimated FP8 matrix ops/cycle/core (not published by Apple; 2x FP16 on G18+, 1x on G13–G17).
+    pub matrix_fp8_ops_per_cycle_per_core: u32
+    /// Conservative estimated INT8 matrix ops/cycle/core (not published by Apple; 1x FP16).
+    pub matrix_int8_ops_per_cycle_per_core: u32
+    pub has_dynamic_caching: bool
+    pub has_hw_raytracing: bool
+    pub has_mesh_shaders: bool
+    pub has_neural_accelerators: bool
+    pub has_native_fp8: bool
+    pub bw_confidence: SpecConfidence
+    pub sram_confidence: SpecConfidence
+    pub clock_confidence: SpecConfidence
+}
+
+priv struct ChipRow {
+    model: ChipModel
+    id: str
+    name: str
+    gpu_gen: u16
+    gpu_arch: str
+    node: str
+    year: u16
+    die_count: u8
+    gpu_cores: u32
+    clock_mhz: u32
+    l2_kb: u64
+    slc_mb: u64
+    mem_type: str
+    bus_bits: u32
+    bw_x10: u64
+    bw_quoted: u64
+    bw_sust: u64
+    slc_bw: u64
+    bw_conf: SpecConfidence
+    sram_conf: SpecConfidence
+    clock_conf: SpecConfidence
+}
+
+priv fn chip_build(r: ChipRow) -> ChipSpec {
+    let family = if r.gpu_gen == 13 {
+        GpuFamily.Apple(7)
+    } else if r.gpu_gen == 14 {
+        GpuFamily.Apple(8)
+    } else if r.gpu_gen == 15 || r.gpu_gen == 16 {
+        GpuFamily.Apple(9)
+    } else if r.gpu_gen == 17 {
+        GpuFamily.Apple(10)
+    } else {
+        GpuFamily.Apple(11)
+    }
+    let reg_file_kb: u64 = if r.gpu_gen == 13 {
+        208
+    } else if r.gpu_gen == 14 {
+        240
+    } else {
+        256
+    }
+    let tg_phys_kb: u64 = if r.gpu_gen <= 14 { 60 } else { 64 }
+    let tile_max_kb: u64 = if r.gpu_gen <= 14 { 32 } else { 64 }
+    let l1_kb: u64 = if r.gpu_gen == 13 {
+        8
+    } else if r.gpu_gen == 14 {
+        12
+    } else {
+        16
+    }
+    let l2_bpc: u32 = if r.gpu_gen <= 14 { 32 } else { 64 }
+    let mat_ops: u32 = if r.gpu_gen >= 17 { 1024 } else { 512 }
+    let is_g15_plus = r.gpu_gen >= 15
+    let is_g17_plus = r.gpu_gen >= 17
+    let is_g18_plus = r.gpu_gen >= 18
+    ChipSpec {
+        model: r.model
+        id: r.id.clone()
+        name: r.name.clone()
+        family
+        gpu_gen: r.gpu_gen
+        gpu_arch: r.gpu_arch.clone()
+        node: r.node.clone()
+        year: r.year
+        die_count: r.die_count
+        gpu_cores: r.gpu_cores
+        eus_per_core: 16
+        alus_per_core: 128
+        simd_width: 32
+        gpu_clock_mhz: r.clock_mhz
+        max_threads_per_tg: 1024
+        max_resident_threads_per_core: 3072
+        max_regs_per_thread_32b: 128
+        uniform_regs_32b: 256
+        reg_file_bytes_per_core: reg_file_kb * 1024
+        tg_mem_max_per_tg_bytes: 32768
+        tg_mem_phys_per_core_bytes: tg_phys_kb * 1024
+        tile_mem_max_bytes: tile_max_kb * 1024
+        l1_data_bytes_per_core: l1_kb * 1024
+        cache_line_bytes: 128
+        cache_sector_bytes: 32
+        constant_cache_bytes: 65536
+        gpu_l2_bytes: r.l2_kb * 1024
+        slc_bytes: r.slc_mb * 1024 * 1024
+        mem_type: r.mem_type.clone()
+        mem_bus_bits: r.bus_bits
+        dram_bw_gbps_x10: r.bw_x10
+        dram_bw_quoted_gbps: r.bw_quoted
+        dram_bw_sustained_gbps: r.bw_sust
+        l2_bw_bytes_per_cycle_per_core: l2_bpc
+        slc_bw_gbps: r.slc_bw
+        fp32_ops_per_cycle_per_core: 256
+        fp16_ops_per_cycle_per_core: 512
+        matrix_fp16_ops_per_cycle_per_core: mat_ops
+        matrix_bf16_ops_per_cycle_per_core: mat_ops
+        matrix_fp8_ops_per_cycle_per_core: if is_g18_plus { mat_ops * 2 } else { mat_ops }
+        matrix_int8_ops_per_cycle_per_core: mat_ops
+        has_dynamic_caching: is_g15_plus
+        has_hw_raytracing: is_g15_plus
+        has_mesh_shaders: true
+        has_neural_accelerators: is_g17_plus
+        has_native_fp8: is_g18_plus
+        bw_confidence: r.bw_conf
+        sram_confidence: r.sram_conf
+        clock_confidence: r.clock_conf
+    }
+}
+
+/// Returns all 48 concrete Apple Silicon GPU models (excluding `ChipModel.Any`).
+pub fn all_chip_models() -> Vec<ChipModel> {
+    let out: Vec<ChipModel> = [
+        ChipModel.M1_7c,
+        ChipModel.M1,
+        ChipModel.M1Pro_14c,
+        ChipModel.M1Pro,
+        ChipModel.M1Max_24c,
+        ChipModel.M1Max,
+        ChipModel.M1Ultra_48c,
+        ChipModel.M1Ultra,
+        ChipModel.M2_8c,
+        ChipModel.M2,
+        ChipModel.M2Pro_16c,
+        ChipModel.M2Pro,
+        ChipModel.M2Max_30c,
+        ChipModel.M2Max,
+        ChipModel.M2Ultra_60c,
+        ChipModel.M2Ultra,
+        ChipModel.M3_8c,
+        ChipModel.M3,
+        ChipModel.M3Pro_14c,
+        ChipModel.M3Pro,
+        ChipModel.M3Max_30c,
+        ChipModel.M3Max,
+        ChipModel.M3Ultra_60c,
+        ChipModel.M3Ultra,
+        ChipModel.M4,
+        ChipModel.M4Pro_16c,
+        ChipModel.M4Pro,
+        ChipModel.M4Max_32c,
+        ChipModel.M4Max,
+        ChipModel.M5_8c,
+        ChipModel.M5,
+        ChipModel.M5Pro_16c,
+        ChipModel.M5Pro,
+        ChipModel.M5Max_32c,
+        ChipModel.M5Max,
+        ChipModel.M5Ultra_64c,
+        ChipModel.M5Ultra,
+        ChipModel.M6,
+        ChipModel.A14,
+        ChipModel.A15,
+        ChipModel.A16,
+        ChipModel.A17Pro,
+        ChipModel.A18,
+        ChipModel.A18Pro,
+        ChipModel.A19,
+        ChipModel.A19Pro,
+        ChipModel.A20,
+        ChipModel.A20Pro,
+    ]
+    out
+}
+
+/// Returns the conservative baseline `ChipModel` for a `GpuFamily`.
+pub fn default_chip_for_family(f: GpuFamily) -> ChipModel {
+    match f {
+        .Apple(n) if n >= 11 => .M6
+        .Apple(10) => .M5
+        .Apple(9) => .M3
+        .Apple(8) => .M2
+        _ => .M1
+    }
+}
+
+priv fn chip_from_gpu_arch(gen: u16, variant: u8) -> Option<ChipModel> {
+    if gen == 13 {
+        if variant == 'p' { return .Some(.A14) }
+        if variant == 'g' || variant == 0 { return .Some(.M1) }
+        if variant == 's' { return .Some(.M1Pro) }
+        if variant == 'c' { return .Some(.M1Max) }
+        if variant == 'd' { return .Some(.M1Ultra) }
+    } else if gen == 14 {
+        if variant == 'p' { return .Some(.A16) }
+        if variant == 'g' || variant == 0 { return .Some(.M2) }
+        if variant == 's' { return .Some(.M2Pro) }
+        if variant == 'c' { return .Some(.M2Max) }
+        if variant == 'd' { return .Some(.M2Ultra) }
+    } else if gen == 15 {
+        if variant == 'p' { return .Some(.A17Pro) }
+        if variant == 'g' || variant == 0 { return .Some(.M3) }
+        if variant == 's' { return .Some(.M3Pro) }
+        if variant == 'c' { return .Some(.M3Max) }
+        if variant == 'd' { return .Some(.M3Ultra) }
+    } else if gen == 16 {
+        if variant == 'p' { return .Some(.A18Pro) }
+        if variant == 'g' || variant == 0 { return .Some(.M4) }
+        if variant == 's' { return .Some(.M4Pro) }
+        if variant == 'c' { return .Some(.M4Max) }
+    } else if gen == 17 {
+        if variant == 'p' { return .Some(.A19Pro) }
+        if variant == 'g' || variant == 0 { return .Some(.M5) }
+        if variant == 's' { return .Some(.M5Pro) }
+        if variant == 'c' { return .Some(.M5Max) }
+        if variant == 'd' { return .Some(.M5Ultra) }
+    } else if gen == 18 {
+        if variant == 'p' { return .Some(.A20Pro) }
+        if variant == 'g' || variant == 0 { return .Some(.M6) }
+    }
+    .None
+}
+
+/// Returns the full microarchitecture specification for `m` (`Any` resolves to the `M1` baseline).
+pub fn ChipModel.spec(m: ChipModel) -> ChipSpec {
+    match m {
+        .Any => default_chip_for_family(.Any).spec()
+
+        // M1 family (Apple7 / AGX G13, TSMC N5)
+        .M1_7c => chip_build(ChipRow { model: .M1_7c, id: "m1-7c", name: "Apple M1 (7-core)", gpu_gen: 13, gpu_arch: "applegpu_g13g", node: "TSMC N5", year: 2020, die_count: 1, gpu_cores: 7, clock_mhz: 1278, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR4X-4266", bus_bits: 128, bw_x10: 683, bw_quoted: 68, bw_sust: 58, slc_bw: 180, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1 => chip_build(ChipRow { model: .M1, id: "m1", name: "Apple M1", gpu_gen: 13, gpu_arch: "applegpu_g13g", node: "TSMC N5", year: 2020, die_count: 1, gpu_cores: 8, clock_mhz: 1278, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR4X-4266", bus_bits: 128, bw_x10: 683, bw_quoted: 68, bw_sust: 58, slc_bw: 180, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1Pro_14c => chip_build(ChipRow { model: .M1Pro_14c, id: "m1-pro-14c", name: "Apple M1 Pro (14-core)", gpu_gen: 13, gpu_arch: "applegpu_g13s", node: "TSMC N5", year: 2021, die_count: 1, gpu_cores: 14, clock_mhz: 1296, l2_kb: 2048, slc_mb: 16, mem_type: "LPDDR5-6400", bus_bits: 256, bw_x10: 2048, bw_quoted: 200, bw_sust: 175, slc_bw: 400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1Pro => chip_build(ChipRow { model: .M1Pro, id: "m1-pro", name: "Apple M1 Pro", gpu_gen: 13, gpu_arch: "applegpu_g13s", node: "TSMC N5", year: 2021, die_count: 1, gpu_cores: 16, clock_mhz: 1296, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5-6400", bus_bits: 256, bw_x10: 2048, bw_quoted: 200, bw_sust: 175, slc_bw: 400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1Max_24c => chip_build(ChipRow { model: .M1Max_24c, id: "m1-max-24c", name: "Apple M1 Max (24-core)", gpu_gen: 13, gpu_arch: "applegpu_g13c", node: "TSMC N5", year: 2021, die_count: 1, gpu_cores: 24, clock_mhz: 1296, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5-6400", bus_bits: 512, bw_x10: 4096, bw_quoted: 400, bw_sust: 350, slc_bw: 750, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1Max => chip_build(ChipRow { model: .M1Max, id: "m1-max", name: "Apple M1 Max", gpu_gen: 13, gpu_arch: "applegpu_g13c", node: "TSMC N5", year: 2021, die_count: 1, gpu_cores: 32, clock_mhz: 1296, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5-6400", bus_bits: 512, bw_x10: 4096, bw_quoted: 400, bw_sust: 350, slc_bw: 750, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1Ultra_48c => chip_build(ChipRow { model: .M1Ultra_48c, id: "m1-ultra-48c", name: "Apple M1 Ultra (48-core)", gpu_gen: 13, gpu_arch: "applegpu_g13d", node: "TSMC N5", year: 2022, die_count: 2, gpu_cores: 48, clock_mhz: 1296, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5-6400", bus_bits: 1024, bw_x10: 8192, bw_quoted: 800, bw_sust: 690, slc_bw: 1400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M1Ultra => chip_build(ChipRow { model: .M1Ultra, id: "m1-ultra", name: "Apple M1 Ultra", gpu_gen: 13, gpu_arch: "applegpu_g13d", node: "TSMC N5", year: 2022, die_count: 2, gpu_cores: 64, clock_mhz: 1296, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5-6400", bus_bits: 1024, bw_x10: 8192, bw_quoted: 800, bw_sust: 690, slc_bw: 1400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+
+        // M2 family (Apple8 / AGX G14, TSMC N5P)
+        .M2_8c => chip_build(ChipRow { model: .M2_8c, id: "m2-8c", name: "Apple M2 (8-core)", gpu_gen: 14, gpu_arch: "applegpu_g14g", node: "TSMC N5P", year: 2022, die_count: 1, gpu_cores: 8, clock_mhz: 1398, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR5-6400", bus_bits: 128, bw_x10: 1024, bw_quoted: 100, bw_sust: 86, slc_bw: 200, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2 => chip_build(ChipRow { model: .M2, id: "m2", name: "Apple M2", gpu_gen: 14, gpu_arch: "applegpu_g14g", node: "TSMC N5P", year: 2022, die_count: 1, gpu_cores: 10, clock_mhz: 1398, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR5-6400", bus_bits: 128, bw_x10: 1024, bw_quoted: 100, bw_sust: 86, slc_bw: 200, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2Pro_16c => chip_build(ChipRow { model: .M2Pro_16c, id: "m2-pro-16c", name: "Apple M2 Pro (16-core)", gpu_gen: 14, gpu_arch: "applegpu_g14s", node: "TSMC N5P", year: 2023, die_count: 1, gpu_cores: 16, clock_mhz: 1398, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5-6400", bus_bits: 256, bw_x10: 2048, bw_quoted: 200, bw_sust: 175, slc_bw: 400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2Pro => chip_build(ChipRow { model: .M2Pro, id: "m2-pro", name: "Apple M2 Pro", gpu_gen: 14, gpu_arch: "applegpu_g14s", node: "TSMC N5P", year: 2023, die_count: 1, gpu_cores: 19, clock_mhz: 1398, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5-6400", bus_bits: 256, bw_x10: 2048, bw_quoted: 200, bw_sust: 175, slc_bw: 400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2Max_30c => chip_build(ChipRow { model: .M2Max_30c, id: "m2-max-30c", name: "Apple M2 Max (30-core)", gpu_gen: 14, gpu_arch: "applegpu_g14c", node: "TSMC N5P", year: 2023, die_count: 1, gpu_cores: 30, clock_mhz: 1398, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5-6400", bus_bits: 512, bw_x10: 4096, bw_quoted: 400, bw_sust: 350, slc_bw: 750, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2Max => chip_build(ChipRow { model: .M2Max, id: "m2-max", name: "Apple M2 Max", gpu_gen: 14, gpu_arch: "applegpu_g14c", node: "TSMC N5P", year: 2023, die_count: 1, gpu_cores: 38, clock_mhz: 1398, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5-6400", bus_bits: 512, bw_x10: 4096, bw_quoted: 400, bw_sust: 350, slc_bw: 750, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2Ultra_60c => chip_build(ChipRow { model: .M2Ultra_60c, id: "m2-ultra-60c", name: "Apple M2 Ultra (60-core)", gpu_gen: 14, gpu_arch: "applegpu_g14d", node: "TSMC N5P", year: 2023, die_count: 2, gpu_cores: 60, clock_mhz: 1398, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5-6400", bus_bits: 1024, bw_x10: 8192, bw_quoted: 800, bw_sust: 690, slc_bw: 1400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M2Ultra => chip_build(ChipRow { model: .M2Ultra, id: "m2-ultra", name: "Apple M2 Ultra", gpu_gen: 14, gpu_arch: "applegpu_g14d", node: "TSMC N5P", year: 2023, die_count: 2, gpu_cores: 76, clock_mhz: 1398, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5-6400", bus_bits: 1024, bw_x10: 8192, bw_quoted: 800, bw_sust: 690, slc_bw: 1400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+
+        // M3 family (Apple9 / AGX G15, TSMC N3B)
+        .M3_8c => chip_build(ChipRow { model: .M3_8c, id: "m3-8c", name: "Apple M3 (8-core)", gpu_gen: 15, gpu_arch: "applegpu_g15g", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 8, clock_mhz: 1380, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR5-6400", bus_bits: 128, bw_x10: 1024, bw_quoted: 100, bw_sust: 86, slc_bw: 220, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M3 => chip_build(ChipRow { model: .M3, id: "m3", name: "Apple M3", gpu_gen: 15, gpu_arch: "applegpu_g15g", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 10, clock_mhz: 1380, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR5-6400", bus_bits: 128, bw_x10: 1024, bw_quoted: 100, bw_sust: 86, slc_bw: 220, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M3Pro_14c => chip_build(ChipRow { model: .M3Pro_14c, id: "m3-pro-14c", name: "Apple M3 Pro (14-core)", gpu_gen: 15, gpu_arch: "applegpu_g15s", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 14, clock_mhz: 1380, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5-6400", bus_bits: 192, bw_x10: 1536, bw_quoted: 150, bw_sust: 130, slc_bw: 380, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Measured })
+        .M3Pro => chip_build(ChipRow { model: .M3Pro, id: "m3-pro", name: "Apple M3 Pro", gpu_gen: 15, gpu_arch: "applegpu_g15s", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 18, clock_mhz: 1380, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5-6400", bus_bits: 192, bw_x10: 1536, bw_quoted: 150, bw_sust: 130, slc_bw: 380, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Measured })
+        .M3Max_30c => chip_build(ChipRow { model: .M3Max_30c, id: "m3-max-30c", name: "Apple M3 Max (30-core)", gpu_gen: 15, gpu_arch: "applegpu_g15c", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 30, clock_mhz: 1398, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5-6400", bus_bits: 384, bw_x10: 3072, bw_quoted: 300, bw_sust: 260, slc_bw: 700, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M3Max => chip_build(ChipRow { model: .M3Max, id: "m3-max", name: "Apple M3 Max", gpu_gen: 15, gpu_arch: "applegpu_g15c", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 40, clock_mhz: 1398, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5-6400", bus_bits: 512, bw_x10: 4096, bw_quoted: 400, bw_sust: 350, slc_bw: 725, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M3Ultra_60c => chip_build(ChipRow { model: .M3Ultra_60c, id: "m3-ultra-60c", name: "Apple M3 Ultra (60-core)", gpu_gen: 15, gpu_arch: "applegpu_g15d", node: "TSMC N3B", year: 2025, die_count: 2, gpu_cores: 60, clock_mhz: 1398, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5-6400", bus_bits: 1024, bw_x10: 8192, bw_quoted: 800, bw_sust: 695, slc_bw: 1400, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M3Ultra => chip_build(ChipRow { model: .M3Ultra, id: "m3-ultra", name: "Apple M3 Ultra", gpu_gen: 15, gpu_arch: "applegpu_g15d", node: "TSMC N3B", year: 2025, die_count: 2, gpu_cores: 80, clock_mhz: 1398, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5-6400", bus_bits: 1024, bw_x10: 8192, bw_quoted: 800, bw_sust: 700, slc_bw: 1450, bw_conf: .Measured, sram_conf: .Measured, clock_conf: .Measured })
+
+        // M4 family (Apple9 / AGX G16, TSMC N3E)
+        .M4 => chip_build(ChipRow { model: .M4, id: "m4", name: "Apple M4", gpu_gen: 16, gpu_arch: "applegpu_g16g", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 10, clock_mhz: 1470, l2_kb: 1024, slc_mb: 8, mem_type: "LPDDR5X-7500", bus_bits: 128, bw_x10: 1200, bw_quoted: 120, bw_sust: 102, slc_bw: 250, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M4Pro_16c => chip_build(ChipRow { model: .M4Pro_16c, id: "m4-pro-16c", name: "Apple M4 Pro (16-core)", gpu_gen: 16, gpu_arch: "applegpu_g16s", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 16, clock_mhz: 1578, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5X-8533", bus_bits: 256, bw_x10: 2731, bw_quoted: 273, bw_sust: 232, slc_bw: 480, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Measured })
+        .M4Pro => chip_build(ChipRow { model: .M4Pro, id: "m4-pro", name: "Apple M4 Pro", gpu_gen: 16, gpu_arch: "applegpu_g16s", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 20, clock_mhz: 1578, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5X-8533", bus_bits: 256, bw_x10: 2731, bw_quoted: 273, bw_sust: 232, slc_bw: 480, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Measured })
+        .M4Max_32c => chip_build(ChipRow { model: .M4Max_32c, id: "m4-max-32c", name: "Apple M4 Max (32-core)", gpu_gen: 16, gpu_arch: "applegpu_g16c", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 32, clock_mhz: 1578, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5X-8533", bus_bits: 384, bw_x10: 4096, bw_quoted: 410, bw_sust: 350, slc_bw: 750, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+        .M4Max => chip_build(ChipRow { model: .M4Max, id: "m4-max", name: "Apple M4 Max", gpu_gen: 16, gpu_arch: "applegpu_g16c", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 40, clock_mhz: 1578, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5X-8533", bus_bits: 512, bw_x10: 5461, bw_quoted: 546, bw_sust: 465, slc_bw: 900, bw_conf: .Official, sram_conf: .Measured, clock_conf: .Measured })
+
+        // M5 family (Apple10 / AGX G17, TSMC N3P, per-core Neural Accelerators)
+        .M5_8c => chip_build(ChipRow { model: .M5_8c, id: "m5-8c", name: "Apple M5 (8-core)", gpu_gen: 17, gpu_arch: "applegpu_g17g", node: "TSMC N3P", year: 2025, die_count: 1, gpu_cores: 8, clock_mhz: 1620, l2_kb: 2048, slc_mb: 16, mem_type: "LPDDR5X-9600", bus_bits: 128, bw_x10: 1536, bw_quoted: 153, bw_sust: 130, slc_bw: 300, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5 => chip_build(ChipRow { model: .M5, id: "m5", name: "Apple M5", gpu_gen: 17, gpu_arch: "applegpu_g17g", node: "TSMC N3P", year: 2025, die_count: 1, gpu_cores: 10, clock_mhz: 1620, l2_kb: 2048, slc_mb: 16, mem_type: "LPDDR5X-9600", bus_bits: 128, bw_x10: 1536, bw_quoted: 153, bw_sust: 130, slc_bw: 300, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5Pro_16c => chip_build(ChipRow { model: .M5Pro_16c, id: "m5-pro-16c", name: "Apple M5 Pro (16-core)", gpu_gen: 17, gpu_arch: "applegpu_g17s", node: "TSMC N3P", year: 2026, die_count: 2, gpu_cores: 16, clock_mhz: 1620, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5X-9600", bus_bits: 256, bw_x10: 3072, bw_quoted: 307, bw_sust: 260, slc_bw: 550, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5Pro => chip_build(ChipRow { model: .M5Pro, id: "m5-pro", name: "Apple M5 Pro", gpu_gen: 17, gpu_arch: "applegpu_g17s", node: "TSMC N3P", year: 2026, die_count: 2, gpu_cores: 20, clock_mhz: 1620, l2_kb: 2048, slc_mb: 24, mem_type: "LPDDR5X-9600", bus_bits: 256, bw_x10: 3072, bw_quoted: 307, bw_sust: 260, slc_bw: 550, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5Max_32c => chip_build(ChipRow { model: .M5Max_32c, id: "m5-max-32c", name: "Apple M5 Max (32-core)", gpu_gen: 17, gpu_arch: "applegpu_g17c", node: "TSMC N3P", year: 2026, die_count: 2, gpu_cores: 32, clock_mhz: 1620, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5X-9600", bus_bits: 384, bw_x10: 4608, bw_quoted: 460, bw_sust: 390, slc_bw: 850, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5Max => chip_build(ChipRow { model: .M5Max, id: "m5-max", name: "Apple M5 Max", gpu_gen: 17, gpu_arch: "applegpu_g17c", node: "TSMC N3P", year: 2026, die_count: 2, gpu_cores: 40, clock_mhz: 1620, l2_kb: 4096, slc_mb: 48, mem_type: "LPDDR5X-9600", bus_bits: 512, bw_x10: 6144, bw_quoted: 614, bw_sust: 520, slc_bw: 1000, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5Ultra_64c => chip_build(ChipRow { model: .M5Ultra_64c, id: "m5-ultra-64c", name: "Apple M5 Ultra (64-core)", gpu_gen: 17, gpu_arch: "applegpu_g17d", node: "TSMC N3P", year: 2026, die_count: 4, gpu_cores: 64, clock_mhz: 1620, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5X-9600", bus_bits: 1024, bw_x10: 12288, bw_quoted: 1200, bw_sust: 1040, slc_bw: 1900, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+        .M5Ultra => chip_build(ChipRow { model: .M5Ultra, id: "m5-ultra", name: "Apple M5 Ultra", gpu_gen: 17, gpu_arch: "applegpu_g17d", node: "TSMC N3P", year: 2026, die_count: 4, gpu_cores: 80, clock_mhz: 1620, l2_kb: 8192, slc_mb: 96, mem_type: "LPDDR5X-9600", bus_bits: 1024, bw_x10: 12288, bw_quoted: 1200, bw_sust: 1040, slc_bw: 1900, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+
+        // M6 family (Apple11 / AGX G18, TSMC N2)
+        .M6 => chip_build(ChipRow { model: .M6, id: "m6", name: "Apple M6", gpu_gen: 18, gpu_arch: "applegpu_g18g", node: "TSMC N2", year: 2026, die_count: 1, gpu_cores: 12, clock_mhz: 1650, l2_kb: 2048, slc_mb: 16, mem_type: "LPDDR5X-10667", bus_bits: 128, bw_x10: 1707, bw_quoted: 170, bw_sust: 145, slc_bw: 350, bw_conf: .Official, sram_conf: .Estimated, clock_conf: .Estimated })
+
+        // A-series (64-bit unified memory bus; 96-bit on A20 Pro, G13–G18)
+        .A14 => chip_build(ChipRow { model: .A14, id: "a14", name: "Apple A14 Bionic", gpu_gen: 13, gpu_arch: "applegpu_g13p", node: "TSMC N5", year: 2020, die_count: 1, gpu_cores: 4, clock_mhz: 1278, l2_kb: 512, slc_mb: 16, mem_type: "LPDDR4X-4266", bus_bits: 64, bw_x10: 341, bw_quoted: 34, bw_sust: 29, slc_bw: 100, bw_conf: .Measured, sram_conf: .Measured, clock_conf: .Measured })
+        .A15 => chip_build(ChipRow { model: .A15, id: "a15", name: "Apple A15 Bionic", gpu_gen: 14, gpu_arch: "applegpu_g14p", node: "TSMC N5P", year: 2021, die_count: 1, gpu_cores: 5, clock_mhz: 1338, l2_kb: 512, slc_mb: 32, mem_type: "LPDDR4X-4266", bus_bits: 64, bw_x10: 341, bw_quoted: 34, bw_sust: 29, slc_bw: 110, bw_conf: .Measured, sram_conf: .Measured, clock_conf: .Measured })
+        .A16 => chip_build(ChipRow { model: .A16, id: "a16", name: "Apple A16 Bionic", gpu_gen: 14, gpu_arch: "applegpu_g14p", node: "TSMC N4", year: 2022, die_count: 1, gpu_cores: 5, clock_mhz: 1398, l2_kb: 512, slc_mb: 32, mem_type: "LPDDR5-6400", bus_bits: 64, bw_x10: 512, bw_quoted: 51, bw_sust: 44, slc_bw: 140, bw_conf: .Measured, sram_conf: .Measured, clock_conf: .Measured })
+        .A17Pro => chip_build(ChipRow { model: .A17Pro, id: "a17-pro", name: "Apple A17 Pro", gpu_gen: 15, gpu_arch: "applegpu_g15p", node: "TSMC N3B", year: 2023, die_count: 1, gpu_cores: 6, clock_mhz: 1398, l2_kb: 1024, slc_mb: 24, mem_type: "LPDDR5-6400", bus_bits: 64, bw_x10: 512, bw_quoted: 51, bw_sust: 44, slc_bw: 150, bw_conf: .Measured, sram_conf: .Measured, clock_conf: .Measured })
+        .A18 => chip_build(ChipRow { model: .A18, id: "a18", name: "Apple A18", gpu_gen: 16, gpu_arch: "applegpu_g16p", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 5, clock_mhz: 1470, l2_kb: 1024, slc_mb: 24, mem_type: "LPDDR5X-7500", bus_bits: 64, bw_x10: 600, bw_quoted: 60, bw_sust: 51, slc_bw: 170, bw_conf: .Measured, sram_conf: .Estimated, clock_conf: .Measured })
+        .A18Pro => chip_build(ChipRow { model: .A18Pro, id: "a18-pro", name: "Apple A18 Pro", gpu_gen: 16, gpu_arch: "applegpu_g16p", node: "TSMC N3E", year: 2024, die_count: 1, gpu_cores: 6, clock_mhz: 1470, l2_kb: 1024, slc_mb: 24, mem_type: "LPDDR5X-7500", bus_bits: 64, bw_x10: 600, bw_quoted: 60, bw_sust: 51, slc_bw: 180, bw_conf: .Measured, sram_conf: .Estimated, clock_conf: .Measured })
+        .A19 => chip_build(ChipRow { model: .A19, id: "a19", name: "Apple A19", gpu_gen: 17, gpu_arch: "applegpu_g17p", node: "TSMC N3P", year: 2025, die_count: 1, gpu_cores: 5, clock_mhz: 1578, l2_kb: 1024, slc_mb: 32, mem_type: "LPDDR5X-8533", bus_bits: 64, bw_x10: 683, bw_quoted: 68, bw_sust: 58, slc_bw: 200, bw_conf: .Estimated, sram_conf: .Estimated, clock_conf: .Estimated })
+        .A19Pro => chip_build(ChipRow { model: .A19Pro, id: "a19-pro", name: "Apple A19 Pro", gpu_gen: 17, gpu_arch: "applegpu_g17p", node: "TSMC N3P", year: 2025, die_count: 1, gpu_cores: 6, clock_mhz: 1578, l2_kb: 1024, slc_mb: 32, mem_type: "LPDDR5X-9600", bus_bits: 64, bw_x10: 758, bw_quoted: 76, bw_sust: 64, slc_bw: 220, bw_conf: .Estimated, sram_conf: .Estimated, clock_conf: .Estimated })
+        .A20 => chip_build(ChipRow { model: .A20, id: "a20", name: "Apple A20", gpu_gen: 18, gpu_arch: "applegpu_g18p", node: "TSMC N2", year: 2026, die_count: 1, gpu_cores: 6, clock_mhz: 1620, l2_kb: 1024, slc_mb: 32, mem_type: "LPDDR5X-9600", bus_bits: 64, bw_x10: 758, bw_quoted: 76, bw_sust: 64, slc_bw: 230, bw_conf: .Estimated, sram_conf: .Estimated, clock_conf: .Estimated })
+        .A20Pro => chip_build(ChipRow { model: .A20Pro, id: "a20-pro", name: "Apple A20 Pro", gpu_gen: 18, gpu_arch: "applegpu_g18p", node: "TSMC N2", year: 2026, die_count: 1, gpu_cores: 7, clock_mhz: 1620, l2_kb: 1024, slc_mb: 32, mem_type: "LPDDR5X-9600", bus_bits: 96, bw_x10: 1152, bw_quoted: 115, bw_sust: 98, slc_bw: 250, bw_conf: .Estimated, sram_conf: .Estimated, clock_conf: .Estimated })
+    }
+}
+
+/// Resolves the effective `ChipSpec` from compilation options (`chip`, then `arch`, then `gpu_family`).
+pub fn effective_chip_spec(opts: Options) -> ChipSpec {
+    if !(opts.chip is .Any) {
+        return opts.chip.spec()
+    }
+    if opts.arch is .AppleGpuG { gen, variant } {
+        if chip_from_gpu_arch(gen, variant) is .Some(cm) {
+            return cm.spec()
+        }
+    }
+    default_chip_for_family(opts.gpu_family).spec()
+}
+
+priv fn chip_collapse_sep(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '_' || c == '-' || c == '/' || c == '(' || c == ')' {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_dash = false
+        }
+    }
+    let res = bytes_into_text(move out)
+    if res.ends_with("-") {
+        let sub: view str = res[0..(res.len() - 1)]
+        sub.to_owned()
+    } else {
+        res
+    }
+}
+
+priv fn chip_strip_prefix(s: str, pre: str) -> Option<str> {
+    if s.starts_with(pre) && s.len() >= pre.len() {
+        let sub: view str = s[pre.len()..]
+        .Some(sub.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn chip_strip_suffix(s: str, suf: str) -> Option<str> {
+    if s.ends_with(suf) && s.len() >= suf.len() {
+        let sub: view str = s[0..(s.len() - suf.len())]
+        .Some(sub.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn chip_canonicalize(text: str) -> str {
+    let s = chip_collapse_sep(ascii_lower(text.trim()))
+    if chip_strip_prefix(s, "apple-") is .Some(rest) {
+        s = rest
+    }
+    let split = s.replace("ultra", "-ultra-").replace("max", "-max-").replace("pro", "-pro-")
+    s = chip_collapse_sep(split)
+    while s.contains("-bionic-") {
+        s = s.replace("-bionic-", "-")
+    }
+    let trimmed = true
+    while trimmed {
+        trimmed = false
+        if chip_strip_suffix(s, "-gpu") is .Some(next) {
+            s = next
+            trimmed = true
+        } else if chip_strip_suffix(s, "-cores") is .Some(next) {
+            s = next
+            trimmed = true
+        } else if chip_strip_suffix(s, "-core") is .Some(next) {
+            s = next
+            trimmed = true
+        } else if chip_strip_suffix(s, "-bionic") is .Some(next) {
+            s = next
+            trimmed = true
+        }
+    }
+    if s.len() >= 3 && s.byte(s.len() - 1) == 'c' {
+        let d = s.len() - 1
+        while d > 0 && s.byte(d - 1) >= '0' && s.byte(d - 1) <= '9' {
+            d -= 1
+        }
+        if d < s.len() - 1 && d > 0 && s.byte(d - 1) == '-' {
+            if chip_strip_suffix(s, "c") is .Some(next) {
+                s = next
+            }
+        }
+    }
+    s
+}
+
+/// Parses a CLI chip name, binned alias (e.g. `m4-max-32`, `m3-ultra-80c`), or marketing name.
+pub fn parse_chip_model(text: str) -> Option<ChipModel> {
+    let raw = ascii_lower(text.trim())
+    if raw == "any" || raw == "default" { return .Some(.Any) }
+    if raw.is_empty() { return .None }
+    let s = chip_canonicalize(raw)
+
+    // M1
+    if s == "m1-7" { return .Some(.M1_7c) }
+    if s == "m1" || s == "m1-8" { return .Some(.M1) }
+    if s == "m1-pro-14" { return .Some(.M1Pro_14c) }
+    if s == "m1-pro" || s == "m1-pro-16" { return .Some(.M1Pro) }
+    if s == "m1-max-24" { return .Some(.M1Max_24c) }
+    if s == "m1-max" || s == "m1-max-32" { return .Some(.M1Max) }
+    if s == "m1-ultra-48" { return .Some(.M1Ultra_48c) }
+    if s == "m1-ultra" || s == "m1-ultra-64" { return .Some(.M1Ultra) }
+
+    // M2
+    if s == "m2-8" { return .Some(.M2_8c) }
+    if s == "m2" || s == "m2-10" { return .Some(.M2) }
+    if s == "m2-pro-16" { return .Some(.M2Pro_16c) }
+    if s == "m2-pro" || s == "m2-pro-19" { return .Some(.M2Pro) }
+    if s == "m2-max-30" { return .Some(.M2Max_30c) }
+    if s == "m2-max" || s == "m2-max-38" { return .Some(.M2Max) }
+    if s == "m2-ultra-60" { return .Some(.M2Ultra_60c) }
+    if s == "m2-ultra" || s == "m2-ultra-76" { return .Some(.M2Ultra) }
+
+    // M3
+    if s == "m3-8" { return .Some(.M3_8c) }
+    if s == "m3" || s == "m3-10" { return .Some(.M3) }
+    if s == "m3-pro-14" { return .Some(.M3Pro_14c) }
+    if s == "m3-pro" || s == "m3-pro-18" { return .Some(.M3Pro) }
+    if s == "m3-max-30" { return .Some(.M3Max_30c) }
+    if s == "m3-max" || s == "m3-max-40" { return .Some(.M3Max) }
+    if s == "m3-ultra-60" { return .Some(.M3Ultra_60c) }
+    if s == "m3-ultra" || s == "m3-ultra-80" { return .Some(.M3Ultra) }
+
+    // M4
+    if s == "m4" || s == "m4-10" { return .Some(.M4) }
+    if s == "m4-pro-16" { return .Some(.M4Pro_16c) }
+    if s == "m4-pro" || s == "m4-pro-20" { return .Some(.M4Pro) }
+    if s == "m4-max-32" { return .Some(.M4Max_32c) }
+    if s == "m4-max" || s == "m4-max-40" { return .Some(.M4Max) }
+
+    // M5
+    if s == "m5-8" { return .Some(.M5_8c) }
+    if s == "m5" || s == "m5-10" { return .Some(.M5) }
+    if s == "m5-pro-16" { return .Some(.M5Pro_16c) }
+    if s == "m5-pro" || s == "m5-pro-20" { return .Some(.M5Pro) }
+    if s == "m5-max-32" { return .Some(.M5Max_32c) }
+    if s == "m5-max" || s == "m5-max-40" { return .Some(.M5Max) }
+    if s == "m5-ultra-64" { return .Some(.M5Ultra_64c) }
+    if s == "m5-ultra" || s == "m5-ultra-80" { return .Some(.M5Ultra) }
+
+    // M6
+    if s == "m6" || s == "m6-12" { return .Some(.M6) }
+
+    // A-series
+    if s == "a14" || s == "a14-4" { return .Some(.A14) }
+    if s == "a15" || s == "a15-5" { return .Some(.A15) }
+    if s == "a16" || s == "a16-5" { return .Some(.A16) }
+    if s == "a17" || s == "a17-pro" || s == "a17-pro-6" { return .Some(.A17Pro) }
+    if s == "a18" || s == "a18-5" { return .Some(.A18) }
+    if s == "a18-pro" || s == "a18-pro-6" { return .Some(.A18Pro) }
+    if s == "a19" || s == "a19-5" { return .Some(.A19) }
+    if s == "a19-pro" || s == "a19-pro-6" { return .Some(.A19Pro) }
+    if s == "a20" || s == "a20-6" { return .Some(.A20) }
+    if s == "a20-pro" || s == "a20-pro-7" { return .Some(.A20Pro) }
+    .None
+}
+
+priv fn chip_pick_bin(gpu_cores: u32, binned_max: u32, binned: ChipModel, full: ChipModel) -> Option<ChipModel> {
+    if gpu_cores > 0 && gpu_cores <= binned_max {
+        .Some(binned)
+    } else {
+        .Some(full)
+    }
+}
+
+/// Maps a host CPU/GPU brand string (e.g. `Apple M3 Ultra`) and GPU core count (`0` if unknown)
+/// to the matching `ChipModel`.
+pub fn detect_chip_model(brand: str, gpu_cores: u32) -> Option<ChipModel> {
+    let raw_norm = chip_collapse_sep(ascii_lower(brand.trim()))
+    if raw_norm.is_empty() { return .None }
+    let raw_p = "-$raw_norm-"
+    if !raw_p.contains("-apple-") { return .None }
+    let norm = chip_canonicalize(brand)
+    if norm.is_empty() { return .None }
+    if gpu_cores == 0 {
+        if parse_chip_model(brand) is .Some(cm) {
+            if !(cm is .Any) {
+                return .Some(cm)
+            }
+        }
+    }
+    let p = "-$norm-"
+
+    // Reject unmodeled higher tiers instead of silently downgrading to the base chip.
+    if p.contains("-m6-pro-") || p.contains("-m6-max-") || p.contains("-m6-ultra-")
+        || p.contains("-m4-ultra-") || p.contains("-a20-max-") || p.contains("-a20-ultra-")
+    {
+        return .None
+    }
+
+    // M6
+    if p.contains("-m6-") { return .Some(.M6) }
+
+    // M5
+    if p.contains("-m5-ultra-") { return chip_pick_bin(gpu_cores, 64, .M5Ultra_64c, .M5Ultra) }
+    if p.contains("-m5-max-") { return chip_pick_bin(gpu_cores, 32, .M5Max_32c, .M5Max) }
+    if p.contains("-m5-pro-") { return chip_pick_bin(gpu_cores, 16, .M5Pro_16c, .M5Pro) }
+    if p.contains("-m5-") { return chip_pick_bin(gpu_cores, 8, .M5_8c, .M5) }
+
+    // M4
+    if p.contains("-m4-max-") { return chip_pick_bin(gpu_cores, 32, .M4Max_32c, .M4Max) }
+    if p.contains("-m4-pro-") { return chip_pick_bin(gpu_cores, 16, .M4Pro_16c, .M4Pro) }
+    if p.contains("-m4-") { return .Some(.M4) }
+
+    // M3
+    if p.contains("-m3-ultra-") { return chip_pick_bin(gpu_cores, 60, .M3Ultra_60c, .M3Ultra) }
+    if p.contains("-m3-max-") { return chip_pick_bin(gpu_cores, 30, .M3Max_30c, .M3Max) }
+    if p.contains("-m3-pro-") { return chip_pick_bin(gpu_cores, 14, .M3Pro_14c, .M3Pro) }
+    if p.contains("-m3-") { return chip_pick_bin(gpu_cores, 8, .M3_8c, .M3) }
+
+    // M2
+    if p.contains("-m2-ultra-") { return chip_pick_bin(gpu_cores, 60, .M2Ultra_60c, .M2Ultra) }
+    if p.contains("-m2-max-") { return chip_pick_bin(gpu_cores, 30, .M2Max_30c, .M2Max) }
+    if p.contains("-m2-pro-") { return chip_pick_bin(gpu_cores, 16, .M2Pro_16c, .M2Pro) }
+    if p.contains("-m2-") { return chip_pick_bin(gpu_cores, 8, .M2_8c, .M2) }
+
+    // M1
+    if p.contains("-m1-ultra-") { return chip_pick_bin(gpu_cores, 48, .M1Ultra_48c, .M1Ultra) }
+    if p.contains("-m1-max-") { return chip_pick_bin(gpu_cores, 24, .M1Max_24c, .M1Max) }
+    if p.contains("-m1-pro-") { return chip_pick_bin(gpu_cores, 14, .M1Pro_14c, .M1Pro) }
+    if p.contains("-m1-") { return chip_pick_bin(gpu_cores, 7, .M1_7c, .M1) }
+
+    // A-series
+    if p.contains("-a20-pro-") { return .Some(.A20Pro) }
+    if p.contains("-a20-") { return .Some(.A20) }
+    if p.contains("-a19-pro-") { return .Some(.A19Pro) }
+    if p.contains("-a19-") { return .Some(.A19) }
+    if p.contains("-a18-pro-") { return .Some(.A18Pro) }
+    if p.contains("-a18-") { return .Some(.A18) }
+    if p.contains("-a17-pro-") || p.contains("-a17-") { return .Some(.A17Pro) }
+    if p.contains("-a16-") { return .Some(.A16) }
+    if p.contains("-a15-") { return .Some(.A15) }
+    if p.contains("-a14-") { return .Some(.A14) }
+    .None
+}
+
+priv fn chip_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn chip_ceil_div(n: u64, d: u64) -> u64 {
+    if d == 0 || n == 0 { return 0 }
+    ((n - 1) / d) + 1
+}
+
+priv fn chip_scale_div_1000(cores: u32, clock_mhz: u32, per_cycle: u32) -> u64 {
+    let mhz_total = cores.to_u64() * clock_mhz.to_u64()
+    let factor = per_cycle.to_u64()
+    let q = mhz_total / 1000
+    let r = mhz_total % 1000
+    let rem_term = (r * factor + 500) / 1000
+    if factor > 0 && q > (std.u64.MAX - rem_term) / factor {
+        std.u64.MAX
+    } else {
+        q * factor + rem_term
+    }
+}
+
+priv fn chip_ratio_scaled(num: u64, scale: u64, den: u64) -> u64 {
+    if den == 0 || num == 0 || scale == 0 { return 0 }
+    let half = den / 2
+    if num > (std.u64.MAX - half) / scale {
+        let q = num / den
+        let r = num % den
+        if q > std.u64.MAX / scale {
+            std.u64.MAX
+        } else {
+            let hi = q * scale
+            let lo = if r <= (std.u64.MAX - half) / scale {
+                (r * scale + half) / den
+            } else {
+                let d2 = den / scale
+                if d2 == 0 { 0 } else { r / d2 }
+            }
+            if hi > std.u64.MAX - lo { std.u64.MAX } else { hi + lo }
+        }
+    } else {
+        (num * scale + half) / den
+    }
+}
+
+/// Theoretical peak FP32 throughput in GFLOP/s (rounded to nearest integer).
+pub fn ChipSpec.peak_fp32_gflops(s: ChipSpec) -> u64 {
+    chip_scale_div_1000(s.gpu_cores, s.gpu_clock_mhz, s.fp32_ops_per_cycle_per_core)
+}
+
+/// Theoretical peak FP16 throughput in GFLOP/s (rounded to nearest integer).
+pub fn ChipSpec.peak_fp16_gflops(s: ChipSpec) -> u64 {
+    chip_scale_div_1000(s.gpu_cores, s.gpu_clock_mhz, s.fp16_ops_per_cycle_per_core)
+}
+
+/// Theoretical peak FP16 matrix / Neural Accelerator throughput in GFLOP/s.
+pub fn ChipSpec.peak_matrix_fp16_gflops(s: ChipSpec) -> u64 {
+    chip_scale_div_1000(s.gpu_cores, s.gpu_clock_mhz, s.matrix_fp16_ops_per_cycle_per_core)
+}
+
+/// Theoretical peak FP8 matrix / Neural Accelerator throughput in GFLOP/s (estimated).
+pub fn ChipSpec.peak_matrix_fp8_gflops(s: ChipSpec) -> u64 {
+    chip_scale_div_1000(s.gpu_cores, s.gpu_clock_mhz, s.matrix_fp8_ops_per_cycle_per_core)
+}
+
+/// Aggregate peak GPU L2 bandwidth in GB/s (rounded to nearest integer).
+pub fn ChipSpec.l2_bw_gbps(s: ChipSpec) -> u64 {
+    chip_scale_div_1000(s.gpu_cores, s.gpu_clock_mhz, s.l2_bw_bytes_per_cycle_per_core)
+}
+
+/// FP32 DRAM roofline ridge point in tenths of a FLOP/byte (`peak_fp32 / peak_dram * 10`).
+pub fn ChipSpec.dram_ridge_fp32_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_fp32_gflops(), 100, s.dram_bw_gbps_x10)
+}
+
+/// FP16 DRAM roofline ridge point in tenths of a FLOP/byte (`peak_fp16 / peak_dram * 10`).
+pub fn ChipSpec.dram_ridge_fp16_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_fp16_gflops(), 100, s.dram_bw_gbps_x10)
+}
+
+/// FP32 SLC roofline ridge point in tenths of a FLOP/byte (`peak_fp32 / slc_bw * 10`).
+pub fn ChipSpec.slc_ridge_fp32_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_fp32_gflops(), 10, s.slc_bw_gbps)
+}
+
+/// FP32 GPU L2 roofline ridge point in tenths of a FLOP/byte (`peak_fp32 / l2_bw * 10`).
+pub fn ChipSpec.l2_ridge_fp32_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_fp32_gflops(), 10, s.l2_bw_gbps())
+}
+
+/// FP16 SLC roofline ridge point in tenths of a FLOP/byte (`peak_fp16 / slc_bw * 10`).
+pub fn ChipSpec.slc_ridge_fp16_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_fp16_gflops(), 10, s.slc_bw_gbps)
+}
+
+/// FP16 GPU L2 roofline ridge point in tenths of a FLOP/byte (`peak_fp16 / l2_bw * 10`).
+pub fn ChipSpec.l2_ridge_fp16_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_fp16_gflops(), 10, s.l2_bw_gbps())
+}
+
+/// FP16 matrix DRAM roofline ridge point in tenths of a FLOP/byte (`peak_matrix_fp16 / peak_dram * 10`).
+pub fn ChipSpec.dram_ridge_matrix_fp16_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_matrix_fp16_gflops(), 100, s.dram_bw_gbps_x10)
+}
+
+/// FP8 matrix DRAM roofline ridge point in tenths of a FLOP/byte (`peak_matrix_fp8 / peak_dram * 10`).
+pub fn ChipSpec.dram_ridge_matrix_fp8_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_matrix_fp8_gflops(), 100, s.dram_bw_gbps_x10)
+}
+
+/// FP16 matrix SLC roofline ridge point in tenths of a FLOP/byte (`peak_matrix_fp16 / slc_bw * 10`).
+pub fn ChipSpec.slc_ridge_matrix_fp16_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_matrix_fp16_gflops(), 10, s.slc_bw_gbps)
+}
+
+/// FP8 matrix SLC roofline ridge point in tenths of a FLOP/byte (`peak_matrix_fp8 / slc_bw * 10`).
+pub fn ChipSpec.slc_ridge_matrix_fp8_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_matrix_fp8_gflops(), 10, s.slc_bw_gbps)
+}
+
+/// FP16 matrix GPU L2 roofline ridge point in tenths of a FLOP/byte (`peak_matrix_fp16 / l2_bw * 10`).
+pub fn ChipSpec.l2_ridge_matrix_fp16_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_matrix_fp16_gflops(), 10, s.l2_bw_gbps())
+}
+
+/// FP8 matrix GPU L2 roofline ridge point in tenths of a FLOP/byte (`peak_matrix_fp8 / l2_bw * 10`).
+pub fn ChipSpec.l2_ridge_matrix_fp8_x10(s: ChipSpec) -> u64 {
+    chip_ratio_scaled(s.peak_matrix_fp8_gflops(), 10, s.l2_bw_gbps())
+}
+
+/// Maximum concurrently resident threadgroups on one GPU core given thread count,
+/// static threadgroup memory (bytes), and estimated 32-bit GPRs per thread.
+///
+/// Models SIMD-group rounding, 16-byte threadgroup memory alignment, 4-register allocation
+/// granularity, the 60 KB physical TG memory cap on G13/G14, and the unified Dynamic Caching
+/// register + threadgroup SRAM pool on G15+.
+pub fn ChipSpec.max_concurrent_tgs_per_core(s: ChipSpec, tg_threads: u64, static_tg_mem: u64, est_regs_32b: u64) -> u64 {
+    if tg_threads == 0 { return 0 }
+    if tg_threads > s.max_threads_per_tg.to_u64() { return 0 }
+    if static_tg_mem > s.tg_mem_max_per_tg_bytes { return 0 }
+
+    let sw = if s.simd_width == 0 { 32 } else { s.simd_width.to_u64() }
+    let max_res = s.max_resident_threads_per_core.to_u64()
+    if max_res == 0 { return 0 }
+
+    let simd_groups = chip_ceil_div(tg_threads, sw)
+    if simd_groups > max_res / sw { return 0 }
+    let alloc_threads = simd_groups * sw
+    let best = max_res / alloc_threads
+
+    let max_regs = s.max_regs_per_thread_32b.to_u64()
+    let clamped_regs = if max_regs > 0 { chip_min_u64(est_regs_32b, max_regs) } else { est_regs_32b }
+    let alloc_regs: u64 = if clamped_regs == 0 {
+        0
+    } else if clamped_regs > std.u64.MAX - 3 {
+        return 0
+    } else {
+        chip_ceil_div(clamped_regs, 4) * 4
+    }
+
+    let regs_per_tg_bytes: u64 = if alloc_regs == 0 {
+        0
+    } else if alloc_regs > std.u64.MAX / 4 {
+        return 0
+    } else {
+        let bytes_per_thread = alloc_regs * 4
+        if alloc_threads > std.u64.MAX / bytes_per_thread {
+            return 0
+        }
+        alloc_threads * bytes_per_thread
+    }
+
+    let aligned_tg_mem: u64 = if static_tg_mem == 0 {
+        0
+    } else {
+        let blocks = chip_ceil_div(static_tg_mem, 16)
+        if blocks > std.u64.MAX / 16 { return 0 }
+        blocks * 16
+    }
+
+    if aligned_tg_mem > 0 {
+        best = chip_min_u64(best, s.tg_mem_phys_per_core_bytes / aligned_tg_mem)
+    }
+
+    if s.has_dynamic_caching {
+        if regs_per_tg_bytes > std.u64.MAX - aligned_tg_mem { return 0 }
+        let pool_per_tg = regs_per_tg_bytes + aligned_tg_mem
+        if pool_per_tg > 0 {
+            best = chip_min_u64(best, s.reg_file_bytes_per_core / pool_per_tg)
+        }
+    } else if regs_per_tg_bytes > 0 {
+        best = chip_min_u64(best, s.reg_file_bytes_per_core / regs_per_tg_bytes)
+    }
+    best
+}
+
+/// Estimated per-core thread occupancy percentage (`0..=100`, floored).
+pub fn ChipSpec.occupancy_pct(s: ChipSpec, tg_threads: u64, static_tg_mem: u64, est_regs_32b: u64) -> u64 {
+    let max_res = s.max_resident_threads_per_core.to_u64()
+    if max_res == 0 { return 0 }
+    let tgs = s.max_concurrent_tgs_per_core(tg_threads, static_tg_mem, est_regs_32b)
+    let active = chip_min_u64(tgs * tg_threads, max_res)
+    chip_min_u64((active * 100) / max_res, 100)
+}
+
+/// Recommends a 1D power-of-two threadgroup size maximizing active threads per core
+/// (tie-breaking toward Apple's 256-thread sweet spot).
+pub fn ChipSpec.optimal_tg_size_1d(s: ChipSpec, static_tg_mem: u64, est_regs_32b: u64) -> u64 {
+    let sw = if s.simd_width == 0 { 32 } else { s.simd_width.to_u64() }
+    let max_tg = s.max_threads_per_tg.to_u64()
+    let fallback = if max_tg == 0 { 1 } else { chip_min_u64(sw, max_tg) }
+    let cands: Vec<u64> = [256, 512, 128, 1024, 64, 32]
+    let best_size = fallback
+    let best_active: u64 = 0
+    for cand in cands {
+        if cand > max_tg { continue }
+        let tgs = s.max_concurrent_tgs_per_core(cand, static_tg_mem, est_regs_32b)
+        let active = tgs * cand
+        if active > best_active {
+            best_active = active
+            best_size = cand
+        }
+    }
+    best_size
+}
+
+/// Recommends a 2D threadgroup shape `(width, height)` matching `optimal_tg_size_1d`.
+pub fn ChipSpec.optimal_tg_size_2d(s: ChipSpec, static_tg_mem: u64, est_regs_32b: u64) -> (u64, u64) {
+    let total = s.optimal_tg_size_1d(static_tg_mem, est_regs_32b)
+    if total == 1024 { return (32, 32) }
+    if total == 512 { return (32, 16) }
+    if total == 256 { return (16, 16) }
+    if total == 128 { return (16, 8) }
+    if total == 64 { return (8, 8) }
+    if total == 32 { return (8, 4) }
+    (total, 1)
+}
+
+priv fn chip_tile_fits(m: u64, n: u64, k: u64, elem_bytes: u64, buffers: u64, budget: u64) -> bool {
+    if elem_bytes == 0 || buffers == 0 || budget == 0 { return false }
+    let elems = (m + n) * k
+    if elems == 0 { return false }
+    if elem_bytes > budget / buffers { return false }
+    elems <= budget / (elem_bytes * buffers)
+}
+
+/// Recommends a GEMM tile `(M, N, K)` (multiples of 8 for `simdgroup_matrix` / MPP `matmul2d`)
+/// sized for double-buffered threadgroup staging within half of physical per-core TG SRAM.
+pub fn ChipSpec.optimal_tile_mnk(s: ChipSpec, elem_bytes: u64, use_neural_accel: bool) -> (u64, u64, u64) {
+    let eb = if elem_bytes == 0 { 4 } else { elem_bytes }
+    let half_phys = s.tg_mem_phys_per_core_bytes / 2
+    let budget = if half_phys > 0 {
+        chip_min_u64(s.tg_mem_max_per_tg_bytes, half_phys)
+    } else {
+        s.tg_mem_max_per_tg_bytes
+    }
+    if use_neural_accel && s.has_neural_accelerators {
+        if chip_tile_fits(64, 64, 64, eb, 2, budget) { return (64, 64, 64) }
+    }
+    if chip_tile_fits(64, 64, 32, eb, 2, budget) { return (64, 64, 32) }
+    if chip_tile_fits(64, 64, 16, eb, 2, budget) { return (64, 64, 16) }
+    if chip_tile_fits(32, 32, 16, eb, 2, budget) { return (32, 32, 16) }
+    if chip_tile_fits(16, 16, 8, eb, 2, budget) { return (16, 16, 8) }
+    if chip_tile_fits(16, 16, 8, eb, 1, budget) { return (16, 16, 8) }
+    (8, 8, 8)
+}
+
+priv fn chip_tile_fits_bits(m: u64, n: u64, k: u64, elem_bits: u64, has_scales: bool, buffers: u64, budget: u64) -> bool {
+    if elem_bits == 0 || buffers == 0 || budget == 0 { return false }
+    let elems = (m + n) * k
+    if elems == 0 { return false }
+    let per_buf_budget = budget / buffers
+    let data_bytes = if elem_bits >= 8 && elem_bits % 8 == 0 {
+        let eb = elem_bits / 8
+        if eb > per_buf_budget / elems { return false }
+        elems * eb
+    } else {
+        if elem_bits > std.u64.MAX / elems { return false }
+        chip_ceil_div(elems * elem_bits, 8)
+    }
+    let scale_bytes: u64 = if has_scales {
+        (m + n) * chip_ceil_div(k, 32)
+    } else {
+        0
+    }
+    data_bytes <= per_buf_budget && scale_bytes <= per_buf_budget - data_bytes
+}
+
+/// Query parameters for `ChipSpec.optimal_tile_mnk_bits`.
+@derive(Copy, Eq, Show)
+pub struct TileBitsQuery {
+    pub elem_bits: u64
+    pub has_scales: bool
+    pub use_neural_accel: bool
+}
+
+/// Recommends a GEMM tile `(M, N, K)` for sub-byte or block-scaled element types,
+/// enforcing `K >= 32` and `K % 32 == 0` when `q.elem_bits < 8 || q.has_scales`.
+pub fn ChipSpec.optimal_tile_mnk_bits(s: ChipSpec, q: TileBitsQuery) -> (u64, u64, u64) {
+    let bits = if q.elem_bits == 0 { 32 } else { q.elem_bits }
+    if !(bits < 8 || q.has_scales) {
+        return s.optimal_tile_mnk(chip_ceil_div(bits, 8), q.use_neural_accel)
+    }
+    let half_phys = s.tg_mem_phys_per_core_bytes / 2
+    let budget = if half_phys > 0 {
+        chip_min_u64(s.tg_mem_max_per_tg_bytes, half_phys)
+    } else {
+        s.tg_mem_max_per_tg_bytes
+    }
+    if q.use_neural_accel && s.has_neural_accelerators {
+        if chip_tile_fits_bits(64, 64, 64, bits, q.has_scales, 2, budget) { return (64, 64, 64) }
+    }
+    if chip_tile_fits_bits(64, 64, 32, bits, q.has_scales, 2, budget) { return (64, 64, 32) }
+    if chip_tile_fits_bits(32, 32, 32, bits, q.has_scales, 2, budget) { return (32, 32, 32) }
+    if chip_tile_fits_bits(16, 16, 32, bits, q.has_scales, 2, budget) { return (16, 16, 32) }
+    if chip_tile_fits_bits(16, 16, 32, bits, q.has_scales, 1, budget) { return (16, 16, 32) }
+    (16, 8, 32)
+}
+
+/// Recommends an MSL vector load/store width (`1`, `2`, or `4`) targeting 128-bit per-thread access.
+pub fn ChipSpec.optimal_vec_width(s: ChipSpec, elem_bytes: u64) -> u64 {
+    if elem_bytes == 0 { return 1 }
+    let sector = if s.cache_sector_bytes == 0 { 16 } else { s.cache_sector_bytes }
+    let target_bytes = chip_min_u64(16, sector)
+    let raw = target_bytes / elem_bytes
+    if raw >= 4 {
+        4
+    } else if raw >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn chip_push_fixed1(mut out: std.bytes.Bytes, val_x10: u64) {
+    out.push_u64(val_x10 / 10)
+    out.push_byte('.')
+    out.push_u64(val_x10 % 10)
+}
+
+priv fn chip_fixed1_str(val_x10: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    chip_push_fixed1(mut b, val_x10)
+    bytes_into_text(move b)
+}
+
+priv fn chip_tflops_str(gflops: u64) -> str {
+    let x10 = if gflops <= std.u64.MAX - 50 { (gflops + 50) / 100 } else { gflops / 100 }
+    chip_fixed1_str(x10)
+}
+
+priv fn chip_bytes_str(bytes: u64) -> str {
+    let mb: u64 = 1024 * 1024
+    if bytes >= mb && bytes % mb == 0 {
+        "${bytes / mb} MB"
+    } else if bytes >= 1024 && bytes % 1024 == 0 {
+        "${bytes / 1024} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+priv fn chip_conf_char(c: SpecConfidence) -> u8 {
+    match c {
+        .Official => 'O'
+        .Measured => 'M'
+        .Estimated => 'E'
+    }
+}
+
+priv fn chip_push_left(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+}
+
+priv fn chip_push_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_str(s)
+}
+
+priv fn chip_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Formats all 48 Apple Silicon GPU specifications as an aligned ASCII table.
+pub fn format_chips_table() -> str {
+    let out = std.bytes.Bytes.new()
+    chip_push_left(mut out, "ID", 14)
+    chip_push_left(mut out, "Family", 9)
+    chip_push_left(mut out, "Gen", 5)
+    chip_push_right(mut out, "Cores", 5)
+    out.push_str("  ")
+    chip_push_right(mut out, "Clock", 8)
+    out.push_str("  ")
+    chip_push_right(mut out, "FP32 TF", 7)
+    out.push_str("  ")
+    chip_push_right(mut out, "FP16 TF", 7)
+    out.push_str("  ")
+    chip_push_right(mut out, "Mat TF", 6)
+    out.push_str("  ")
+    chip_push_right(mut out, "DRAM GB/s", 9)
+    out.push_str("  ")
+    chip_push_left(mut out, "Bus/Mem", 20)
+    chip_push_right(mut out, "L2", 6)
+    out.push_str("  ")
+    chip_push_right(mut out, "SLC", 5)
+    out.push_str("  ")
+    chip_push_right(mut out, "Reg/Core", 8)
+    out.push_str("  ")
+    chip_push_right(mut out, "Ridge", 5)
+    out.push_str("  ")
+    chip_push_left(mut out, "DC/NA", 7)
+    out.push_str("Conf\n")
+    for _ in 0..146 {
+        out.push_byte('-')
+    }
+    out.push_byte('\n')
+
+    let models = all_chip_models()
+    for m in models {
+        let s = m.spec()
+        let bus_mem = "${s.mem_bus_bits}b ${s.mem_type}"
+        let dc_na = if s.has_dynamic_caching {
+            if s.has_neural_accelerators { "Y/Y" } else { "Y/N" }
+        } else {
+            "N/N"
+        }
+        chip_push_left(mut out, s.id, 14)
+        chip_push_left(mut out, s.family.canonical_name(), 9)
+        chip_push_left(mut out, "G${s.gpu_gen}", 5)
+        chip_push_right(mut out, std.text.show(s.gpu_cores), 5)
+        out.push_str("  ")
+        chip_push_right(mut out, "${s.gpu_clock_mhz} MHz", 8)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_tflops_str(s.peak_fp32_gflops()), 7)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_tflops_str(s.peak_fp16_gflops()), 7)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_tflops_str(s.peak_matrix_fp16_gflops()), 6)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_fixed1_str(s.dram_bw_gbps_x10), 9)
+        out.push_str("  ")
+        chip_push_left(mut out, bus_mem, 20)
+        chip_push_right(mut out, chip_bytes_str(s.gpu_l2_bytes), 6)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_bytes_str(s.slc_bytes), 5)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_bytes_str(s.reg_file_bytes_per_core), 8)
+        out.push_str("  ")
+        chip_push_right(mut out, chip_fixed1_str(s.dram_ridge_fp32_x10()), 5)
+        out.push_str("  ")
+        chip_push_left(mut out, dc_na, 7)
+        out.push_byte(chip_conf_char(s.bw_confidence))
+        out.push_byte('/')
+        out.push_byte(chip_conf_char(s.sram_confidence))
+        out.push_byte('/')
+        out.push_byte(chip_conf_char(s.clock_confidence))
+        out.push_byte('\n')
+    }
+    out.push_str("\nNote: Ridge = peak FP32 / peak DRAM (FLOP/B); DC/NA = Dynamic Caching / Neural Accelerators; Conf = bw/sram/clock (O=official, M=measured, E=estimated).\n")
+    bytes_into_text(move out)
+}
+
+/// Formats all 48 Apple Silicon GPU specifications as a valid RFC 8259 JSON array.
+pub fn format_chips_json() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let models = all_chip_models()
+    for i in 0..models.len() {
+        if i > 0 { out.push_byte(',') }
+        let s = models[i].spec()
+        let peak_fp32 = s.peak_fp32_gflops()
+        let peak_fp16 = s.peak_fp16_gflops()
+        let peak_mat = s.peak_matrix_fp16_gflops()
+        let peak_mat_fp8 = s.peak_matrix_fp8_gflops()
+        let l2_bw = s.l2_bw_gbps()
+        let r_dram_32 = s.dram_ridge_fp32_x10()
+        let r_dram_16 = s.dram_ridge_fp16_x10()
+        let r_slc_32 = s.slc_ridge_fp32_x10()
+        let r_l2_32 = s.l2_ridge_fp32_x10()
+        let tg_1d = s.optimal_tg_size_1d(0, 64)
+        let tg_2d = s.optimal_tg_size_2d(0, 64)
+        let occ_pct = s.occupancy_pct(tg_1d, 0, 64)
+        let tile = s.optimal_tile_mnk(2, s.has_neural_accelerators)
+        let vec_w = s.optimal_vec_width(4)
+
+        out.push_str("{\"id\":")
+        diag_json_str(mut out, s.id)
+        out.push_str(",\"name\":")
+        diag_json_str(mut out, s.name)
+        out.push_str(",\"family\":")
+        diag_json_str(mut out, s.family.canonical_name())
+        out.push_str(",\"family_mtl\":")
+        diag_json_str(mut out, s.family.mtl_enum_name())
+        out.push_str(",\"gpu_gen\":")
+        out.push_u64(s.gpu_gen.to_u64())
+        out.push_str(",\"gpu_arch\":")
+        diag_json_str(mut out, s.gpu_arch)
+        out.push_str(",\"node\":")
+        diag_json_str(mut out, s.node)
+        out.push_str(",\"year\":")
+        out.push_u64(s.year.to_u64())
+        out.push_str(",\"die_count\":")
+        out.push_u64(s.die_count.to_u64())
+        out.push_str(",\"gpu_cores\":")
+        out.push_u64(s.gpu_cores.to_u64())
+        out.push_str(",\"eus_per_core\":")
+        out.push_u64(s.eus_per_core.to_u64())
+        out.push_str(",\"alus_per_core\":")
+        out.push_u64(s.alus_per_core.to_u64())
+        out.push_str(",\"simd_width\":")
+        out.push_u64(s.simd_width.to_u64())
+        out.push_str(",\"gpu_clock_mhz\":")
+        out.push_u64(s.gpu_clock_mhz.to_u64())
+        out.push_str(",\"max_threads_per_tg\":")
+        out.push_u64(s.max_threads_per_tg.to_u64())
+        out.push_str(",\"max_resident_threads_per_core\":")
+        out.push_u64(s.max_resident_threads_per_core.to_u64())
+        out.push_str(",\"max_regs_per_thread_32b\":")
+        out.push_u64(s.max_regs_per_thread_32b.to_u64())
+        out.push_str(",\"uniform_regs_32b\":")
+        out.push_u64(s.uniform_regs_32b.to_u64())
+        out.push_str(",\"reg_file_bytes_per_core\":")
+        out.push_u64(s.reg_file_bytes_per_core)
+        out.push_str(",\"tg_mem_max_per_tg_bytes\":")
+        out.push_u64(s.tg_mem_max_per_tg_bytes)
+        out.push_str(",\"tg_mem_phys_per_core_bytes\":")
+        out.push_u64(s.tg_mem_phys_per_core_bytes)
+        out.push_str(",\"tile_mem_max_bytes\":")
+        out.push_u64(s.tile_mem_max_bytes)
+        out.push_str(",\"l1_data_bytes_per_core\":")
+        out.push_u64(s.l1_data_bytes_per_core)
+        out.push_str(",\"cache_line_bytes\":")
+        out.push_u64(s.cache_line_bytes)
+        out.push_str(",\"cache_sector_bytes\":")
+        out.push_u64(s.cache_sector_bytes)
+        out.push_str(",\"constant_cache_bytes\":")
+        out.push_u64(s.constant_cache_bytes)
+        out.push_str(",\"gpu_l2_bytes\":")
+        out.push_u64(s.gpu_l2_bytes)
+        out.push_str(",\"slc_bytes\":")
+        out.push_u64(s.slc_bytes)
+        out.push_str(",\"mem_type\":")
+        diag_json_str(mut out, s.mem_type)
+        out.push_str(",\"mem_bus_bits\":")
+        out.push_u64(s.mem_bus_bits.to_u64())
+        out.push_str(",\"dram_bw_gbps_x10\":")
+        out.push_u64(s.dram_bw_gbps_x10)
+        out.push_str(",\"dram_bw_gbps\":")
+        chip_push_fixed1(mut out, s.dram_bw_gbps_x10)
+        out.push_str(",\"dram_bw_quoted_gbps\":")
+        out.push_u64(s.dram_bw_quoted_gbps)
+        out.push_str(",\"dram_bw_sustained_gbps\":")
+        out.push_u64(s.dram_bw_sustained_gbps)
+        out.push_str(",\"l2_bw_bytes_per_cycle_per_core\":")
+        out.push_u64(s.l2_bw_bytes_per_cycle_per_core.to_u64())
+        out.push_str(",\"l2_bw_gbps\":")
+        out.push_u64(l2_bw)
+        out.push_str(",\"slc_bw_gbps\":")
+        out.push_u64(s.slc_bw_gbps)
+        out.push_str(",\"fp32_ops_per_cycle_per_core\":")
+        out.push_u64(s.fp32_ops_per_cycle_per_core.to_u64())
+        out.push_str(",\"fp16_ops_per_cycle_per_core\":")
+        out.push_u64(s.fp16_ops_per_cycle_per_core.to_u64())
+        out.push_str(",\"matrix_fp16_ops_per_cycle_per_core\":")
+        out.push_u64(s.matrix_fp16_ops_per_cycle_per_core.to_u64())
+        out.push_str(",\"matrix_bf16_ops_per_cycle_per_core\":")
+        out.push_u64(s.matrix_bf16_ops_per_cycle_per_core.to_u64())
+        out.push_str(",\"matrix_fp8_ops_per_cycle_per_core\":")
+        out.push_u64(s.matrix_fp8_ops_per_cycle_per_core.to_u64())
+        out.push_str(",\"matrix_int8_ops_per_cycle_per_core\":")
+        out.push_u64(s.matrix_int8_ops_per_cycle_per_core.to_u64())
+        out.push_str(",\"peak_fp32_gflops\":")
+        out.push_u64(peak_fp32)
+        out.push_str(",\"peak_fp16_gflops\":")
+        out.push_u64(peak_fp16)
+        out.push_str(",\"peak_matrix_fp16_gflops\":")
+        out.push_u64(peak_mat)
+        out.push_str(",\"peak_matrix_fp8_gflops\":")
+        out.push_u64(peak_mat_fp8)
+        out.push_str(",\"matrix_quant_ops_confidence\":\"Estimated\"")
+        out.push_str(",\"dram_ridge_fp32_x10\":")
+        out.push_u64(r_dram_32)
+        out.push_str(",\"dram_ridge_fp32\":")
+        chip_push_fixed1(mut out, r_dram_32)
+        out.push_str(",\"dram_ridge_fp16_x10\":")
+        out.push_u64(r_dram_16)
+        out.push_str(",\"dram_ridge_fp16\":")
+        chip_push_fixed1(mut out, r_dram_16)
+        out.push_str(",\"slc_ridge_fp32_x10\":")
+        out.push_u64(r_slc_32)
+        out.push_str(",\"slc_ridge_fp32\":")
+        chip_push_fixed1(mut out, r_slc_32)
+        out.push_str(",\"l2_ridge_fp32_x10\":")
+        out.push_u64(r_l2_32)
+        out.push_str(",\"l2_ridge_fp32\":")
+        chip_push_fixed1(mut out, r_l2_32)
+        out.push_str(",\"has_dynamic_caching\":")
+        chip_push_bool(mut out, s.has_dynamic_caching)
+        out.push_str(",\"has_hw_raytracing\":")
+        chip_push_bool(mut out, s.has_hw_raytracing)
+        out.push_str(",\"has_mesh_shaders\":")
+        chip_push_bool(mut out, s.has_mesh_shaders)
+        out.push_str(",\"has_neural_accelerators\":")
+        chip_push_bool(mut out, s.has_neural_accelerators)
+        out.push_str(",\"has_native_fp8\":")
+        chip_push_bool(mut out, s.has_native_fp8)
+        out.push_str(",\"bw_confidence\":")
+        diag_json_str(mut out, spec_confidence_str(s.bw_confidence))
+        out.push_str(",\"sram_confidence\":")
+        diag_json_str(mut out, spec_confidence_str(s.sram_confidence))
+        out.push_str(",\"clock_confidence\":")
+        diag_json_str(mut out, spec_confidence_str(s.clock_confidence))
+        out.push_str(",\"default_tg_size_1d\":")
+        out.push_u64(tg_1d)
+        out.push_str(",\"default_tg_size_2d\":[")
+        out.push_u64(tg_2d.0)
+        out.push_byte(',')
+        out.push_u64(tg_2d.1)
+        out.push_str("],\"default_occupancy_pct\":")
+        out.push_u64(occ_pct)
+        out.push_str(",\"default_tile_mnk_fp16\":[")
+        out.push_u64(tile.0)
+        out.push_byte(',')
+        out.push_u64(tile.1)
+        out.push_byte(',')
+        out.push_u64(tile.2)
+        out.push_str("],\"default_vec_width_fp32\":")
+        out.push_u64(vec_w)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    bytes_into_text(move out)
+}

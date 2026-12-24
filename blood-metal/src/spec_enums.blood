@@ -1,0 +1,346 @@
+namespace blood_metal
+
+/// Pixel data type specification from MSL Table 2.6 (§2.7).
+@derive(Copy, Eq, Show)
+pub struct PixelSpec {
+    pub bytes: u64
+    pub align: u64
+    pub lanes: u8
+    pub allow_half: bool
+    pub allow_float: bool
+}
+
+/// Looks up any of the 16 pixel data types in MSL Table 2.6.
+pub fn lookup_pixel_type(name: str) -> Option<(str, PixelSpec)> {
+    if name == "r8unorm" || name == "R8Unorm" {
+        return .Some(("r8unorm", PixelSpec { bytes: 1, align: 1, lanes: 1, allow_half: true, allow_float: true }))
+    }
+    if name == "r8snorm" || name == "R8Snorm" {
+        return .Some(("r8snorm", PixelSpec { bytes: 1, align: 1, lanes: 1, allow_half: true, allow_float: true }))
+    }
+    if name == "r16unorm" || name == "R16Unorm" {
+        return .Some(("r16unorm", PixelSpec { bytes: 2, align: 2, lanes: 1, allow_half: false, allow_float: true }))
+    }
+    if name == "r16snorm" || name == "R16Snorm" {
+        return .Some(("r16snorm", PixelSpec { bytes: 2, align: 2, lanes: 1, allow_half: false, allow_float: true }))
+    }
+    if name == "rg8unorm" || name == "Rg8Unorm" {
+        return .Some(("rg8unorm", PixelSpec { bytes: 2, align: 1, lanes: 2, allow_half: true, allow_float: true }))
+    }
+    if name == "rg8snorm" || name == "Rg8Snorm" {
+        return .Some(("rg8snorm", PixelSpec { bytes: 2, align: 1, lanes: 2, allow_half: true, allow_float: true }))
+    }
+    if name == "rg16unorm" || name == "Rg16Unorm" {
+        return .Some(("rg16unorm", PixelSpec { bytes: 4, align: 2, lanes: 2, allow_half: false, allow_float: true }))
+    }
+    if name == "rg16snorm" || name == "Rg16Snorm" {
+        return .Some(("rg16snorm", PixelSpec { bytes: 4, align: 2, lanes: 2, allow_half: false, allow_float: true }))
+    }
+    if name == "rgba8unorm" || name == "Rgba8Unorm" {
+        return .Some(("rgba8unorm", PixelSpec { bytes: 4, align: 1, lanes: 4, allow_half: true, allow_float: true }))
+    }
+    if name == "srgba8unorm" || name == "Srgba8Unorm" {
+        return .Some(("srgba8unorm", PixelSpec { bytes: 4, align: 1, lanes: 4, allow_half: true, allow_float: true }))
+    }
+    if name == "rgba8snorm" || name == "Rgba8Snorm" {
+        return .Some(("rgba8snorm", PixelSpec { bytes: 4, align: 1, lanes: 4, allow_half: true, allow_float: true }))
+    }
+    if name == "rgba16unorm" || name == "Rgba16Unorm" {
+        return .Some(("rgba16unorm", PixelSpec { bytes: 8, align: 2, lanes: 4, allow_half: false, allow_float: true }))
+    }
+    if name == "rgba16snorm" || name == "Rgba16Snorm" {
+        return .Some(("rgba16snorm", PixelSpec { bytes: 8, align: 2, lanes: 4, allow_half: false, allow_float: true }))
+    }
+    if name == "rgb10a2" || name == "Rgb10A2" {
+        return .Some(("rgb10a2", PixelSpec { bytes: 4, align: 4, lanes: 4, allow_half: true, allow_float: true }))
+    }
+    if name == "rg11b10f" || name == "Rg11B10f" {
+        return .Some(("rg11b10f", PixelSpec { bytes: 4, align: 4, lanes: 3, allow_half: true, allow_float: true }))
+    }
+    if name == "rgb9e5" || name == "Rgb9E5" {
+        return .Some(("rgb9e5", PixelSpec { bytes: 4, align: 4, lanes: 3, allow_half: true, allow_float: true }))
+    }
+    .None
+}
+
+/// Packed numeric format specification from MSL Tables 2.14 & 2.17 (§2.21).
+@derive(Copy, Eq, Show)
+pub struct PackedFormatSpec {
+    pub bits: u64
+    pub step: u64
+    pub min_version: LanguageVersion
+}
+
+pub fn lookup_packed_format(name: str) -> Option<(str, PackedFormatSpec)> {
+    if name == "int4b_format" || name == "Int4b" {
+        return .Some(("int4b_format", PackedFormatSpec { bits: 4, step: 2, min_version: .Metal4_0 }))
+    }
+    if name == "uint4b_format" || name == "Uint4b" || name == "UInt4b" {
+        return .Some(("uint4b_format", PackedFormatSpec { bits: 4, step: 2, min_version: .Metal4_0 }))
+    }
+    if name == "int2b_format" || name == "Int2b" {
+        return .Some(("int2b_format", PackedFormatSpec { bits: 2, step: 4, min_version: .Metal4_1 }))
+    }
+    if name == "uint2b_format" || name == "Uint2b" || name == "UInt2b" {
+        return .Some(("uint2b_format", PackedFormatSpec { bits: 2, step: 4, min_version: .Metal4_1 }))
+    }
+    if name == "metal_fp4_e2m1_format" || name == "Fp4E2m1" || name == "Fp4" {
+        return .Some(("metal_fp4_e2m1_format", PackedFormatSpec { bits: 4, step: 2, min_version: .Metal4_1 }))
+    }
+    if name == "metal_fp8_e4m3_format" || name == "Fp8E4m3" || name == "Fp8" {
+        return .Some(("metal_fp8_e4m3_format", PackedFormatSpec { bits: 8, step: 1, min_version: .Metal4_1 }))
+    }
+    if name == "metal_fp8_e5m2_format" || name == "Fp8E5m2" {
+        return .Some(("metal_fp8_e5m2_format", PackedFormatSpec { bits: 8, step: 1, min_version: .Metal4_1 }))
+    }
+    if name == "metal_fp8_ue8m0_format" || name == "Fp8Ue8m0" || name == "Ue8m0" || name == "E8m0" {
+        return .Some(("metal_fp8_ue8m0_format", PackedFormatSpec { bits: 8, step: 1, min_version: .Metal4_1 }))
+    }
+    if name == "char" || name == "i8" || name == "Int8b" || name == "int8_t" || name == "signed char" {
+        return .Some(("char", PackedFormatSpec { bits: 8, step: 1, min_version: .Metal4_1 }))
+    }
+    if name == "uchar" || name == "u8" || name == "UInt8b" || name == "Uint8b" || name == "uint8_t" {
+        return .Some(("uchar", PackedFormatSpec { bits: 8, step: 1, min_version: .Metal4_1 }))
+    }
+    .None
+}
+
+/// Ray-tracing intersection tag minimum version from MSL Table 2.9 (§2.17.1).
+pub fn lookup_intersection_tag(name: str) -> Option<LanguageVersion> {
+    if name == "instancing" || name == "triangle_data" || name == "world_space_data" || name == "extended_limits" {
+        return .Some(.Metal2_3)
+    }
+    if name == "primitive_motion" || name == "instance_motion" {
+        return .Some(.Metal2_4)
+    }
+    if name == "curve_data" || name == "curve_type_round" || name == "curve_type_flat"
+        || name == "curve_type_linear" || name == "curve_type_bezier"
+        || name == "curve_type_catmull_rom" || name == "curve_type_bspline" || name == "curve_end_caps"
+        || name.starts_with("max_levels<")
+    {
+        return .Some(.Metal3_1)
+    }
+    if name == "intersection_function_buffer" || name == "user_data" {
+        return .Some(.Metal4_0)
+    }
+    .None
+}
+
+/// Converts a Blood or MSL enum name to its canonical MSL enum name.
+pub fn canonical_msl_enum(name: str) -> Option<str> {
+    if name == "IntersectionType" || name == "intersection_type" { return .Some("intersection_type") }
+    if name == "GeometryType" || name == "geometry_type" { return .Some("geometry_type") }
+    if name == "ForcedOpacity" || name == "forced_opacity" || name == "Opacity" || name == "opacity" { return .Some("forced_opacity") }
+    if name == "TriangleCullMode" || name == "triangle_cull_mode" { return .Some("triangle_cull_mode") }
+    if name == "Winding" || name == "winding" { return .Some("winding") }
+    if name == "OpacityCullMode" || name == "opacity_cull_mode" { return .Some("opacity_cull_mode") }
+    if name == "GeometryCullMode" || name == "geometry_cull_mode" { return .Some("geometry_cull_mode") }
+    if name == "CurveBasis" || name == "curve_basis" { return .Some("curve_basis") }
+    if name == "CurveType" || name == "curve_type" { return .Some("curve_type") }
+    if name == "CullMode" || name == "cull_mode" { return .Some("cull_mode") }
+    if name == "DepthClipMode" || name == "depth_clip_mode" { return .Some("depth_clip_mode") }
+    if name == "TriangleFillMode" || name == "triangle_fill_mode" { return .Some("triangle_fill_mode") }
+    if name == "PrimitiveType" || name == "primitive_type" { return .Some("primitive_type") }
+    if name == "VertexIndex" || name == "vertex_index" { return .Some("vertex_index") }
+    if name == "ImageblockDataRate" || name == "imageblock_data_rate" { return .Some("imageblock_data_rate") }
+    if name == "LogType" || name == "log_type" { return .Some("log_type") }
+    if name == "RoundingMode" || name == "rounding_mode" { return .Some("rounding_mode") }
+    if name == "SaturationMode" || name == "saturation_mode" { return .Some("saturation_mode") }
+    if name == "Component" || name == "component" { return .Some("component") }
+    if name == "Topology" || name == "topology" { return .Some("topology") }
+    if name == "Interpolation" || name == "interpolation" { return .Some("interpolation") }
+    if name == "ReductionOperation" || name == "reduction_operation" { return .Some("reduction_operation") }
+    if name == "MatMul2dLayout" || name == "MatMul2dCooperativeTensorLayout" || name == "matmul2d_cooperative_tensor_layout" {
+        return .Some("matmul2d_cooperative_tensor_layout")
+    }
+    if name == "MatMul2dMode" || name == "matmul2d_descriptor::mode" {
+        return .Some("matmul2d_descriptor::mode")
+    }
+    if name == "Conv2dMode" || name == "convolution2d_descriptor::mode" {
+        return .Some("convolution2d_descriptor::mode")
+    }
+    if name == "MppMode" || name == "mode" { return .Some("mode") }
+    if name == "ConvActivationLayout" || name == "convolution2d_activation_layout" { return .Some("convolution2d_activation_layout") }
+    if name == "ConvWeightsLayout" || name == "convolution2d_weights_layout" { return .Some("convolution2d_weights_layout") }
+    if name == "Conv2dCooperativeOperand" || name == "convolution2d_cooperative_operand" { return .Some("convolution2d_cooperative_operand") }
+    .None
+}
+
+/// Converts PascalCase Blood variant (e.g. `BoundingBox`) to snake_case (`bounding_box`).
+pub fn to_snake_case(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > 0 {
+                let prev = s.byte(i - 1)
+                if prev != '_' && !(prev >= 'A' && prev <= 'Z') {
+                    out.push_byte('_')
+                }
+            }
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Resolves a variant of a built-in MSL enum (`canonical_enum`, `variant`) to its MSL spelling.
+pub fn resolve_msl_enum_variant(enum_name: str, variant: str) -> Option<str> {
+    let v = to_snake_case(variant)
+    if enum_name == "log_type" {
+        if v == "debug" || v == "log_type_debug" { return .Some("log_type_debug") }
+        if v == "info" || v == "log_type_info" { return .Some("log_type_info") }
+        if v == "default" || v == "log_type_default" { return .Some("log_type_default") }
+        if v == "error" || v == "log_type_error" { return .Some("log_type_error") }
+        if v == "fault" || v == "log_type_fault" { return .Some("log_type_fault") }
+        return .None
+    }
+    if enum_name == "intersection_type" {
+        if v == "none" || v == "triangle" || v == "bounding_box" || v == "curve" {
+            return .Some("intersection_type::$v")
+        }
+    } else if enum_name == "geometry_type" {
+        if v == "triangle" || v == "bounding_box" || v == "curve" || v == "all" {
+            return .Some("geometry_type::$v")
+        }
+    } else if enum_name == "forced_opacity" {
+        if v == "none" || v == "opaque" || v == "non_opaque" {
+            return .Some("forced_opacity::$v")
+        }
+    } else if enum_name == "triangle_cull_mode" || enum_name == "cull_mode" {
+        if v == "none" || v == "front" || v == "back" {
+            return .Some("${enum_name}::$v")
+        }
+    } else if enum_name == "winding" {
+        // `metal_graphics` defines `winding::counterclockwise` without an underscore.
+        if v == "clockwise" {
+            return .Some("winding::clockwise")
+        }
+        if v == "counter_clockwise" || v == "counterclockwise" {
+            return .Some("winding::counterclockwise")
+        }
+    } else if enum_name == "opacity_cull_mode" {
+        if v == "none" || v == "opaque" || v == "non_opaque" {
+            return .Some("opacity_cull_mode::$v")
+        }
+    } else if enum_name == "geometry_cull_mode" {
+        if v == "none" || v == "triangle" || v == "bounding_box" || v == "curve" {
+            return .Some("geometry_cull_mode::$v")
+        }
+    } else if enum_name == "curve_basis" {
+        if v == "bspline" || v == "catmull_rom" || v == "linear" || v == "bezier" || v == "all" {
+            return .Some("curve_basis::$v")
+        }
+    } else if enum_name == "curve_type" {
+        if v == "round" || v == "flat" || v == "all" {
+            return .Some("curve_type::$v")
+        }
+    } else if enum_name == "depth_clip_mode" {
+        if v == "clip" || v == "clamp" {
+            return .Some("depth_clip_mode::$v")
+        }
+    } else if enum_name == "triangle_fill_mode" {
+        if v == "fill" || v == "lines" {
+            return .Some("triangle_fill_mode::$v")
+        }
+    } else if enum_name == "primitive_type" {
+        if v == "point" || v == "line" || v == "line_strip" || v == "triangle" || v == "triangle_strip" {
+            return .Some("primitive_type::$v")
+        }
+    } else if enum_name == "vertex_index" {
+        if v == "first" || v == "second" || v == "third" {
+            return .Some("vertex_index::$v")
+        }
+    } else if enum_name == "imageblock_data_rate" {
+        if v == "color" || v == "sample" {
+            return .Some("imageblock_data_rate::$v")
+        }
+    } else if enum_name == "rounding_mode" {
+        if v == "to_nearest_even" || v == "to_nearest_away" || v == "toward_zero" || v == "toward_pos_inf" || v == "toward_neg_inf" {
+            return .Some("rounding_mode::$v")
+        }
+    } else if enum_name == "saturation_mode" {
+        if v == "none" || v == "saturate" || v == "symmetric_saturate" {
+            return .Some("saturation_mode::$v")
+        }
+    } else if enum_name == "component" {
+        if v == "x" || v == "y" || v == "z" || v == "w" {
+            return .Some("component::$v")
+        }
+    } else if enum_name == "topology" {
+        if v == "point" || v == "line" || v == "triangle" {
+            return .Some("topology::$v")
+        }
+    } else if enum_name == "interpolation" {
+        if v == "perspective" || v == "no_perspective" {
+            return .Some("interpolation::$v")
+        }
+    } else if enum_name == "reduction_operation" {
+        if v == "sum" || v == "max" || v == "min" {
+            return .Some("reduction_operation::$v")
+        }
+    } else if enum_name == "matmul2d_cooperative_tensor_layout" {
+        if v == "automatic" || v == "linear" {
+            return .Some("matmul2d_cooperative_tensor_layout::$v")
+        }
+    } else if enum_name == "matmul2d_descriptor::mode" {
+        if v == "multiply" || v == "multiply_accumulate" {
+            return .Some("matmul2d_descriptor::mode::$v")
+        }
+    } else if enum_name == "convolution2d_descriptor::mode" {
+        if v == "multiply" || v == "multiply_accumulate" {
+            return .Some("convolution2d_descriptor::mode::$v")
+        }
+    } else if enum_name == "mode" {
+        if v == "multiply" || v == "multiply_accumulate" {
+            return .Some("mode::$v")
+        }
+    } else if enum_name == "convolution2d_activation_layout" {
+        if v == "nhwc" { return .Some("convolution2d_activation_layout::nhwc") }
+    } else if enum_name == "convolution2d_weights_layout" {
+        if v == "hwio" { return .Some("convolution2d_weights_layout::hwio") }
+    } else if enum_name == "convolution2d_cooperative_operand" {
+        if v == "destination" { return .Some("convolution2d_cooperative_operand::destination") }
+    }
+    .None
+}
+
+/// Validates an `os_log` format string per MSL §6.20 (forbids `%n`, `%s`, `%@`).
+pub fn check_os_log_format(fmt: str) -> Option<str> {
+    let n = fmt.len()
+    let i: u64 = 0
+    while i < n {
+        if fmt.byte(i) == '%' {
+            i += 1
+            if i >= n { break }
+            if fmt.byte(i) == '%' {
+                i += 1
+                continue
+            }
+            // Skip flags, width, precision, length modifiers.
+            while i < n {
+                let c = fmt.byte(i)
+                if c == '-' || c == '+' || c == ' ' || c == '#' || c == '0'
+                    || (c >= '1' && c <= '9') || c == '.' || c == '*'
+                    || c == 'h' || c == 'l' || c == 'v' || c == 'z' || c == 't' || c == 'j'
+                {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if i < n {
+                let spec = fmt.byte(i)
+                if spec == 'n' { return .Some("`%n` format specifier is not supported by Metal `os_log`") }
+                if spec == 's' { return .Some("`%s` format specifier is not supported by Metal `os_log`") }
+                if spec == '@' { return .Some("`%@` format specifier is not supported by Metal `os_log`") }
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}

@@ -1,0 +1,376 @@
+namespace blood_metal
+
+/// Metal Shading Language target revision (MSL §1.6.2, §1.6.10).
+@derive(Copy, Eq, Ord, Show)
+pub enum LanguageVersion {
+    Metal2_0
+    Metal2_1
+    Metal2_2
+    Metal2_3
+    Metal2_4
+    Metal3_0
+    Metal3_1
+    Metal3_2
+    Metal4_0
+    Metal4_1
+}
+
+/// Target platform family for `-std=` flags and predefined macros (MSL §1.6.2, §1.6.10, §1.6.13).
+@derive(Copy, Eq, Show)
+pub enum Platform {
+    Unified
+    MacOS
+    IOS
+}
+
+/// Floating-point optimization mode (`-fmetal-math-mode`, MSL §1.6.3).
+@derive(Copy, Eq, Show)
+pub enum MathMode {
+    Fast
+    Relaxed
+    Safe
+}
+
+/// Single-precision math function mode (`-fmetal-math-fp32-functions`, MSL §1.6.3).
+@derive(Copy, Eq, Show)
+pub enum Fp32Functions {
+    Fast
+    Precise
+}
+
+/// Texture write rounding mode (`-ftexture-write-rounding-mode`, MSL Table 1.1, §1.6.7).
+@derive(Copy, Eq, Show)
+pub enum TexWriteRounding {
+    Native
+    Rte
+    Rtz
+}
+
+/// Numeric `__METAL_VERSION__` macro value (`MajorMinorPatch`, MSL §1.6.2).
+pub fn LanguageVersion.code(v: LanguageVersion) -> u32 {
+    match v {
+        .Metal2_0 => 200
+        .Metal2_1 => 210
+        .Metal2_2 => 220
+        .Metal2_3 => 230
+        .Metal2_4 => 240
+        .Metal3_0 => 300
+        .Metal3_1 => 310
+        .Metal3_2 => 320
+        .Metal4_0 => 400
+        .Metal4_1 => 410
+    }
+}
+
+/// Canonical `-std=` flag value for the Apple Metal compiler (MSL §1.6.10).
+pub fn LanguageVersion.std_flag(v: LanguageVersion) -> str {
+    match v {
+        .Metal2_0 => "macos-metal2.0"
+        .Metal2_1 => "macos-metal2.1"
+        .Metal2_2 => "macos-metal2.2"
+        .Metal2_3 => "macos-metal2.3"
+        .Metal2_4 => "macos-metal2.4"
+        .Metal3_0 => "metal3.0"
+        .Metal3_1 => "metal3.1"
+        .Metal3_2 => "metal3.2"
+        .Metal4_0 => "metal4.0"
+        .Metal4_1 => "metal4.1"
+    }
+}
+
+/// Human-readable version string.
+pub fn LanguageVersion.label(v: LanguageVersion) -> str {
+    match v {
+        .Metal2_0 => "Metal 2.0"
+        .Metal2_1 => "Metal 2.1"
+        .Metal2_2 => "Metal 2.2"
+        .Metal2_3 => "Metal 2.3"
+        .Metal2_4 => "Metal 2.4"
+        .Metal3_0 => "Metal 3.0"
+        .Metal3_1 => "Metal 3.1"
+        .Metal3_2 => "Metal 3.2"
+        .Metal4_0 => "Metal 4.0"
+        .Metal4_1 => "Metal 4.1"
+    }
+}
+
+pub fn LanguageVersion.at_least(v: LanguageVersion, min: LanguageVersion) -> bool {
+    v.code() >= min.code()
+}
+
+/// Parses a `-std=` style version identifier or short version like `"3.2"` or `"4.1"`.
+priv fn parse_language_version(text: str) -> Option<LanguageVersion> {
+    if parse_language_version_with_platform(text) is .Some(pair) {
+        .Some(pair.0)
+    } else {
+        .None
+    }
+}
+
+/// Parses a `-std=` style version identifier together with its inferred `Platform`.
+pub fn parse_language_version_with_platform(text: str) -> Option<(LanguageVersion, Platform)> {
+    if text == "macos-metal2.0" || text == "osx-metal2.0" { return .Some((.Metal2_0, .MacOS)) }
+    if text == "ios-metal2.0" { return .Some((.Metal2_0, .IOS)) }
+    if text == "metal2.0" || text == "2.0" { return .Some((.Metal2_0, .MacOS)) }
+    if text == "macos-metal2.1" || text == "osx-metal2.1" { return .Some((.Metal2_1, .MacOS)) }
+    if text == "ios-metal2.1" { return .Some((.Metal2_1, .IOS)) }
+    if text == "metal2.1" || text == "2.1" { return .Some((.Metal2_1, .MacOS)) }
+    if text == "macos-metal2.2" || text == "osx-metal2.2" { return .Some((.Metal2_2, .MacOS)) }
+    if text == "ios-metal2.2" { return .Some((.Metal2_2, .IOS)) }
+    if text == "metal2.2" || text == "2.2" { return .Some((.Metal2_2, .MacOS)) }
+    if text == "macos-metal2.3" || text == "osx-metal2.3" { return .Some((.Metal2_3, .MacOS)) }
+    if text == "ios-metal2.3" { return .Some((.Metal2_3, .IOS)) }
+    if text == "metal2.3" || text == "2.3" { return .Some((.Metal2_3, .MacOS)) }
+    if text == "macos-metal2.4" || text == "osx-metal2.4" { return .Some((.Metal2_4, .MacOS)) }
+    if text == "ios-metal2.4" { return .Some((.Metal2_4, .IOS)) }
+    if text == "metal2.4" || text == "2.4" { return .Some((.Metal2_4, .MacOS)) }
+    if text == "metal3.0" || text == "3.0" { return .Some((.Metal3_0, .Unified)) }
+    if text == "metal3.1" || text == "3.1" { return .Some((.Metal3_1, .Unified)) }
+    if text == "metal3.2" || text == "3.2" { return .Some((.Metal3_2, .Unified)) }
+    if text == "metal4.0" || text == "4.0" { return .Some((.Metal4_0, .Unified)) }
+    if text == "metal4.1" || text == "4.1" { return .Some((.Metal4_1, .Unified)) }
+    .None
+}
+
+pub fn math_mode_str(m: MathMode) -> str {
+    match m {
+        .Fast => "fast"
+        .Relaxed => "relaxed"
+        .Safe => "safe"
+    }
+}
+
+pub fn fp32_functions_str(f: Fp32Functions) -> str {
+    match f {
+        .Fast => "fast"
+        .Precise => "precise"
+    }
+}
+
+pub fn tex_write_rounding_str(r: TexWriteRounding) -> str {
+    match r {
+        .Native => "native"
+        .Rte => "rte"
+        .Rtz => "rtz"
+    }
+}
+
+pub fn platform_str(p: Platform) -> str {
+    match p {
+        .Unified => "unified"
+        .MacOS => "macos"
+        .IOS => "ios"
+    }
+}
+
+/// Optional pipeline pair (`vertex_or_mesh:fragment`) to verify against MSL §5.7.
+@derive(Eq, Show)
+pub struct PipelineCheck {
+    pub producer: str
+    pub fragment: str
+}
+
+/// Preprocessor configuration (`-D`, `-I`, and optional in-memory virtual files).
+pub struct PreprocessConfig {
+    pub defines: Vec<(str, str)>
+    pub include_dirs: Vec<str>
+    pub virtual_files: Map<str, str>
+}
+
+pub fn PreprocessConfig.empty() -> PreprocessConfig {
+    PreprocessConfig {
+        defines: []
+        include_dirs: []
+        virtual_files: Map.new()
+    }
+}
+
+/// Compilation options controlling MSL version, GPU target, diagnostics, and emission details (MSL §1.6).
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub version: LanguageVersion = .Metal3_2
+    pub platform: Platform = .Unified
+    pub gpu_family: GpuFamily = .Any
+    pub gpu_family_explicit: bool = false
+    pub chip: ChipModel = .Any
+    pub arch: GpuArch = .Default
+    pub deployment_os_version: u32 = 150000
+    pub deployment_os_explicit: bool = false
+    pub math_mode: MathMode = .Fast
+    pub fp32_functions: Fp32Functions = .Fast
+    pub rtz_fp_conversion: bool = false
+    pub keep_namespace: bool = false
+    pub emit_header: bool = true
+    pub enable_logging: bool = false
+    pub preserve_invariance: bool = false
+    pub max_threads_per_tg: Option<u64> = .None
+    pub tex_write_rounding: TexWriteRounding = .Native
+    pub warnings_as_errors: bool = false
+    pub suppress_warnings: bool = false
+    pub warn_missing_addr_spaces: bool = false
+    pub opt_level: u8 = 0
+    pub emit_line_directives: bool = false
+    pub bounds_check: bool = false
+    pub record_sources: bool = false
+    pub debug_info: bool = false
+    pub json_diagnostics: bool = false
+    pub auto_pipeline: bool = false
+    pub verify_metal: bool = false
+    pub no_opt_fma: bool = false
+    pub optimize_metal_size: bool = false
+    pub assume_noalias: bool = false
+    pub opt_report: bool = false
+    pub auto_early_z: bool = false
+    pub fast_render: bool = false
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        version: .Metal3_2
+        platform: .Unified
+        gpu_family: .Any
+        gpu_family_explicit: false
+        chip: .Any
+        arch: .Default
+        deployment_os_version: 150000
+        deployment_os_explicit: false
+        math_mode: .Fast
+        fp32_functions: .Fast
+        rtz_fp_conversion: false
+        keep_namespace: false
+        emit_header: true
+        enable_logging: false
+        preserve_invariance: false
+        max_threads_per_tg: .None
+        tex_write_rounding: .Native
+        warnings_as_errors: false
+        suppress_warnings: false
+        warn_missing_addr_spaces: false
+        opt_level: 0
+        emit_line_directives: false
+        bounds_check: false
+        record_sources: false
+        debug_info: false
+        json_diagnostics: false
+        auto_pipeline: false
+        verify_metal: false
+        no_opt_fma: false
+        optimize_metal_size: false
+        assume_noalias: false
+        opt_report: false
+        auto_early_z: false
+        fast_render: false
+    }
+}
+
+pub fn Options.with_version(opts: Options, version: LanguageVersion) -> Options {
+    let platform = if version.at_least(.Metal3_0) {
+        Platform.Unified
+    } else if opts.platform is .Unified {
+        Platform.MacOS
+    } else {
+        opts.platform
+    }
+    let deployment_os_version = if opts.deployment_os_explicit {
+        opts.deployment_os_version
+    } else {
+        default_deployment_os_version(version)
+    }
+    Options { version, platform, deployment_os_version, ..opts }
+}
+
+pub fn Options.with_gpu_family(opts: Options, gpu_family: GpuFamily) -> Options {
+    Options { gpu_family, gpu_family_explicit: true, ..opts }
+}
+
+pub fn Options.with_chip(opts: Options, chip: ChipModel) -> Options {
+    let gpu_family = if !opts.gpu_family_explicit {
+        if chip is .Any { GpuFamily.Any } else { chip.spec().family }
+    } else {
+        opts.gpu_family
+    }
+    Options { chip, gpu_family, ..opts }
+}
+
+pub fn Options.with_arch(opts: Options, arch: GpuArch) -> Options {
+    Options { arch, ..opts }
+}
+
+pub fn Options.with_deployment_os(opts: Options, deployment_os_version: u32) -> Options {
+    Options { deployment_os_version, deployment_os_explicit: true, ..opts }
+}
+
+pub fn Options.with_keep_namespace(opts: Options, keep_namespace: bool) -> Options {
+    Options { keep_namespace, ..opts }
+}
+
+pub fn Options.with_opt_level(opts: Options, opt_level: u8) -> Options {
+    Options { opt_level, ..opts }
+}
+
+/// Builds the matching Apple `metal` compiler flag list for `opts` (MSL §1.6).
+pub fn Options.recommended_metal_flags(opts: Options) -> Vec<str> {
+    let std = if !opts.version.at_least(.Metal3_0) && (opts.platform is .IOS) {
+        opts.version.std_flag().replace("macos-", "ios-")
+    } else {
+        opts.version.std_flag()
+    }
+    let flags: Vec<str> = ["-std=$std"]
+    if !(opts.gpu_family is .Any) {
+        flags.push("-gpu-family")
+        flags.push(opts.gpu_family.canonical_name())
+    }
+    let arch_s = opts.arch.as_str()
+    if !arch_s.is_empty() {
+        flags.push("-arch")
+        flags.push(arch_s)
+    }
+    if opts.deployment_os_explicit {
+        let ver_s = format_deployment_os_version(opts.deployment_os_version)
+        if opts.platform is .IOS {
+            flags.push("-mios-version-min=$ver_s")
+        } else {
+            flags.push("-mmacosx-version-min=$ver_s")
+        }
+    }
+    if !(opts.math_mode is .Fast) {
+        flags.push("-fmetal-math-mode=${math_mode_str(opts.math_mode)}")
+    }
+    if !(opts.fp32_functions is .Fast) {
+        flags.push("-fmetal-math-fp32-functions=${fp32_functions_str(opts.fp32_functions)}")
+    }
+    if opts.rtz_fp_conversion {
+        flags.push("-fmetal-rtz-fp-conversion")
+    }
+    if opts.preserve_invariance {
+        flags.push("-fpreserve-invariance")
+    }
+    if opts.enable_logging {
+        flags.push("-fmetal-enable-logging")
+    }
+    if opts.max_threads_per_tg is .Some(n) {
+        flags.push("-fmax-total-threads-per-threadgroup=$n")
+    }
+    if !(opts.tex_write_rounding is .Native) {
+        flags.push("-ftexture-write-rounding-mode=${tex_write_rounding_str(opts.tex_write_rounding)}")
+    }
+    if opts.record_sources {
+        flags.push("-frecord-sources")
+    }
+    if opts.debug_info {
+        flags.push("-gline-tables-only")
+    }
+    if opts.optimize_metal_size {
+        flags.push("-MO")
+    }
+    if opts.warn_missing_addr_spaces {
+        flags.push("-Wmetal-addr-spaces")
+    }
+    if opts.warnings_as_errors {
+        flags.push("-Werror")
+    }
+    if opts.suppress_warnings {
+        flags.push("-w")
+    }
+    flags
+}

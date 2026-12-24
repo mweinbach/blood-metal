@@ -1,0 +1,1398 @@
+namespace blood_metal
+
+/// Target GPU family matching Apple `Metal.framework` `MTLGPUFamily` (`MTLDevice.h`, macOS 27.3 SDK).
+///
+/// `Apple(1)..Apple(11)` map to `MTLGPUFamilyApple1 = 1001 .. MTLGPUFamilyApple11 = 1011`.
+/// `Apple(n)` for `n >= 12` (including `Apple(12) = 1012`) is forward-compatible beyond the
+/// macOS 27.3 SDK and inherits `Apple(11)` capability rules until Apple ships newer headers.
+@derive(Copy, Eq, Show)
+pub enum GpuFamily {
+    Any
+    Apple(u32)
+    Mac1
+    Mac2
+    Common1
+    Common2
+    Common3
+    MacCatalyst1
+    MacCatalyst2
+    Metal3
+    Metal4
+}
+
+/// Optional `-arch` backend target architecture (MSL §1.6.15), kept `Copy` for `Options`.
+@derive(Copy, Eq, Show)
+pub enum GpuArch {
+    Default
+    Air64
+    Air64V(u16)
+    /// Apple GPU microarchitecture, e.g. `applegpu_g15d` (`gen: 15, variant: 'd'`) or `applegpu_g17` (`variant: 0`).
+    AppleGpuG { gen: u16, variant: u8 }
+    IntelGpu
+    AmdGpu
+}
+
+/// Hardware/programming-model capabilities checked when targeting a specific `GpuFamily`.
+@derive(Copy, Eq, Show)
+pub enum GpuCap {
+    TileAndImageblock
+    RasterOrderGroups
+    PullModelInterpolation
+    Tessellation
+    VariableRasterizationRate
+    VertexAmplification
+    BarycentricsAndPrimitiveId
+    RayTracing
+    BFloat
+    SimdgroupMatrix
+    MeshShaders
+    Metal3_2AppleSilicon
+    Metal4AndTensors
+    AtomicThreadgroupFloat
+    PlacementNew
+    InterleaveBits
+    NeuralAccelerators
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    bytes_into_text(move out)
+}
+
+priv fn parse_small_u32(s: str) -> Option<u32> {
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+        Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if parsed is .Some(v) {
+        if v <= 4294967295 {
+            return .Some(v.to_u32())
+        }
+    }
+    .None
+}
+
+/// Parses a `MTLGPUFamily` name, `-gpu-family` flag, or Apple Silicon Mac/A-series chip alias.
+pub fn parse_gpu_family(text: str) -> Option<GpuFamily> {
+    let raw = ascii_lower(text.trim())
+    if raw == "any" || raw == "default" { return .Some(.Any) }
+
+    let s = if raw.starts_with("mtlgpufamily") {
+        let sub: view str = raw[12..]
+        sub.to_owned()
+    } else if raw.starts_with("mtl_gpu_family_") {
+        let sub: view str = raw[15..]
+        sub.to_owned()
+    } else {
+        raw
+    }
+
+    if s.starts_with("apple") && s.len() > 5 {
+        let tail: view str = s[5..]
+        let digits = if tail.starts_with("_") || tail.starts_with("-") {
+            let t2: view str = tail[1..]
+            t2.to_owned()
+        } else {
+            tail.to_owned()
+        }
+        if parse_small_u32(digits) is .Some(n) {
+            if n >= 1 && n <= 999 {
+                return .Some(.Apple(n))
+            }
+        }
+    }
+
+    if s == "mac1" || s == "mac_1" { return .Some(.Mac1) }
+    if s == "mac2" || s == "mac_2" || s == "intel" || s == "amd" { return .Some(.Mac2) }
+    if s == "common1" || s == "common_1" { return .Some(.Common1) }
+    if s == "common2" || s == "common_2" { return .Some(.Common2) }
+    if s == "common3" || s == "common_3" { return .Some(.Common3) }
+    if s == "maccatalyst1" || s == "mac_catalyst1" || s == "mac-catalyst1" { return .Some(.MacCatalyst1) }
+    if s == "maccatalyst2" || s == "mac_catalyst2" || s == "mac-catalyst2" { return .Some(.MacCatalyst2) }
+    if s == "metal3" || s == "metal_3" { return .Some(.Metal3) }
+    if s == "metal4" || s == "metal_4" { return .Some(.Metal4) }
+
+    // Apple Silicon Mac & A-series chip aliases (Metal Feature Set Tables).
+    if s == "m1" || s == "m1-pro" || s == "m1-max" || s == "m1-ultra" || s == "m1pro" || s == "m1max" || s == "m1ultra" || s == "a14" {
+        return .Some(.Apple(7))
+    }
+    if s == "m2" || s == "m2-pro" || s == "m2-max" || s == "m2-ultra" || s == "m2pro" || s == "m2max" || s == "m2ultra" || s == "a15" || s == "a16" {
+        return .Some(.Apple(8))
+    }
+    if s == "m3" || s == "m3-pro" || s == "m3-max" || s == "m3-ultra" || s == "m3pro" || s == "m3max" || s == "m3ultra"
+        || s == "m4" || s == "m4-pro" || s == "m4-max" || s == "m4-ultra" || s == "m4pro" || s == "m4max" || s == "m4ultra"
+        || s == "a17" || s == "a17-pro" || s == "a18" || s == "a18-pro"
+    {
+        return .Some(.Apple(9))
+    }
+    if s == "m5" || s == "m5-pro" || s == "m5-max" || s == "m5-ultra" || s == "m5pro" || s == "m5max" || s == "m5ultra"
+        || s == "a19" || s == "a19-pro"
+    {
+        return .Some(.Apple(10))
+    }
+    if s == "m6" || s == "m6-pro" || s == "m6-max" || s == "m6-ultra" || s == "m6pro" || s == "m6max" || s == "m6ultra"
+        || s == "a20" || s == "a20-pro"
+    {
+        return .Some(.Apple(11))
+    }
+    if s == "m7" || s == "m7-pro" || s == "m7-max" || s == "m7-ultra" || s == "m7pro" || s == "m7max" || s == "m7ultra" {
+        return .Some(.Apple(12))
+    }
+    if parse_chip_model(text) is .Some(cm) {
+        if !(cm is .Any) {
+            return .Some(cm.spec().family)
+        }
+    }
+    .None
+}
+
+/// Exact `MTLGPUFamily` integer raw value from `Metal.framework/Headers/MTLDevice.h` (macOS 27.3 SDK).
+pub fn GpuFamily.raw_value(f: GpuFamily) -> Option<u64> {
+    match f {
+        .Any => .None
+        .Apple(n) => .Some(1000 + n.to_u64())
+        .Mac1 => .Some(2001)
+        .Mac2 => .Some(2002)
+        .Common1 => .Some(3001)
+        .Common2 => .Some(3002)
+        .Common3 => .Some(3003)
+        .MacCatalyst1 => .Some(4001)
+        .MacCatalyst2 => .Some(4002)
+        .Metal3 => .Some(5001)
+        .Metal4 => .Some(5002)
+    }
+}
+
+/// Canonical CLI name (`-gpu-family <name>`).
+pub fn GpuFamily.canonical_name(f: GpuFamily) -> str {
+    match f {
+        .Any => "any"
+        .Apple(n) => "apple$n"
+        .Mac1 => "mac1"
+        .Mac2 => "mac2"
+        .Common1 => "common1"
+        .Common2 => "common2"
+        .Common3 => "common3"
+        .MacCatalyst1 => "maccatalyst1"
+        .MacCatalyst2 => "maccatalyst2"
+        .Metal3 => "metal3"
+        .Metal4 => "metal4"
+    }
+}
+
+/// Objective-C / C `MTLGPUFamily` enumerator name.
+pub fn GpuFamily.mtl_enum_name(f: GpuFamily) -> str {
+    match f {
+        .Any => "any"
+        .Apple(n) => "MTLGPUFamilyApple$n"
+        .Mac1 => "MTLGPUFamilyMac1"
+        .Mac2 => "MTLGPUFamilyMac2"
+        .Common1 => "MTLGPUFamilyCommon1"
+        .Common2 => "MTLGPUFamilyCommon2"
+        .Common3 => "MTLGPUFamilyCommon3"
+        .MacCatalyst1 => "MTLGPUFamilyMacCatalyst1"
+        .MacCatalyst2 => "MTLGPUFamilyMacCatalyst2"
+        .Metal3 => "MTLGPUFamilyMetal3"
+        .Metal4 => "MTLGPUFamilyMetal4"
+    }
+}
+
+/// True when `f` extends past `MTLGPUFamilyApple11` (`1011`, the highest case in `MacOSX27.3.sdk`).
+pub fn GpuFamily.is_forward_compatible(f: GpuFamily) -> bool {
+    match f {
+        .Apple(n) => n >= 12
+        _ => false
+    }
+}
+
+/// Returns the replacement noted by `API_DEPRECATED_WITH_REPLACEMENT` in `MTLDevice.h`, if deprecated.
+pub fn GpuFamily.deprecation_replacement(f: GpuFamily) -> Option<str> {
+    match f {
+        .Mac1 | .Mac2 | .MacCatalyst1 | .MacCatalyst2 => .Some("MTLGPUFamilyApple7")
+        .Common1 => .Some("MTLGPUFamilyApple1")
+        .Common2 => .Some("MTLGPUFamilyApple3")
+        .Common3 => .Some("MTLGPUFamilyApple5")
+        _ => .None
+    }
+}
+
+pub fn GpuFamily.is_deprecated(f: GpuFamily) -> bool {
+    f.deprecation_replacement().is_some()
+}
+
+/// Maximum per-threadgroup shared memory in bytes (Metal Feature Set Tables).
+pub fn GpuFamily.max_threadgroup_memory_bytes(f: GpuFamily) -> u64 {
+    match f {
+        .Apple(n) if n <= 2 => 16352
+        .Common1 => 16352
+        .Apple(n) if n == 3 => 16384
+        .Common2 => 16384
+        .Mac2 | .Any => 65536
+        _ => 32768
+    }
+}
+
+/// Maximum total threads per threadgroup (Metal Feature Set Tables).
+pub fn GpuFamily.max_threads_per_threadgroup(f: GpuFamily) -> u64 {
+    match f {
+        .Apple(n) if n <= 3 => 512
+        .Common1 => 512
+        _ => 1024
+    }
+}
+
+/// True if `f` supports dedicated per-core Neural Accelerators (Apple10+ / M5+).
+pub fn GpuFamily.has_neural_accelerators(f: GpuFamily) -> bool {
+    match f {
+        .Apple(n) => n >= 10
+        _ => false
+    }
+}
+
+/// True if `f` supports native hardware FP8 execution (Apple11+ / M6+ / A20+).
+pub fn GpuFamily.has_native_fp8(f: GpuFamily) -> bool {
+    match f {
+        .Apple(n) => n >= 11
+        _ => false
+    }
+}
+
+/// Checks whether `f` supports `cap` when explicitly targeted (`Any` permits all capabilities).
+pub fn GpuFamily.supports(f: GpuFamily, cap: GpuCap) -> bool {
+    if f is .Any { return true }
+    match cap {
+        .TileAndImageblock => match f {
+            .Apple(n) => n >= 4
+            .Metal4 => true
+            _ => false
+        }
+        .RasterOrderGroups | .PullModelInterpolation => match f {
+            .Apple(n) => n >= 4
+            .Mac2 | .Metal3 | .Metal4 => true
+            _ => false
+        }
+        .Tessellation => match f {
+            .Apple(n) => n >= 3
+            .Mac1 | .Mac2 | .Metal3 | .Metal4 => true
+            _ => false
+        }
+        .VariableRasterizationRate | .VertexAmplification | .RayTracing => match f {
+            .Apple(n) => n >= 6
+            .Mac2 | .Metal3 | .Metal4 => true
+            _ => false
+        }
+        .BFloat => match f {
+            .Apple(n) => n >= 6
+            .Metal3 | .Metal4 => true
+            _ => false
+        }
+        .SimdgroupMatrix => match f {
+            .Apple(n) => n >= 7
+            .Metal4 => true
+            _ => false
+        }
+        .MeshShaders | .BarycentricsAndPrimitiveId => match f {
+            .Apple(n) => n >= 7
+            .Mac2 | .Metal3 | .Metal4 => true
+            _ => false
+        }
+        .Metal3_2AppleSilicon => match f {
+            .Apple(n) => n >= 7
+            .Metal3 | .Metal4 => true
+            _ => false
+        }
+        .Metal4AndTensors | .AtomicThreadgroupFloat | .PlacementNew => match f {
+            .Apple(n) => n >= 7
+            .Metal4 => true
+            _ => false
+        }
+        .InterleaveBits | .NeuralAccelerators => match f {
+            .Apple(n) => n >= 10
+            _ => false
+        }
+    }
+}
+
+/// Minimum Apple Silicon `GpuFamily` required to satisfy `cap`.
+pub fn gpu_cap_min_family(cap: GpuCap) -> GpuFamily {
+    match cap {
+        .Tessellation => .Apple(3)
+        .TileAndImageblock | .RasterOrderGroups | .PullModelInterpolation => .Apple(4)
+        .VariableRasterizationRate | .VertexAmplification | .RayTracing | .BFloat => .Apple(6)
+        .SimdgroupMatrix | .MeshShaders | .BarycentricsAndPrimitiveId | .Metal3_2AppleSilicon
+        | .Metal4AndTensors | .AtomicThreadgroupFloat | .PlacementNew => .Apple(7)
+        .InterleaveBits | .NeuralAccelerators => .Apple(10)
+    }
+}
+
+/// Human-readable description of the hardware tier that introduced `cap`.
+pub fn gpu_cap_requirement_label(cap: GpuCap) -> str {
+    match cap {
+        .Tessellation => "Apple3+, Mac1/Mac2, or Metal3+"
+        .TileAndImageblock => "Apple4+ (not supported on Mac1/Mac2 Intel/AMD GPUs)"
+        .RasterOrderGroups => "Apple4+, Mac2, or Metal3+"
+        .PullModelInterpolation => "Apple4+, Mac2, or Metal3+"
+        .VariableRasterizationRate => "Apple6+, Mac2, or Metal3+"
+        .VertexAmplification => "Apple6+, Mac2, or Metal3+"
+        .RayTracing => "Apple6+, Mac2, or Metal3+"
+        .BFloat => "Apple6+ or Metal3+"
+        .SimdgroupMatrix => "Apple7+ / M1+ (not supported on Mac1/Mac2)"
+        .MeshShaders => "Apple7+ / M1+, Mac2, or Metal3+"
+        .BarycentricsAndPrimitiveId => "Apple7+ / M1+, Mac2, or Metal3+"
+        .Metal3_2AppleSilicon => "Apple7+ / M1+ or Metal3+"
+        .Metal4AndTensors => "Apple7+ / M1+ (MTLGPUFamilyMetal4)"
+        .AtomicThreadgroupFloat => "Apple7+ / M1+ (Metal 4.1)"
+        .PlacementNew => "Apple7+ / M1+ (Metal 4.1)"
+        .InterleaveBits => "Apple10+ / M5+ (not lowered on Apple9/M3 or earlier)"
+        .NeuralAccelerators => "Apple10+ / M5+ (integrated per-core Neural Accelerators)"
+    }
+}
+
+/// Combines two minimum-required GPU families into their monotonic upper bound.
+pub fn gpu_family_join_min(a: GpuFamily, b: GpuFamily) -> GpuFamily {
+    if a is .Any { return b }
+    if b is .Any { return a }
+    match (a, b) {
+        (.Apple(x), .Apple(y)) => .Apple(if x > y { x } else { y })
+        _ => b
+    }
+}
+
+/// Parses an `-arch` argument (`air64`, `air64_v28`, `applegpu_g15d`, `applegpu_g17`, `intel`, `amd`).
+pub fn parse_gpu_arch(text: str) -> Option<GpuArch> {
+    let s = ascii_lower(text.trim())
+    if s == "air64" { return .Some(.Air64) }
+    if s.starts_with("air64_v") && s.len() > 7 {
+        let tail: view str = s[7..]
+        if parse_small_u32(tail.to_owned()) is .Some(v) {
+            if v >= 20 && v <= 999 {
+                return .Some(.Air64V(v.to_u16()))
+            }
+        }
+        return .None
+    }
+    if s.starts_with("applegpu_g") && s.len() > 10 {
+        let tail: view str = s[10..]
+        let t = tail.to_owned()
+        let last = t.byte(t.len() - 1)
+        let has_var = last >= 'a' && last <= 'z'
+        let num_str = if has_var {
+            let ns: view str = t[0..(t.len() - 1)]
+            ns.to_owned()
+        } else {
+            t.clone()
+        }
+        if parse_small_u32(num_str) is .Some(g) {
+            if g >= 1 && g <= 999 {
+                return .Some(.AppleGpuG { gen: g.to_u16(), variant: if has_var { last } else { 0 } })
+            }
+        }
+        return .None
+    }
+    if s == "intel" || s == "intelgpu" { return .Some(.IntelGpu) }
+    if s == "amd" || s == "amdgpu" { return .Some(.AmdGpu) }
+    .None
+}
+
+/// Canonical `-arch` flag string, or empty for `Default`.
+pub fn GpuArch.as_str(a: GpuArch) -> str {
+    match a {
+        .Default => ""
+        .Air64 => "air64"
+        .Air64V(v) => "air64_v$v"
+        .AppleGpuG { gen, variant } => {
+            if variant == 0 {
+                "applegpu_g$gen"
+            } else {
+                let b = std.bytes.Bytes.new()
+                b.push_str("applegpu_g")
+                b.push_u64(gen.to_u64())
+                b.push_byte(variant)
+                bytes_into_text(move b)
+            }
+        }
+        .IntelGpu => "intel"
+        .AmdGpu => "amd"
+    }
+}
+
+/// Parses a deployment OS version like `"27.3"`, `"27.3.1"`, `"26.2"`, or raw `"270300"`
+/// into Apple's `__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__` `XXYYZZ` integer (`MPPTensorOpsAvailability.h`).
+pub fn parse_deployment_os_version(text: str) -> Option<u32> {
+    let t = text.trim()
+    if !t.contains(".") {
+        if parse_small_u32(t) is .Some(raw) {
+            if raw >= 100000 && raw <= 999999 {
+                return .Some(raw)
+            }
+        }
+        return .None
+    }
+    let parts = t.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let maj = parse_small_u32(parts[0])?
+    let min = parse_small_u32(parts[1])?
+    let pat = if parts.len() == 3 { parse_small_u32(parts[2])? } else { 0 }
+    if maj > 99 || min > 99 || pat > 99 { return .None }
+    .Some(maj * 10000 + min * 100 + pat)
+}
+
+/// Formats an `XXYYZZ` deployment version as `"X.Y.Z"`.
+pub fn format_deployment_os_version(code: u32) -> str {
+    let maj = code / 10000
+    let min = (code / 100) % 100
+    let pat = code % 100
+    "$maj.$min.$pat"
+}
+
+/// Default deployment OS version matching `MTLLanguageVersion` availability in `MTLLibrary.h`
+/// (with `Metal4_1` defaulting to `27.3.0` = `270300` for the macOS 27.3 SDK MPP 27.3 features).
+pub fn default_deployment_os_version(v: LanguageVersion) -> u32 {
+    match v {
+        .Metal2_0 => 101300
+        .Metal2_1 => 101400
+        .Metal2_2 => 101500
+        .Metal2_3 => 110000
+        .Metal2_4 => 120000
+        .Metal3_0 => 130000
+        .Metal3_1 => 140000
+        .Metal3_2 => 150000
+        .Metal4_0 => 260200
+        .Metal4_1 => 270300
+    }
+}
+
+/// Exact `MTLLanguageVersion` enumerator name and `(major << 16) + minor` raw value (`MTLLibrary.h:207`).
+pub fn mtl_language_version(v: LanguageVersion) -> (str, u64) {
+    match v {
+        .Metal2_0 => ("MTLLanguageVersion2_0", 131072)
+        .Metal2_1 => ("MTLLanguageVersion2_1", 131073)
+        .Metal2_2 => ("MTLLanguageVersion2_2", 131074)
+        .Metal2_3 => ("MTLLanguageVersion2_3", 131075)
+        .Metal2_4 => ("MTLLanguageVersion2_4", 131076)
+        .Metal3_0 => ("MTLLanguageVersion3_0", 196608)
+        .Metal3_1 => ("MTLLanguageVersion3_1", 196609)
+        .Metal3_2 => ("MTLLanguageVersion3_2", 196610)
+        .Metal4_0 => ("MTLLanguageVersion4_0", 262144)
+        .Metal4_1 => ("MTLLanguageVersion4_1", 262145)
+    }
+}
+
+/// Exact `MTLMathMode` enumerator name and raw value (`MTLLibrary.h:269`).
+pub fn mtl_math_mode(m: MathMode) -> (str, u64) {
+    match m {
+        .Safe => ("MTLMathModeSafe", 0)
+        .Relaxed => ("MTLMathModeRelaxed", 1)
+        .Fast => ("MTLMathModeFast", 2)
+    }
+}
+
+/// Exact `MTLMathFloatingPointFunctions` enumerator name and raw value (`MTLLibrary.h:287`).
+pub fn mtl_math_fp_functions(f: Fp32Functions) -> (str, u64) {
+    match f {
+        .Fast => ("MTLMathFloatingPointFunctionsFast", 0)
+        .Precise => ("MTLMathFloatingPointFunctionsPrecise", 1)
+    }
+}
+
+/// Exact `MTLFloatingPointConversionRoundingMode` enumerator name and raw value (`MTLLibrary.h:304`).
+pub fn mtl_fp_conv_rounding(rtz: bool) -> (str, u64) {
+    if rtz {
+        ("MTLFloatingPointConversionRoundingModeTowardZero", 1)
+    } else {
+        ("MTLFloatingPointConversionRoundingModeToNearestEven", 0)
+    }
+}
+
+/// Exact `MTLFunctionType` enumerator name and raw value (`MTLLibrary.h:101`).
+pub fn mtl_function_type(s: Stage) -> Option<(str, u64)> {
+    match s {
+        .Vertex => .Some(("MTLFunctionTypeVertex", 1))
+        .Fragment => .Some(("MTLFunctionTypeFragment", 2))
+        .Kernel => .Some(("MTLFunctionTypeKernel", 3))
+        .Visible => .Some(("MTLFunctionTypeVisible", 5))
+        .Intersection => .Some(("MTLFunctionTypeIntersection", 6))
+        .Mesh => .Some(("MTLFunctionTypeMesh", 7))
+        .Object => .Some(("MTLFunctionTypeObject", 8))
+        .Stitchable | .Helper => .None
+    }
+}
+
+/// Exact `MTLTextureType` enumerator name and raw value (`MTLTexture.h:23`).
+pub fn mtl_texture_type(k: TextureKind) -> (str, u64) {
+    match k {
+        .Tex1d => ("MTLTextureType1D", 0)
+        .Tex1dArray => ("MTLTextureType1DArray", 1)
+        .Tex2d => ("MTLTextureType2D", 2)
+        .Tex2dArray => ("MTLTextureType2DArray", 3)
+        .Tex2dMs => ("MTLTextureType2DMultisample", 4)
+        .TexCube => ("MTLTextureTypeCube", 5)
+        .TexCubeArray => ("MTLTextureTypeCubeArray", 6)
+        .Tex3d => ("MTLTextureType3D", 7)
+        .Tex2dMsArray => ("MTLTextureType2DMultisampleArray", 8)
+        .TexBuffer => ("MTLTextureTypeTextureBuffer", 9)
+        .Depth2d => ("MTLTextureType2D", 2)
+        .Depth2dArray => ("MTLTextureType2DArray", 3)
+        .Depth2dMs => ("MTLTextureType2DMultisample", 4)
+        .Depth2dMsArray => ("MTLTextureType2DMultisampleArray", 8)
+        .DepthCube => ("MTLTextureTypeCube", 5)
+        .DepthCubeArray => ("MTLTextureTypeCubeArray", 6)
+    }
+}
+
+/// Exact `MTLBindingType` enumerator name and raw value (`MTLArgument.h:26`).
+pub fn mtl_binding_type(ts: TypeStore, id: TyId, bk: BindingKind) -> (str, u64) {
+    match bk {
+        .Threadgroup => ("MTLBindingTypeThreadgroupMemory", 1)
+        .Texture => ("MTLBindingTypeTexture", 2)
+        .Sampler => ("MTLBindingTypeSampler", 3)
+        .Buffer => match ts.nodes[id.idx] {
+            .Tensor { .. } => ("MTLBindingTypeTensor", 37)
+            .VisibleFnTable { .. } => ("MTLBindingTypeVisibleFunctionTable", 24)
+            .IntersectionFnTable(_) => ("MTLBindingTypeIntersectionFunctionTable", 27)
+            .AccelStruct { tags, legacy_name } => {
+                let is_inst = if legacy_name is .Some(ln) {
+                    ln == "instance_acceleration_structure"
+                } else {
+                    tags.contains("instancing")
+                }
+                if is_inst {
+                    ("MTLBindingTypeInstanceAccelerationStructure", 26)
+                } else {
+                    ("MTLBindingTypePrimitiveAccelerationStructure", 25)
+                }
+            }
+            .Imageblock { .. } => ("MTLBindingTypeImageblock", 17)
+            _ => ("MTLBindingTypeBuffer", 0)
+        }
+    }
+}
+
+/// Exact `MTLBindingAccess` enumerator name and raw value (`MTLArgument.h:97`).
+pub fn mtl_binding_access(is_mut: bool, space: AddressSpace, tex_access: Option<Access>) -> (str, u64) {
+    if tex_access is .Some(ta) {
+        return match ta {
+            .Sample | .Read => ("MTLBindingAccessReadOnly", 0)
+            .ReadWrite => ("MTLBindingAccessReadWrite", 1)
+            .Write => ("MTLBindingAccessWriteOnly", 2)
+        }
+    }
+    if (space is .Constant) || !is_mut {
+        ("MTLBindingAccessReadOnly", 0)
+    } else {
+        ("MTLBindingAccessReadWrite", 1)
+    }
+}
+
+/// Strips leading MSL address-space/const/coherent qualifiers from a type spelling.
+pub fn strip_msl_qualifiers(raw: str) -> str {
+    let s = raw.trim()
+    let changed = true
+    while changed {
+        changed = false
+        if s.starts_with("coherent(device) ") {
+            let sub: view str = s[17..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("const ") {
+            let sub: view str = s[6..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("volatile ") {
+            let sub: view str = s[9..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("device ") {
+            let sub: view str = s[7..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("constant ") {
+            let sub: view str = s[9..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("threadgroup ") {
+            let sub: view str = s[12..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("thread ") {
+            let sub: view str = s[7..]
+            s = sub.trim()
+            changed = true
+        } else if s.starts_with("metal::") {
+            let sub: view str = s[7..]
+            s = sub.trim()
+            changed = true
+        }
+    }
+    s
+}
+
+/// Metadata for a single `MTLTensorDataType` (`Metal.framework/Headers/MTLTensor.h:16-73`).
+@derive(Eq, Show)
+pub struct MtlTensorDataTypeInfo {
+    pub objc_name: str
+    pub raw_value: u64
+    pub bits: u64
+    /// True for sub-byte / FP8 format types (`141..=150`), which require 32-element inner dim & 128-byte outer stride/offset alignment.
+    pub is_format_type: bool
+}
+
+/// Maps an MSL/Blood tensor element type to its exact `MTLTensorDataType` entry (`MTLTensor.h:16-73`).
+pub fn mtl_tensor_data_type(elem_raw: str) -> Option<MtlTensorDataTypeInfo> {
+    let raw_s = strip_msl_qualifiers(elem_raw)
+    let s = if lookup_mx_shorthand(raw_s) is .Some(mx) { mx.0.clone() } else { raw_s }
+    if s == "float" || s == "f32" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeFloat32", raw_value: 3, bits: 32, is_format_type: false }) }
+    if s == "half" || s == "f16" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeFloat16", raw_value: 16, bits: 16, is_format_type: false }) }
+    if s == "bfloat" || s == "bf16" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeBFloat16", raw_value: 121, bits: 16, is_format_type: false }) }
+    if s == "char" || s == "int8_t" || s == "signed char" || s == "i8" || s == "Int8b" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeInt8", raw_value: 45, bits: 8, is_format_type: false }) }
+    if s == "uchar" || s == "uint8_t" || s == "u8" || s == "UInt8b" || s == "Uint8b" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeUInt8", raw_value: 49, bits: 8, is_format_type: false }) }
+    if s == "short" || s == "int16_t" || s == "i16" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeInt16", raw_value: 37, bits: 16, is_format_type: false }) }
+    if s == "ushort" || s == "uint16_t" || s == "u16" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeUInt16", raw_value: 41, bits: 16, is_format_type: false }) }
+    if s == "int" || s == "int32_t" || s == "i32" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeInt32", raw_value: 29, bits: 32, is_format_type: false }) }
+    if s == "uint" || s == "uint32_t" || s == "u32" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeUInt32", raw_value: 33, bits: 32, is_format_type: false }) }
+    if s == "metal_fp8_e5m2_format" || s == "Fp8E5m2" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeMetalFloat8E5M2", raw_value: 141, bits: 8, is_format_type: true }) }
+    if s == "metal_fp8_e4m3_format" || s == "Fp8E4m3" || s == "Fp8" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeMetalFloat8E4M3", raw_value: 142, bits: 8, is_format_type: true }) }
+    if s == "int4b_format" || s == "Int4b" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeInt4", raw_value: 143, bits: 4, is_format_type: true }) }
+    if s == "uint4b_format" || s == "Uint4b" || s == "UInt4b" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeUInt4", raw_value: 144, bits: 4, is_format_type: true }) }
+    if s == "metal_fp8_ue8m0_format" || s == "Fp8Ue8m0" || s == "Ue8m0" || s == "E8m0" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeMetalFloat8UE8M0", raw_value: 145, bits: 8, is_format_type: true }) }
+    if s == "metal_fp4_e2m1_format" || s == "Fp4E2m1" || s == "Fp4" || s == "Mxfp4E2m1" || s == "MxFp4E2m1" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeMetalFloat4E2M1", raw_value: 148, bits: 4, is_format_type: true }) }
+    if s == "uint2b_format" || s == "Uint2b" || s == "UInt2b" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeUInt2", raw_value: 149, bits: 2, is_format_type: true }) }
+    if s == "int2b_format" || s == "Int2b" { return .Some(MtlTensorDataTypeInfo { objc_name: "MTLTensorDataTypeInt2", raw_value: 150, bits: 2, is_format_type: true }) }
+    .None
+}
+
+/// Exact `MTLDataType` enumerator name and raw value for a scalar (`MTLDataType.h:15-233`).
+pub fn mtl_data_type_scalar(s: Scalar) -> (str, u64) {
+    match s {
+        .F32 => ("MTLDataTypeFloat", 3)
+        .F16 => ("MTLDataTypeHalf", 16)
+        .I32 => ("MTLDataTypeInt", 29)
+        .U32 => ("MTLDataTypeUInt", 33)
+        .I16 => ("MTLDataTypeShort", 37)
+        .U16 => ("MTLDataTypeUShort", 41)
+        .I8 => ("MTLDataTypeChar", 45)
+        .U8 => ("MTLDataTypeUChar", 49)
+        .Bool => ("MTLDataTypeBool", 53)
+        .I64 => ("MTLDataTypeLong", 81)
+        .U64 => ("MTLDataTypeULong", 85)
+        .Bf16 => ("MTLDataTypeBFloat", 121)
+    }
+}
+
+/// Exact `MTLDataType` enumerator name and raw value for a resolved type (`MTLDataType.h:15-233`).
+pub fn mtl_data_type(ts: TypeStore, id: TyId) -> (str, u64) {
+    match ts.nodes[id.idx] {
+        .Scalar(s) => mtl_data_type_scalar(s)
+        .SizeT => ("MTLDataTypeULong", 85)
+        .PtrDiffT => ("MTLDataTypeLong", 81)
+        .Uniform(inner) => mtl_data_type(ts, inner)
+        .Atomic(s) => mtl_data_type_scalar(s)
+        .Enum { underlying, .. } => mtl_data_type_scalar(underlying)
+        .Vec { elem, len } | .PackedVec { elem, len } => {
+            if len >= 2 && len <= 4 {
+                let base = mtl_data_type_scalar(elem)
+                ("${base.0}$len", base.1 + (len - 1).to_u64())
+            } else {
+                ("MTLDataTypeNone", 0)
+            }
+        }
+        .Mat { elem, cols, rows } => {
+            if cols >= 2 && cols <= 4 && rows >= 2 && rows <= 4 && (elem is .F32 | .F16) {
+                let start: u64 = if elem is .F32 { 7 } else { 20 }
+                let pref = if elem is .F32 { "MTLDataTypeFloat" } else { "MTLDataTypeHalf" }
+                let off = (cols - 2).to_u64() * 3 + (rows - 2).to_u64()
+                ("${pref}${cols}x${rows}", start + off)
+            } else {
+                ("MTLDataTypeNone", 0)
+            }
+        }
+        .Pixel { name, .. } => {
+            if name == "r8unorm" { ("MTLDataTypeR8Unorm", 62) }
+            else if name == "r8snorm" { ("MTLDataTypeR8Snorm", 63) }
+            else if name == "r16unorm" { ("MTLDataTypeR16Unorm", 64) }
+            else if name == "r16snorm" { ("MTLDataTypeR16Snorm", 65) }
+            else if name == "rg8unorm" { ("MTLDataTypeRG8Unorm", 66) }
+            else if name == "rg8snorm" { ("MTLDataTypeRG8Snorm", 67) }
+            else if name == "rg16unorm" { ("MTLDataTypeRG16Unorm", 68) }
+            else if name == "rg16snorm" { ("MTLDataTypeRG16Snorm", 69) }
+            else if name == "rgba8unorm" { ("MTLDataTypeRGBA8Unorm", 70) }
+            else if name == "srgba8unorm" { ("MTLDataTypeRGBA8Unorm_sRGB", 71) }
+            else if name == "rgba8snorm" { ("MTLDataTypeRGBA8Snorm", 72) }
+            else if name == "rgba16unorm" { ("MTLDataTypeRGBA16Unorm", 73) }
+            else if name == "rgba16snorm" { ("MTLDataTypeRGBA16Snorm", 74) }
+            else if name == "rgb10a2" { ("MTLDataTypeRGB10A2Unorm", 75) }
+            else if name == "rg11b10f" { ("MTLDataTypeRG11B10Float", 76) }
+            else if name == "rgb9e5" { ("MTLDataTypeRGB9E5Float", 77) }
+            else { ("MTLDataTypeNone", 0) }
+        }
+        .Struct { .. } => ("MTLDataTypeStruct", 1)
+        .Array { .. } | .MetalArray { .. } => ("MTLDataTypeArray", 2)
+        .Texture { .. } => ("MTLDataTypeTexture", 58)
+        .Sampler => ("MTLDataTypeSampler", 59)
+        .Ptr { .. } => ("MTLDataTypePointer", 60)
+        .RenderPipelineState => ("MTLDataTypeRenderPipeline", 78)
+        .ComputePipelineState => ("MTLDataTypeComputePipeline", 79)
+        .CommandBuffer => ("MTLDataTypeIndirectCommandBuffer", 80)
+        .VisibleFnTable { .. } => ("MTLDataTypeVisibleFunctionTable", 115)
+        .IntersectionFnTable(_) => ("MTLDataTypeIntersectionFunctionTable", 116)
+        .AccelStruct { tags, legacy_name } => {
+            let is_inst = if legacy_name is .Some(ln) {
+                ln == "instance_acceleration_structure"
+            } else {
+                tags.contains("instancing")
+            }
+            if is_inst { ("MTLDataTypeInstanceAccelerationStructure", 118) }
+            else { ("MTLDataTypePrimitiveAccelerationStructure", 117) }
+        }
+        .DepthStencilState => ("MTLDataTypeDepthStencilState", 139)
+        .Tensor { .. } => ("MTLDataTypeTensor", 140)
+        _ => ("MTLDataTypeNone", 0)
+    }
+}
+
+/// Exact `MTLPatchType` enumerator name and raw value (`MTLLibrary.h:58`).
+pub fn mtl_patch_type(pk: Option<str>) -> (str, u64) {
+    if pk is .Some(name) {
+        if name == "triangle" { return ("MTLPatchTypeTriangle", 1) }
+        if name == "quad" { return ("MTLPatchTypeQuad", 2) }
+    }
+    ("MTLPatchTypeNone", 0)
+}
+
+/// Exact `MTLPrimitiveTopologyClass` enumerator name and raw value (`MTLRenderPipeline.h:79`).
+pub fn mtl_primitive_topology_class(topo: str) -> (str, u64) {
+    if topo == "point" { return ("MTLPrimitiveTopologyClassPoint", 1) }
+    if topo == "line" { return ("MTLPrimitiveTopologyClassLine", 2) }
+    if topo == "triangle" { return ("MTLPrimitiveTopologyClassTriangle", 3) }
+    ("MTLPrimitiveTopologyClassUnspecified", 0)
+}
+
+/// Exact `MTLVertexFormat` enumerator name and raw value (`MTLVertexDescriptor.h:18-93`).
+pub fn mtl_vertex_format(ts: TypeStore, id: TyId) -> (str, u64) {
+    match ts.nodes[id.idx] {
+        .Scalar(s) => match s {
+            .U8 => ("MTLVertexFormatUChar", 45)
+            .I8 => ("MTLVertexFormatChar", 46)
+            .U16 => ("MTLVertexFormatUShort", 49)
+            .I16 => ("MTLVertexFormatShort", 50)
+            .F16 => ("MTLVertexFormatHalf", 53)
+            .F32 => ("MTLVertexFormatFloat", 28)
+            .I32 => ("MTLVertexFormatInt", 32)
+            .U32 => ("MTLVertexFormatUInt", 36)
+            _ => ("MTLVertexFormatInvalid", 0)
+        }
+        .Vec { elem, len } | .PackedVec { elem, len } => {
+            if len == 2 || len == 3 || len == 4 {
+                let off = (len - 2).to_u64()
+                match elem {
+                    .U8 => ("MTLVertexFormatUChar$len", 1 + off)
+                    .I8 => ("MTLVertexFormatChar$len", 4 + off)
+                    .U16 => ("MTLVertexFormatUShort$len", 13 + off)
+                    .I16 => ("MTLVertexFormatShort$len", 16 + off)
+                    .F16 => ("MTLVertexFormatHalf$len", 25 + off)
+                    .F32 => ("MTLVertexFormatFloat$len", 29 + off)
+                    .I32 => ("MTLVertexFormatInt$len", 33 + off)
+                    .U32 => ("MTLVertexFormatUInt$len", 37 + off)
+                    _ => ("MTLVertexFormatInvalid", 0)
+                }
+            } else {
+                ("MTLVertexFormatInvalid", 0)
+            }
+        }
+        .Pixel { name, .. } => {
+            if name == "r8unorm" { ("MTLVertexFormatUCharNormalized", 47) }
+            else if name == "r8snorm" { ("MTLVertexFormatCharNormalized", 48) }
+            else if name == "rg8unorm" { ("MTLVertexFormatUChar2Normalized", 7) }
+            else if name == "rg8snorm" { ("MTLVertexFormatChar2Normalized", 10) }
+            else if name == "rgba8unorm" { ("MTLVertexFormatUChar4Normalized", 9) }
+            else if name == "rgba8snorm" { ("MTLVertexFormatChar4Normalized", 12) }
+            else if name == "r16unorm" { ("MTLVertexFormatUShortNormalized", 51) }
+            else if name == "r16snorm" { ("MTLVertexFormatShortNormalized", 52) }
+            else if name == "rg16unorm" { ("MTLVertexFormatUShort2Normalized", 19) }
+            else if name == "rg16snorm" { ("MTLVertexFormatShort2Normalized", 22) }
+            else if name == "rgba16unorm" { ("MTLVertexFormatUShort4Normalized", 21) }
+            else if name == "rgba16snorm" { ("MTLVertexFormatShort4Normalized", 24) }
+            else if name == "rgb10a2" { ("MTLVertexFormatUInt1010102Normalized", 41) }
+            else if name == "rg11b10f" { ("MTLVertexFormatFloatRG11B10", 54) }
+            else if name == "rgb9e5" { ("MTLVertexFormatFloatRGB9E5", 55) }
+            else { ("MTLVertexFormatInvalid", 0) }
+        }
+        _ => ("MTLVertexFormatInvalid", 0)
+    }
+}
+
+/// Exact `MTLForwardProgressUsage` enumerator name and raw value (`MTLPipeline.h:37`, macOS 27.0+).
+pub fn mtl_forward_progress_usage(mode: Option<str>) -> (str, u64) {
+    if mode is .Some(m) {
+        if m == "weak" { return ("MTLForwardProgressUsageWeak", 1) }
+        if m == "simdgroup_parallel" { return ("MTLForwardProgressUsageSIMDGroupParallel", 2) }
+    }
+    ("MTLForwardProgressUsageAutomatic", 0)
+}
+
+/// Exact `MTLContentionRelief` enumerator name and raw value (`MTLTypes.h:107`, macOS 27.0+).
+pub fn mtl_contention_relief(mode: Option<str>) -> (str, u64) {
+    if mode is .Some(m) {
+        if m == "none" { return ("MTLContentionReliefNone", 1) }
+    }
+    ("MTLContentionReliefAutomatic", 0)
+}
+
+/// Metadata for a single `MTLPixelFormat` (`Metal.framework/Headers/MTLPixelFormat.h`, macOS 27.3 SDK).
+///
+/// Capability flags (`is_color_renderable`, `is_filterable`, `supports_msaa`) reflect the unconditional Apple Silicon
+/// baseline (Apple7+). 32-bit float filtering requires `MTLDevice.supports32BitFloatFiltering` (`MTLDevice.h:581`),
+/// additional 32-bit MSAA capabilities require `MTLDevice.supports32BitMSAA` (`MTLDevice.h:588`), and `Depth24Unorm_Stencil8`
+/// is never supported on Apple Silicon (`MTLDevice.h:553`, `isDepth24Stencil8PixelFormatSupported`).
+/// `Depth32Float_Stencil8` and `X32_Stencil8` report `bytes_per_block: 8` for aligned tile/DRAM sizing (5 bytes logical).
+@derive(Eq, Show)
+pub struct MtlPixelFormatInfo {
+    pub name: str
+    pub id: str
+    pub raw: u64
+    pub bytes_per_block: u64
+    pub block_w: u64
+    pub block_h: u64
+    pub is_depth: bool
+    pub is_stencil: bool
+    pub is_compressed: bool
+    pub is_hdr: bool
+    pub is_srgb: bool
+    pub is_color_renderable: bool
+    pub is_filterable: bool
+    pub supports_msaa: bool
+    pub deprecated_macos_27: bool
+    pub min_macos_os: u32
+}
+
+priv fn pf_norm(name: str, id: str, raw: u64, bytes: u64, min_os: u32) -> MtlPixelFormatInfo {
+    MtlPixelFormatInfo {
+        name: name.clone()
+        id: id.clone()
+        raw
+        bytes_per_block: bytes
+        block_w: 1
+        block_h: 1
+        is_depth: false
+        is_stencil: false
+        is_compressed: false
+        is_hdr: false
+        is_srgb: false
+        is_color_renderable: true
+        is_filterable: true
+        supports_msaa: true
+        deprecated_macos_27: false
+        min_macos_os: min_os
+    }
+}
+
+priv fn pf_srgb(name: str, id: str, raw: u64, bytes: u64, min_os: u32) -> MtlPixelFormatInfo {
+    MtlPixelFormatInfo {
+        name: name.clone()
+        id: id.clone()
+        raw
+        bytes_per_block: bytes
+        block_w: 1
+        block_h: 1
+        is_depth: false
+        is_stencil: false
+        is_compressed: false
+        is_hdr: false
+        is_srgb: true
+        is_color_renderable: true
+        is_filterable: true
+        supports_msaa: true
+        deprecated_macos_27: false
+        min_macos_os: min_os
+    }
+}
+
+priv fn pf_int(name: str, id: str, raw: u64, bytes: u64, supports_msaa: bool) -> MtlPixelFormatInfo {
+    MtlPixelFormatInfo {
+        name: name.clone()
+        id: id.clone()
+        raw
+        bytes_per_block: bytes
+        block_w: 1
+        block_h: 1
+        is_depth: false
+        is_stencil: false
+        is_compressed: false
+        is_hdr: false
+        is_srgb: false
+        is_color_renderable: true
+        is_filterable: false
+        supports_msaa
+        deprecated_macos_27: false
+        min_macos_os: 101100
+    }
+}
+
+priv fn pf_hdr(name: str, id: str, raw: u64, bytes: u64, supports_msaa: bool) -> MtlPixelFormatInfo {
+    MtlPixelFormatInfo {
+        name: name.clone()
+        id: id.clone()
+        raw
+        bytes_per_block: bytes
+        block_w: 1
+        block_h: 1
+        is_depth: false
+        is_stencil: false
+        is_compressed: false
+        is_hdr: true
+        is_srgb: false
+        is_color_renderable: true
+        is_filterable: true
+        supports_msaa
+        deprecated_macos_27: false
+        min_macos_os: 101100
+    }
+}
+
+priv fn pf_hdr_nofilt(name: str, id: str, raw: u64, bytes: u64, supports_msaa: bool) -> MtlPixelFormatInfo {
+    MtlPixelFormatInfo {
+        name: name.clone()
+        id: id.clone()
+        raw
+        bytes_per_block: bytes
+        block_w: 1
+        block_h: 1
+        is_depth: false
+        is_stencil: false
+        is_compressed: false
+        is_hdr: true
+        is_srgb: false
+        is_color_renderable: true
+        is_filterable: false
+        supports_msaa
+        deprecated_macos_27: false
+        min_macos_os: 101100
+    }
+}
+
+priv fn pf_comp(name: str, id: str, raw: u64, bw: u64, bh: u64, is_srgb: bool, min_os: u32) -> MtlPixelFormatInfo {
+    MtlPixelFormatInfo {
+        name: name.clone()
+        id: id.clone()
+        raw
+        bytes_per_block: 16
+        block_w: bw
+        block_h: bh
+        is_depth: false
+        is_stencil: false
+        is_compressed: true
+        is_hdr: false
+        is_srgb
+        is_color_renderable: false
+        is_filterable: true
+        supports_msaa: false
+        deprecated_macos_27: false
+        min_macos_os: min_os
+    }
+}
+
+/// Returns all 64 supported `MTLPixelFormat` entries verified against `MacOSX27.3.sdk/MTLPixelFormat.h`.
+pub fn all_mtl_pixel_formats() -> Vec<MtlPixelFormatInfo> {
+    let out: Vec<MtlPixelFormatInfo> = [
+        // 8-bit (5)
+        pf_norm("MTLPixelFormatR8Unorm", "r8_unorm", 10, 1, 101100),
+        pf_srgb("MTLPixelFormatR8Unorm_sRGB", "r8_unorm_srgb", 11, 1, 110000),
+        pf_norm("MTLPixelFormatR8Snorm", "r8_snorm", 12, 1, 101100),
+        pf_int("MTLPixelFormatR8Uint", "r8_uint", 13, 1, true),
+        pf_int("MTLPixelFormatR8Sint", "r8_sint", 14, 1, true),
+        // 16-bit single-channel (5)
+        pf_norm("MTLPixelFormatR16Unorm", "r16_unorm", 20, 2, 101100),
+        pf_norm("MTLPixelFormatR16Snorm", "r16_snorm", 22, 2, 101100),
+        pf_int("MTLPixelFormatR16Uint", "r16_uint", 23, 2, true),
+        pf_int("MTLPixelFormatR16Sint", "r16_sint", 24, 2, true),
+        pf_hdr("MTLPixelFormatR16Float", "r16_float", 25, 2, true),
+        // 16-bit two-channel (5)
+        pf_norm("MTLPixelFormatRG8Unorm", "rg8_unorm", 30, 2, 101100),
+        pf_srgb("MTLPixelFormatRG8Unorm_sRGB", "rg8_unorm_srgb", 31, 2, 110000),
+        pf_norm("MTLPixelFormatRG8Snorm", "rg8_snorm", 32, 2, 101100),
+        pf_int("MTLPixelFormatRG8Uint", "rg8_uint", 33, 2, true),
+        pf_int("MTLPixelFormatRG8Sint", "rg8_sint", 34, 2, true),
+        // 16-bit packed (4)
+        pf_norm("MTLPixelFormatB5G6R5Unorm", "b5g6r5_unorm", 40, 2, 110000),
+        pf_norm("MTLPixelFormatA1BGR5Unorm", "a1bgr5_unorm", 41, 2, 110000),
+        pf_norm("MTLPixelFormatABGR4Unorm", "abgr4_unorm", 42, 2, 110000),
+        pf_norm("MTLPixelFormatBGR5A1Unorm", "bgr5a1_unorm", 43, 2, 110000),
+        // 32-bit single-channel (3); R32Float filtering requires MTLDevice.supports32BitFloatFiltering (MTLDevice.h:581).
+        pf_int("MTLPixelFormatR32Uint", "r32_uint", 53, 4, false),
+        pf_int("MTLPixelFormatR32Sint", "r32_sint", 54, 4, false),
+        pf_hdr_nofilt("MTLPixelFormatR32Float", "r32_float", 55, 4, true),
+        // 32-bit two-channel (5)
+        pf_norm("MTLPixelFormatRG16Unorm", "rg16_unorm", 60, 4, 101100),
+        pf_norm("MTLPixelFormatRG16Snorm", "rg16_snorm", 62, 4, 101100),
+        pf_int("MTLPixelFormatRG16Uint", "rg16_uint", 63, 4, true),
+        pf_int("MTLPixelFormatRG16Sint", "rg16_sint", 64, 4, true),
+        pf_hdr("MTLPixelFormatRG16Float", "rg16_float", 65, 4, true),
+        // 32-bit four-channel (7)
+        pf_norm("MTLPixelFormatRGBA8Unorm", "rgba8_unorm", 70, 4, 101100),
+        pf_srgb("MTLPixelFormatRGBA8Unorm_sRGB", "rgba8_unorm_srgb", 71, 4, 101100),
+        pf_norm("MTLPixelFormatRGBA8Snorm", "rgba8_snorm", 72, 4, 101100),
+        pf_int("MTLPixelFormatRGBA8Uint", "rgba8_uint", 73, 4, true),
+        pf_int("MTLPixelFormatRGBA8Sint", "rgba8_sint", 74, 4, true),
+        pf_norm("MTLPixelFormatBGRA8Unorm", "bgra8_unorm", 80, 4, 101100),
+        pf_srgb("MTLPixelFormatBGRA8Unorm_sRGB", "bgra8_unorm_srgb", 81, 4, 101100),
+        // 32-bit packed (5)
+        pf_norm("MTLPixelFormatRGB10A2Unorm", "rgb10a2_unorm", 90, 4, 101100),
+        pf_int("MTLPixelFormatRGB10A2Uint", "rgb10a2_uint", 91, 4, true),
+        pf_hdr("MTLPixelFormatRG11B10Float", "rg11b10_float", 92, 4, true),
+        // Apple Silicon (Apple1+) supports color renderability, filtering, and MSAA for RGB9E5Float.
+        pf_hdr("MTLPixelFormatRGB9E5Float", "rgb9e5_float", 93, 4, true),
+        pf_norm("MTLPixelFormatBGR10A2Unorm", "bgr10a2_unorm", 94, 4, 101300),
+        // 64-bit two-channel (3); RG32Float filtering requires MTLDevice.supports32BitFloatFiltering (MTLDevice.h:581).
+        pf_int("MTLPixelFormatRG32Uint", "rg32_uint", 103, 8, false),
+        pf_int("MTLPixelFormatRG32Sint", "rg32_sint", 104, 8, false),
+        pf_hdr_nofilt("MTLPixelFormatRG32Float", "rg32_float", 105, 8, true),
+        // 64-bit four-channel (5)
+        pf_norm("MTLPixelFormatRGBA16Unorm", "rgba16_unorm", 110, 8, 101100),
+        pf_norm("MTLPixelFormatRGBA16Snorm", "rgba16_snorm", 112, 8, 101100),
+        pf_int("MTLPixelFormatRGBA16Uint", "rgba16_uint", 113, 8, true),
+        pf_int("MTLPixelFormatRGBA16Sint", "rgba16_sint", 114, 8, true),
+        pf_hdr("MTLPixelFormatRGBA16Float", "rgba16_float", 115, 8, true),
+        // 128-bit four-channel (3); RGBA32Float filtering requires MTLDevice.supports32BitFloatFiltering (MTLDevice.h:581).
+        pf_int("MTLPixelFormatRGBA32Uint", "rgba32_uint", 123, 16, false),
+        pf_int("MTLPixelFormatRGBA32Sint", "rgba32_sint", 124, 16, false),
+        pf_hdr_nofilt("MTLPixelFormatRGBA32Float", "rgba32_float", 125, 16, false),
+        // Compressed BC7 & ASTC (6)
+        pf_comp("MTLPixelFormatBC7_RGBAUnorm", "bc7_rgba_unorm", 152, 4, 4, false, 101100),
+        pf_comp("MTLPixelFormatBC7_RGBAUnorm_sRGB", "bc7_rgba_unorm_srgb", 153, 4, 4, true, 101100),
+        pf_comp("MTLPixelFormatASTC_4x4_sRGB", "astc_4x4_srgb", 186, 4, 4, true, 110000),
+        pf_comp("MTLPixelFormatASTC_4x4_LDR", "astc_4x4_ldr", 204, 4, 4, false, 110000),
+        pf_comp("MTLPixelFormatASTC_6x6_LDR", "astc_6x6_ldr", 208, 6, 6, false, 110000),
+        pf_comp("MTLPixelFormatASTC_8x8_LDR", "astc_8x8_ldr", 212, 8, 8, false, 110000),
+        // Depth, stencil, and unspecialized (8)
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatDepth16Unorm", id: "depth16_unorm", raw: 250,
+            bytes_per_block: 2, block_w: 1, block_h: 1,
+            is_depth: true, is_stencil: false, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: true, supports_msaa: true,
+            deprecated_macos_27: false, min_macos_os: 101200
+        },
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatDepth32Float", id: "depth32_float", raw: 252,
+            bytes_per_block: 4, block_w: 1, block_h: 1,
+            is_depth: true, is_stencil: false, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: true, supports_msaa: true,
+            deprecated_macos_27: false, min_macos_os: 101100
+        },
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatStencil8", id: "stencil8", raw: 253,
+            bytes_per_block: 1, block_w: 1, block_h: 1,
+            is_depth: false, is_stencil: true, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: false, supports_msaa: true,
+            deprecated_macos_27: false, min_macos_os: 101100
+        },
+        // Never supported on Apple Silicon (MTLDevice.h:553, isDepth24Stencil8PixelFormatSupported).
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatDepth24Unorm_Stencil8", id: "depth24_unorm_stencil8", raw: 255,
+            bytes_per_block: 4, block_w: 1, block_h: 1,
+            is_depth: true, is_stencil: true, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: false, supports_msaa: false,
+            deprecated_macos_27: true, min_macos_os: 101100
+        },
+        // 5 bytes logical (Depth32Float + Stencil8), 8 bytes aligned in tile/DRAM memory.
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatDepth32Float_Stencil8", id: "depth32_float_stencil8", raw: 260,
+            bytes_per_block: 8, block_w: 1, block_h: 1,
+            is_depth: true, is_stencil: true, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: true, supports_msaa: true,
+            deprecated_macos_27: false, min_macos_os: 101100
+        },
+        // 5 bytes logical (X32 + Stencil8), 8 bytes aligned in memory.
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatX32_Stencil8", id: "x32_stencil8", raw: 261,
+            bytes_per_block: 8, block_w: 1, block_h: 1,
+            is_depth: false, is_stencil: true, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: false, supports_msaa: true,
+            deprecated_macos_27: false, min_macos_os: 101200
+        },
+        // Never supported on Apple Silicon (MTLDevice.h:553, isDepth24Stencil8PixelFormatSupported).
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatX24_Stencil8", id: "x24_stencil8", raw: 262,
+            bytes_per_block: 4, block_w: 1, block_h: 1,
+            is_depth: false, is_stencil: true, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: false, supports_msaa: false,
+            deprecated_macos_27: true, min_macos_os: 101200
+        },
+        MtlPixelFormatInfo {
+            name: "MTLPixelFormatUnspecialized", id: "unspecialized", raw: 263,
+            bytes_per_block: 0, block_w: 1, block_h: 1,
+            is_depth: false, is_stencil: false, is_compressed: false, is_hdr: false, is_srgb: false,
+            is_color_renderable: false, is_filterable: false, supports_msaa: false,
+            deprecated_macos_27: false, min_macos_os: 260000
+        },
+    ]
+    out
+}
+
+priv fn pf_compact_lower(s: str) -> str {
+    let trimmed = s.trim()
+    let out = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == '_' || c == '-' {
+            continue
+        }
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    bytes_into_text(move out)
+}
+
+priv fn pf_strip_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            out.push_byte(c)
+        }
+    }
+    bytes_into_text(move out)
+}
+
+/// Looks up a `MTLPixelFormat` by enumerator name, snake_case ID, stripped key, or common shorthand alias.
+pub fn lookup_mtl_pixel_format(name: str) -> Option<MtlPixelFormatInfo> {
+    let key0 = pf_compact_lower(name)
+    let key = if key0.starts_with("mtlpixelformat") {
+        let sub: view str = key0[14..]
+        sub.to_owned()
+    } else {
+        key0
+    }
+    let canon = if key == "rgba16f" {
+        "rgba16float"
+    } else if key == "rgba32f" {
+        "rgba32float"
+    } else if key == "rg16f" {
+        "rg16float"
+    } else if key == "rg32f" {
+        "rg32float"
+    } else if key == "r16f" {
+        "r16float"
+    } else if key == "r32f" {
+        "r32float"
+    } else if key == "r32u" {
+        "r32uint"
+    } else if key == "r32i" {
+        "r32sint"
+    } else if key == "rgb10a2" {
+        "rgb10a2unorm"
+    } else if key == "rg11b10f" {
+        "rg11b10float"
+    } else if key == "rgb9e5" {
+        "rgb9e5float"
+    } else if key == "srgba8unorm" {
+        "rgba8unormsrgb"
+    } else if key == "d32f" {
+        "depth32float"
+    } else if key == "d16" {
+        "depth16unorm"
+    } else if key == "d32s8" {
+        "depth32floatstencil8"
+    } else if key == "d24s8" {
+        "depth24unormstencil8"
+    } else if key == "s8" {
+        "stencil8"
+    } else {
+        key
+    }
+    let fmts = all_mtl_pixel_formats()
+    for i in 0..fmts.len() {
+        if pf_compact_lower(fmts[i].id) == canon {
+            return .Some(fmts[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn pf_for_scalar_lanes(sc: Scalar, lanes: u8) -> Option<MtlPixelFormatInfo> {
+    if lanes == 1 {
+        return match sc {
+            .F16 => lookup_mtl_pixel_format("r16_float")
+            .F32 => lookup_mtl_pixel_format("r32_float")
+            .U32 => lookup_mtl_pixel_format("r32_uint")
+            .I32 => lookup_mtl_pixel_format("r32_sint")
+            .U16 => lookup_mtl_pixel_format("r16_uint")
+            .I16 => lookup_mtl_pixel_format("r16_sint")
+            .U8 => lookup_mtl_pixel_format("r8_uint")
+            .I8 => lookup_mtl_pixel_format("r8_sint")
+            _ => .None
+        }
+    }
+    if lanes == 2 {
+        return match sc {
+            .F16 => lookup_mtl_pixel_format("rg16_float")
+            .F32 => lookup_mtl_pixel_format("rg32_float")
+            .U32 => lookup_mtl_pixel_format("rg32_uint")
+            .I32 => lookup_mtl_pixel_format("rg32_sint")
+            .U16 => lookup_mtl_pixel_format("rg16_uint")
+            .I16 => lookup_mtl_pixel_format("rg16_sint")
+            .U8 => lookup_mtl_pixel_format("rg8_uint")
+            .I8 => lookup_mtl_pixel_format("rg8_sint")
+            _ => .None
+        }
+    }
+    if lanes == 4 {
+        return match sc {
+            .F16 => lookup_mtl_pixel_format("rgba16_float")
+            .F32 => lookup_mtl_pixel_format("rgba32_float")
+            .U32 => lookup_mtl_pixel_format("rgba32_uint")
+            .I32 => lookup_mtl_pixel_format("rgba32_sint")
+            .U16 => lookup_mtl_pixel_format("rgba16_uint")
+            .I16 => lookup_mtl_pixel_format("rgba16_sint")
+            .U8 => lookup_mtl_pixel_format("rgba8_uint")
+            .I8 => lookup_mtl_pixel_format("rgba8_sint")
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// Maps an MSL or Blood scalar, vector, or pixel type spelling (e.g. `half4`, `Vec4<f16>`, `rg11b10f<half3>`) to `MTLPixelFormatInfo`.
+pub fn mtl_pixel_format_for_type(msl_ty: str) -> Option<MtlPixelFormatInfo> {
+    let cur = pf_strip_spaces(strip_msl_qualifiers(msl_ty))
+    let steps: u64 = 0
+    while steps < 8 {
+        if (cur.starts_with("uniform<") || cur.starts_with("Uniform<")) && cur.ends_with(">") && cur.len() > 9 {
+            let inner: view str = cur[8..(cur.len() - 1)]
+            cur = inner.to_owned()
+            steps += 1
+        } else {
+            break
+        }
+    }
+
+    let lt_idx: Option<u64> = .None
+    for i in 0..cur.len() {
+        if cur.byte(i) == '<' {
+            lt_idx = .Some(i)
+            break
+        }
+    }
+    if lt_idx is .Some(pos) {
+        if !cur.ends_with(">") || cur.len() <= pos + 2 {
+            return .None
+        }
+        let base_v: view str = cur[0..pos]
+        let base = base_v.to_owned()
+        let arg_v: view str = cur[(pos + 1)..(cur.len() - 1)]
+        let arg = arg_v.to_owned()
+        if arg.is_empty() {
+            return .None
+        }
+        if base == "Vec2" || base == "vec2" || base == "PackedVec2" || base == "packed_vec2" || base == "Packed2" || base == "packed2" {
+            if parse_scalar_name(arg) is .Some(sc) {
+                return pf_for_scalar_lanes(sc, 2)
+            }
+            return .None
+        }
+        if base == "Vec4" || base == "vec4" || base == "PackedVec4" || base == "packed_vec4" || base == "Packed4" || base == "packed4" {
+            if parse_scalar_name(arg) is .Some(sc) {
+                return pf_for_scalar_lanes(sc, 4)
+            }
+            return .None
+        }
+        if base == "Vec" || base == "vec" || base == "PackedVec" || base == "packed_vec" || base == "simd" {
+            let parts = arg.split(",")
+            if parts.len() == 2 {
+                if parse_scalar_name(parts[0]) is .Some(sc) {
+                    if parts[1] == "2" { return pf_for_scalar_lanes(sc, 2) }
+                    if parts[1] == "4" { return pf_for_scalar_lanes(sc, 4) }
+                }
+            }
+            return .None
+        }
+        if lookup_pixel_type(base) is .Some(ps) {
+            return lookup_mtl_pixel_format(ps.0)
+        }
+        return .None
+    }
+
+    if lookup_pixel_type(cur) is .Some(ps) {
+        return lookup_mtl_pixel_format(ps.0)
+    }
+    if parse_scalar_name(cur) is .Some(sc) {
+        return pf_for_scalar_lanes(sc, 1)
+    }
+    if parse_vec_shorthand(cur) is .Some(vi) {
+        return pf_for_scalar_lanes(vi.0, vi.1)
+    }
+    .None
+}
+
+/// Exact `MTLStorageMode` raw value (`MTLResource.h`: `shared=0`, `managed=1`, `private=2`, `memoryless=3`).
+pub fn mtl_storage_mode_raw(name: str) -> Option<u64> {
+    let k0 = pf_compact_lower(name)
+    let k = if k0.starts_with("mtlstoragemode") {
+        let sub: view str = k0[14..]
+        sub.to_owned()
+    } else {
+        k0
+    }
+    if k == "shared" { return .Some(0) }
+    if k == "managed" { return .Some(1) }
+    if k == "private" { return .Some(2) }
+    if k == "memoryless" { return .Some(3) }
+    .None
+}
+
+/// Exact `MTLLoadAction` raw value (`MTLRenderPass.h`: `dont_care=0`, `load=1`, `clear=2`).
+pub fn mtl_load_action_raw(name: str) -> Option<u64> {
+    let k0 = pf_compact_lower(name)
+    let k = if k0.starts_with("mtlloadaction") {
+        let sub: view str = k0[13..]
+        sub.to_owned()
+    } else {
+        k0
+    }
+    if k == "dontcare" { return .Some(0) }
+    if k == "load" { return .Some(1) }
+    if k == "clear" { return .Some(2) }
+    .None
+}
+
+/// Exact `MTLStoreAction` raw value (`MTLRenderPass.h`: `0..=5`).
+pub fn mtl_store_action_raw(name: str) -> Option<u64> {
+    let k0 = pf_compact_lower(name)
+    let k = if k0.starts_with("mtlstoreaction") {
+        let sub: view str = k0[14..]
+        sub.to_owned()
+    } else {
+        k0
+    }
+    if k == "dontcare" { return .Some(0) }
+    if k == "store" { return .Some(1) }
+    if k == "multisampleresolve" { return .Some(2) }
+    if k == "storeandmultisampleresolve" { return .Some(3) }
+    if k == "unknown" { return .Some(4) }
+    if k == "customsampledepthstore" { return .Some(5) }
+    .None
+}
+
+/// Exact `MTLTextureCompressionType` raw value (`MTLTexture.h`: `lossless=0`, `lossy=1`).
+pub fn mtl_compression_type_raw(name: str) -> Option<u64> {
+    let k0 = pf_compact_lower(name)
+    let k = if k0.starts_with("mtltexturecompressiontype") {
+        let sub: view str = k0[25..]
+        sub.to_owned()
+    } else {
+        k0
+    }
+    if k == "lossless" { return .Some(0) }
+    if k == "lossy" { return .Some(1) }
+    .None
+}

@@ -1,0 +1,1474 @@
+namespace blood_metal_graph
+
+// Execution tiers, fusion planning, macro-motif recognition, and barrier insertion.
+
+/// Three-tier hybrid execution strategy selected for a compiled graph.
+@derive(Copy, Eq, Hash, Show)
+pub enum ExecTier {
+    SingleEncoderMultiDispatch
+    LayerMixerMegakernel
+    BoundedPersistentMegakernel
+}
+
+/// Codegen backend chosen for a matrix multiplication kernel.
+@derive(Copy, Eq, Hash, Show)
+pub enum MatMulBackend {
+    Gemv1Row
+    GemvBm
+    SimdgroupTiled
+    MppMatMul2d
+    NaiveTiled
+    GroupedRagged
+}
+
+/// Coarse kernel family of a `FusedGroup`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GroupKind {
+    FusedElementwise
+    FusedReduction
+    LinearMatMul
+    BatchMatMul
+    Norm
+    ResidualNorm
+    RoPE
+    GatedGLU
+    FlashAttn
+    LinearAttnMixer
+    MoeBlock
+    ChunkedLmHead
+    Embedding
+    CrossEntropy
+    OptimizerStep
+    BackwardOp
+    DataMove
+    PersistentRegion
+    Opaque
+}
+
+/// Launch, tiling, staging, and resource schedule attached to a `FusedGroup`.
+///
+/// Intentionally non-`Copy` (> 64 bytes) to avoid `large_copy_struct` copies; borrow or
+/// call `.clone()` explicitly when duplicating.
+@derive(Eq, Show)
+pub struct TileSchedule {
+    pub backend: MatMulBackend
+    pub tile_m: u32
+    pub tile_n: u32
+    pub tile_k: u32
+    pub bk_dynamic: bool
+    pub tile_v: u32
+    pub chunk_c: u32
+    pub bm_rows: u32
+    pub tg_x: u32
+    pub tg_y: u32
+    pub tg_z: u32
+    pub simd_groups: u32
+    pub split_k: u32
+    pub vec_width: u32
+    pub stage_a_tg: bool
+    pub stage_b_tg: bool
+    pub static_tg_bytes: u32
+    pub est_regs_32b: u32
+    pub use_persistent: bool
+    pub persistent_tgs: u32
+    pub accum_f32: bool
+}
+
+/// One fused dispatch unit emitted by `partition_and_fuse`.
+///
+/// When a trailing unary epilogue is fused into a non-elementwise group (such as a
+/// reduction or GEMV/tiled matmul), its node IDs are listed in `epilogue_nodes` as well
+/// as `nodes` so downstream codegen never silently drops the epilogue.
+@derive(Eq, Show)
+pub struct FusedGroup {
+    pub id: u32
+    pub name: str
+    pub kind: GroupKind
+    pub nodes: Vec<NodeId>
+    pub root: NodeId
+    pub ext_inputs: Vec<NodeId>
+    pub ext_outputs: Vec<NodeId>
+    pub schedule: TileSchedule
+    pub needs_f32_accum: bool
+    pub has_delayed_norm: bool
+    pub horizontal_merge_ids: Vec<NodeId>
+    pub remat_region: u32
+    pub est_time_ns: u64
+    pub est_bytes: u64
+    pub est_flops: u64
+    pub bottleneck: str
+    pub epilogue_nodes: Vec<NodeId> = []
+}
+
+/// One task inside a `BoundedPersistentMegakernel` task graph (`Apple10+` only).
+@derive(Eq, Show)
+pub struct PersistentTask {
+    pub id: u32
+    pub group_id: u32
+    pub wait_events: Vec<u32>
+    pub signal_events: Vec<u32>
+    pub kind: str
+}
+
+/// Synchronization event with exact signal-count threshold for a `PersistentPlan`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PersistentEvent {
+    pub id: u32
+    pub threshold: u32
+}
+
+/// Persistent megakernel task-and-event plan (strictly gated on `chip.gpu_gen >= 17`).
+@derive(Eq, Show)
+pub struct PersistentPlan {
+    pub enabled: bool
+    pub reason: str
+    pub recommended_min_gpu_gen: u16
+    pub tasks: Vec<PersistentTask>
+    pub events: Vec<PersistentEvent>
+}
+
+/// Complete partitioning, fusion, scheduling, and barrier plan for a `Graph`.
+pub struct FusionPlan {
+    pub tier: ExecTier
+    pub groups: Vec<FusedGroup>
+    pub node_to_group: Map<u32, u32>
+    pub barriers_after_group: Vec<bool>
+    pub original_op_count: u64
+    pub fused_group_count: u64
+    pub horizontal_merges: Vec<Vec<NodeId>>
+    pub persistent: PersistentPlan
+    pub motifs_matched: Map<str, u32>
+    pub notes: Vec<str>
+}
+
+priv fn fu_group_kind_tag(k: GroupKind) -> str {
+    match k {
+        .FusedElementwise => "ewise"
+        .FusedReduction => "reduce"
+        .LinearMatMul => "linear"
+        .BatchMatMul => "bmm"
+        .Norm => "norm"
+        .ResidualNorm => "res_norm"
+        .RoPE => "rope"
+        .GatedGLU => "gated_glu"
+        .FlashAttn => "flash_attn"
+        .LinearAttnMixer => "lin_attn"
+        .MoeBlock => "moe"
+        .ChunkedLmHead => "chunked_lm_head"
+        .Embedding => "embedding"
+        .CrossEntropy => "cross_entropy"
+        .OptimizerStep => "optimizer"
+        .BackwardOp => "backward"
+        .DataMove => "data_move"
+        .PersistentRegion => "persistent"
+        .Opaque => "opaque"
+    }
+}
+
+priv fn fu_is_host_or_meta_op(op: Op) -> bool {
+    op is .Input | .Param | .StateRead { .. } | .ConstScalar { .. }
+        | .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. }
+}
+
+priv fn fu_is_pure_ewise_op(op: Op) -> bool {
+    op is .Unary(_) | .UnaryClamp { .. } | .UnaryScaleBias { .. }
+        | .Binary(_) | .Where | .Cast { .. }
+}
+
+priv fn fu_is_simple_epilogue_op(op: Op) -> bool {
+    match op {
+        .Unary(u) => u is .Neg | .Abs | .ReLU | .SiLU | .GeLU | .GeLUTanh | .Tanh | .Sigmoid | .Square
+        .UnaryClamp { .. } | .UnaryScaleBias { .. } => true
+        _ => false
+    }
+}
+
+priv fn fu_resolve_producer(g: Graph, id: NodeId) -> NodeId {
+    let cur = id
+    let guard: u64 = 0
+    let limit = g.nodes.len() + 1
+    while cur.is_some() && cur.to_u64() < g.nodes.len() && guard < limit {
+        guard += 1
+        match g.nodes[cur.to_u64()].op {
+            .TupleGet { .. } => {
+                if g.nodes[cur.to_u64()].inputs.len() == 1 {
+                    cur = g.nodes[cur.to_u64()].inputs[0]
+                } else {
+                    break
+                }
+            }
+            .RematBegin { .. } | .RematEnd { .. } => {
+                if g.nodes[cur.to_u64()].inputs.len() == 1 {
+                    cur = g.nodes[cur.to_u64()].inputs[0]
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn fu_resolve_producer_slot(g: Graph, id: NodeId) -> (NodeId, u8) {
+    let cur = id
+    let aux: u8 = 0
+    let guard: u64 = 0
+    let limit = g.nodes.len() + 1
+    while cur.is_some() && cur.to_u64() < g.nodes.len() && guard < limit {
+        guard += 1
+        match g.nodes[cur.to_u64()].op {
+            .TupleGet { index } => {
+                aux = index
+                if g.nodes[cur.to_u64()].inputs.len() == 1 {
+                    cur = g.nodes[cur.to_u64()].inputs[0]
+                } else {
+                    break
+                }
+            }
+            .RematBegin { .. } | .RematEnd { .. } => {
+                if g.nodes[cur.to_u64()].inputs.len() == 1 {
+                    cur = g.nodes[cur.to_u64()].inputs[0]
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    (cur, aux)
+}
+
+priv fn fu_default_group_kind(op: Op) -> GroupKind {
+    match op {
+        .LinearQ(_) => .LinearMatMul
+        .BatchMatMul { .. } => .BatchMatMul
+        .GroupedMatMulQ { .. } | .RouterTopK(_) | .MoEDispatch(_) | .MoECombine(_) => .MoeBlock
+        .Embedding | .Gather { .. } | .ScatterAdd { .. } => .Embedding
+        .RMSNorm(_) | .RMSNormGated(_) | .LayerNorm { .. } | .L2Norm { .. } => .Norm
+        .ResidualRmsNorm(_) => .ResidualNorm
+        .RoPE(_) => .RoPE
+        .GatedGLU(_) => .GatedGLU
+        .SDPA(_) | .MLAAttend(_) | .SparseIndexer { .. } => .FlashAttn
+        .RecurrenceDelta(_) | .RecurrenceSSD(_) => .LinearAttnMixer
+        .CrossEntropy(_) => .CrossEntropy
+        .ChunkedCrossEntropy(_) => .ChunkedLmHead
+        .AdamWStep(_) | .SgdWStep(_) | .GradAccum => .OptimizerStep
+        .CrossEntropyBackward(_) | .RmsNormBackward(_) | .LayerNormBackward { .. }
+            | .RopeBackward(_) | .SdpaBackward(_) | .GatedGluBackward(_)
+            | .SoftmaxBackward { .. } | .RecurrenceDeltaBackward(_)
+            | .RecurrenceSsdBackward(_) | .CausalConv1dBackward(_)
+            | .PadBackward { .. } | .SliceBackward { .. } | .Conv2dBackward(_)
+            | .Pool2dBackward(_) | .Resize2dBackward(_) | .GridSample2dBackward(_) => .BackwardOp
+        .Softmax { .. } | .Reduce { .. } | .TopK { .. } => .FusedReduction
+        .Unary(_) | .UnaryClamp { .. } | .UnaryScaleBias { .. }
+            | .Binary(_) | .Where | .Cast { .. } => .FusedElementwise
+        .Fill { .. } | .Copy | .Reshape | .Transpose { .. } | .Slice { .. }
+            | .Concat { .. } | .Pad { .. } | .BroadcastTo | .Detach
+            | .KVCacheUpdate { .. } | .StateWrite { .. } => .DataMove
+        .CausalConv1d(_) | .Pool1d { .. } | .Conv2d(_) | .Pool2d(_) | .Resize2d(_)
+            | .GridSample2d(_) | .Rfft2 { .. } | .Irfft2 { .. } | .OrderStat { .. }
+            | .Flip { .. } | .CumSum { .. } | .Unfold2d(_) | .Fold2d(_)
+            | .SampleSpec { .. } => .Opaque
+        .Input | .Param | .StateRead { .. } | .ConstScalar { .. }
+            | .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. } => .Opaque
+    }
+}
+
+priv fn fu_needs_f32_accum(g: Graph, nodes: [NodeId]) -> bool {
+    for i in 0..nodes.len() {
+        let nd = g.nodes[nodes[i].to_u64()]
+        match nd.op {
+            .LinearQ(attr) => if attr.accum_dtype is .F32 { return true }
+            .RMSNorm(_) | .RMSNormGated(_) | .ResidualRmsNorm(_) | .LayerNorm { .. }
+                | .L2Norm { .. } | .Softmax { .. } | .Reduce { .. }
+                | .CrossEntropy(_) | .ChunkedCrossEntropy(_)
+                | .SDPA(_) | .MLAAttend(_) | .RecurrenceDelta(_) | .RecurrenceSSD(_) => return true
+            _ => if nd.meta.dtype is .F32 { return true }
+        }
+    }
+    false
+}
+
+priv fn fu_bump_motif(mut motifs: Map<str, u32>, key: str) {
+    let cur = motifs.lookup(key) ?? 0
+    motifs.insert(key.clone(), cur + 1)
+}
+
+priv fn fu_intersect_pdom(a: u64, b: u64, rpo: [u64], doms: [u64]) -> u64 {
+    let f1 = a
+    let f2 = b
+    while f1 != f2 {
+        while rpo[f1] < rpo[f2] {
+            f1 = doms[f1]
+        }
+        while rpo[f2] < rpo[f1] {
+            f2 = doms[f2]
+        }
+    }
+    f1
+}
+
+/// Computes the immediate post-dominator `ipdom[i]` for every node `i` in `g`
+/// using the Cooper-Harvey-Kennedy algorithm on the reversed DAG.
+///
+/// Returns `NO_NODE` when a node's immediate post-dominator is the virtual exit node
+/// (for example graph outputs, `StateWrite`s, or nodes whose paths diverge to distinct exits).
+pub fn compute_post_dominators(g: Graph) -> Vec<NodeId> {
+    let n = g.nodes.len()
+    let out: Vec<NodeId> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(NO_NODE) }
+    if n == 0 { return out }
+
+    let order = try { toposort(g)? } catch {
+        GraphError { .. } => return out
+    }
+    let users = compute_users(g)
+    let is_exit: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { is_exit.push(false) }
+    for i in 0..g.outputs.len() {
+        let id = g.outputs[i]
+        if id.is_some() && id.to_u64() < n { is_exit[id.to_u64()] = true }
+    }
+    for i in 0..n {
+        if g.nodes[i].op is .StateWrite { .. } { is_exit[i] = true }
+    }
+
+    // Virtual exit sits at index `n` with highest RPO rank `n`.
+    let exit_idx = n
+    let rpo: Vec<u64> = Vec.with_capacity(n + 1)
+    let doms: Vec<u64> = Vec.with_capacity(n + 1)
+    for _ in 0..=n {
+        rpo.push(0)
+        doms.push(exit_idx)
+    }
+    for pos in 0..order.len() {
+        rpo[order[pos].to_u64()] = pos
+    }
+    rpo[exit_idx] = n
+    doms[exit_idx] = exit_idx
+
+    // Reverse topological order guarantees every successor is visited first.
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let u = order[k].to_u64()
+        let succs = users[u]
+        if is_exit[u] || succs.is_empty() {
+            doms[u] = exit_idx
+            continue
+        }
+        let d = succs[0].to_u64()
+        for j in 1..succs.len() {
+            d = fu_intersect_pdom(d, succs[j].to_u64(), rpo, doms)
+        }
+        doms[u] = d
+    }
+
+    for i in 0..n {
+        if doms[i] < n {
+            out[i] = NodeId.new(doms[i].to_u32())
+        }
+    }
+    out
+}
+
+priv fn fu_kv_state_slot(g: Graph, id: NodeId) -> Option<u32> {
+    let cur = id
+    let seen: Set<u32> = Set.new()
+    while cur.is_some() && cur.to_u64() < g.nodes.len() && seen.insert(cur.idx) {
+        let prod = fu_resolve_producer(g, cur)
+        if prod.is_none() || prod.to_u64() >= g.nodes.len() { return .None }
+        match g.nodes[prod.to_u64()].op {
+            .StateRead { state_slot } => return .Some(state_slot)
+            .KVCacheUpdate { .. } => {
+                if g.nodes[prod.to_u64()].inputs.len() >= 1 {
+                    cur = g.nodes[prod.to_u64()].inputs[0]
+                } else {
+                    return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn fu_collect_succ_clusters(
+    g: Graph,
+    all_users: Vec<Vec<NodeId>>,
+    cluster_of: [u32],
+    start_nodes: [NodeId],
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen_c: Set<u32> = Set.new()
+    let seen_p: Set<u32> = Set.new()
+    let pq: Vec<NodeId> = []
+    for i in 0..start_nodes.len() {
+        let us = all_users[start_nodes[i].to_u64()]
+        for j in 0..us.len() {
+            let v = us[j]
+            let cv = cluster_of[v.to_u64()]
+            if cv != NO_NODE_IDX {
+                if seen_c.insert(cv) { out.push(cv) }
+            } else if (g.nodes[v.to_u64()].op is .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. })
+                && seen_p.insert(v.idx)
+            {
+                pq.push(v)
+            }
+        }
+    }
+    let head: u64 = 0
+    while head < pq.len() {
+        let cur = pq[head]
+        head += 1
+        let us = all_users[cur.to_u64()]
+        for j in 0..us.len() {
+            let v = us[j]
+            let cv = cluster_of[v.to_u64()]
+            if cv != NO_NODE_IDX {
+                if seen_c.insert(cv) { out.push(cv) }
+            } else if (g.nodes[v.to_u64()].op is .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. })
+                && seen_p.insert(v.idx)
+            {
+                pq.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn fu_has_indirect_path(
+    g: Graph,
+    all_users: Vec<Vec<NodeId>>,
+    cluster_of: [u32],
+    members: Vec<Vec<NodeId>>,
+    src: u32,
+    dst: u32,
+) -> bool {
+    let visited: Set<u32> = Set.new()
+    let stack: Vec<u32> = []
+    let first = fu_collect_succ_clusters(g, all_users, cluster_of, members[src.to_u64()])
+    for i in 0..first.len() {
+        let cv = first[i]
+        if cv != src && cv != dst && visited.insert(cv) {
+            stack.push(cv)
+        }
+    }
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        let succs = fu_collect_succ_clusters(g, all_users, cluster_of, members[cur.to_u64()])
+        for i in 0..succs.len() {
+            let cv = succs[i]
+            if cv == dst { return true }
+            if cv != src && visited.insert(cv) {
+                stack.push(cv)
+            }
+        }
+    }
+    false
+}
+
+priv fn fu_would_create_cycle(
+    g: Graph,
+    all_users: Vec<Vec<NodeId>>,
+    cluster_of: [u32],
+    members: Vec<Vec<NodeId>>,
+    ca: u32,
+    cb: u32,
+) -> bool {
+    // Merging `ca` and `cb` creates a cycle iff there is a path `ca -> cm -> ... -> cb`
+    // or `cb -> cm -> ... -> ca` passing through at least one distinct cluster `cm`.
+    fu_has_indirect_path(g, all_users, cluster_of, members, ca, cb)
+        || fu_has_indirect_path(g, all_users, cluster_of, members, cb, ca)
+}
+
+priv fn fu_merge_clusters(
+    mut cluster_of: Vec<u32>,
+    mut members: Vec<Vec<NodeId>>,
+    src: u32,
+    dst: u32,
+) {
+    if src == dst { return }
+    let moved = members[src.to_u64()].clone()
+    members[src.to_u64()].clear()
+    for i in 0..moved.len() {
+        let id = moved[i]
+        cluster_of[id.to_u64()] = dst
+        members[dst.to_u64()].push(id)
+    }
+}
+
+priv fn fu_sort_nodes_by_topo(mut xs: Vec<NodeId>, topo_pos: [u64]) {
+    let n = xs.len()
+    if n < 2 { return }
+    // Deterministic in-place heapsort by `topo_pos[id]`.
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if topo_pos[xs[swap_i].to_u64()] < topo_pos[xs[child].to_u64()] {
+                swap_i = child
+            }
+            if child + 1 < n && topo_pos[xs[swap_i].to_u64()] < topo_pos[xs[child + 1].to_u64()] {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tmp = xs[root]
+            xs[root] = xs[swap_i]
+            xs[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = xs[end]
+        xs[end] = xs[0]
+        xs[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if topo_pos[xs[swap_i].to_u64()] < topo_pos[xs[child].to_u64()] {
+                swap_i = child
+            }
+            if child + 1 < end && topo_pos[xs[swap_i].to_u64()] < topo_pos[xs[child + 1].to_u64()] {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let t2 = xs[root]
+            xs[root] = xs[swap_i]
+            xs[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn fu_live_reaches(c_succs: Vec<Vec<u32>>, start: u32, goal: u32) -> bool {
+    if start == goal { return true }
+    let seen: Set<u32> = Set.new()
+    let q: Vec<u32> = [start]
+    seen.insert(start)
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head]
+        head += 1
+        let ss = c_succs[cur.to_u64()]
+        for i in 0..ss.len() {
+            let nxt = ss[i]
+            if nxt == goal { return true }
+            if seen.insert(nxt) { q.push(nxt) }
+        }
+    }
+    false
+}
+
+priv fn fu_tensor_key(id: NodeId, aux: u8) -> u64 {
+    (id.idx.to_u64() << 8) | aux.to_u64()
+}
+
+priv fn fu_state_key(slot: u32) -> u64 {
+    (1u64 << 48) | slot.to_u64()
+}
+
+priv fn fu_ctrl_key(group_idx: u64) -> u64 {
+    (2u64 << 48) | group_idx
+}
+
+priv fn fu_sort_writers(mut xs: Vec<(u64, u32)>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && (xs[j - 1].0 > key.0 || (xs[j - 1].0 == key.0 && xs[j - 1].1 > key.1)) {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn fu_pers_reaches(pp: PersistentPlan, start_t: u64, goal_t: u64) -> bool {
+    if start_t == goal_t { return true }
+    let ev_waiters: Map<u32, Vec<u64>> = Map.new()
+    for ti in 0..pp.tasks.len() {
+        for wi in 0..pp.tasks[ti].wait_events.len() {
+            let eid = pp.tasks[ti].wait_events[wi]
+            let prev = ev_waiters.lookup(eid) ?? []
+            prev.push(ti)
+            ev_waiters.insert(eid, move prev)
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    let q: Vec<u64> = [start_t]
+    seen.insert(start_t)
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head]
+        head += 1
+        for si in 0..pp.tasks[cur].signal_events.len() {
+            let eid = pp.tasks[cur].signal_events[si]
+            if ev_waiters.get_view(eid) is .Some(ws) {
+                for wi in 0..ws.len() {
+                    let nxt = ws[wi]
+                    if nxt == goal_t { return true }
+                    if seen.insert(nxt) { q.push(nxt) }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Adds conservative WAR ordering edges to `plan.persistent` between pairs of tasks whose
+/// arena-allocated tensors share overlapping byte ranges across non-overlapping step windows.
+pub fn add_persistent_arena_war_edges(mut plan: FusionPlan, arena: ArenaPlan) {
+    if !plan.persistent.enabled { return }
+    let group_to_task: Map<u32, u64> = Map.new()
+    for ti in 0..plan.persistent.tasks.len() {
+        group_to_task.insert(plan.persistent.tasks[ti].group_id, ti)
+    }
+    let next_eid: u32 = 0
+    for ei in 0..plan.persistent.events.len() {
+        if plan.persistent.events[ei].id >= next_eid {
+            next_eid = plan.persistent.events[ei].id + 1
+        }
+    }
+    let arena_idxs: Vec<u64> = []
+    for i in 0..arena.slots.len() {
+        if (arena.slots[i].kind is .Arena) && arena.slots[i].size > 0 {
+            arena_idxs.push(i)
+        }
+    }
+    for i in 0..arena_idxs.len() {
+        let a = arena.slots[arena_idxs[i]]
+        let a_end = if a.offset > std.u64.MAX - a.size { std.u64.MAX } else { a.offset + a.size }
+        for j in (i + 1)..arena_idxs.len() {
+            let b = arena.slots[arena_idxs[j]]
+            let b_end = if b.offset > std.u64.MAX - b.size { std.u64.MAX } else { b.offset + b.size }
+            if !(a.offset < b_end && b.offset < a_end) { continue }
+            let (src_g, dst_g): (u32, u32) = if a.last_step < b.first_step {
+                (a.last_step, b.first_step)
+            } else if b.last_step < a.first_step {
+                (b.last_step, a.first_step)
+            } else {
+                continue
+            }
+            let .Some(st) = group_to_task.lookup(src_g) else { continue }
+            let .Some(dt) = group_to_task.lookup(dst_g) else { continue }
+            if st == dt { continue }
+            if fu_pers_reaches(plan.persistent, st, dt) || fu_pers_reaches(plan.persistent, dt, st) {
+                continue
+            }
+            let eid: u32 = if !plan.persistent.tasks[st].signal_events.is_empty() {
+                plan.persistent.tasks[st].signal_events[0]
+            } else {
+                let id = next_eid
+                next_eid += 1
+                plan.persistent.events.push(PersistentEvent { id, threshold: 1 })
+                plan.persistent.tasks[st].signal_events.push(id)
+                id
+            }
+            if !plan.persistent.tasks[dt].wait_events.contains(eid) {
+                plan.persistent.tasks[dt].wait_events.push(eid)
+            }
+        }
+    }
+}
+
+priv fn fu_build_persistent_plan(
+    groups: Vec<FusedGroup>,
+    deps: Vec<Vec<u32>>,
+    tier: ExecTier,
+    tier_reason: str,
+    chip: blood_metal.ChipSpec,
+    cfg: OptConfig,
+) -> PersistentPlan {
+    let min_gen: u16 = 17
+    if chip.gpu_gen < min_gen {
+        return PersistentPlan {
+            enabled: false
+            reason: "disabled: Apple GPU gen ${chip.gpu_gen} < 17 (Apple10+ required; recommendedPersistentThreadgroupsPerGrid == 0 on Apple9)"
+            recommended_min_gpu_gen: min_gen
+            tasks: []
+            events: []
+        }
+    }
+    if !cfg.enable_persistent {
+        return PersistentPlan {
+            enabled: false
+            reason: "disabled by OptConfig.enable_persistent = false"
+            recommended_min_gpu_gen: min_gen
+            tasks: []
+            events: []
+        }
+    }
+    if !(tier is .BoundedPersistentMegakernel) {
+        return PersistentPlan {
+            enabled: false
+            reason: "disabled: ${tier_reason}"
+            recommended_min_gpu_gen: min_gen
+            tasks: []
+            events: []
+        }
+    }
+
+    let ng = groups.len()
+    let has_waiter: Vec<bool> = Vec.with_capacity(ng)
+    for _ in 0..ng { has_waiter.push(false) }
+    for i in 0..ng {
+        for j in 0..deps[i].len() {
+            has_waiter[deps[i][j].to_u64()] = true
+        }
+    }
+
+    let events: Vec<PersistentEvent> = []
+    let group_event: Vec<u32> = Vec.with_capacity(ng)
+    for i in 0..ng {
+        if has_waiter[i] {
+            let eid = events.len().to_u32()
+            events.push(PersistentEvent { id: eid, threshold: 1 })
+            group_event.push(eid)
+        } else {
+            group_event.push(NO_NODE_IDX)
+        }
+    }
+
+    let tasks: Vec<PersistentTask> = Vec.with_capacity(ng)
+    for i in 0..ng {
+        let waits: Vec<u32> = []
+        let seen_w: Set<u32> = Set.new()
+        for j in 0..deps[i].len() {
+            let p = deps[i][j]
+            let eid = group_event[p.to_u64()]
+            if eid != NO_NODE_IDX && seen_w.insert(eid) {
+                waits.push(eid)
+            }
+        }
+        let sigs: Vec<u32> = []
+        if group_event[i] != NO_NODE_IDX {
+            sigs.push(group_event[i])
+        }
+        tasks.push(PersistentTask {
+            id: i.to_u32()
+            group_id: groups[i].id
+            wait_events: waits
+            signal_events: sigs
+            kind: fu_group_kind_tag(groups[i].kind)
+        })
+    }
+
+    PersistentPlan {
+        enabled: true
+        reason: "enabled on Apple10+ (gpu_gen=${chip.gpu_gen}); caller must verify runtime recommended_persistent_tgs > 0"
+        recommended_min_gpu_gen: min_gen
+        tasks
+        events
+    }
+}
+
+/// Partitions `g` into fused dispatch groups, matches macro-motifs, inserts minimal
+/// intra-encoder RAW/WAR/WAW barriers, schedules every group, and estimates cost.
+pub fn partition_and_fuse(
+    g: Graph,
+    chip: blood_metal.ChipSpec,
+    mode: CompileMode,
+    cfg: OptConfig,
+) -> FusionPlan fails { GraphError } {
+    let order = toposort(g)?
+    let n = g.nodes.len()
+    let topo_pos: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { topo_pos.push(0) }
+    for pos in 0..order.len() {
+        topo_pos[order[pos].to_u64()] = pos
+    }
+    let users = compute_users(g)
+    let all_users = compute_users(g)
+    for i in 0..n {
+        let uid = g.nodes[i].id
+        for j in 0..g.nodes[i].control_deps.len() {
+            let dep = g.nodes[i].control_deps[j]
+            if dep.is_some() && dep.to_u64() < n {
+                all_users[dep.to_u64()].push(uid)
+            }
+        }
+    }
+    let ipdom = compute_post_dominators(g)
+
+    let is_output: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { is_output.push(false) }
+    for i in 0..g.outputs.len() {
+        let id = g.outputs[i]
+        if id.is_some() && id.to_u64() < n {
+            is_output[id.to_u64()] = true
+            let prod = fu_resolve_producer(g, id)
+            if prod.is_some() && prod.to_u64() < n {
+                is_output[prod.to_u64()] = true
+            }
+        }
+    }
+
+    // Initialize every executable node into its own singleton cluster.
+    let cluster_of: Vec<u32> = Vec.with_capacity(n)
+    let members: Vec<Vec<NodeId>> = []
+    let c_kind: Vec<GroupKind> = []
+    let c_remat: Vec<u32> = []
+    let c_locked: Vec<bool> = []
+    let c_delayed: Vec<bool> = []
+    let c_epilogue: Vec<Vec<NodeId>> = []
+    for _ in 0..n { cluster_of.push(NO_NODE_IDX) }
+
+    let orig_ops: u64 = 0
+    for k in 0..order.len() {
+        let id = order[k]
+        let i = id.to_u64()
+        let op = g.nodes[i].op
+        if fu_is_host_or_meta_op(op) { continue }
+        orig_ops += 1
+        let cid = members.len().to_u32()
+        let kind = fu_default_group_kind(op)
+        let locked = !op_is_pure(op) || (op is .StateWrite { .. } | .KVCacheUpdate { .. })
+        cluster_of[i] = cid
+        members.push([id])
+        c_kind.push(kind)
+        c_remat.push(g.nodes[i].remat_region)
+        c_locked.push(locked)
+        c_delayed.push(false)
+        c_epilogue.push([])
+    }
+
+    let motifs: Map<str, u32> = Map.new()
+    let notes: Vec<str> = []
+    let do_fuse = cfg.enable_fusion && cfg.opt_level > 0 && cfg.max_fused_ops > 1
+
+    // Step 1: Recognize irreducible macro-motifs (5 families).
+    for k in 0..order.len() {
+        let id = order[k]
+        let i = id.to_u64()
+        let cid = cluster_of[i]
+        if cid == NO_NODE_IDX { continue }
+        let nd = g.nodes[i]
+        match nd.op {
+            .SDPA(_) => {
+                fu_bump_motif(mut motifs, "FlashAttn")
+                if do_fuse && !is_output[i] && users[i].len() == 1 && nd.aux_metas.is_empty() {
+                    let u = users[i][0]
+                    let cu = cluster_of[u.to_u64()]
+                    if cu != NO_NODE_IDX && !c_locked[cu.to_u64()]
+                        && c_remat[cu.to_u64()] == c_remat[cid.to_u64()]
+                        && (g.nodes[u.to_u64()].op is .Binary(.Mul))
+                        && g.nodes[u.to_u64()].inputs.len() == 2
+                    {
+                        let other = if g.nodes[u.to_u64()].inputs[0] == id {
+                            g.nodes[u.to_u64()].inputs[1]
+                        } else {
+                            g.nodes[u.to_u64()].inputs[0]
+                        }
+                        if g.nodes[other.to_u64()].op is .Unary(.Sigmoid) {
+                            if !fu_would_create_cycle(g, all_users, cluster_of, members, cid, cu) {
+                                fu_merge_clusters(mut cluster_of, mut members, cu, cid)
+                                c_epilogue[cid.to_u64()].push(u)
+                                c_kind[cid.to_u64()] = .FlashAttn
+                            }
+                        }
+                    }
+                }
+                c_locked[cid.to_u64()] = true
+            }
+            .MLAAttend(_) => {
+                fu_bump_motif(mut motifs, "FlashAttn")
+                fu_bump_motif(mut motifs, "MLAAttend")
+                c_locked[cid.to_u64()] = true
+            }
+            .RecurrenceDelta(_) | .RecurrenceSSD(_) => {
+                fu_bump_motif(mut motifs, "LinearAttnMixer")
+                c_locked[cid.to_u64()] = true
+            }
+            .GroupedMatMulQ { .. } => {
+                fu_bump_motif(mut motifs, "MoeBlock")
+                let tokens: u64 = if nd.inputs.len() >= 1 && g.nodes[nd.inputs[0].to_u64()].meta.shape.rank() >= 1 {
+                    g.nodes[nd.inputs[0].to_u64()].meta.shape.dims[0]
+                } else {
+                    1
+                }
+                let regime = if tokens <= 1 { "B=1" } else if tokens <= 16 { "B=2..16" } else { "B>16" }
+                notes.push("MoE GroupedMatMulQ %${id.idx}: tokens=$tokens regime=$regime")
+                c_locked[cid.to_u64()] = true
+            }
+            .ChunkedCrossEntropy(_) => {
+                fu_bump_motif(mut motifs, "ChunkedLmHead")
+                c_locked[cid.to_u64()] = true
+            }
+            .LinearQ(attr) => {
+                // Delayed RMSNorm -> Linear candidate annotation.
+                if cfg.enable_delayed_norm
+                    && rewrite_flags_allowed(RW_SAFE_WITH_RESCALING, cfg.allowed_flags)
+                    && (attr.quant.is_none() || (attr.accum_dtype is .F32))
+                    && nd.inputs.len() >= 1
+                {
+                    let (xp, xaux) = fu_resolve_producer_slot(g, nd.inputs[0])
+                    if xaux == 0 && (g.nodes[xp.to_u64()].op is .RMSNorm(_) | .ResidualRmsNorm(_)) {
+                        c_delayed[cid.to_u64()] = true
+                        fu_bump_motif(mut motifs, "DelayedRmsNormLinear")
+                    }
+                }
+                // LinearQ -> CrossEntropy when vocab >= 8192 -> ChunkedLmHead.
+                if do_fuse && !is_output[i] && users[i].len() == 1 && attr.quant.is_none() && !attr.has_bias && nd.meta.shape.last() >= 8192 {
+                    let u = users[i][0]
+                    let cu = cluster_of[u.to_u64()]
+                    if cu != NO_NODE_IDX && !c_locked[cu.to_u64()]
+                        && c_remat[cu.to_u64()] == c_remat[cid.to_u64()]
+                        && (g.nodes[u.to_u64()].op is .CrossEntropy(_))
+                        && !fu_would_create_cycle(g, all_users, cluster_of, members, cid, cu)
+                    {
+                        fu_merge_clusters(mut cluster_of, mut members, cu, cid)
+                        c_kind[cid.to_u64()] = .ChunkedLmHead
+                        c_locked[cid.to_u64()] = true
+                        fu_bump_motif(mut motifs, "ChunkedLmHead")
+                    }
+                }
+            }
+            .ResidualRmsNorm(_) => {
+                fu_bump_motif(mut motifs, "ResidualNorm")
+            }
+            .GatedGLU(_) => {
+                fu_bump_motif(mut motifs, "GatedGLU")
+            }
+            .AdamWStep(_) | .SgdWStep(_) => {
+                fu_bump_motif(mut motifs, "OptimizerStep")
+                c_locked[cid.to_u64()] = true
+            }
+            _ => ()
+        }
+    }
+
+    // Step 2: TVM Relax-style FuseOps for Injective/Broadcast chains (and collapsed diamonds).
+    if do_fuse {
+        let max_ops = cfg.max_fused_ops.to_u64()
+        for _ in 0..4 {
+            let changed = false
+            let k = order.len()
+            while k > 0 {
+                k -= 1
+                let v = order[k]
+                let vi = v.to_u64()
+                let cv = cluster_of[vi]
+                if cv == NO_NODE_IDX || c_locked[cv.to_u64()] { continue }
+                if !(c_kind[cv.to_u64()] is .FusedElementwise) { continue }
+                let ins = g.nodes[vi].inputs
+                for ji in 0..ins.len() {
+                    let u = ins[ji]
+                    let ui = u.to_u64()
+                    if fu_is_host_or_meta_op(g.nodes[ui].op) { continue }
+                    let cu = cluster_of[ui]
+                    if cu == NO_NODE_IDX || cu == cv || c_locked[cu.to_u64()] { continue }
+                    if !(c_kind[cu.to_u64()] is .FusedElementwise) { continue }
+                    if c_remat[cu.to_u64()] != c_remat[cv.to_u64()] { continue }
+                    if members[cu.to_u64()].len() + members[cv.to_u64()].len() > max_ops { continue }
+
+                    // Require every node in `cu` to be non-output and consumed only inside `cu` or `cv`
+                    // (or immediately post-dominated by `v` with all users pure elementwise).
+                    let ok = true
+                    let mu = members[cu.to_u64()]
+                    for mi in 0..mu.len() {
+                        let mn = mu[mi]
+                        if is_output[mn.to_u64()] {
+                            ok = false
+                            break
+                        }
+                        let mus = users[mn.to_u64()]
+                        if mus.is_empty() {
+                            ok = false
+                            break
+                        }
+                        for ui2 in 0..mus.len() {
+                            let w = mus[ui2]
+                            let cw = cluster_of[w.to_u64()]
+                            if cw != cu && cw != cv {
+                                ok = false
+                                break
+                            }
+                        }
+                        if !ok { break }
+                    }
+                    if !ok {
+                        // Also allow direct post-dominated diamond merge when `ipdom[u]` is in `cv`.
+                        if members[cu.to_u64()].len() == 1 && !is_output[ui] && ipdom[ui].is_some()
+                            && cluster_of[ipdom[ui].to_u64()] == cv
+                        {
+                            let all_ew = true
+                            let us = users[ui]
+                            for ui2 in 0..us.len() {
+                                let w = us[ui2]
+                                if !fu_is_pure_ewise_op(g.nodes[w.to_u64()].op) || g.nodes[w.to_u64()].remat_region != c_remat[cv.to_u64()] {
+                                    all_ew = false
+                                    break
+                                }
+                            }
+                            let added_ops: u64 = 0
+                            let seen_cw: Set<u32> = Set.new()
+                            for ui2 in 0..us.len() {
+                                let cw = cluster_of[us[ui2].to_u64()]
+                                if cw != NO_NODE_IDX && cw != cv && seen_cw.insert(cw) {
+                                    added_ops += members[cw.to_u64()].len()
+                                }
+                            }
+                            if all_ew && us.len() >= 2 && members[cv.to_u64()].len() + members[cu.to_u64()].len() + added_ops <= max_ops {
+                                // Only merge if all intermediate users already route solely into `cv`.
+                                let all_into_cv = true
+                                for ui2 in 0..us.len() {
+                                    let w = us[ui2]
+                                    let cw = cluster_of[w.to_u64()]
+                                    if cw == NO_NODE_IDX || c_locked[cw.to_u64()] {
+                                        all_into_cv = false
+                                        break
+                                    }
+                                    if cw != cv {
+                                        let wus = users[w.to_u64()]
+                                        if is_output[w.to_u64()] || wus.len() != 1 || cluster_of[wus[0].to_u64()] != cv {
+                                            all_into_cv = false
+                                            break
+                                        }
+                                    }
+                                }
+                                if all_into_cv {
+                                    for ui2 in 0..us.len() {
+                                        let cw = cluster_of[us[ui2].to_u64()]
+                                        if cw != cv && !fu_would_create_cycle(g, all_users, cluster_of, members, cw, cv) {
+                                            fu_merge_clusters(mut cluster_of, mut members, cw, cv)
+                                            changed = true
+                                        }
+                                    }
+                                    if !fu_would_create_cycle(g, all_users, cluster_of, members, cu, cv) {
+                                        fu_merge_clusters(mut cluster_of, mut members, cu, cv)
+                                        changed = true
+                                    }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if !fu_would_create_cycle(g, all_users, cluster_of, members, cu, cv) {
+                        fu_merge_clusters(mut cluster_of, mut members, cu, cv)
+                        changed = true
+                    }
+                }
+            }
+            if !changed { break }
+        }
+
+        // Step 3: Fuse single-consumer simple unary epilogues into reductions and non-MPP linear matmuls.
+        for k in 0..order.len() {
+            let u = order[k]
+            let ui = u.to_u64()
+            let cu = cluster_of[ui]
+            if cu == NO_NODE_IDX || c_locked[cu.to_u64()] { continue }
+            if is_output[ui] || users[ui].len() != 1 || !g.nodes[ui].aux_metas.is_empty() { continue }
+            let kind = c_kind[cu.to_u64()]
+            if !(kind is .FusedReduction | .LinearMatMul) { continue }
+            if kind is .LinearMatMul {
+                let probe = default_schedule(g, .LinearMatMul, members[cu.to_u64()], chip, mode, cfg)
+                if probe.backend is .MppMatMul2d | .GroupedRagged { continue }
+            }
+            let v = users[ui][0]
+            let vi = v.to_u64()
+            let cv = cluster_of[vi]
+            if cv == NO_NODE_IDX || cv == cu || c_locked[cv.to_u64()] { continue }
+            if members[cv.to_u64()].len() != 1 { continue }
+            if c_remat[cv.to_u64()] != c_remat[cu.to_u64()] { continue }
+            if !fu_is_simple_epilogue_op(g.nodes[vi].op) { continue }
+            if members[cu.to_u64()].len() + 1 > max_ops { continue }
+            if !fu_would_create_cycle(g, all_users, cluster_of, members, cu, cv) {
+                fu_merge_clusters(mut cluster_of, mut members, cv, cu)
+                c_epilogue[cu.to_u64()].push(v)
+            }
+        }
+    }
+
+    // Step 4: Compact live clusters and topologically sort the cluster DAG deterministically.
+    let num_c = members.len()
+    let live_ids: Vec<u32> = []
+    let old_to_live: Vec<u32> = Vec.with_capacity(num_c)
+    for c in 0..num_c {
+        if !members[c].is_empty() {
+            old_to_live.push(live_ids.len().to_u32())
+            live_ids.push(c.to_u32())
+        } else {
+            old_to_live.push(NO_NODE_IDX)
+        }
+    }
+    let nl = live_ids.len()
+    let c_preds: Vec<Set<u32>> = Vec.with_capacity(nl)
+    let c_succs: Vec<Vec<u32>> = Vec.with_capacity(nl)
+    let min_topo: Vec<u64> = Vec.with_capacity(nl)
+    for _ in 0..nl {
+        c_preds.push(Set.new())
+        c_succs.push([])
+        min_topo.push(std.u64.MAX)
+    }
+    for li in 0..nl {
+        let orig_c = live_ids[li].to_u64()
+        let mem = members[orig_c]
+        for mi in 0..mem.len() {
+            let nid = mem[mi]
+            let tp = topo_pos[nid.to_u64()]
+            if tp < min_topo[li] { min_topo[li] = tp }
+            let ins = g.nodes[nid.to_u64()].inputs
+            for ji in 0..ins.len() {
+                let prod = fu_resolve_producer(g, ins[ji])
+                let pc = cluster_of[prod.to_u64()]
+                if pc != NO_NODE_IDX {
+                    let pl = old_to_live[pc.to_u64()]
+                    if pl != li.to_u32() && c_preds[li].insert(pl) {
+                        c_succs[pl.to_u64()].push(li.to_u32())
+                    }
+                }
+            }
+            let cdeps = g.nodes[nid.to_u64()].control_deps
+            for ji in 0..cdeps.len() {
+                let prod = fu_resolve_producer(g, cdeps[ji])
+                let pc = cluster_of[prod.to_u64()]
+                if pc != NO_NODE_IDX {
+                    let pl = old_to_live[pc.to_u64()]
+                    if pl != li.to_u32() && c_preds[li].insert(pl) {
+                        c_succs[pl.to_u64()].push(li.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    // Keep `StateWrite` / `KVCacheUpdate` ordered after concurrent readers (WAR) and in
+    // deterministic original topological order across multiple writers (WAW).
+    let state_readers: Map<u32, Vec<u32>> = Map.new()
+    let state_writers: Map<u32, Vec<(u64, u32)>> = Map.new()
+    for li in 0..nl {
+        let mem = members[live_ids[li].to_u64()]
+        for mi in 0..mem.len() {
+            let nid = mem[mi]
+            let ins = g.nodes[nid.to_u64()].inputs
+            for ji in 0..ins.len() {
+                let prod = fu_resolve_producer(g, ins[ji])
+                if g.nodes[prod.to_u64()].op is .StateRead { state_slot } {
+                    let prev = state_readers.lookup(state_slot) ?? []
+                    if !prev.contains(li.to_u32()) {
+                        prev.push(li.to_u32())
+                        state_readers.insert(state_slot, move prev)
+                    }
+                }
+            }
+            let wslot: Option<u32> = match g.nodes[nid.to_u64()].op {
+                .StateWrite { state_slot } => .Some(state_slot)
+                .KVCacheUpdate { .. } => fu_kv_state_slot(g, nid)
+                _ => .None
+            }
+            if wslot is .Some(slot) {
+                let wprev = state_writers.lookup(slot) ?? []
+                wprev.push((topo_pos[nid.to_u64()], li.to_u32()))
+                state_writers.insert(slot, move wprev)
+            }
+        }
+    }
+    let wkeys = state_writers.keys_view()
+    for wi in 0..wkeys.len() {
+        let slot = wkeys[wi]
+        if state_writers.get_view(slot) is .Some(wlist_view) {
+            let wlist: Vec<(u64, u32)> = Vec.with_capacity(wlist_view.len())
+            for k in 0..wlist_view.len() { wlist.push(wlist_view[k]) }
+            fu_sort_writers(mut wlist)
+            for k in 1..wlist.len() {
+                let prev_wl = wlist[k - 1].1
+                let cur_wl = wlist[k].1
+                if prev_wl == cur_wl { continue }
+                if !c_preds[cur_wl.to_u64()].contains(prev_wl) {
+                    if fu_live_reaches(c_succs, cur_wl, prev_wl) {
+                        fail graph_err("cyclic_state_war", "unorderable cyclic WAW hazard on state slot $slot")
+                    }
+                    c_preds[cur_wl.to_u64()].insert(prev_wl)
+                    c_succs[prev_wl.to_u64()].push(cur_wl)
+                }
+            }
+        }
+    }
+    for li in 0..nl {
+        let mem = members[live_ids[li].to_u64()]
+        for mi in 0..mem.len() {
+            let nid = mem[mi]
+            let wslot: Option<u32> = match g.nodes[nid.to_u64()].op {
+                .StateWrite { state_slot } => .Some(state_slot)
+                .KVCacheUpdate { .. } => fu_kv_state_slot(g, nid)
+                _ => .None
+            }
+            if wslot is .Some(slot) {
+                if state_readers.get_view(slot) is .Some(rds) {
+                    for ri in 0..rds.len() {
+                        let rl = rds[ri]
+                        if rl != li.to_u32() && !c_preds[li].contains(rl) {
+                            if fu_live_reaches(c_succs, li.to_u32(), rl) {
+                                fail graph_err("cyclic_state_war", "unorderable cyclic WAR hazard on state slot $slot")
+                            }
+                            c_preds[li].insert(rl)
+                            c_succs[rl.to_u64()].push(li.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let indeg: Vec<u32> = Vec.with_capacity(nl)
+    let ready: Vec<u32> = []
+    for li in 0..nl {
+        let d = c_preds[li].len().to_u32()
+        indeg.push(d)
+        if d == 0 { ready.push(li.to_u32()) }
+    }
+    let sorted_live: Vec<u32> = Vec.with_capacity(nl)
+    while !ready.is_empty() {
+        // Pick ready cluster with smallest `min_topo` for deterministic scheduling.
+        let best_pos: u64 = 0
+        for ri in 1..ready.len() {
+            if min_topo[ready[ri].to_u64()] < min_topo[ready[best_pos].to_u64()] {
+                best_pos = ri
+            }
+        }
+        let cur = ready[best_pos]
+        let last = ready.len() - 1
+        ready[best_pos] = ready[last]
+        ready.truncate(last)
+        sorted_live.push(cur)
+        for si in 0..c_succs[cur.to_u64()].len() {
+            let nxt = c_succs[cur.to_u64()][si]
+            indeg[nxt.to_u64()] -= 1
+            if indeg[nxt.to_u64()] == 0 {
+                ready.push(nxt)
+            }
+        }
+    }
+    if sorted_live.len() != nl {
+        fail graph_err("fusion_cycle", "internal fusion cycle: sorted ${sorted_live.len()} of $nl groups")
+    }
+
+    let live_to_final: Vec<u32> = Vec.with_capacity(nl)
+    for _ in 0..nl { live_to_final.push(NO_NODE_IDX) }
+    for fi in 0..nl { live_to_final[sorted_live[fi].to_u64()] = fi.to_u32() }
+
+    // Horizontal projection merge candidates (Q/K/V, gate/up).
+    let horiz = if cfg.enable_qkv_fusion && cfg.opt_level > 0 {
+        find_horizontal_matmul_merges(g)
+    } else {
+        []
+    }
+    let node_to_horiz: Map<u32, u64> = Map.new()
+    for hi in 0..horiz.len() {
+        for j in 0..horiz[hi].len() {
+            node_to_horiz.insert(horiz[hi][j].idx, hi)
+        }
+    }
+
+    // Step 5: Materialize `FusedGroup`s, `node_to_group`, `schedule`, and costs.
+    let (tier, tier_reason) = select_exec_tier(g, chip, mode, cfg)
+    notes.push("exec_tier=${std.text.show(tier)}: $tier_reason")
+
+    let groups: Vec<FusedGroup> = Vec.with_capacity(nl)
+    let node_to_group: Map<u32, u32> = Map.new()
+    let group_deps: Vec<Vec<u32>> = Vec.with_capacity(nl)
+    for fi in 0..nl {
+        let li = sorted_live[fi].to_u64()
+        let orig_c = live_ids[li].to_u64()
+        let gid = fi.to_u32()
+        let gnodes = members[orig_c].clone()
+        fu_sort_nodes_by_topo(mut gnodes, topo_pos)
+        let root = gnodes[gnodes.len() - 1]
+        let in_set: Set<u32> = Set.new()
+        for mi in 0..gnodes.len() {
+            in_set.insert(gnodes[mi].idx)
+            node_to_group.insert(gnodes[mi].idx, gid)
+        }
+
+        let ext_in: Vec<NodeId> = []
+        let ext_in_seen: Set<u32> = Set.new()
+        for mi in 0..gnodes.len() {
+            let ins = g.nodes[gnodes[mi].to_u64()].inputs
+            for ji in 0..ins.len() {
+                let raw_in = ins[ji]
+                let prod = fu_resolve_producer(g, raw_in)
+                if !in_set.contains(prod.idx) && ext_in_seen.insert(raw_in.idx) {
+                    ext_in.push(raw_in)
+                }
+            }
+        }
+
+        let ext_out: Vec<NodeId> = []
+        for mi in 0..gnodes.len() {
+            let nid = gnodes[mi]
+            let exposed = is_output[nid.to_u64()]
+            if !exposed {
+                let us = users[nid.to_u64()]
+                for ui in 0..us.len() {
+                    let w = us[ui]
+                    if g.nodes[w.to_u64()].op is .TupleGet { .. } | .RematBegin { .. } | .RematEnd { .. } {
+                        exposed = true
+                        break
+                    }
+                    if !in_set.contains(w.idx) {
+                        exposed = true
+                        break
+                    }
+                }
+            }
+            if exposed { ext_out.push(nid) }
+        }
+
+        let kind = c_kind[orig_c]
+        let sched = default_schedule(g, kind, gnodes, chip, mode, cfg)
+        let hmerge: Vec<NodeId> = []
+        if kind is .LinearMatMul {
+            for mi in 0..gnodes.len() {
+                if g.nodes[gnodes[mi].to_u64()].op is .LinearQ(_) {
+                    if node_to_horiz.lookup(gnodes[mi].idx) is .Some(hi) {
+                        hmerge = horiz[hi].clone()
+                        break
+                    }
+                }
+            }
+        }
+        let gname = "g${gid}_${fu_group_kind_tag(kind)}_n${root.idx}"
+        let needs_f32 = fu_needs_f32_accum(g, gnodes)
+        let epil = c_epilogue[orig_c].clone()
+        fu_sort_nodes_by_topo(mut epil, topo_pos)
+
+        let grp = FusedGroup {
+            id: gid
+            name: gname
+            kind
+            nodes: gnodes
+            root
+            ext_inputs: ext_in
+            ext_outputs: ext_out
+            schedule: sched.clone()
+            needs_f32_accum: needs_f32
+            has_delayed_norm: c_delayed[orig_c]
+            horizontal_merge_ids: hmerge
+            remat_region: c_remat[orig_c]
+            est_time_ns: 0
+            est_bytes: 0
+            est_flops: 0
+            bottleneck: "unknown"
+            epilogue_nodes: epil
+        }
+        let cb = score_group_schedule(g, grp, sched, chip, mode)
+        grp.est_time_ns = cb.time_ns
+        grp.est_bytes = cb.bytes_dram + cb.bytes_slc
+        grp.est_flops = cb.flops
+        grp.bottleneck = cb.bottleneck
+        groups.push(move grp)
+
+        let fdeps: Vec<u32> = []
+        let pred_items = c_preds[li].items_view()
+        for pi in 0..pred_items.len() {
+            fdeps.push(live_to_final[pred_items[pi].to_u64()])
+        }
+        group_deps.push(move fdeps)
+    }
+
+    // Map `TupleGet` projections onto their producer's group for lookup convenience.
+    for i in 0..n {
+        if g.nodes[i].op is .TupleGet { .. } {
+            let prod = fu_resolve_producer(g, g.nodes[i].id)
+            if node_to_group.lookup(prod.idx) is .Some(gid) {
+                node_to_group.insert(i.to_u32(), gid)
+            }
+        }
+    }
+
+    // Step 6: Minimal intra-encoder RAW/WAR/WAW barrier insertion.
+    let barriers: Vec<bool> = Vec.with_capacity(nl)
+    for _ in 0..nl { barriers.push(false) }
+    let unb_writes: Set<u64> = Set.new()
+    let unb_reads: Set<u64> = Set.new()
+    for i in 0..nl {
+        let reads_i: Vec<u64> = []
+        let writes_i: Vec<u64> = []
+        for j in 0..groups[i].ext_inputs.len() {
+            let (pid, aux) = fu_resolve_producer_slot(g, groups[i].ext_inputs[j])
+            reads_i.push(fu_tensor_key(pid, aux))
+            if g.nodes[pid.to_u64()].op is .StateRead { state_slot } {
+                reads_i.push(fu_state_key(state_slot))
+            }
+        }
+        for j in 0..groups[i].ext_outputs.len() {
+            let oid = groups[i].ext_outputs[j]
+            writes_i.push(fu_tensor_key(oid, 0))
+            let aux_len = g.nodes[oid.to_u64()].aux_metas.len()
+            for a in 0..aux_len {
+                writes_i.push(fu_tensor_key(oid, (a + 1).to_u8()))
+            }
+        }
+        for j in 0..groups[i].nodes.len() {
+            let nid = groups[i].nodes[j]
+            match g.nodes[nid.to_u64()].op {
+                .StateWrite { state_slot } => writes_i.push(fu_state_key(state_slot))
+                .KVCacheUpdate { .. } => {
+                    if fu_kv_state_slot(g, nid) is .Some(state_slot) {
+                        writes_i.push(fu_state_key(state_slot))
+                    }
+                }
+                _ => ()
+            }
+            let cdeps = g.nodes[nid.to_u64()].control_deps
+            for cj in 0..cdeps.len() {
+                let prod = fu_resolve_producer(g, cdeps[cj])
+                if node_to_group.lookup(prod.idx) is .Some(pg) {
+                    if pg.to_u64() < i {
+                        reads_i.push(fu_ctrl_key(pg.to_u64()))
+                    }
+                }
+            }
+        }
+        writes_i.push(fu_ctrl_key(i))
+
+        let hazard = false
+        for j in 0..reads_i.len() {
+            if unb_writes.contains(reads_i[j]) {
+                hazard = true
+                break
+            }
+        }
+        if !hazard {
+            for j in 0..writes_i.len() {
+                if unb_writes.contains(writes_i[j]) || unb_reads.contains(writes_i[j]) {
+                    hazard = true
+                    break
+                }
+            }
+        }
+        if hazard && i > 0 {
+            barriers[i - 1] = true
+            unb_writes = Set.new()
+            unb_reads = Set.new()
+        }
+        for j in 0..reads_i.len() { unb_reads.insert(reads_i[j]) }
+        for j in 0..writes_i.len() { unb_writes.insert(writes_i[j]) }
+    }
+
+    let persistent = fu_build_persistent_plan(groups, group_deps, tier, tier_reason, chip, cfg)
+
+    FusionPlan {
+        tier
+        groups
+        node_to_group
+        barriers_after_group: barriers
+        original_op_count: orig_ops
+        fused_group_count: nl
+        horizontal_merges: horiz
+        persistent
+        motifs_matched: motifs
+        notes
+    }
+}

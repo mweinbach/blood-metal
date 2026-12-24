@@ -1,0 +1,2282 @@
+namespace blood_metal_graph
+
+// Pure-Blood, zero-FFI `egg`-style equality saturation and DAG-aware extraction.
+
+/// Record of a rewrite rule application during equality saturation.
+@derive(Eq, Show)
+pub struct AppliedRule {
+    pub rule_name: str
+    pub flags: u32
+    pub eclass: u32
+    pub detail: str
+}
+
+/// Summary statistics returned by `optimize_egraph`.
+@derive(Eq, Show)
+pub struct EGraphStats {
+    pub iters: u32
+    pub eclasses: u32
+    pub enodes: u32
+    pub rewrites_applied: u32
+    pub rules_applied: Vec<AppliedRule>
+    pub saturated: bool
+}
+
+/// Canonical hash-consed e-node storing canonical `u32` e-class child IDs.
+///
+/// For optional weight operands in `RmsNorm` and `ResidualRmsNorm`, `NO_NODE_IDX`
+/// indicates `NormKind.RmsUnit` (no weight tensor).
+@derive(Eq, Hash, Show)
+pub enum ENode {
+    Leaf(u32)
+    ConstF32(u32)
+    Unary(UnaryOp, u32)
+    Binary(BinaryOp, u32, u32)
+    Cast(DType, u32)
+    Transpose(Vec<u32>, u32)
+    Reshape(u64, u32)
+    GatedGlu(GluAttr, u32, u32)
+    RmsNorm(NormAttr, u32, u32)
+    ResidualRmsNorm(NormAttr, u32, u32, u32)
+    LinearQ(LinearQAttr, Vec<u32>)
+    Concat(u32, Vec<u32>)
+    Slice(Vec<u64>, Vec<u64>, Vec<u64>, u32)
+    Sdpa(SdpaAttr, Vec<u32>)
+    MlaAttend(MlaAttr, Vec<u32>)
+    Generic { op_tag: str, orig_node: u32, children: Vec<u32> }
+}
+
+/// Tagged-enum rewrite rules supported by the equality saturation engine.
+@derive(Copy, Eq, Hash, Show)
+pub enum RewriteRule {
+    AddZero
+    MulOne
+    MulZero
+    SubZero
+    SubSelf
+    DivOne
+    NegNeg
+    RecipRecip
+    AddComm
+    MulComm
+    MulSquare
+    RsqrtForm
+    DivConstToMul
+    ExpLn
+    LnExp
+    ExpMulExp
+    SiluFold
+    SwiGluFold
+    GeGluFold
+    CastSame
+    CastChain
+    TransposeCancel
+    ReshapeChain
+    ResidualRmsNormFuse
+    DelayedRmsNormLinear
+}
+
+priv const EG_RULE_COUNT: u64 = 25
+priv const EG_MAX_RULES_LOG: u64 = 8192
+priv const EG_F32_ZERO_POS: u32 = 0x0000_0000
+priv const EG_F32_ZERO_NEG: u32 = 0x8000_0000
+priv const EG_F32_ONE: u32 = 0x3F80_0000
+
+/// Returns the canonical name of `r`.
+pub fn rule_name(r: RewriteRule) -> str {
+    match r {
+        .AddZero => "AddZero"
+        .MulOne => "MulOne"
+        .MulZero => "MulZero"
+        .SubZero => "SubZero"
+        .SubSelf => "SubSelf"
+        .DivOne => "DivOne"
+        .NegNeg => "NegNeg"
+        .RecipRecip => "RecipRecip"
+        .AddComm => "AddComm"
+        .MulComm => "MulComm"
+        .MulSquare => "MulSquare"
+        .RsqrtForm => "RsqrtForm"
+        .DivConstToMul => "DivConstToMul"
+        .ExpLn => "ExpLn"
+        .LnExp => "LnExp"
+        .ExpMulExp => "ExpMulExp"
+        .SiluFold => "SiluFold"
+        .SwiGluFold => "SwiGluFold"
+        .GeGluFold => "GeGluFold"
+        .CastSame => "CastSame"
+        .CastChain => "CastChain"
+        .TransposeCancel => "TransposeCancel"
+        .ReshapeChain => "ReshapeChain"
+        .ResidualRmsNormFuse => "ResidualRmsNormFuse"
+        .DelayedRmsNormLinear => "DelayedRmsNormLinear"
+    }
+}
+
+/// Returns the Verification Layer 1 `RW_*` safety bitmask required for `r` to fire.
+pub fn rule_flags(r: RewriteRule) -> u32 {
+    match r {
+        .AddZero => RW_FAST_MATH
+        .MulOne => RW_EXACT
+        .MulZero => RW_FAST_MATH
+        .SubZero => RW_FAST_MATH
+        .SubSelf => RW_FAST_MATH
+        .DivOne => RW_EXACT
+        .NegNeg => RW_EXACT
+        .RecipRecip => RW_FAST_MATH
+        .AddComm => RW_EXACT
+        .MulComm => RW_EXACT
+        .MulSquare => RW_EXACT
+        .RsqrtForm => RW_FAST_MATH
+        .DivConstToMul => RW_FAST_MATH
+        .ExpLn => RW_REQ_NONNEG | RW_FAST_MATH
+        .LnExp => RW_FAST_MATH
+        .ExpMulExp => RW_FAST_MATH
+        .SiluFold => RW_EXACT
+        .SwiGluFold => RW_EXACT
+        .GeGluFold => RW_EXACT
+        .CastSame => RW_EXACT
+        .CastChain => RW_EXACT
+        .TransposeCancel => RW_EXACT
+        .ReshapeChain => RW_EXACT
+        .ResidualRmsNormFuse => RW_EXACT
+        .DelayedRmsNormLinear => RW_SAFE_WITH_RESCALING
+    }
+}
+
+priv fn eg_all_rules() -> Vec<RewriteRule> {
+    [
+        .AddZero,
+        .MulOne,
+        .MulZero,
+        .SubZero,
+        .SubSelf,
+        .DivOne,
+        .NegNeg,
+        .RecipRecip,
+        .AddComm,
+        .MulComm,
+        .MulSquare,
+        .RsqrtForm,
+        .DivConstToMul,
+        .ExpLn,
+        .LnExp,
+        .ExpMulExp,
+        .SiluFold,
+        .SwiGluFold,
+        .GeGluFold,
+        .CastSame,
+        .CastChain,
+        .TransposeCancel,
+        .ReshapeChain,
+        .ResidualRmsNormFuse,
+        .DelayedRmsNormLinear,
+    ]
+}
+
+priv struct EgClass {
+    nodes: Vec<ENode>
+    parents: Vec<(ENode, u32)>
+    meta: TensorMeta
+    orig_node: NodeId
+    remat_region: u32
+    has_aux: bool
+    is_source: bool
+    const_f32: Option<u32>
+}
+
+@derive(Copy)
+priv struct EgBackoff {
+    match_limit: u32
+    ban_length: u32
+    ban_until: u32
+    times_banned: u32
+}
+
+priv struct EgGraph {
+    parent: Vec<u32>
+    classes: Vec<EgClass>
+    hashcons: Map<ENode, u32>
+    worklist: Vec<u32>
+    shapes: Vec<Shape>
+    shape_ids: Map<Shape, u64>
+    total_enodes: u32
+    delayed_marked: Set<u64>
+}
+
+priv enum EgMatchAction {
+    UnionClass { target: u32, other: u32, detail: str }
+    AddNode { target: u32, node: ENode, detail: str }
+    DivToMul { target: u32, x: u32, inv_bits: u32, detail: str }
+    AnnotateDelayed { linear_cls: u32, norm_cls: u32, detail: str }
+}
+
+priv fn eg_new() -> EgGraph {
+    EgGraph {
+        parent: []
+        classes: []
+        hashcons: Map.new()
+        worklist: []
+        shapes: []
+        shape_ids: Map.new()
+        total_enodes: 0
+        delayed_marked: Set.new()
+    }
+}
+
+priv fn eg_intern_shape(mut eg: EgGraph, sh: Shape) -> u64 {
+    if eg.shape_ids.lookup(sh) is .Some(id) {
+        return id
+    }
+    let id = eg.shapes.len()
+    eg.shapes.push(sh.clone())
+    eg.shape_ids.insert(sh.clone(), id)
+    id
+}
+
+priv fn eg_find_imm(eg: EgGraph, id: u32) -> u32 {
+    if id == NO_NODE_IDX { return NO_NODE_IDX }
+    let cur = id
+    while eg.parent[cur.to_u64()] != cur {
+        cur = eg.parent[cur.to_u64()]
+    }
+    cur
+}
+
+priv fn eg_find(mut eg: EgGraph, id: u32) -> u32 {
+    if id == NO_NODE_IDX { return NO_NODE_IDX }
+    let root = id
+    while eg.parent[root.to_u64()] != root {
+        root = eg.parent[root.to_u64()]
+    }
+    let cur = id
+    while eg.parent[cur.to_u64()] != root {
+        let next = eg.parent[cur.to_u64()]
+        eg.parent[cur.to_u64()] = root
+        cur = next
+    }
+    root
+}
+
+priv fn eg_canon_vec(mut eg: EgGraph, xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(eg_find(mut eg, xs[i]))
+    }
+    out
+}
+
+priv fn eg_canonicalize(mut eg: EgGraph, en: ENode) -> ENode {
+    match en {
+        .Leaf(idx) => .Leaf(idx)
+        .ConstF32(bits) => .ConstF32(bits)
+        .Unary(u, a) => .Unary(u, eg_find(mut eg, a))
+        .Binary(b, a, c) => .Binary(b, eg_find(mut eg, a), eg_find(mut eg, c))
+        .Cast(dt, a) => .Cast(dt, eg_find(mut eg, a))
+        .Transpose(perm, a) => .Transpose(perm.clone(), eg_find(mut eg, a))
+        .Reshape(sid, a) => .Reshape(sid, eg_find(mut eg, a))
+        .GatedGlu(attr, a, b) => .GatedGlu(attr, eg_find(mut eg, a), eg_find(mut eg, b))
+        .RmsNorm(attr, a, w) => .RmsNorm(attr, eg_find(mut eg, a), eg_find(mut eg, w))
+        .ResidualRmsNorm(attr, a, b, w) => .ResidualRmsNorm(attr, eg_find(mut eg, a), eg_find(mut eg, b), eg_find(mut eg, w))
+        .LinearQ(attr, cs) => .LinearQ(attr, eg_canon_vec(mut eg, cs))
+        .Concat(ax, cs) => .Concat(ax, eg_canon_vec(mut eg, cs))
+        .Slice(st, en_v, sp, a) => .Slice(st.clone(), en_v.clone(), sp.clone(), eg_find(mut eg, a))
+        .Sdpa(attr, cs) => .Sdpa(attr, eg_canon_vec(mut eg, cs))
+        .MlaAttend(attr, cs) => .MlaAttend(attr, eg_canon_vec(mut eg, cs))
+        .Generic { op_tag, orig_node, children } => .Generic {
+            op_tag: op_tag.clone()
+            orig_node
+            children: eg_canon_vec(mut eg, children)
+        }
+    }
+}
+
+priv fn eg_children(en: ENode) -> Vec<u32> {
+    match en {
+        .Leaf(_) | .ConstF32(_) => []
+        .Unary(_, a) | .Cast(_, a) | .Transpose(_, a) | .Reshape(_, a) | .Slice(_, _, _, a) => [a]
+        .Binary(_, a, b) | .GatedGlu(_, a, b) => [a, b]
+        .RmsNorm(_, a, w) => if w == NO_NODE_IDX { [a] } else { [a, w] }
+        .ResidualRmsNorm(_, a, b, w) => if w == NO_NODE_IDX { [a, b] } else { [a, b, w] }
+        .LinearQ(_, cs) | .Concat(_, cs) | .Sdpa(_, cs) | .MlaAttend(_, cs) => cs.clone()
+        .Generic { children, .. } => children.clone()
+    }
+}
+
+priv fn eg_add(
+    mut eg: EgGraph,
+    move en: ENode,
+    meta: TensorMeta,
+    orig_node: NodeId,
+    remat_region: u32,
+    has_aux: bool,
+    is_source: bool,
+) -> (u32, bool) {
+    let canon = eg_canonicalize(mut eg, en)
+    if eg.hashcons.lookup(canon) is .Some(existing) {
+        let re = eg_find(mut eg, existing)
+        let ec = eg.classes[re.to_u64()]
+        let rgn_ok = ec.remat_region == remat_region || (ec.remat_region == 0 && (ec.is_source || ec.const_f32.is_some()))
+        if rgn_ok && ec.has_aux == has_aux && ec.meta.dtype == meta.dtype && ec.meta.shape == meta.shape {
+            return (re, false)
+        }
+    }
+    let cid = eg.classes.len().to_u32()
+    eg.parent.push(cid)
+    let cf: Option<u32> = match canon {
+        .ConstF32(bits) => .Some(bits)
+        _ => .None
+    }
+    let kids = eg_children(canon)
+    for i in 0..kids.len() {
+        let kc = kids[i]
+        if kc != NO_NODE_IDX && kc.to_u64() < eg.classes.len() {
+            eg.classes[kc.to_u64()].parents.push((canon.clone(), cid))
+        }
+    }
+    eg.hashcons.insert(canon.clone(), cid)
+    eg.classes.push(EgClass {
+        nodes: [canon]
+        parents: []
+        meta: meta.clone()
+        orig_node
+        remat_region
+        has_aux
+        is_source
+        const_f32: cf
+    })
+    eg.total_enodes += 1
+    (cid, true)
+}
+
+priv fn eg_classes_compatible(eg: EgGraph, a: u32, b: u32) -> bool {
+    let ca = eg.classes[a.to_u64()]
+    let cb = eg.classes[b.to_u64()]
+    if ca.meta.dtype != cb.meta.dtype { return false }
+    if ca.meta.shape != cb.meta.shape { return false }
+    if ca.has_aux != cb.has_aux { return false }
+    if ca.is_source && cb.is_source && ca.orig_node != cb.orig_node { return false }
+    if ca.remat_region != cb.remat_region {
+        let a_global = ca.remat_region == 0 && (ca.is_source || ca.const_f32.is_some())
+        let b_global = cb.remat_region == 0 && (cb.is_source || cb.const_f32.is_some())
+        if !a_global && !b_global { return false }
+    }
+    true
+}
+
+priv fn eg_union(mut eg: EgGraph, a: u32, b: u32) -> bool {
+    let ra = eg_find(mut eg, a)
+    let rb = eg_find(mut eg, b)
+    if ra == rb { return false }
+    if !eg_classes_compatible(eg, ra, rb) { return false }
+    // Keep the smaller/source class as leader so metadata stays canonical.
+    let keep = ra
+    let drop_c = rb
+    if (!eg.classes[ra.to_u64()].is_source && eg.classes[rb.to_u64()].is_source)
+        || (eg.classes[rb.to_u64()].nodes.len() > eg.classes[ra.to_u64()].nodes.len() && !eg.classes[ra.to_u64()].is_source)
+    {
+        keep = rb
+        drop_c = ra
+    }
+    eg.parent[drop_c.to_u64()] = keep
+    let drop_nodes = eg.classes[drop_c.to_u64()].nodes.clone()
+    let drop_parents = eg.classes[drop_c.to_u64()].parents.clone()
+    let drop_cf = eg.classes[drop_c.to_u64()].const_f32
+    let drop_grad = eg.classes[drop_c.to_u64()].meta.requires_grad
+    eg.classes[drop_c.to_u64()].nodes.clear()
+    eg.classes[drop_c.to_u64()].parents.clear()
+    for i in 0..drop_nodes.len() {
+        let dn = drop_nodes[i].clone()
+        eg.hashcons.insert(dn.clone(), keep)
+        eg.classes[keep.to_u64()].nodes.push(move dn)
+    }
+    for i in 0..drop_parents.len() {
+        eg.classes[keep.to_u64()].parents.push(drop_parents[i].clone())
+    }
+    if eg.classes[keep.to_u64()].const_f32.is_none() && drop_cf.is_some() {
+        eg.classes[keep.to_u64()].const_f32 = drop_cf
+    }
+    if drop_grad {
+        eg.classes[keep.to_u64()].meta.requires_grad = true
+    }
+    eg.worklist.push(keep)
+    true
+}
+
+priv fn eg_repair(mut eg: EgGraph, cid: u32) {
+    let root = eg_find(mut eg, cid)
+    let parents = eg.classes[root.to_u64()].parents.clone()
+    eg.classes[root.to_u64()].parents.clear()
+    let new_parents: Map<ENode, u32> = Map.new()
+    for i in 0..parents.len() {
+        let old_p = parents[i].0.clone()
+        let old_cls = parents[i].1
+        let _ = eg.hashcons.remove(old_p)
+        let canon = eg_canonicalize(mut eg, old_p)
+        let target = eg_find(mut eg, old_cls)
+        if eg.hashcons.lookup(canon) is .Some(prev_h) {
+            let _ = eg_union(mut eg, target, prev_h)
+            target = eg_find(mut eg, target)
+        }
+        eg.hashcons.insert(canon.clone(), target)
+        if new_parents.lookup(canon) is .Some(prev) {
+            let _ = eg_union(mut eg, target, prev)
+            let merged = eg_find(mut eg, target)
+            new_parents.insert(move canon, merged)
+        } else {
+            new_parents.insert(move canon, target)
+        }
+    }
+    let final_root = eg_find(mut eg, root)
+    let keys = new_parents.keys_view()
+    let key_copy: Vec<ENode> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        key_copy.push(keys[i].clone())
+    }
+    for i in 0..key_copy.len() {
+        let k = key_copy[i].clone()
+        if new_parents.lookup(k) is .Some(v) {
+            eg.classes[final_root.to_u64()].parents.push((move k, eg_find(mut eg, v)))
+        }
+    }
+}
+
+priv fn eg_rebuild(mut eg: EgGraph) {
+    while !eg.worklist.is_empty() {
+        let todo: Vec<u32> = []
+        let seen: Set<u32> = Set.new()
+        for i in 0..eg.worklist.len() {
+            let r = eg_find(mut eg, eg.worklist[i])
+            if seen.insert(r) {
+                todo.push(r)
+            }
+        }
+        eg.worklist.clear()
+        for i in 0..todo.len() {
+            eg_repair(mut eg, todo[i])
+        }
+    }
+    // Deduplicate and canonicalize e-nodes inside every live e-class.
+    for i in 0..eg.classes.len() {
+        let cid = i.to_u32()
+        if eg_find_imm(eg, cid) != cid { continue }
+        let raw = eg.classes[i].nodes.clone()
+        let dedup: Vec<ENode> = Vec.with_capacity(raw.len())
+        let seen: Set<ENode> = Set.new()
+        for j in 0..raw.len() {
+            let c = eg_canonicalize(mut eg, raw[j].clone())
+            if seen.insert(c.clone()) {
+                dedup.push(move c)
+            }
+        }
+        eg.classes[i].nodes = dedup
+    }
+}
+
+priv fn eg_is_zero_class(eg: EgGraph, cid: u32) -> bool {
+    let r = eg_find_imm(eg, cid)
+    if eg.classes[r.to_u64()].const_f32 is .Some(bits) {
+        return bits == EG_F32_ZERO_POS || bits == EG_F32_ZERO_NEG
+    }
+    false
+}
+
+priv fn eg_is_one_class(eg: EgGraph, cid: u32) -> bool {
+    let r = eg_find_imm(eg, cid)
+    if eg.classes[r.to_u64()].const_f32 is .Some(bits) {
+        return bits == EG_F32_ONE
+    }
+    false
+}
+
+priv fn eg_is_widening_cast(src: DType, dst: DType) -> bool {
+    if src == dst { return true }
+    match (src, dst) {
+        (.F4E2M1, .F16 | .BF16 | .F32) => true
+        (.F8E4M3 | .F8E5M2, .F16 | .BF16 | .F32) => true
+        (.F16 | .BF16, .F32) => true
+        (.I8, .I16 | .I32 | .I64 | .F16 | .BF16 | .F32) => true
+        (.U8, .U16 | .U32 | .U64 | .I16 | .I32 | .I64 | .F16 | .BF16 | .F32) => true
+        (.I16, .I32 | .I64 | .F32) => true
+        (.U16, .U32 | .U64 | .I32 | .I64 | .F32) => true
+        (.I32, .I64) => true
+        (.U32, .U64 | .I64) => true
+        (.Bool, .I8 | .U8 | .I16 | .U16 | .I32 | .U32 | .I64 | .U64 | .F16 | .BF16 | .F32) => true
+        _ => false
+    }
+}
+
+priv fn eg_perm_is_identity(p: [u32]) -> bool {
+    for i in 0..p.len() {
+        if p[i].to_u64() != i { return false }
+    }
+    true
+}
+
+priv fn eg_perms_cancel(p1: [u32], p2: [u32]) -> bool {
+    if p1.len() != p2.len() { return false }
+    let r = p1.len()
+    for i in 0..r {
+        let mid = p2[i].to_u64()
+        if mid >= r { return false }
+        if p1[mid].to_u64() != i { return false }
+    }
+    true
+}
+
+priv fn eg_zero_fill_node(meta: TensorMeta) -> ENode {
+    if meta.shape.is_scalar() && meta.dtype is .F32 {
+        return .ConstF32(EG_F32_ZERO_POS)
+    }
+    .Generic {
+        op_tag: "ZeroFill:${meta.dtype.short_name()}:${meta.shape.format()}"
+        orig_node: NO_NODE_IDX
+        children: []
+    }
+}
+
+priv fn eg_class_has_node(eg: EgGraph, cid: u32, needle: ENode) -> bool {
+    let r = eg_find_imm(eg, cid)
+    let nodes = eg.classes[r.to_u64()].nodes
+    for i in 0..nodes.len() {
+        if nodes[i] == needle { return true }
+    }
+    false
+}
+
+priv fn eg_is_provably_nonneg(eg: EgGraph, cid: u32) -> bool {
+    let r = eg_find_imm(eg, cid)
+    let cls = eg.classes[r.to_u64()]
+    if cls.meta.dtype is .U8 | .U16 | .U32 | .U64 | .U4 | .F8UE8M0 | .Bool {
+        return true
+    }
+    if cls.const_f32 is .Some(bits) {
+        let v = f32_from_bits(bits)
+        if !std.f32.is_nan(v) && v >= 0.0 { return true }
+    }
+    for i in 0..cls.nodes.len() {
+        if cls.nodes[i] is .Unary(u, _) {
+            if u is .Square | .Abs | .Exp | .Exp2 | .Softplus | .Sigmoid | .ReLU | .Sqrt | .Rsqrt {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn eg_same_remat_or_global(eg: EgGraph, cls: u32, sub: u32) -> bool {
+    let rc = eg.classes[cls.to_u64()].remat_region
+    let rs = eg.classes[sub.to_u64()].remat_region
+    rs == rc || (rs == 0 && eg.classes[sub.to_u64()].is_source)
+}
+
+priv fn eg_search_rule(eg: EgGraph, rule: RewriteRule, cfg: OptConfig) -> Vec<EgMatchAction> {
+    let out: Vec<EgMatchAction> = []
+    let nc = eg.classes.len()
+    for ci in 0..nc {
+        let cid = ci.to_u32()
+        if eg_find_imm(eg, cid) != cid { continue }
+        let cls = eg.classes[ci]
+        if cls.has_aux || cls.is_source { continue }
+        for ni in 0..cls.nodes.len() {
+            let en = cls.nodes[ni]
+            match rule {
+                .AddZero => {
+                    if en is .Binary(.Add, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_is_zero_class(eg, rb) && ra != cid && eg_classes_compatible(eg, cid, ra) {
+                            out.push(.UnionClass { target: cid, other: ra, detail: "e$cid = e$ra + 0 -> e$ra" })
+                        }
+                        if eg_is_zero_class(eg, ra) && rb != cid && eg_classes_compatible(eg, cid, rb) {
+                            out.push(.UnionClass { target: cid, other: rb, detail: "e$cid = 0 + e$rb -> e$rb" })
+                        }
+                    }
+                }
+                .MulOne => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_is_one_class(eg, rb) && ra != cid && eg_classes_compatible(eg, cid, ra) {
+                            out.push(.UnionClass { target: cid, other: ra, detail: "e$cid = e$ra * 1 -> e$ra" })
+                        }
+                        if eg_is_one_class(eg, ra) && rb != cid && eg_classes_compatible(eg, cid, rb) {
+                            out.push(.UnionClass { target: cid, other: rb, detail: "e$cid = 1 * e$rb -> e$rb" })
+                        }
+                    }
+                }
+                .MulZero => {
+                    if en is .Binary(.Mul, a, b) {
+                        if (eg_is_zero_class(eg, a) || eg_is_zero_class(eg, b)) && cls.meta.dtype.is_float() {
+                            let znode = eg_zero_fill_node(cls.meta)
+                            if !eg_class_has_node(eg, cid, znode) {
+                                out.push(.AddNode { target: cid, node: znode, detail: "e$cid = x * 0 -> 0" })
+                            }
+                        }
+                    }
+                }
+                .SubZero => {
+                    if en is .Binary(.Sub, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_is_zero_class(eg, rb) && ra != cid && eg_classes_compatible(eg, cid, ra) {
+                            out.push(.UnionClass { target: cid, other: ra, detail: "e$cid = e$ra - 0 -> e$ra" })
+                        }
+                    }
+                }
+                .SubSelf => {
+                    if en is .Binary(.Sub, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if ra == rb && (cls.meta.dtype.is_float() || cls.meta.dtype.is_int()) {
+                            let znode = eg_zero_fill_node(cls.meta)
+                            if !eg_class_has_node(eg, cid, znode) {
+                                out.push(.AddNode { target: cid, node: znode, detail: "e$cid = e$ra - e$ra -> 0" })
+                            }
+                        }
+                    }
+                }
+                .DivOne => {
+                    if en is .Binary(.Div, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_is_one_class(eg, rb) && ra != cid && eg_classes_compatible(eg, cid, ra) {
+                            out.push(.UnionClass { target: cid, other: ra, detail: "e$cid = e$ra / 1 -> e$ra" })
+                        }
+                    }
+                }
+                .NegNeg => {
+                    if en is .Unary(.Neg, a) {
+                        let ra = eg_find_imm(eg, a)
+                        let inner = eg.classes[ra.to_u64()].nodes
+                        for k in 0..inner.len() {
+                            if inner[k] is .Unary(.Neg, x) {
+                                let rx = eg_find_imm(eg, x)
+                                if rx != cid && eg_classes_compatible(eg, cid, rx) {
+                                    out.push(.UnionClass { target: cid, other: rx, detail: "e$cid = --e$rx -> e$rx" })
+                                }
+                            }
+                        }
+                    }
+                }
+                .RecipRecip => {
+                    if en is .Unary(.Recip, a) {
+                        let ra = eg_find_imm(eg, a)
+                        let inner = eg.classes[ra.to_u64()].nodes
+                        for k in 0..inner.len() {
+                            if inner[k] is .Unary(.Recip, x) {
+                                let rx = eg_find_imm(eg, x)
+                                if rx != cid && eg_classes_compatible(eg, cid, rx) {
+                                    out.push(.UnionClass { target: cid, other: rx, detail: "e$cid = recip(recip(e$rx)) -> e$rx" })
+                                }
+                            }
+                        }
+                    }
+                }
+                .AddComm => {
+                    if en is .Binary(.Add, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if ra != rb {
+                            let swapped = ENode.Binary(.Add, rb, ra)
+                            if !eg.hashcons.contains(swapped) {
+                                out.push(.AddNode { target: cid, node: swapped, detail: "commute add(e$ra, e$rb)" })
+                            }
+                        }
+                    }
+                }
+                .MulComm => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if ra != rb {
+                            let swapped = ENode.Binary(.Mul, rb, ra)
+                            if !eg.hashcons.contains(swapped) {
+                                out.push(.AddNode { target: cid, node: swapped, detail: "commute mul(e$ra, e$rb)" })
+                            }
+                        }
+                    }
+                }
+                .MulSquare => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if ra == rb {
+                            let sq = ENode.Unary(.Square, ra)
+                            if !eg_class_has_node(eg, cid, sq) {
+                                out.push(.AddNode { target: cid, node: sq, detail: "e$cid = e$ra * e$ra -> square(e$ra)" })
+                            }
+                        }
+                    }
+                }
+                .RsqrtForm => {
+                    if en is .Binary(.Div, a, b) {
+                        if eg_is_one_class(eg, a) {
+                            let rb = eg_find_imm(eg, b)
+                            if eg_same_remat_or_global(eg, cid, rb) {
+                                let inner = eg.classes[rb.to_u64()].nodes
+                                for k in 0..inner.len() {
+                                    if inner[k] is .Unary(.Sqrt, x) {
+                                        let rx = eg_find_imm(eg, x)
+                                        if eg_classes_compatible(eg, cid, rx) {
+                                            let rs = ENode.Unary(.Rsqrt, rx)
+                                            if !eg_class_has_node(eg, cid, rs) {
+                                                out.push(.AddNode { target: cid, node: rs, detail: "1 / sqrt(e$rx) -> rsqrt(e$rx)" })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .DivConstToMul => {
+                    if en is .Binary(.Div, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_classes_compatible(eg, cid, ra) && (cls.meta.dtype is .F32) {
+                            if eg.classes[rb.to_u64()].const_f32 is .Some(bits) {
+                                let v = f32_from_bits(bits)
+                                if !std.f32.is_nan(v) && !std.f32.is_infinite(v) && v != 0.0 && v != 1.0 {
+                                    let inv = 1.0 / v
+                                    if !std.f32.is_nan(inv) && !std.f32.is_infinite(inv) && std.f32.abs(inv) >= 1.1754944e-38 {
+                                        let inv_bits = f32_to_bits(inv)
+                                        let already = if eg.hashcons.lookup(.ConstF32(inv_bits)) is .Some(ic) {
+                                            eg_class_has_node(eg, cid, .Binary(.Mul, ra, eg_find_imm(eg, ic)))
+                                        } else {
+                                            false
+                                        }
+                                        if !already {
+                                            out.push(.DivToMul { target: cid, x: ra, inv_bits, detail: "e$ra / $v -> e$ra * $inv" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .ExpLn => {
+                    if en is .Unary(.Exp, a) {
+                        let ra = eg_find_imm(eg, a)
+                        let inner = eg.classes[ra.to_u64()].nodes
+                        for k in 0..inner.len() {
+                            if inner[k] is .Unary(.Ln, x) {
+                                let rx = eg_find_imm(eg, x)
+                                if rx != cid && eg_classes_compatible(eg, cid, rx) && eg_is_provably_nonneg(eg, rx) {
+                                    out.push(.UnionClass { target: cid, other: rx, detail: "exp(ln(e$rx)) -> e$rx" })
+                                }
+                            }
+                        }
+                    }
+                }
+                .LnExp => {
+                    if en is .Unary(.Ln, a) {
+                        let ra = eg_find_imm(eg, a)
+                        let inner = eg.classes[ra.to_u64()].nodes
+                        for k in 0..inner.len() {
+                            if inner[k] is .Unary(.Exp, x) {
+                                let rx = eg_find_imm(eg, x)
+                                if rx != cid && eg_classes_compatible(eg, cid, rx) {
+                                    out.push(.UnionClass { target: cid, other: rx, detail: "ln(exp(e$rx)) -> e$rx" })
+                                }
+                            }
+                        }
+                    }
+                }
+                .ExpMulExp => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_same_remat_or_global(eg, cid, ra) && eg_same_remat_or_global(eg, cid, rb) {
+                            let na = eg.classes[ra.to_u64()].nodes
+                            let nb = eg.classes[rb.to_u64()].nodes
+                            for ia in 0..na.len() {
+                                if na[ia] is .Unary(.Exp, xa) {
+                                    let rxa = eg_find_imm(eg, xa)
+                                    for ib in 0..nb.len() {
+                                        if nb[ib] is .Unary(.Exp, xb) {
+                                            let rxb = eg_find_imm(eg, xb)
+                                            // Reuse existing sum e-class if present, or synthesize via helper in apply.
+                                            if eg.hashcons.lookup(.Binary(.Add, rxa, rxb)) is .Some(sc) {
+                                                let rsc = eg_find_imm(eg, sc)
+                                                let sc_cls = eg.classes[rsc.to_u64()]
+                                                if eg_same_remat_or_global(eg, cid, rsc)
+                                                    && sc_cls.meta.shape == cls.meta.shape
+                                                    && sc_cls.meta.dtype == cls.meta.dtype
+                                                {
+                                                    let cand = ENode.Unary(.Exp, rsc)
+                                                    if !eg_class_has_node(eg, cid, cand) {
+                                                        out.push(.AddNode { target: cid, node: cand, detail: "exp(e$rxa)*exp(e$rxb) -> exp(e$rsc)" })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .SiluFold => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        let nb = eg.classes[rb.to_u64()].nodes
+                        for k in 0..nb.len() {
+                            if nb[k] is .Unary(.Sigmoid, x) && eg_find_imm(eg, x) == ra && eg_classes_compatible(eg, cid, ra) {
+                                let cand = ENode.Unary(.SiLU, ra)
+                                if !eg_class_has_node(eg, cid, cand) {
+                                    out.push(.AddNode { target: cid, node: cand, detail: "e$ra * sigmoid(e$ra) -> silu(e$ra)" })
+                                }
+                            }
+                        }
+                        let na = eg.classes[ra.to_u64()].nodes
+                        for k in 0..na.len() {
+                            if na[k] is .Unary(.Sigmoid, x) && eg_find_imm(eg, x) == rb && eg_classes_compatible(eg, cid, rb) {
+                                let cand = ENode.Unary(.SiLU, rb)
+                                if !eg_class_has_node(eg, cid, cand) {
+                                    out.push(.AddNode { target: cid, node: cand, detail: "sigmoid(e$rb) * e$rb -> silu(e$rb)" })
+                                }
+                            }
+                        }
+                    }
+                }
+                .SwiGluFold => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_same_remat_or_global(eg, cid, ra) && eg_same_remat_or_global(eg, cid, rb) {
+                            let na = eg.classes[ra.to_u64()].nodes
+                            for k in 0..na.len() {
+                                if na[k] is .Unary(.SiLU, g_c) {
+                                    let rg = eg_find_imm(eg, g_c)
+                                    if eg.classes[rg.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rb.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rg.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg.classes[rb.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg_same_remat_or_global(eg, cid, rg)
+                                    {
+                                        let cand = ENode.GatedGlu(GluAttr { kind: .SwiGlu }, rg, rb)
+                                        if !eg_class_has_node(eg, cid, cand) {
+                                            out.push(.AddNode { target: cid, node: cand, detail: "silu(e$rg) * e$rb -> swiglu" })
+                                        }
+                                    }
+                                }
+                            }
+                            let nb = eg.classes[rb.to_u64()].nodes
+                            for k in 0..nb.len() {
+                                if nb[k] is .Unary(.SiLU, g_c) {
+                                    let rg = eg_find_imm(eg, g_c)
+                                    if eg.classes[rg.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[ra.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rg.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg.classes[ra.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg_same_remat_or_global(eg, cid, rg)
+                                    {
+                                        let cand = ENode.GatedGlu(GluAttr { kind: .SwiGlu }, rg, ra)
+                                        if !eg_class_has_node(eg, cid, cand) {
+                                            out.push(.AddNode { target: cid, node: cand, detail: "e$ra * silu(e$rg) -> swiglu" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .GeGluFold => {
+                    if en is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if eg_same_remat_or_global(eg, cid, ra) && eg_same_remat_or_global(eg, cid, rb) {
+                            let na = eg.classes[ra.to_u64()].nodes
+                            for k in 0..na.len() {
+                                let ginfo: Option<(GluKind, u32)> = match na[k] {
+                                    .Unary(.GeLU, g_c) => .Some((.GeGlu, g_c))
+                                    .Unary(.GeLUTanh, g_c) => .Some((.GeGluTanh, g_c))
+                                    _ => .None
+                                }
+                                if ginfo is .Some((gk, g_c)) {
+                                    let rg = eg_find_imm(eg, g_c)
+                                    if eg.classes[rg.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rb.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rg.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg.classes[rb.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg_same_remat_or_global(eg, cid, rg)
+                                    {
+                                        let cand = ENode.GatedGlu(GluAttr { kind: gk }, rg, rb)
+                                        if !eg_class_has_node(eg, cid, cand) {
+                                            let tag = if gk is .GeGluTanh { "geglu_tanh" } else { "geglu" }
+                                            out.push(.AddNode { target: cid, node: cand, detail: "gelu(e$rg) * e$rb -> $tag" })
+                                        }
+                                    }
+                                }
+                            }
+                            let nb = eg.classes[rb.to_u64()].nodes
+                            for k in 0..nb.len() {
+                                let ginfo: Option<(GluKind, u32)> = match nb[k] {
+                                    .Unary(.GeLU, g_c) => .Some((.GeGlu, g_c))
+                                    .Unary(.GeLUTanh, g_c) => .Some((.GeGluTanh, g_c))
+                                    _ => .None
+                                }
+                                if ginfo is .Some((gk, g_c)) {
+                                    let rg = eg_find_imm(eg, g_c)
+                                    if eg.classes[rg.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[ra.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rg.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg.classes[ra.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg_same_remat_or_global(eg, cid, rg)
+                                    {
+                                        let cand = ENode.GatedGlu(GluAttr { kind: gk }, rg, ra)
+                                        if !eg_class_has_node(eg, cid, cand) {
+                                            let tag = if gk is .GeGluTanh { "geglu_tanh" } else { "geglu" }
+                                            out.push(.AddNode { target: cid, node: cand, detail: "e$ra * gelu(e$rg) -> $tag" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .CastSame => {
+                    if en is .Cast(to, x) {
+                        let rx = eg_find_imm(eg, x)
+                        if rx != cid && eg.classes[rx.to_u64()].meta.dtype == to && eg_classes_compatible(eg, cid, rx) {
+                            out.push(.UnionClass { target: cid, other: rx, detail: "cast(e$rx, ${to.short_name()}) -> e$rx" })
+                        }
+                    }
+                }
+                .CastChain => {
+                    if en is .Cast(t2, mid) {
+                        let rm = eg_find_imm(eg, mid)
+                        let t1 = eg.classes[rm.to_u64()].meta.dtype
+                        let inner = eg.classes[rm.to_u64()].nodes
+                        for k in 0..inner.len() {
+                            if inner[k] is .Cast(_, x) {
+                                let rx = eg_find_imm(eg, x)
+                                let t0 = eg.classes[rx.to_u64()].meta.dtype
+                                if t2 == t1 || eg_is_widening_cast(t0, t1) {
+                                    let cand = ENode.Cast(t2, rx)
+                                    if !eg_class_has_node(eg, cid, cand) {
+                                        out.push(.AddNode { target: cid, node: cand, detail: "cast(cast(e$rx, ${t1.short_name()}), ${t2.short_name()}) -> cast" })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .TransposeCancel => {
+                    if en is .Transpose(p2, mid) {
+                        let rm = eg_find_imm(eg, mid)
+                        if eg_perm_is_identity(p2) && rm != cid && eg_classes_compatible(eg, cid, rm) {
+                            out.push(.UnionClass { target: cid, other: rm, detail: "identity transpose -> e$rm" })
+                        } else {
+                            let inner = eg.classes[rm.to_u64()].nodes
+                            for k in 0..inner.len() {
+                                if inner[k] is .Transpose(p1, x) {
+                                    let rx = eg_find_imm(eg, x)
+                                    if eg_perms_cancel(p1, p2) && rx != cid && eg_classes_compatible(eg, cid, rx) {
+                                        out.push(.UnionClass { target: cid, other: rx, detail: "T(T(e$rx)) -> e$rx" })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .ReshapeChain => {
+                    if en is .Reshape(sid2, mid) {
+                        let rm = eg_find_imm(eg, mid)
+                        if rm != cid && eg_classes_compatible(eg, cid, rm) {
+                            out.push(.UnionClass { target: cid, other: rm, detail: "identity reshape -> e$rm" })
+                        } else {
+                            let inner = eg.classes[rm.to_u64()].nodes
+                            for k in 0..inner.len() {
+                                if inner[k] is .Reshape(_, x) {
+                                    let rx = eg_find_imm(eg, x)
+                                    if rx != cid && eg_classes_compatible(eg, cid, rx) {
+                                        out.push(.UnionClass { target: cid, other: rx, detail: "reshape(reshape(e$rx)) -> e$rx" })
+                                    } else {
+                                        let cand = ENode.Reshape(sid2, rx)
+                                        if !eg_class_has_node(eg, cid, cand) {
+                                            out.push(.AddNode { target: cid, node: cand, detail: "reshape(reshape(e$rx)) -> reshape(e$rx)" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .ResidualRmsNormFuse => {
+                    if en is .RmsNorm(attr, x, w) {
+                        let rx = eg_find_imm(eg, x)
+                        let rw = eg_find_imm(eg, w)
+                        if eg.classes[rx.to_u64()].remat_region == cls.remat_region {
+                            let inner = eg.classes[rx.to_u64()].nodes
+                            for k in 0..inner.len() {
+                                if inner[k] is .Binary(.Add, a, b) {
+                                    let ra = eg_find_imm(eg, a)
+                                    let rb = eg_find_imm(eg, b)
+                                    if eg.classes[ra.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[rb.to_u64()].meta.shape == cls.meta.shape
+                                        && eg.classes[ra.to_u64()].meta.dtype == cls.meta.dtype
+                                        && eg.classes[rb.to_u64()].meta.dtype == cls.meta.dtype
+                                    {
+                                        let cand = ENode.ResidualRmsNorm(attr, ra, rb, rw)
+                                        if !eg_class_has_node(eg, cid, cand) {
+                                            out.push(.AddNode { target: cid, node: cand, detail: "rmsnorm(add(e$ra, e$rb)) -> residual_rmsnorm" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .DelayedRmsNormLinear => {
+                    if cfg.enable_delayed_norm {
+                        if en is .LinearQ(attr, cs) {
+                            if cs.len() >= 2 && (attr.quant.is_none() || (attr.accum_dtype is .F32)) {
+                                let rx = eg_find_imm(eg, cs[0])
+                                let pair_key = (cid.to_u64() << 32) | rx.to_u64()
+                                if !eg.delayed_marked.contains(pair_key) {
+                                    let inner = eg.classes[rx.to_u64()].nodes
+                                    let is_norm = false
+                                    for k in 0..inner.len() {
+                                        if inner[k] is .RmsNorm(_, _, _) | .ResidualRmsNorm(_, _, _, _) {
+                                            is_norm = true
+                                            break
+                                        }
+                                    }
+                                    if is_norm {
+                                        out.push(.AnnotateDelayed {
+                                            linear_cls: cid
+                                            norm_cls: rx
+                                            detail: "linear e$cid consumes rmsnorm e$rx (delayed rescaling candidate)"
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn eg_node_cost(eg: EgGraph, en: ENode, cls_id: u32, chip: blood_metal.ChipSpec) -> u64 {
+    let base: u64 = match en {
+        .Leaf(_) | .ConstF32(_) => 1
+        .Reshape(_, _) | .Transpose(_, _) | .Slice(_, _, _, _) => 2
+        .Cast(_, _) => 3
+        .Unary(u, _) => match u {
+            .Neg | .Abs | .ReLU | .Floor | .Ceil | .Round | .Sign | .LogicalNot | .IsFinite => 4
+            .Square | .Rsqrt | .SiLU | .GeLU | .GeLUTanh => 5
+            .Log2 | .Log10 => 10
+            _ => 10
+        }
+        .Binary(b, _, _) => match b {
+            .Add | .Sub => 5
+            .Mul => 6
+            .Div => 14
+            .Atan2 => 18
+            _ => 8
+        }
+        .GatedGlu(_, _, _) => 7
+        .RmsNorm(_, _, _) => 16
+        // Lower than RmsNorm alone so fusion wins even when `add(x, r)` is also a live residual output
+        // (our post-extraction pass redirects `add(x, r)` to `TupleGet(residual_rmsnorm, 1)`).
+        .ResidualRmsNorm(_, _, _, _) => 14
+        .Concat(_, _) => 8
+        .LinearQ(_, _) => {
+            let ridge = chip.dram_ridge_matrix_fp16_x10()
+            if ridge > 0 { 40 } else { 48 }
+        }
+        .Sdpa(_, _) | .MlaAttend(_, _) => 60
+        .Generic { op_tag, orig_node, .. } => {
+            if orig_node == NO_NODE_IDX && op_tag.starts_with("ZeroFill:") { 1 } else { 10 }
+        }
+    }
+    // Slight preference for smaller tensors when chip SLC is tight (keeps base ordering intact).
+    let sz = eg.classes[cls_id.to_u64()].meta.byte_size()
+    if chip.slc_bytes > 0 && sz > chip.slc_bytes && (en is .Binary(_, _, _) | .Unary(_, _)) {
+        base + 1
+    } else {
+        base
+    }
+}
+
+priv fn eg_collect_reachable(
+    eg: EgGraph,
+    roots: [u32],
+    chosen: [u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let nc = eg.classes.len()
+    let refcount: Vec<u32> = Vec.with_capacity(nc)
+    for _ in 0..nc { refcount.push(0) }
+    let order: Vec<u32> = []
+    let stack: Vec<u32> = []
+    for i in 0..roots.len() {
+        let r = eg_find_imm(eg, roots[i])
+        if r == NO_NODE_IDX { continue }
+        refcount[r.to_u64()] += 1
+        if refcount[r.to_u64()] == 1 {
+            stack.push(r)
+        }
+    }
+    let head: u64 = 0
+    while head < stack.len() {
+        let c = stack[head]
+        head += 1
+        order.push(c)
+        let ni = chosen[c.to_u64()]
+        if ni == NO_NODE_IDX { continue }
+        let kids = eg_children(eg.classes[c.to_u64()].nodes[ni.to_u64()])
+        for j in 0..kids.len() {
+            let k = eg_find_imm(eg, kids[j])
+            if k == NO_NODE_IDX { continue }
+            refcount[k.to_u64()] += 1
+            if refcount[k.to_u64()] == 1 {
+                stack.push(k)
+            }
+        }
+    }
+    (order, refcount)
+}
+
+priv fn eg_can_reach(eg: EgGraph, start: u32, goal: u32, chosen: [u32], limit: u64) -> bool {
+    let rs = eg_find_imm(eg, start)
+    let rg = eg_find_imm(eg, goal)
+    if rs == rg { return true }
+    let visited: Set<u32> = Set.new()
+    let stack: Vec<u32> = [rs]
+    visited.insert(rs)
+    let steps: u64 = 0
+    let head: u64 = 0
+    while head < stack.len() && steps < limit {
+        let c = stack[head]
+        head += 1
+        steps += 1
+        let ni = chosen[c.to_u64()]
+        if ni == NO_NODE_IDX { continue }
+        let kids = eg_children(eg.classes[c.to_u64()].nodes[ni.to_u64()])
+        for j in 0..kids.len() {
+            let k = eg_find_imm(eg, kids[j])
+            if k == rg { return true }
+            if k != NO_NODE_IDX && visited.insert(k) {
+                stack.push(k)
+            }
+        }
+    }
+    // Treat budget exhaustion conservatively as reachable to preserve acyclicity.
+    steps >= limit
+}
+
+priv fn eg_extract_choices(eg: EgGraph, roots: [u32], chip: blood_metal.ChipSpec) -> Vec<u32> {
+    let nc = eg.classes.len()
+    let best_cost: Vec<u64> = Vec.with_capacity(nc)
+    let best_node: Vec<u32> = Vec.with_capacity(nc)
+    for _ in 0..nc {
+        best_cost.push(std.u64.MAX)
+        best_node.push(NO_NODE_IDX)
+    }
+
+    // Phase 1: bottom-up minimum-cost tree extraction (strictly acyclic since every cost >= 1).
+    let changed = true
+    let guard: u64 = 0
+    let max_guard = nc + 2
+    while changed && guard < max_guard {
+        changed = false
+        guard += 1
+        for ci in 0..nc {
+            let cid = ci.to_u32()
+            if eg_find_imm(eg, cid) != cid { continue }
+            let nodes = eg.classes[ci].nodes
+            for ni in 0..nodes.len() {
+                let en = nodes[ni]
+                let kids = eg_children(en)
+                let total = eg_node_cost(eg, en, cid, chip)
+                let ready = true
+                for j in 0..kids.len() {
+                    let kc = eg_find_imm(eg, kids[j])
+                    if kc == cid {
+                        ready = false
+                        break
+                    }
+                    let cc = best_cost[kc.to_u64()]
+                    if cc == std.u64.MAX {
+                        ready = false
+                        break
+                    }
+                    if total > std.u64.MAX - cc {
+                        total = std.u64.MAX - 1
+                    } else {
+                        total += cc
+                    }
+                }
+                if ready && total < best_cost[ci] {
+                    best_cost[ci] = total
+                    best_node[ci] = ni.to_u32()
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Phase 2: iterative DAG-sharing refinement so shared operands (e.g. `x` feeding Q/K/V
+    // or gate/up) are charged once rather than duplicated across sibling consumers.
+    if nc <= 4096 {
+        for _ in 0..4 {
+            let (reach, refcount) = eg_collect_reachable(eg, roots, best_node)
+            let improved = false
+            for ri in 0..reach.len() {
+                let cid = reach[ri]
+                let ci = cid.to_u64()
+                let nodes = eg.classes[ci].nodes
+                if nodes.len() <= 1 { continue }
+                let cur_ni = best_node[ci]
+                if cur_ni == NO_NODE_IDX { continue }
+
+                // Compute marginal cost assuming nodes already referenced elsewhere are free.
+                let cur_en = nodes[cur_ni.to_u64()]
+                let cur_kids = eg_children(cur_en)
+                let cur_cost = eg_node_cost(eg, cur_en, cid, chip)
+                let seen_cur: Set<u32> = Set.new()
+                for j in 0..cur_kids.len() {
+                    let k = eg_find_imm(eg, cur_kids[j])
+                    if seen_cur.insert(k) && refcount[k.to_u64()] <= 1 {
+                        let cc = best_cost[k.to_u64()]
+                        if cc < std.u64.MAX {
+                            if cur_cost > std.u64.MAX - cc {
+                                cur_cost = std.u64.MAX - 1
+                            } else {
+                                cur_cost += cc
+                            }
+                        }
+                    }
+                }
+
+                let pick_ni = cur_ni
+                let pick_cost = cur_cost
+                for ni in 0..nodes.len() {
+                    if ni.to_u32() == cur_ni { continue }
+                    let cand = nodes[ni]
+                    let kids = eg_children(cand)
+                    let ok = true
+                    let cand_cost = eg_node_cost(eg, cand, cid, chip)
+                    let seen_k: Set<u32> = Set.new()
+                    for j in 0..kids.len() {
+                        let k = eg_find_imm(eg, kids[j])
+                        if k == cid || best_node[k.to_u64()] == NO_NODE_IDX {
+                            ok = false
+                            break
+                        }
+                        if seen_k.insert(k) {
+                            let is_shared = refcount[k.to_u64()] >= 2 || (refcount[k.to_u64()] == 1 && !seen_cur.contains(k))
+                            if !is_shared {
+                                let cc = best_cost[k.to_u64()]
+                                if cc == std.u64.MAX {
+                                    ok = false
+                                    break
+                                }
+                                if cand_cost > std.u64.MAX - cc {
+                                    cand_cost = std.u64.MAX - 1
+                                } else {
+                                    cand_cost += cc
+                                }
+                            }
+                        }
+                    }
+                    if !ok || cand_cost >= pick_cost { continue }
+                    let makes_cycle = false
+                    for j in 0..kids.len() {
+                        if eg_can_reach(eg, kids[j], cid, best_node, 512) {
+                            makes_cycle = true
+                            break
+                        }
+                    }
+                    if !makes_cycle {
+                        pick_ni = ni.to_u32()
+                        pick_cost = cand_cost
+                    }
+                }
+                if pick_ni != cur_ni {
+                    best_node[ci] = pick_ni
+                    improved = true
+                }
+            }
+            if !improved { break }
+        }
+    }
+
+    // Fallback to original e-node (index 0) for any live class not yet assigned a choice.
+    for ci in 0..nc {
+        let cid = ci.to_u32()
+        if eg_find_imm(eg, cid) != cid { continue }
+        if best_node[ci] == NO_NODE_IDX && !eg.classes[ci].nodes.is_empty() {
+            best_node[ci] = 0
+        }
+    }
+
+    best_node
+}
+
+priv fn eg_clone_graph(g: Graph) -> Graph {
+    let out = Graph.new(g.name)
+    out.next_remat_id = g.next_remat_id
+    out.active_remat = g.active_remat
+    out.remat_stack = g.remat_stack.clone()
+    for i in 0..g.nodes.len() { out.nodes.push(g.nodes[i].clone()) }
+    for i in 0..g.inputs.len() { out.inputs.push(g.inputs[i]) }
+    for i in 0..g.params.len() { out.params.push(g.params[i]) }
+    for i in 0..g.outputs.len() { out.outputs.push(g.outputs[i]) }
+    for i in 0..g.states.len() { out.states.push(g.states[i].clone()) }
+    let pkeys = g.param_index.keys_view()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if g.param_index.get_view(k) is .Some(v) {
+            out.param_index.insert(k.clone(), NodeId { idx: v.idx })
+        }
+    }
+    out
+}
+
+priv fn eg_graph_reaches(g: Graph, src: NodeId, dst: NodeId) -> bool {
+    if src == dst { return true }
+    let visited: Set<u32> = Set.new()
+    let stack: Vec<NodeId> = [dst]
+    visited.insert(dst.idx)
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        let ins = g.nodes[cur.to_u64()].inputs
+        for i in 0..ins.len() {
+            let p = ins[i]
+            if p == src { return true }
+            if p.is_some() && visited.insert(p.idx) {
+                stack.push(p)
+            }
+        }
+        let cdeps = g.nodes[cur.to_u64()].control_deps
+        for i in 0..cdeps.len() {
+            let p = cdeps[i]
+            if p == src { return true }
+            if p.is_some() && visited.insert(p.idx) {
+                stack.push(p)
+            }
+        }
+    }
+    false
+}
+
+priv fn eg_redirect_fused_residual_adds(mut g: Graph) {
+    let n = g.nodes.len()
+    let rn_list: Vec<NodeId> = []
+    for i in 0..n {
+        if g.nodes[i].op is .ResidualRmsNorm(_) && g.nodes[i].inputs.len() >= 2 && g.nodes[i].aux_metas.len() >= 1 {
+            rn_list.push(g.nodes[i].id)
+        }
+    }
+    if rn_list.is_empty() { return }
+
+    let replaced: Set<u32> = Set.new()
+    for ri in 0..rn_list.len() {
+        let rn_id = rn_list[ri]
+        let rn = g.nodes[rn_id.to_u64()].clone()
+        let x = rn.inputs[0]
+        let r = rn.inputs[1]
+        for i in 0..n {
+            if replaced.contains(i.to_u32()) { continue }
+            let nd = g.nodes[i]
+            if !(nd.op is .Binary(.Add)) || nd.inputs.len() != 2 { continue }
+            if nd.remat_region != rn.remat_region { continue }
+            if nd.meta.dtype != rn.meta.dtype || nd.meta.shape != rn.meta.shape { continue }
+            let a = nd.inputs[0]
+            let b = nd.inputs[1]
+            if !((a == x && b == r) || (a == r && b == x)) { continue }
+            let nd_id = nd.id
+            if eg_graph_reaches(g, nd_id, rn_id) { continue }
+            let saved_active = g.active_remat
+            g.active_remat = rn.remat_region
+            let tg_id = g.tuple_get(rn_id, 1)
+            g.active_remat = saved_active
+            // Apply replacement immediately so subsequent `eg_graph_reaches` checks see the updated DAG.
+            for ni in 0..g.nodes.len() {
+                if ni.to_u32() == tg_id.idx { continue }
+                for j in 0..g.nodes[ni].inputs.len() {
+                    if g.nodes[ni].inputs[j] == nd_id {
+                        g.nodes[ni].inputs[j] = tg_id
+                    }
+                }
+                for j in 0..g.nodes[ni].control_deps.len() {
+                    if g.nodes[ni].control_deps[j] == nd_id {
+                        g.nodes[ni].control_deps[j] = tg_id
+                    }
+                }
+            }
+            for oi in 0..g.outputs.len() {
+                if g.outputs[oi] == nd_id {
+                    g.outputs[oi] = tg_id
+                }
+            }
+            for si in 0..g.states.len() {
+                if g.states[si].write_node == nd_id {
+                    g.states[si].write_node = tg_id
+                }
+            }
+            replaced.insert(nd_id.idx)
+            break
+        }
+    }
+}
+
+priv fn eg_rebuild_graph(
+    g: Graph,
+    eg: EgGraph,
+    node_to_cls: [u32],
+    chosen: [u32],
+    roots: [u32],
+) -> Graph {
+    let nc = eg.classes.len()
+    let rebuilt: Vec<NodeId> = Vec.with_capacity(nc)
+    let state: Vec<u8> = Vec.with_capacity(nc)
+    for _ in 0..nc {
+        rebuilt.push(NO_NODE)
+        state.push(0)
+    }
+
+    let out = Graph.new(g.name)
+    out.next_remat_id = g.next_remat_id
+    out.active_remat = g.active_remat
+    out.remat_stack = g.remat_stack.clone()
+
+    // Iterative post-order emission using `(class_id, phase)` (0 = visit children, 1 = emit).
+    let stack: Vec<(u32, u8)> = []
+    for i in 0..roots.len() {
+        let r = eg_find_imm(eg, roots[i])
+        if r != NO_NODE_IDX && state[r.to_u64()] == 0 {
+            stack.push((r, 0))
+        }
+    }
+    while !stack.is_empty() {
+        let top_idx = stack.len() - 1
+        let cid = stack[top_idx].0
+        let phase = stack[top_idx].1
+        stack.truncate(top_idx)
+        let ci = cid.to_u64()
+        if phase == 0 {
+            if state[ci] != 0 { continue }
+            state[ci] = 1
+            stack.push((cid, 1))
+            let ni = chosen[ci]
+            if ni != NO_NODE_IDX {
+                let kids = eg_children(eg.classes[ci].nodes[ni.to_u64()])
+                for j in 0..kids.len() {
+                    let k = eg_find_imm(eg, kids[j])
+                    if k != NO_NODE_IDX && state[k.to_u64()] == 0 {
+                        stack.push((k, 0))
+                    }
+                }
+            }
+        } else {
+            if state[ci] == 2 { continue }
+            state[ci] = 2
+            let cls = eg.classes[ci]
+            let ni = chosen[ci]
+            if ni == NO_NODE_IDX { continue }
+            let en = cls.nodes[ni.to_u64()].clone()
+            let rgn = cls.remat_region
+            let new_id = NO_NODE
+            match en {
+                .Leaf(orig_idx) => {
+                    let orig = g.nodes[orig_idx.to_u64()].clone()
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: orig.op
+                        inputs: []
+                        meta: orig.meta
+                        name: orig.name
+                        remat_region: orig.remat_region
+                        aux_output_idx: orig.aux_output_idx
+                        aux_metas: orig.aux_metas
+                    })
+                    new_id = nid
+                }
+                .ConstF32(bits) => {
+                    let meta = TensorMeta.contiguous(.F32, Shape.scalar(), .Const)
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .ConstScalar { value_bits: bits.to_u64(), dtype: .F32 }
+                        inputs: []
+                        meta
+                        name: ""
+                        remat_region: 0
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Unary(u, a) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Unary(u)
+                        inputs: [ra]
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Binary(b, a, c) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let rc = rebuilt[eg_find_imm(eg, c).to_u64()]
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Binary(b)
+                        inputs: [ra, rc]
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Cast(dt, a) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Cast { to: dt }
+                        inputs: [ra]
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Transpose(perm, a) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Transpose { perm: perm.clone() }
+                        inputs: [ra]
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Reshape(sid, a) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let meta = cls.meta.clone()
+                    if sid < eg.shapes.len() {
+                        meta.shape = eg.shapes[sid].clone()
+                        meta.strides = meta.shape.is_contiguous_strides()
+                    }
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Reshape
+                        inputs: [ra]
+                        meta
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .GatedGlu(attr, a, b) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let rb = rebuilt[eg_find_imm(eg, b).to_u64()]
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .GatedGLU(attr)
+                        inputs: [ra, rb]
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .RmsNorm(attr, a, w) => {
+                    let ins: Vec<NodeId> = [rebuilt[eg_find_imm(eg, a).to_u64()]]
+                    if w != NO_NODE_IDX {
+                        ins.push(rebuilt[eg_find_imm(eg, w).to_u64()])
+                    }
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .RMSNorm(attr)
+                        inputs: ins
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .ResidualRmsNorm(attr, a, b, w) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let rb = rebuilt[eg_find_imm(eg, b).to_u64()]
+                    let ins: Vec<NodeId> = [ra, rb]
+                    if w != NO_NODE_IDX {
+                        ins.push(rebuilt[eg_find_imm(eg, w).to_u64()])
+                    }
+                    let res_meta = TensorMeta.contiguous(cls.meta.dtype, cls.meta.shape, .Intermediate)
+                    let res_grad = out.nodes[ra.to_u64()].meta.requires_grad || out.nodes[rb.to_u64()].meta.requires_grad
+                    let aux = TensorMeta.with_grad(res_meta, res_grad)
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .ResidualRmsNorm(attr)
+                        inputs: ins
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: [aux]
+                    })
+                    new_id = nid
+                }
+                .LinearQ(attr, cs) => {
+                    let ins: Vec<NodeId> = Vec.with_capacity(cs.len())
+                    for j in 0..cs.len() { ins.push(rebuilt[eg_find_imm(eg, cs[j]).to_u64()]) }
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .LinearQ(attr)
+                        inputs: ins
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Concat(axis, cs) => {
+                    let ins: Vec<NodeId> = Vec.with_capacity(cs.len())
+                    for j in 0..cs.len() { ins.push(rebuilt[eg_find_imm(eg, cs[j]).to_u64()]) }
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Concat { axis }
+                        inputs: ins
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Slice(starts, ends, steps, a) => {
+                    let ra = rebuilt[eg_find_imm(eg, a).to_u64()]
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .Slice { starts: starts.clone(), ends: ends.clone(), steps: steps.clone() }
+                        inputs: [ra]
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Sdpa(attr, cs) => {
+                    let ins: Vec<NodeId> = Vec.with_capacity(cs.len())
+                    for j in 0..cs.len() { ins.push(rebuilt[eg_find_imm(eg, cs[j]).to_u64()]) }
+                    let aux_ms: Vec<TensorMeta> = if cls.orig_node.is_some() {
+                        g.nodes[cls.orig_node.to_u64()].aux_metas.clone()
+                    } else {
+                        []
+                    }
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .SDPA(attr)
+                        inputs: ins
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: aux_ms
+                    })
+                    new_id = nid
+                }
+                .MlaAttend(attr, cs) => {
+                    let ins: Vec<NodeId> = Vec.with_capacity(cs.len())
+                    for j in 0..cs.len() { ins.push(rebuilt[eg_find_imm(eg, cs[j]).to_u64()]) }
+                    let nid = NodeId.new(out.nodes.len().to_u32())
+                    out.nodes.push(Node {
+                        id: nid
+                        op: .MLAAttend(attr)
+                        inputs: ins
+                        meta: cls.meta.clone()
+                        name: ""
+                        remat_region: rgn
+                        aux_output_idx: 0
+                        aux_metas: []
+                    })
+                    new_id = nid
+                }
+                .Generic { op_tag, orig_node, children } => {
+                    if orig_node == NO_NODE_IDX && op_tag.starts_with("ZeroFill:") {
+                        let meta = TensorMeta.contiguous(cls.meta.dtype, cls.meta.shape, .Const)
+                        let nid = NodeId.new(out.nodes.len().to_u32())
+                        out.nodes.push(Node {
+                            id: nid
+                            op: .Fill { value_bits: 0, dtype: cls.meta.dtype }
+                            inputs: []
+                            meta
+                            name: ""
+                            remat_region: rgn
+                            aux_output_idx: 0
+                            aux_metas: []
+                        })
+                        new_id = nid
+                    } else {
+                        let orig = g.nodes[orig_node.to_u64()].clone()
+                        let n_in = orig.inputs.len()
+                        let ins: Vec<NodeId> = Vec.with_capacity(n_in)
+                        let cdeps: Vec<NodeId> = []
+                        for j in 0..children.len() {
+                            let rj = rebuilt[eg_find_imm(eg, children[j]).to_u64()]
+                            if j < n_in { ins.push(rj) } else { cdeps.push(rj) }
+                        }
+                        let nid = NodeId.new(out.nodes.len().to_u32())
+                        out.nodes.push(Node {
+                            id: nid
+                            op: orig.op
+                            inputs: ins
+                            meta: orig.meta
+                            name: orig.name
+                            remat_region: orig.remat_region
+                            aux_output_idx: orig.aux_output_idx
+                            aux_metas: orig.aux_metas
+                            control_deps: cdeps
+                        })
+                        new_id = nid
+                    }
+                }
+            }
+            rebuilt[ci] = new_id
+        }
+    }
+
+    // Reconstruct inputs, params (preserving param_index), outputs, and states.
+    for i in 0..g.inputs.len() {
+        let old = g.inputs[i]
+        let r = rebuilt[eg_find_imm(eg, node_to_cls[old.to_u64()]).to_u64()]
+        if r.is_some() { out.inputs.push(r) }
+    }
+    for i in 0..g.params.len() {
+        let old = g.params[i]
+        let r = rebuilt[eg_find_imm(eg, node_to_cls[old.to_u64()]).to_u64()]
+        if r.is_some() {
+            out.params.push(r)
+            let nm = out.nodes[r.to_u64()].name
+            if !nm.is_empty() {
+                out.param_index.insert(nm.clone(), r)
+            }
+        }
+    }
+    for i in 0..g.outputs.len() {
+        let old = g.outputs[i]
+        let r = rebuilt[eg_find_imm(eg, node_to_cls[old.to_u64()]).to_u64()]
+        if r.is_some() { out.outputs.push(r) }
+    }
+    for i in 0..g.states.len() {
+        let st = g.states[i]
+        let rr = if st.read_node.is_some() {
+            rebuilt[eg_find_imm(eg, node_to_cls[st.read_node.to_u64()]).to_u64()]
+        } else {
+            NO_NODE
+        }
+        let rw = if st.write_node.is_some() {
+            rebuilt[eg_find_imm(eg, node_to_cls[st.write_node.to_u64()]).to_u64()]
+        } else {
+            NO_NODE
+        }
+        out.states.push(StateDesc {
+            slot: st.slot
+            name: st.name.clone()
+            meta: st.meta.clone()
+            read_node: rr
+            write_node: rw
+        })
+    }
+    out
+}
+
+/// Runs `egg`-style equality saturation with a backoff scheduler and DAG-aware extraction.
+///
+/// Preserves all `outputs`, `states`, `StateWrite`s, `remat_region`s, and `param_index`,
+/// and runs `dce` and `cse` on the reconstructed graph. When `cfg.enable_egraph == false`
+/// or `cfg.opt_level == 0`, returns an unmodified clone with empty stats.
+pub fn optimize_egraph(g: Graph, chip: blood_metal.ChipSpec, cfg: OptConfig) -> (Graph, EGraphStats) {
+    let empty = EGraphStats {
+        iters: 0
+        eclasses: g.nodes.len().to_u32()
+        enodes: g.nodes.len().to_u32()
+        rewrites_applied: 0
+        rules_applied: []
+        saturated: true
+    }
+    if !cfg.enable_egraph || cfg.opt_level == 0 || g.nodes.is_empty() {
+        return (eg_clone_graph(g), empty)
+    }
+
+    let order = try { toposort(g)? } catch {
+        GraphError { .. } => return (eg_clone_graph(g), empty)
+    }
+
+    let eg = eg_new()
+    let n = g.nodes.len()
+    let node_to_cls: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { node_to_cls.push(NO_NODE_IDX) }
+
+    for k in 0..order.len() {
+        let oid = order[k]
+        let oi = oid.to_u64()
+        let nd = g.nodes[oi].clone()
+        let has_ctrl = !nd.control_deps.is_empty()
+        let has_aux = !nd.aux_metas.is_empty() || has_ctrl
+        let is_src = nd.op is .Input | .Param | .StateRead { .. }
+        let kids: Vec<u32> = Vec.with_capacity(nd.inputs.len() + nd.control_deps.len())
+        for j in 0..nd.inputs.len() {
+            kids.push(node_to_cls[nd.inputs[j].to_u64()])
+        }
+        if has_ctrl {
+            for j in 0..nd.control_deps.len() {
+                kids.push(node_to_cls[nd.control_deps[j].to_u64()])
+            }
+        }
+
+        let en: ENode = if has_ctrl {
+            .Generic { op_tag: "ctrl:${oid.idx}", orig_node: oid.idx, children: kids }
+        } else if !op_is_pure(nd.op) {
+            .Generic { op_tag: "impure:${oid.idx}", orig_node: oid.idx, children: kids }
+        } else {
+            match nd.op {
+                .Input | .Param | .Fill { .. } => .Leaf(oid.idx)
+                .ConstScalar { value_bits, dtype } => {
+                    if (dtype is .F32) && nd.meta.shape.is_scalar() {
+                        .ConstF32(value_bits.to_u32())
+                    } else {
+                        .Leaf(oid.idx)
+                    }
+                }
+                .Unary(u) => if kids.len() == 1 { .Unary(u, kids[0]) } else { .Generic { op_tag: op_name(nd.op), orig_node: oid.idx, children: kids } }
+                .Binary(b) => if kids.len() == 2 { .Binary(b, kids[0], kids[1]) } else { .Generic { op_tag: op_name(nd.op), orig_node: oid.idx, children: kids } }
+                .Cast { to } => if kids.len() == 1 { .Cast(to, kids[0]) } else { .Generic { op_tag: op_name(nd.op), orig_node: oid.idx, children: kids } }
+                .Transpose { perm } => if kids.len() == 1 { .Transpose(perm.clone(), kids[0]) } else { .Generic { op_tag: "Transpose", orig_node: oid.idx, children: kids } }
+                .Reshape => {
+                    if kids.len() == 1 {
+                        let sid = eg_intern_shape(mut eg, nd.meta.shape)
+                        .Reshape(sid, kids[0])
+                    } else {
+                        .Generic { op_tag: "Reshape", orig_node: oid.idx, children: kids }
+                    }
+                }
+                .GatedGLU(attr) => if kids.len() == 2 { .GatedGlu(attr, kids[0], kids[1]) } else { .Generic { op_tag: "GatedGLU", orig_node: oid.idx, children: kids } }
+                .RMSNorm(attr) => {
+                    if kids.len() == 1 {
+                        .RmsNorm(attr, kids[0], NO_NODE_IDX)
+                    } else if kids.len() == 2 {
+                        .RmsNorm(attr, kids[0], kids[1])
+                    } else {
+                        .Generic { op_tag: "RMSNorm", orig_node: oid.idx, children: kids }
+                    }
+                }
+                .ResidualRmsNorm(attr) => {
+                    if kids.len() == 2 {
+                        .ResidualRmsNorm(attr, kids[0], kids[1], NO_NODE_IDX)
+                    } else if kids.len() == 3 {
+                        .ResidualRmsNorm(attr, kids[0], kids[1], kids[2])
+                    } else {
+                        .Generic { op_tag: "ResidualRmsNorm", orig_node: oid.idx, children: kids }
+                    }
+                }
+                .LinearQ(attr) => .LinearQ(attr, kids)
+                .Concat { axis } => .Concat(axis, kids)
+                .Slice { starts, ends, steps } => if kids.len() == 1 { .Slice(starts.clone(), ends.clone(), steps.clone(), kids[0]) } else { .Generic { op_tag: "Slice", orig_node: oid.idx, children: kids } }
+                .SDPA(attr) => .Sdpa(attr, kids)
+                .MLAAttend(attr) => .MlaAttend(attr, kids)
+                _ => .Generic { op_tag: op_name(nd.op), orig_node: oid.idx, children: kids }
+            }
+        }
+        let (cid, _) = eg_add(mut eg, move en, nd.meta, oid, nd.remat_region, has_aux, is_src)
+        node_to_cls[oi] = cid
+    }
+
+    let rules = eg_all_rules()
+    let sched: Vec<EgBackoff> = Vec.with_capacity(EG_RULE_COUNT)
+    for _ in 0..EG_RULE_COUNT {
+        sched.push(EgBackoff { match_limit: 1000, ban_length: 5, ban_until: 0, times_banned: 0 })
+    }
+
+    let rules_log: Vec<AppliedRule> = []
+    let rewrites_applied: u32 = 0
+    let max_iters = cfg.egraph_max_iters
+    let max_nodes = if cfg.egraph_max_nodes == 0 { 32768 } else { cfg.egraph_max_nodes }
+    let iters_done: u32 = 0
+    let saturated = false
+    let iter: u32 = 0
+
+    while iter < max_iters && eg.total_enodes < max_nodes {
+        iters_done += 1
+        let iter_changed = false
+        let any_banned = false
+
+        // Read-only match phase across all enabled, unbanned rules.
+        let batches: Vec<Vec<EgMatchAction>> = Vec.with_capacity(rules.len())
+        for ri in 0..rules.len() {
+            let r = rules[ri]
+            if !rewrite_flags_allowed(rule_flags(r), cfg.allowed_flags) {
+                batches.push([])
+                continue
+            }
+            if iter < sched[ri].ban_until {
+                any_banned = true
+                batches.push([])
+                continue
+            }
+            let found = eg_search_rule(eg, r, cfg)
+            if found.len() > sched[ri].match_limit.to_u64() {
+                let shift: u32 = if sched[ri].times_banned > 8 { 8 } else { sched[ri].times_banned }
+                let ban_span = sched[ri].ban_length << shift
+                sched[ri].ban_until = iter + ban_span
+                if sched[ri].match_limit < 500_000 {
+                    sched[ri].match_limit *= 2
+                }
+                sched[ri].times_banned += 1
+                any_banned = true
+                batches.push([])
+            } else {
+                batches.push(move found)
+            }
+        }
+
+        // Write/apply phase.
+        for ri in 0..rules.len() {
+            let r = rules[ri]
+            let rflags = rule_flags(r)
+            let rname = rule_name(r)
+            for mi in 0..batches[ri].len() {
+                if eg.total_enodes >= max_nodes { break }
+                let act = batches[ri][mi].clone()
+                match act {
+                    .UnionClass { target, other, detail } => {
+                        if eg_union(mut eg, target, other) {
+                            iter_changed = true
+                            rewrites_applied += 1
+                            if rules_log.len() < EG_MAX_RULES_LOG {
+                                rules_log.push(AppliedRule {
+                                    rule_name: rname.clone()
+                                    flags: rflags
+                                    eclass: eg_find_imm(eg, target)
+                                    detail: detail.clone()
+                                })
+                            }
+                        }
+                    }
+                    .AddNode { target, node, detail } => {
+                        let rt = eg_find(mut eg, target)
+                        let meta = eg.classes[rt.to_u64()].meta.clone()
+                        let rgn = eg.classes[rt.to_u64()].remat_region
+                        let (nc_id, added) = eg_add(mut eg, node.clone(), meta, NO_NODE, rgn, false, false)
+                        let merged = eg_union(mut eg, rt, nc_id)
+                        if added || merged {
+                            iter_changed = true
+                            rewrites_applied += 1
+                            if rules_log.len() < EG_MAX_RULES_LOG {
+                                rules_log.push(AppliedRule {
+                                    rule_name: rname.clone()
+                                    flags: rflags
+                                    eclass: eg_find_imm(eg, rt)
+                                    detail: detail.clone()
+                                })
+                            }
+                        }
+                    }
+                    .DivToMul { target, x, inv_bits, detail } => {
+                        let rt = eg_find(mut eg, target)
+                        let rx = eg_find(mut eg, x)
+                        let cmeta = TensorMeta.contiguous(.F32, Shape.scalar(), .Const)
+                        let (ic, _) = eg_add(mut eg, .ConstF32(inv_bits), cmeta, NO_NODE, 0, false, false)
+                        let tmeta = eg.classes[rt.to_u64()].meta.clone()
+                        let rgn = eg.classes[rt.to_u64()].remat_region
+                        let (mc, added) = eg_add(mut eg, .Binary(.Mul, rx, ic), tmeta, NO_NODE, rgn, false, false)
+                        let merged = eg_union(mut eg, rt, mc)
+                        if added || merged {
+                            iter_changed = true
+                            rewrites_applied += 1
+                            if rules_log.len() < EG_MAX_RULES_LOG {
+                                rules_log.push(AppliedRule {
+                                    rule_name: rname.clone()
+                                    flags: rflags
+                                    eclass: eg_find_imm(eg, rt)
+                                    detail: detail.clone()
+                                })
+                            }
+                        }
+                    }
+                    .AnnotateDelayed { linear_cls, norm_cls, detail } => {
+                        let rl = eg_find(mut eg, linear_cls)
+                        let rn = eg_find(mut eg, norm_cls)
+                        let key = (rl.to_u64() << 32) | rn.to_u64()
+                        if eg.delayed_marked.insert(key) {
+                            iter_changed = true
+                            rewrites_applied += 1
+                            if rules_log.len() < EG_MAX_RULES_LOG {
+                                rules_log.push(AppliedRule {
+                                    rule_name: rname.clone()
+                                    flags: rflags
+                                    eclass: rl
+                                    detail: detail.clone()
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also allow `ExpMulExp` (index 15) to materialize `exp(a + b)` when `a + b` does not yet exist.
+        if rewrite_flags_allowed(rule_flags(.ExpMulExp), cfg.allowed_flags)
+            && iter >= sched[15].ban_until
+            && eg.total_enodes < max_nodes
+        {
+            let pending_exp: Vec<(u32, u32, u32)> = []
+            for ci in 0..eg.classes.len() {
+                let cid = ci.to_u32()
+                if eg_find_imm(eg, cid) != cid { continue }
+                let cls = eg.classes[ci]
+                if cls.has_aux || cls.is_source { continue }
+                for ni in 0..cls.nodes.len() {
+                    if cls.nodes[ni] is .Binary(.Mul, a, b) {
+                        let ra = eg_find_imm(eg, a)
+                        let rb = eg_find_imm(eg, b)
+                        if !eg_same_remat_or_global(eg, cid, ra) || !eg_same_remat_or_global(eg, cid, rb) { continue }
+                        let na = eg.classes[ra.to_u64()].nodes
+                        let nb = eg.classes[rb.to_u64()].nodes
+                        for ia in 0..na.len() {
+                            if na[ia] is .Unary(.Exp, xa) {
+                                let rxa = eg_find_imm(eg, xa)
+                                for ib in 0..nb.len() {
+                                    if nb[ib] is .Unary(.Exp, xb) {
+                                        let rxb = eg_find_imm(eg, xb)
+                                        if !eg.hashcons.contains(.Binary(.Add, rxa, rxb)) && !eg.hashcons.contains(.Binary(.Add, rxb, rxa)) {
+                                            if eg.classes[rxa.to_u64()].meta.shape == cls.meta.shape
+                                                && eg.classes[rxb.to_u64()].meta.shape == cls.meta.shape
+                                                && eg.classes[rxa.to_u64()].meta.dtype == cls.meta.dtype
+                                                && eg.classes[rxb.to_u64()].meta.dtype == cls.meta.dtype
+                                            {
+                                                pending_exp.push((cid, rxa, rxb))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let exp_limit = sched[15].match_limit.to_u64()
+            for pi in 0..pending_exp.len() {
+                if pi >= exp_limit || eg.total_enodes + 2 > max_nodes { break }
+                let rt = eg_find(mut eg, pending_exp[pi].0)
+                let rxa = eg_find(mut eg, pending_exp[pi].1)
+                let rxb = eg_find(mut eg, pending_exp[pi].2)
+                let tmeta = eg.classes[rt.to_u64()].meta.clone()
+                let rgn = eg.classes[rt.to_u64()].remat_region
+                let (sc, _) = eg_add(mut eg, .Binary(.Add, rxa, rxb), tmeta, NO_NODE, rgn, false, false)
+                let (ec, added) = eg_add(mut eg, .Unary(.Exp, sc), tmeta, NO_NODE, rgn, false, false)
+                let merged = eg_union(mut eg, rt, ec)
+                if added || merged {
+                    iter_changed = true
+                    rewrites_applied += 1
+                    if rules_log.len() < EG_MAX_RULES_LOG {
+                        rules_log.push(AppliedRule {
+                            rule_name: "ExpMulExp"
+                            flags: rule_flags(.ExpMulExp)
+                            eclass: eg_find_imm(eg, rt)
+                            detail: "exp(e$rxa)*exp(e$rxb) -> exp(e$rxa+e$rxb)"
+                        })
+                    }
+                }
+            }
+        }
+
+        if iter_changed {
+            eg_rebuild(mut eg)
+            iter += 1
+        } else if any_banned {
+            let next_iter = max_iters
+            for ri in 0..sched.len() {
+                if sched[ri].ban_until > iter && sched[ri].ban_until < next_iter {
+                    next_iter = sched[ri].ban_until
+                }
+            }
+            iter = next_iter
+        } else {
+            saturated = true
+            break
+        }
+    }
+
+    // Collect roots: outputs, state writes, state reads, and all stateful/impure nodes.
+    let roots: Vec<u32> = []
+    let root_seen: Set<u32> = Set.new()
+    for i in 0..g.outputs.len() {
+        let r = eg_find_imm(eg, node_to_cls[g.outputs[i].to_u64()])
+        if root_seen.insert(r) { roots.push(r) }
+    }
+    for i in 0..g.states.len() {
+        let wn = g.states[i].write_node
+        if wn.is_some() {
+            let r = eg_find_imm(eg, node_to_cls[wn.to_u64()])
+            if root_seen.insert(r) { roots.push(r) }
+        }
+        let rn = g.states[i].read_node
+        if rn.is_some() {
+            let r = eg_find_imm(eg, node_to_cls[rn.to_u64()])
+            if root_seen.insert(r) { roots.push(r) }
+        }
+    }
+    for i in 0..n {
+        if g.nodes[i].op is .StateWrite { .. } {
+            let r = eg_find_imm(eg, node_to_cls[i])
+            if root_seen.insert(r) { roots.push(r) }
+        }
+    }
+
+    let chosen = eg_extract_choices(eg, roots, chip)
+    let rebuilt = eg_rebuild_graph(g, eg, node_to_cls, chosen, roots)
+    eg_redirect_fused_residual_adds(mut rebuilt)
+    let dead_cleaned = dce(rebuilt)
+    let (final_g, _) = cse(dead_cleaned)
+
+    let live_classes: u32 = 0
+    let live_enodes: u32 = 0
+    for i in 0..eg.classes.len() {
+        if eg_find_imm(eg, i.to_u32()) == i.to_u32() {
+            live_classes += 1
+            live_enodes += eg.classes[i].nodes.len().to_u32()
+        }
+    }
+    let stats = EGraphStats {
+        iters: iters_done
+        eclasses: live_classes
+        enodes: live_enodes
+        rewrites_applied
+        rules_applied: rules_log
+        saturated
+    }
+    (final_g, stats)
+}
+
+priv fn eg_all_aux_inputs_source(g: Graph, id: NodeId) -> bool {
+    let nd = g.nodes[id.to_u64()]
+    if !nd.control_deps.is_empty() { return false }
+    for j in 1..nd.inputs.len() {
+        if !(g.nodes[nd.inputs[j].to_u64()].op is .Param | .Input | .ConstScalar { .. }) {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects groups of horizontal `LinearQ` projection merge candidates (e.g. `Q/K/V` or `gate/up`).
+///
+/// Candidates share the same input activation `x`, identical `LinearQAttr` (including `trans_b`
+/// and `QuantSpec`), matching input/weight/optional/output dtypes, weight rank and leading batch
+/// dimensions, the same `remat_region`, and no transitive dependency between any two members.
+pub fn find_horizontal_matmul_merges(g: Graph) -> Vec<Vec<NodeId>> {
+    let buckets: Vec<Vec<NodeId>> = []
+    let key_to_bucket: Map<str, u64> = Map.new()
+
+    for i in 0..g.nodes.len() {
+        let nd = g.nodes[i]
+        if nd.op is .LinearQ(attr) {
+            if nd.inputs.len() < 2 { continue }
+            let x = nd.inputs[0]
+            let w = nd.inputs[1]
+            let x_dt = g.nodes[x.to_u64()].meta.dtype.short_name()
+            let w_dt = g.nodes[w.to_u64()].meta.dtype.short_name()
+            let o_dt = nd.meta.dtype.short_name()
+            let sw = g.nodes[w.to_u64()].meta.shape
+            let kb = std.text.Builder.new()
+            kb.push_str("${x.idx}|${std.text.show(attr)}|$x_dt|$w_dt|$o_dt|wr${sw.rank()}|wb[")
+            if sw.rank() > 2 {
+                for d in 0..(sw.rank() - 2) {
+                    if d > 0 { kb.push_str(",") }
+                    kb.push_u64(sw.dims[d])
+                }
+            }
+            kb.push_str("]|opt[")
+            for j in 2..nd.inputs.len() {
+                if j > 2 { kb.push_str(",") }
+                kb.push_str(g.nodes[nd.inputs[j].to_u64()].meta.dtype.short_name())
+            }
+            kb.push_str("]|r${nd.remat_region}")
+            let key = std.text.Builder.finish(move kb)
+            if key_to_bucket.lookup(key) is .Some(bi) {
+                buckets[bi].push(nd.id)
+            } else {
+                let bi = buckets.len()
+                key_to_bucket.insert(move key, bi)
+                buckets.push([nd.id])
+            }
+        }
+    }
+
+    let out: Vec<Vec<NodeId>> = []
+    for bi in 0..buckets.len() {
+        let grp = buckets[bi]
+        if grp.len() < 2 { continue }
+        // Keep only mutually independent projections (neither feeds the other).
+        let keep: Vec<NodeId> = []
+        for i in 0..grp.len() {
+            let cand = grp[i]
+            let independent = true
+            let cand_all_src = eg_all_aux_inputs_source(g, cand)
+            for j in 0..keep.len() {
+                let prev = keep[j]
+                if cand_all_src && eg_all_aux_inputs_source(g, prev) { continue }
+                if eg_graph_reaches(g, prev, cand) || eg_graph_reaches(g, cand, prev) {
+                    independent = false
+                    break
+                }
+            }
+            if independent {
+                keep.push(cand)
+            }
+        }
+        if keep.len() >= 2 {
+            out.push(move keep)
+        }
+    }
+    out
+}

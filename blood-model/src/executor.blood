@@ -1,0 +1,2268 @@
+namespace blood_model
+
+/// GPU execution timing statistics returned by `GpuSession.bench`.
+@derive(Copy, Eq, Show)
+pub struct TimingStats {
+    pub warmup: u32
+    pub iters: u32
+    pub min_ns: u64
+    pub median_ns: u64
+    pub mean_ns: u64
+    pub max_ns: u64
+    pub used_counter_heap: bool
+}
+
+/// Snapshot of a single persistent GPU state slot (for MTP speculative-decode rollback).
+@derive(Eq, Show)
+pub struct StateSnapshot {
+    pub slot: u32
+    pub data: Vec<u8>
+}
+
+/// Bounded ring buffer of multi-slot state snapshots for MTP speculative-decode rollback.
+pub struct SnapshotRing {
+    pub capacity: u64
+    pub entries: Vec<Vec<StateSnapshot>>
+    pub tags: Vec<u64>
+    pub next_write: u64
+}
+
+/// Creates a `SnapshotRing` holding at most `capacity` checkpoint frames (min 1).
+pub fn SnapshotRing.new(capacity: u64) -> SnapshotRing {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    SnapshotRing {
+        capacity: cap
+        entries: []
+        tags: []
+        next_write: 0
+    }
+}
+
+/// Returns the number of stored snapshots.
+pub fn SnapshotRing.len(r: SnapshotRing) -> u64 {
+    r.entries.len()
+}
+
+/// Pushes a tagged snapshot frame, overwriting the oldest entry when full.
+pub fn SnapshotRing.push(mut r: SnapshotRing, tag: u64, snap: Vec<StateSnapshot>) {
+    if r.entries.len() < r.capacity {
+        r.entries.push(snap.clone())
+        r.tags.push(tag)
+        r.next_write = (r.next_write + 1) % r.capacity
+    } else {
+        let idx = r.next_write % r.capacity
+        r.entries[idx] = snap.clone()
+        r.tags[idx] = tag
+        r.next_write = (idx + 1) % r.capacity
+    }
+}
+
+/// Looks up the most recent snapshot matching `tag`.
+pub fn SnapshotRing.get_by_tag(r: SnapshotRing, tag: u64) -> Option<Vec<StateSnapshot>> {
+    let n = r.tags.len()
+    if n == 0 {
+        return .None
+    }
+    for step in 0..n {
+        let idx = (r.next_write + n - 1 - step) % n
+        if r.tags[idx] == tag {
+            return .Some(r.entries[idx].clone())
+        }
+    }
+    .None
+}
+
+/// Returns the most recently pushed snapshot frame, if any.
+pub fn SnapshotRing.latest(r: SnapshotRing) -> Option<Vec<StateSnapshot>> {
+    if r.entries.is_empty() {
+        return .None
+    }
+    let idx = if r.next_write == 0 { r.entries.len() - 1 } else { r.next_write - 1 }
+    .Some(r.entries[idx].clone())
+}
+
+/// Internal backing buffer pool selector for a tensor slot.
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolKind {
+    Arena
+    Dedicated
+    Scratch
+    Input
+    Param
+    State
+    Output
+}
+
+/// Concrete physical buffer binding coordinate inside a `GpuSession`.
+@derive(Copy, Eq, Hash, Show)
+priv struct SlotLoc {
+    pool: PoolKind
+    buf_idx: u64
+    offset: u64
+    size: u64
+    alloc_size: u64
+}
+
+priv const MIN_METAL_BUF_BYTES: u64 = 16
+priv const MAX_INLINE_PARAM_BYTES: u64 = 4096
+
+priv fn ex_slot_key(id: blood_metal_graph.NodeId, aux: u8) -> u64 {
+    (id.idx.to_u64() << 8) | aux.to_u64()
+}
+
+priv fn ex_alloc_len(logical: u64) -> u64 {
+    if logical < MIN_METAL_BUF_BYTES { MIN_METAL_BUF_BYTES } else { logical }
+}
+
+priv fn ex_lang_ver(major: u8, minor: u8) -> u64 {
+    if major >= 4 && minor >= 1 {
+        0x40001
+    } else if major >= 4 {
+        0x40000
+    } else {
+        0x30002
+    }
+}
+
+priv fn ex_dtype_to_tensor_dt(dt: blood_metal_graph.DType) -> Option<blood_metal_rt.TensorDataType> {
+    match dt {
+        .F32 => .Some(.Float32)
+        .F16 => .Some(.Float16)
+        .BF16 => .Some(.BFloat16)
+        .I8 => .Some(.Int8)
+        .U8 => .Some(.UInt8)
+        .I16 => .Some(.Int16)
+        .U16 => .Some(.UInt16)
+        .I32 => .Some(.Int32)
+        .U32 => .Some(.UInt32)
+        .F8E4M3 => .Some(.Fp8E4m3)
+        .F8E5M2 => .Some(.Fp8E5m2)
+        .F8UE8M0 => .Some(.Fp8Ue8m0)
+        .F4E2M1 => .Some(.Fp4E2m1)
+        .I4 => .Some(.Int4)
+        .U4 => .Some(.UInt4)
+        _ => .None
+    }
+}
+
+priv fn ex_alloc_zero_buf(
+    dev: blood_metal_rt.Device,
+    logical_bytes: u64,
+    label: str,
+) -> (blood_metal_rt.Buffer, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let alen = ex_alloc_len(logical_bytes)
+    let buf = try { blood_metal_rt.Buffer.new(dev, alen)? } catch {
+        e => fail wrap_metal_err("allocate buffer '$label' ($alen B)", e)
+    }
+    errdefer { blood_metal_rt.Buffer.release(move buf) }
+    try { buf.fill_zero(0, alen)? } catch {
+        e => fail wrap_metal_err("zero buffer '$label' ($alen B)", e)
+    }
+    (move buf, alen)
+}
+
+priv fn ex_release_bufs(move v: Vec<blood_metal_rt.Buffer>) needs { blood_metal_rt.MetalSys } {
+    for b in move v {
+        blood_metal_rt.Buffer.release(move b)
+    }
+}
+
+priv fn ex_release_tensors(move v: Vec<blood_metal_rt.Tensor>) needs { blood_metal_rt.MetalSys } {
+    for t in move v {
+        blood_metal_rt.Tensor.release(move t)
+    }
+}
+
+priv fn ex_release_libs(move v: Vec<blood_metal_rt.Library>) needs { blood_metal_rt.MetalSys } {
+    for l in move v {
+        blood_metal_rt.Library.release(move l)
+    }
+}
+
+priv fn ex_release_psos(move v: Vec<blood_metal_rt.ComputePipeline>) needs { blood_metal_rt.MetalSys } {
+    for p in move v {
+        blood_metal_rt.ComputePipeline.release(move p)
+    }
+}
+
+priv fn ex_drop_opt_buf(move o: Option<blood_metal_rt.Buffer>) needs { blood_metal_rt.MetalSys } {
+    match move o {
+        .Some(b) => blood_metal_rt.Buffer.release(move b)
+        .None => ()
+    }
+}
+
+priv fn ex_drop_opt_q4(move o: Option<blood_metal_rt.CommandQueue4>) needs { blood_metal_rt.MetalSys } {
+    match move o {
+        .Some(q) => blood_metal_rt.CommandQueue4.release(move q)
+        .None => ()
+    }
+}
+
+priv fn ex_drop_opt_ctx4(move o: Option<blood_metal_rt.ComputeContext4>) needs { blood_metal_rt.MetalSys } {
+    match move o {
+        .Some(c) => blood_metal_rt.ComputeContext4.release(move c)
+        .None => ()
+    }
+}
+
+priv fn ex_drop_opt_rs(move o: Option<blood_metal_rt.ResidencySet>) needs { blood_metal_rt.MetalSys } {
+    match move o {
+        .Some(r) => blood_metal_rt.ResidencySet.release(move r)
+        .None => ()
+    }
+}
+
+priv fn ex_ticks_to_ns(delta: u64, freq: u64) -> u64 {
+    if freq == 0 || delta == 0 {
+        return 0
+    }
+    let scale: u64 = 1_000_000_000
+    let sec = delta / freq
+    let rem = delta % freq
+    let ns_hi = if sec > std.u64.MAX / scale { std.u64.MAX } else { sec * scale }
+    let ns_lo = if rem <= std.u64.MAX / scale {
+        (rem * scale) / freq
+    } else {
+        ((rem.to_f64() * 1_000_000_000.0) / freq.to_f64()).to_u64()
+    }
+    if ns_hi > std.u64.MAX - ns_lo { std.u64.MAX } else { ns_hi + ns_lo }
+}
+
+priv fn ex_sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    if n < 2 {
+        return
+    }
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn ex_node_dtype_shape(g: blood_metal_graph.Graph, id: blood_metal_graph.NodeId, aux: u8) -> (blood_metal_graph.DType, blood_metal_graph.Shape) {
+    let nd = g.nodes[id.to_u64()]
+    if aux == 0 {
+        (nd.meta.dtype, nd.meta.shape.clone())
+    } else {
+        let ai = (aux - 1).to_u64()
+        if ai < nd.aux_metas.len() {
+            (nd.aux_metas[ai].dtype, nd.aux_metas[ai].shape.clone())
+        } else {
+            (nd.meta.dtype, nd.meta.shape.clone())
+        }
+    }
+}
+
+priv fn ex_f64s_to_dtype_bytes(vals: [f64], dt: blood_metal_graph.DType) -> Vec<u8> fails { ModelError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    match dt {
+        .F32 => {
+            for i in 0..vals.len() {
+                b.push_u32_le(blood_metal_graph.f32_to_bits(vals[i].to_f32()))
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .F16 => {
+            for i in 0..vals.len() {
+                b.push_u16_le(blood_metal_graph.f32_to_f16_bits(vals[i].to_f32()))
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .BF16 => {
+            for i in 0..vals.len() {
+                b.push_u16_le(blood_metal_graph.f32_to_bf16_bits(vals[i].to_f32()))
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .I16 => {
+            for i in 0..vals.len() {
+                let iv: i64 = vals[i].to_i64()
+                let uv: u16 = if iv < 0 { ((65536 + iv) & 0xFFFF).to_u16() } else { (iv & 0xFFFF).to_u16() }
+                b.push_u16_le(uv)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .U16 => {
+            for i in 0..vals.len() {
+                let uv: u16 = if vals[i] < 0.0 { 0 } else { (vals[i].to_u64() & 0xFFFF).to_u16() }
+                b.push_u16_le(uv)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .I32 => {
+            for i in 0..vals.len() {
+                let iv: i64 = vals[i].to_i64()
+                let bits: u32 = if iv < 0 { (4294967296 + iv).to_u32() } else { iv.to_u32() }
+                b.push_u32_le(bits)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .U32 => {
+            for i in 0..vals.len() {
+                let uv: u32 = if vals[i] < 0.0 { 0 } else { vals[i].to_u64().to_u32() }
+                b.push_u32_le(uv)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .I64 => {
+            for i in 0..vals.len() {
+                let iv = vals[i].to_i64()
+                let bits: u64 = if iv >= 0 {
+                    iv.to_u64()
+                } else {
+                    (iv + 0x4000_0000_0000_0000 + 0x4000_0000_0000_0000).to_u64() | 0x8000_0000_0000_0000
+                }
+                b.push_u64_le(bits)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .U64 => {
+            for i in 0..vals.len() {
+                let uv: u64 = if vals[i] < 0.0 { 0 } else { vals[i].to_u64() }
+                b.push_u64_le(uv)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .Bool => {
+            for i in 0..vals.len() {
+                b.push_byte(if vals[i] != 0.0 { 1 } else { 0 })
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .U8 => {
+            for i in 0..vals.len() {
+                let uv: u8 = if vals[i] < 0.0 { 0 } else { (vals[i].to_u64() & 0xFF).to_u8() }
+                b.push_byte(uv)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        .I8 => {
+            for i in 0..vals.len() {
+                let iv: i64 = vals[i].to_i64()
+                let uv: u8 = if iv < 0 { ((256 + iv) & 0xFF).to_u8() } else { (iv & 0xFF).to_u8() }
+                b.push_byte(uv)
+            }
+            return std.bytes.Bytes.into_vec(move b)
+        }
+        _ => ()
+    }
+    let f32s: Vec<f32> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        f32s.push(vals[i].to_f32())
+    }
+    try { blood_metal_graph.encode_f32_to_bytes(f32s, dt)? } catch {
+        e => fail wrap_graph_err("encode tensor dtype ${dt.short_name()}", e)
+    }
+}
+
+priv fn ex_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn ex_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn ex_dtype_bytes_to_f64s(raw: [u8], dt: blood_metal_graph.DType, numel: u64) -> Vec<f64> fails { ModelError } {
+    let out: Vec<f64> = Vec.with_capacity(numel)
+    match dt {
+        .F32 => {
+            for i in 0..numel {
+                out.push(blood_metal_graph.f32_from_bits(ex_read_u32_le(raw, i * 4)).to_f64())
+            }
+            return out
+        }
+        .F16 => {
+            for i in 0..numel {
+                out.push(blood_metal_graph.f16_bits_to_f32(ex_read_u16_le(raw, i * 2)).to_f64())
+            }
+            return out
+        }
+        .BF16 => {
+            for i in 0..numel {
+                out.push(blood_metal_graph.bf16_bits_to_f32(ex_read_u16_le(raw, i * 2)).to_f64())
+            }
+            return out
+        }
+        .I16 => {
+            for i in 0..numel {
+                let bits = ex_read_u16_le(raw, i * 2).to_i64()
+                let iv = if bits < 32768 { bits } else { bits - 65536 }
+                out.push(iv.to_f64())
+            }
+            return out
+        }
+        .U16 => {
+            for i in 0..numel {
+                out.push(ex_read_u16_le(raw, i * 2).to_f64())
+            }
+            return out
+        }
+        .I32 => {
+            for i in 0..numel {
+                let bits = ex_read_u32_le(raw, i * 4)
+                let iv: i64 = if bits < 0x8000_0000 { bits.to_i64() } else { bits.to_i64() - 0x1_0000_0000 }
+                out.push(iv.to_f64())
+            }
+            return out
+        }
+        .U32 => {
+            for i in 0..numel {
+                out.push(ex_read_u32_le(raw, i * 4).to_f64())
+            }
+            return out
+        }
+        .Bool => {
+            for i in 0..numel {
+                out.push(if raw[i] != 0 { 1.0 } else { 0.0 })
+            }
+            return out
+        }
+        .U8 => {
+            for i in 0..numel {
+                out.push(raw[i].to_f64())
+            }
+            return out
+        }
+        .I8 => {
+            for i in 0..numel {
+                let bv = raw[i].to_i64()
+                let iv = if bv < 128 { bv } else { bv - 256 }
+                out.push(iv.to_f64())
+            }
+            return out
+        }
+        _ => ()
+    }
+    let f32s = try { blood_metal_graph.decode_tensor_to_f32(raw, dt, numel)? } catch {
+        e => fail wrap_graph_err("decode tensor dtype ${dt.short_name()}", e)
+    }
+    for i in 0..f32s.len() {
+        out.push(f32s[i].to_f64())
+    }
+    out
+}
+
+/// Owned Metal GPU execution session for a `blood_metal_graph.CompiledPlan`.
+///
+/// Must be explicitly disposed via `GpuSession.release(move s)`.
+pub linear struct GpuSession {
+    pub plan: blood_metal_graph.CompiledPlan
+    pub use_metal4: bool
+    pub has_residency: bool
+    pub has_arena: bool
+    pub dev: blood_metal_rt.Device
+    pub q: blood_metal_rt.CommandQueue
+    pub q4: Option<blood_metal_rt.CommandQueue4>
+    pub ctx4: Option<blood_metal_rt.ComputeContext4>
+    pub rs: Option<blood_metal_rt.ResidencySet>
+    pub arena_buf: Option<blood_metal_rt.Buffer>
+    pub dedicated_bufs: Vec<blood_metal_rt.Buffer>
+    pub scratch_bufs: Vec<blood_metal_rt.Buffer>
+    pub input_bufs: Vec<blood_metal_rt.Buffer>
+    pub param_bufs: Vec<blood_metal_rt.Buffer>
+    pub state_bufs: Vec<blood_metal_rt.Buffer>
+    pub state_logical_sizes: Vec<u64>
+    pub output_bufs: Vec<blood_metal_rt.Buffer>
+    pub tensors: Vec<blood_metal_rt.Tensor>
+    pub libs: Vec<blood_metal_rt.Library>
+    pub psos: Vec<blood_metal_rt.ComputePipeline>
+    pub kernel_pso_idx: Vec<Option<u64>>
+    pub rec_persistent_tgs: Vec<u64>
+    pub persistent_tasks_buf: Option<blood_metal_rt.Buffer>
+    pub persistent_cursor_buf: Option<blood_metal_rt.Buffer>
+    pub persistent_events_buf: Option<blood_metal_rt.Buffer>
+    pub persistent_active: bool
+    pub persistent_grid_tgs: u32
+    pub has_zero_init_scratch: bool
+    priv slot_map: Map<u64, SlotLoc>
+    priv tensor_map: Map<u64, u64>
+    priv scratch_tensor_map: Map<u64, u64>
+}
+
+/// Compiles all kernels and allocates all Metal buffers, `MTLTensor` views, and
+/// optional Metal 4 residency/context handles for `plan`.
+pub fn GpuSession.new(
+    plan: blood_metal_graph.CompiledPlan,
+    prefer_metal4: bool,
+) -> GpuSession needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let dev = try { blood_metal_rt.Device.default()? } catch {
+        e => fail wrap_metal_err("create default Metal device", e)
+    }
+
+    let _ = try { dev.set_maximize_concurrent_compilation(true)?; true } catch {
+        blood_metal_rt.MetalError { .. } => false
+    }
+
+    let q_res = try { blood_metal_rt.CommandQueue.new(dev)? }
+    let q = match move q_res {
+        .Ok(qv) => move qv
+        .Err(e) => {
+            blood_metal_rt.Device.release(move dev)
+            fail wrap_metal_err("create Metal command queue", e)
+        }
+    }
+
+    let use_metal4 = prefer_metal4 && dev.supports_metal4()
+
+    let s = GpuSession {
+        plan: plan.clone()
+        use_metal4
+        has_residency: false
+        has_arena: false
+        dev: move dev
+        q: move q
+        q4: .None
+        ctx4: .None
+        rs: .None
+        arena_buf: .None
+        dedicated_bufs: Vec.new_linear<blood_metal_rt.Buffer>()
+        scratch_bufs: Vec.new_linear<blood_metal_rt.Buffer>()
+        input_bufs: Vec.new_linear<blood_metal_rt.Buffer>()
+        param_bufs: Vec.new_linear<blood_metal_rt.Buffer>()
+        state_bufs: Vec.new_linear<blood_metal_rt.Buffer>()
+        state_logical_sizes: []
+        output_bufs: Vec.new_linear<blood_metal_rt.Buffer>()
+        tensors: Vec.new_linear<blood_metal_rt.Tensor>()
+        libs: Vec.new_linear<blood_metal_rt.Library>()
+        psos: Vec.new_linear<blood_metal_rt.ComputePipeline>()
+        kernel_pso_idx: []
+        rec_persistent_tgs: []
+        persistent_tasks_buf: .None
+        persistent_cursor_buf: .None
+        persistent_events_buf: .None
+        persistent_active: false
+        persistent_grid_tgs: 0
+        has_zero_init_scratch: false
+        slot_map: Map.new()
+        tensor_map: Map.new()
+        scratch_tensor_map: Map.new()
+    }
+    errdefer { GpuSession.release(move s) }
+
+    // 1. Compile all kernels in `plan.codegen.kernels`.
+    let n_kern = s.plan.codegen.kernels.len()
+    for ki in 0..n_kern {
+        let k = s.plan.codegen.kernels[ki]
+        let lang_ver = ex_lang_ver(k.min_metal_major, k.min_metal_minor)
+        if k.is_persistent {
+            // On Apple9 / older OS, persistent megakernels may fail MSL/PSO compile or report 0 TGs.
+            if !k.compile_ok || k.msl.is_empty() {
+                s.kernel_pso_idx.push(.None)
+                s.rec_persistent_tgs.push(0)
+                continue
+            }
+            let built_opt: Option<(blood_metal_rt.Library, blood_metal_rt.ComputePipeline, u64)> = try {
+                let lib = blood_metal_rt.Library.from_source(s.dev, k.msl, lang_ver)?
+                errdefer { blood_metal_rt.Library.release(move lib) }
+                let func = lib.function(k.entry)?
+                defer { blood_metal_rt.Function.release(move func) }
+                let desc = blood_metal_rt.ComputePipelineDesc.new()
+                desc.optimize_for_persistent_kernel = true
+                desc.label = k.entry.clone()
+                let pso = blood_metal_rt.ComputePipeline.new_with_desc(s.dev, func, desc)?
+                let rec = pso.recommended_persistent_threadgroups(k.tg_x.to_u64(), k.tg_y.to_u64(), k.tg_z.to_u64())
+                .Some((move lib, move pso, rec))
+            } catch {
+                blood_metal_rt.MetalError { .. } => .None
+            }
+            match move built_opt {
+                .Some((lib, pso, rec)) => {
+                    let pidx = s.psos.len()
+                    s.libs.push_linear(move lib)
+                    s.psos.push_linear(move pso)
+                    s.kernel_pso_idx.push(.Some(pidx))
+                    s.rec_persistent_tgs.push(rec)
+                }
+                .None => {
+                    s.kernel_pso_idx.push(.None)
+                    s.rec_persistent_tgs.push(0)
+                }
+            }
+        } else {
+            if k.uses_tensors && !s.use_metal4 {
+                fail model_err("kernel '${k.entry}' requires Metal 4 MTLTensor support, but Metal 4 queue is disabled/unavailable")
+            }
+            if !k.compile_ok || k.msl.is_empty() {
+                fail model_err("kernel '${k.entry}' has empty MSL source or failed compile (compile with compile_msl = true)")
+            }
+            let lib = try { blood_metal_rt.Library.from_source(s.dev, k.msl, lang_ver)? } catch {
+                e => fail wrap_metal_err("compile MSL library for kernel '${k.entry}' (ver=$lang_ver)", e)
+            }
+            errdefer { blood_metal_rt.Library.release(move lib) }
+            let func = try { lib.function(k.entry)? } catch {
+                e => fail wrap_metal_err("lookup function '${k.entry}'", e)
+            }
+            defer { blood_metal_rt.Function.release(move func) }
+            let desc = blood_metal_rt.ComputePipelineDesc.new()
+            desc.label = k.entry.clone()
+            let pso = try { blood_metal_rt.ComputePipeline.new_with_desc(s.dev, func, desc)? } catch {
+                e => fail wrap_metal_err("create compute PSO for '${k.entry}'", e)
+            }
+            let pidx = s.psos.len()
+            s.libs.push_linear(move lib)
+            s.psos.push_linear(move pso)
+            s.kernel_pso_idx.push(.Some(pidx))
+            s.rec_persistent_tgs.push(0)
+        }
+    }
+
+    // 2. Allocate activation arena buffer (if any Arena slot exists or total_arena_bytes > 0).
+    let need_arena = s.plan.arena.total_arena_bytes > 0
+    for si in 0..s.plan.arena.slots.len() {
+        if s.plan.arena.slots[si].kind is .Arena {
+            need_arena = true
+            break
+        }
+    }
+    let arena_alloc_len: u64 = 0
+    if need_arena {
+        let (abuf, alen) = ex_alloc_zero_buf(s.dev, s.plan.arena.total_arena_bytes, "arena")?
+        arena_alloc_len = alen
+        let old_ab = std.mem.replace(mut s.arena_buf, .Some(move abuf))
+        ex_drop_opt_buf(move old_ab)
+        s.has_arena = true
+    }
+
+    // 3. Allocate dedicated buffers (AGXG15X zero-offset quirk: offset == 0).
+    let ded_alloc_lens: Vec<u64> = Vec.with_capacity(s.plan.arena.dedicated_sizes.len())
+    for di in 0..s.plan.arena.dedicated_sizes.len() {
+        let dsz = s.plan.arena.dedicated_sizes[di]
+        let (dbuf, alen) = ex_alloc_zero_buf(s.dev, dsz, "dedicated_$di")?
+        s.dedicated_bufs.push_linear(move dbuf)
+        ded_alloc_lens.push(alen)
+    }
+
+    // 4. Allocate state buffers keyed by `state_slot` (shared by StateRead & StateWrite).
+    let max_state_count = s.plan.graph.states.len()
+    for si in 0..s.plan.arena.slots.len() {
+        let sl = s.plan.arena.slots[si]
+        if sl.kind is .State && sl.state_slot != blood_metal_graph.NO_NODE_IDX {
+            let need = sl.state_slot.to_u64() + 1
+            if need > max_state_count {
+                max_state_count = need
+            }
+        }
+    }
+    let state_sizes: Vec<u64> = Vec.with_capacity(max_state_count)
+    for _ in 0..max_state_count {
+        state_sizes.push(0)
+    }
+    for i in 0..s.plan.graph.states.len() {
+        let sd = s.plan.graph.states[i]
+        let slot_u = sd.slot.to_u64()
+        let bsz = sd.meta.byte_size()
+        if slot_u < state_sizes.len() && bsz > state_sizes[slot_u] {
+            state_sizes[slot_u] = bsz
+        }
+    }
+    for si in 0..s.plan.arena.slots.len() {
+        let sl = s.plan.arena.slots[si]
+        if sl.kind is .State && sl.state_slot != blood_metal_graph.NO_NODE_IDX {
+            let slot_u = sl.state_slot.to_u64()
+            if slot_u < state_sizes.len() && sl.size > state_sizes[slot_u] {
+                state_sizes[slot_u] = sl.size
+            }
+        }
+    }
+    let state_alloc_lens: Vec<u64> = Vec.with_capacity(max_state_count)
+    for sti in 0..max_state_count {
+        let lsz = state_sizes[sti]
+        let (sbuf, alen) = ex_alloc_zero_buf(s.dev, lsz, "state_$sti")?
+        s.state_bufs.push_linear(move sbuf)
+        s.state_logical_sizes.push(lsz)
+        state_alloc_lens.push(alen)
+    }
+
+    // 5. Allocate ExternalInput, ExternalParam, ExternalOutput buffers and populate `slot_map`.
+    for si in 0..s.plan.arena.slots.len() {
+        let sl = s.plan.arena.slots[si]
+        let key = ex_slot_key(sl.node_id, sl.aux_idx)
+        match sl.kind {
+            .Arena => {
+                s.slot_map.insert(key, SlotLoc {
+                    pool: .Arena
+                    buf_idx: 0
+                    offset: sl.offset
+                    size: sl.size
+                    alloc_size: arena_alloc_len
+                })
+            }
+            .Dedicated => {
+                let didx = sl.dedicated_idx.to_u64()
+                if didx >= ded_alloc_lens.len() {
+                    fail model_err("dedicated_idx $didx out of bounds (${ded_alloc_lens.len()})")
+                }
+                s.slot_map.insert(key, SlotLoc {
+                    pool: .Dedicated
+                    buf_idx: didx
+                    offset: 0
+                    size: sl.size
+                    alloc_size: ded_alloc_lens[didx]
+                })
+            }
+            .ExternalInput => {
+                let idx = s.input_bufs.len()
+                let (ibuf, alen) = ex_alloc_zero_buf(s.dev, sl.size, "input_$idx")?
+                s.input_bufs.push_linear(move ibuf)
+                s.slot_map.insert(key, SlotLoc {
+                    pool: .Input
+                    buf_idx: idx
+                    offset: 0
+                    size: sl.size
+                    alloc_size: alen
+                })
+            }
+            .ExternalParam => {
+                let idx = s.param_bufs.len()
+                let (pbuf, alen) = ex_alloc_zero_buf(s.dev, sl.size, "param_$idx")?
+                s.param_bufs.push_linear(move pbuf)
+                s.slot_map.insert(key, SlotLoc {
+                    pool: .Param
+                    buf_idx: idx
+                    offset: 0
+                    size: sl.size
+                    alloc_size: alen
+                })
+            }
+            .State => {
+                let sslot = if sl.state_slot != blood_metal_graph.NO_NODE_IDX { sl.state_slot.to_u64() } else { 0 }
+                if sslot >= state_alloc_lens.len() {
+                    fail model_err("state_slot $sslot out of bounds (${state_alloc_lens.len()})")
+                }
+                s.slot_map.insert(key, SlotLoc {
+                    pool: .State
+                    buf_idx: sslot
+                    offset: 0
+                    size: sl.size
+                    alloc_size: state_alloc_lens[sslot]
+                })
+            }
+            .ExternalOutput => {
+                let idx = s.output_bufs.len()
+                let (obuf, alen) = ex_alloc_zero_buf(s.dev, sl.size, "output_$idx")?
+                s.output_bufs.push_linear(move obuf)
+                s.slot_map.insert(key, SlotLoc {
+                    pool: .Output
+                    buf_idx: idx
+                    offset: 0
+                    size: sl.size
+                    alloc_size: alen
+                })
+            }
+        }
+    }
+
+    // 6. Allocate scratch buffers.
+    for sci in 0..s.plan.codegen.scratches.len() {
+        let sc = s.plan.codegen.scratches[sci]
+        let (scbuf, _) = ex_alloc_zero_buf(s.dev, sc.bytes, sc.name)?
+        s.scratch_bufs.push_linear(move scbuf)
+        if sc.zero_init {
+            s.has_zero_init_scratch = true
+        }
+    }
+
+    // 7. Create `MTLTensor` views for any `TensorNodeSlot` or `TensorScratchSlot` bindings (`MppMatMul2d`).
+    for di in 0..s.plan.codegen.dispatches.len() {
+        let ds = s.plan.codegen.dispatches[di]
+        for bi in 0..ds.bindings.len() {
+            let bd = ds.bindings[bi]
+            if bd.kind is .TensorNodeSlot {
+                let key = ex_slot_key(bd.node_id, bd.aux_idx)
+                if s.tensor_map.contains(key) {
+                    continue
+                }
+                let .Some(loc) = s.slot_map.lookup(key) else {
+                    fail model_err("TensorNodeSlot (%${bd.node_id.idx}, aux=${bd.aux_idx}) missing from arena slot map")
+                }
+                let (dt, sh) = ex_node_dtype_shape(s.plan.graph, bd.node_id, bd.aux_idx)
+                let .Some(tdt) = ex_dtype_to_tensor_dt(dt) else {
+                    fail model_err("unsupported MTLTensor dtype ${dt.short_name()} for node %${bd.node_id.idx}")
+                }
+                // Metal 2D tensors are innermost-first: dims = [cols, rows], strides = [1, cols].
+                let numel = sh.numel()
+                let cols: u64 = if sh.rank() >= 1 && sh.last() > 0 { sh.last() } else { 1 }
+                let rows: u64 = if numel > 0 { numel / cols } else { 1 }
+                let dims: [u64; 2] = [cols, rows]
+                let strides: [u64; 2] = [1, cols]
+                let ten = ex_make_tensor_for_loc(s.dev, s, loc, dims, strides, tdt)?
+                let tidx = s.tensors.len()
+                s.tensors.push_linear(move ten)
+                s.tensor_map.insert(key, tidx)
+            } else if bd.kind is .TensorScratchSlot {
+                let sc_i = bd.scratch_idx.to_u64()
+                if s.scratch_tensor_map.contains(sc_i) {
+                    continue
+                }
+                if sc_i >= s.plan.codegen.scratches.len() {
+                    fail model_err("TensorScratchSlot scratch $sc_i out of range")
+                }
+                let sc = s.plan.codegen.scratches[sc_i]
+                let .Some(tdt) = ex_dtype_to_tensor_dt(sc.tensor_dtype) else {
+                    fail model_err("unsupported MTLTensor dtype ${sc.tensor_dtype.short_name()} for scratch $sc_i")
+                }
+                let cols: u64 = if sc.tensor_cols > 0 { sc.tensor_cols.to_u64() } else { 1 }
+                let rows: u64 = if sc.tensor_rows > 0 { sc.tensor_rows.to_u64() } else { 1 }
+                let dims: [u64; 2] = [cols, rows]
+                let strides: [u64; 2] = [1, cols]
+                let loc = SlotLoc { pool: .Scratch, buf_idx: sc_i, offset: 0, size: sc.bytes, alloc_size: ex_alloc_len(sc.bytes) }
+                let ten = ex_make_tensor_for_loc(s.dev, s, loc, dims, strides, tdt)?
+                let tidx = s.tensors.len()
+                s.tensors.push_linear(move ten)
+                s.scratch_tensor_map.insert(sc_i, tidx)
+            }
+        }
+    }
+
+    // 7b. Allocate persistent megakernel buffers when device supports persistent TGs > 0.
+    if s.plan.codegen.persistent_kernel_id is .Some(pkid) {
+        let pku = pkid.to_u64()
+        let nt = s.plan.codegen.persistent_tasks.len()
+        if nt > 0 && pku < s.rec_persistent_tgs.len() && s.rec_persistent_tgs[pku] > 0 && s.has_arena && s.kernel_pso_idx[pku].is_some() {
+            let words = blood_metal_graph.pack_persistent_task_words(s.plan.codegen.persistent_tasks)
+            let (tbuf, _) = ex_alloc_zero_buf(s.dev, words.len() * 4, "persistent_tasks")?
+            errdefer { blood_metal_rt.Buffer.release(move tbuf) }
+            try { tbuf.write_u32s(0, words)? } catch {
+                e => fail wrap_metal_err("upload persistent_tasks", e)
+            }
+            let (cbuf, _) = ex_alloc_zero_buf(s.dev, 16, "persistent_cursor")?
+            errdefer { blood_metal_rt.Buffer.release(move cbuf) }
+            let ne = if s.plan.codegen.persistent_num_events > 0 { s.plan.codegen.persistent_num_events.to_u64() } else { 1 }
+            let ev_bytes = if ne * 4 < 16 { 16 } else { ne * 4 }
+            let (ebuf, _) = ex_alloc_zero_buf(s.dev, ev_bytes, "persistent_events")?
+            errdefer { blood_metal_rt.Buffer.release(move ebuf) }
+            let rec = s.rec_persistent_tgs[pku]
+            let g_tgs = if rec < nt { rec } else { nt }
+            let old_t = std.mem.replace(mut s.persistent_tasks_buf, .Some(move tbuf))
+            ex_drop_opt_buf(move old_t)
+            let old_c = std.mem.replace(mut s.persistent_cursor_buf, .Some(move cbuf))
+            ex_drop_opt_buf(move old_c)
+            let old_e = std.mem.replace(mut s.persistent_events_buf, .Some(move ebuf))
+            ex_drop_opt_buf(move old_e)
+            s.persistent_active = true
+            s.persistent_grid_tgs = g_tgs.to_u32()
+        }
+    }
+
+    // 8. Initialize Metal 4 queue, reusable compute context, and residency set.
+    if s.use_metal4 {
+        let q4 = try { blood_metal_rt.Device.new_command_queue_4(s.dev)? } catch {
+            e => fail wrap_metal_err("create Metal 4 command queue", e)
+        }
+        errdefer { blood_metal_rt.CommandQueue4.release(move q4) }
+        let ctx4 = try { blood_metal_rt.ComputeContext4.new(s.dev)? } catch {
+            e => fail wrap_metal_err("create Metal 4 compute context", e)
+        }
+        errdefer { blood_metal_rt.ComputeContext4.release(move ctx4) }
+        let total_allocs: u64 = 1
+            + (if s.has_arena { 1 } else { 0 })
+            + (if s.persistent_active { 3 } else { 0 })
+            + s.dedicated_bufs.len()
+            + s.scratch_bufs.len()
+            + s.input_bufs.len()
+            + s.param_bufs.len()
+            + s.state_bufs.len()
+            + s.output_bufs.len()
+            + s.tensors.len()
+        let rs = try { blood_metal_rt.ResidencySet.new(s.dev, total_allocs)? } catch {
+            e => fail wrap_metal_err("create Metal residency set (cap=$total_allocs)", e)
+        }
+        errdefer { blood_metal_rt.ResidencySet.release(move rs) }
+
+        if s.arena_buf is .Some(ab) {
+            try { rs.add_buffer(ab)? } catch { e => fail wrap_metal_err("residency add arena", e) }
+        }
+        if s.persistent_tasks_buf is .Some(ptb) {
+            try { rs.add_buffer(ptb)? } catch { e => fail wrap_metal_err("residency add persistent_tasks", e) }
+        }
+        if s.persistent_cursor_buf is .Some(pcb) {
+            try { rs.add_buffer(pcb)? } catch { e => fail wrap_metal_err("residency add persistent_cursor", e) }
+        }
+        if s.persistent_events_buf is .Some(peb) {
+            try { rs.add_buffer(peb)? } catch { e => fail wrap_metal_err("residency add persistent_events", e) }
+        }
+        for i in 0..s.dedicated_bufs.len() {
+            try { rs.add_buffer(s.dedicated_bufs[i])? } catch { e => fail wrap_metal_err("residency add dedicated", e) }
+        }
+        for i in 0..s.scratch_bufs.len() {
+            try { rs.add_buffer(s.scratch_bufs[i])? } catch { e => fail wrap_metal_err("residency add scratch", e) }
+        }
+        for i in 0..s.input_bufs.len() {
+            try { rs.add_buffer(s.input_bufs[i])? } catch { e => fail wrap_metal_err("residency add input", e) }
+        }
+        for i in 0..s.param_bufs.len() {
+            try { rs.add_buffer(s.param_bufs[i])? } catch { e => fail wrap_metal_err("residency add param", e) }
+        }
+        for i in 0..s.state_bufs.len() {
+            try { rs.add_buffer(s.state_bufs[i])? } catch { e => fail wrap_metal_err("residency add state", e) }
+        }
+        for i in 0..s.output_bufs.len() {
+            try { rs.add_buffer(s.output_bufs[i])? } catch { e => fail wrap_metal_err("residency add output", e) }
+        }
+        for i in 0..s.tensors.len() {
+            try { rs.add_tensor(s.tensors[i])? } catch { e => fail wrap_metal_err("residency add tensor", e) }
+        }
+        try { rs.commit()? } catch { e => fail wrap_metal_err("residency commit", e) }
+        try { q4.add_residency_set(rs)? } catch { e => fail wrap_metal_err("queue4 add residency set", e) }
+        let old_q4 = std.mem.replace(mut s.q4, .Some(move q4))
+        ex_drop_opt_q4(move old_q4)
+        let old_ctx4 = std.mem.replace(mut s.ctx4, .Some(move ctx4))
+        ex_drop_opt_ctx4(move old_ctx4)
+        let old_rs = std.mem.replace(mut s.rs, .Some(move rs))
+        ex_drop_opt_rs(move old_rs)
+        s.has_residency = true
+    }
+
+    s
+}
+
+priv fn ex_make_tensor_for_loc(
+    dev: blood_metal_rt.Device,
+    s: GpuSession,
+    loc: SlotLoc,
+    dims: [u64],
+    strides: [u64],
+    tdt: blood_metal_rt.TensorDataType,
+) -> blood_metal_rt.Tensor needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let usage = blood_metal_rt.TENSOR_USAGE_COMPUTE
+    let res = match loc.pool {
+        .Arena => {
+            let .Some(ab) = s.arena_buf else {
+                fail model_err("arena buffer missing while creating tensor view")
+            }
+            try { dev.new_tensor_from_buffer(ab, loc.offset, dims, strides, tdt, usage)? } catch {
+                e => fail wrap_metal_err("new_tensor_from_buffer (arena)", e)
+            }
+        }
+        .Dedicated => try { dev.new_tensor_from_buffer(s.dedicated_bufs[loc.buf_idx], loc.offset, dims, strides, tdt, usage)? } catch {
+            e => fail wrap_metal_err("new_tensor_from_buffer (dedicated)", e)
+        }
+        .Scratch => try { dev.new_tensor_from_buffer(s.scratch_bufs[loc.buf_idx], loc.offset, dims, strides, tdt, usage)? } catch {
+            e => fail wrap_metal_err("new_tensor_from_buffer (scratch)", e)
+        }
+        .Input => try { dev.new_tensor_from_buffer(s.input_bufs[loc.buf_idx], loc.offset, dims, strides, tdt, usage)? } catch {
+            e => fail wrap_metal_err("new_tensor_from_buffer (input)", e)
+        }
+        .Param => try { dev.new_tensor_from_buffer(s.param_bufs[loc.buf_idx], loc.offset, dims, strides, tdt, usage)? } catch {
+            e => fail wrap_metal_err("new_tensor_from_buffer (param)", e)
+        }
+        .State => try { dev.new_tensor_from_buffer(s.state_bufs[loc.buf_idx], loc.offset, dims, strides, tdt, usage)? } catch {
+            e => fail wrap_metal_err("new_tensor_from_buffer (state)", e)
+        }
+        .Output => try { dev.new_tensor_from_buffer(s.output_bufs[loc.buf_idx], loc.offset, dims, strides, tdt, usage)? } catch {
+            e => fail wrap_metal_err("new_tensor_from_buffer (output)", e)
+        }
+    }
+    res
+}
+
+/// Detaches the residency set and releases every owned Metal resource in `s`.
+pub fn GpuSession.release(move s: GpuSession) needs { blood_metal_rt.MetalSys } {
+    let GpuSession {
+        plan: _
+        use_metal4: _
+        has_residency
+        has_arena: _
+        dev
+        q
+        q4
+        ctx4
+        rs
+        arena_buf
+        dedicated_bufs
+        scratch_bufs
+        input_bufs
+        param_bufs
+        state_bufs
+        state_logical_sizes: _
+        output_bufs
+        tensors
+        libs
+        psos
+        kernel_pso_idx: _
+        rec_persistent_tgs: _
+        persistent_tasks_buf
+        persistent_cursor_buf
+        persistent_events_buf
+        persistent_active: _
+        persistent_grid_tgs: _
+        has_zero_init_scratch: _
+        slot_map: _
+        tensor_map: _
+        scratch_tensor_map: _
+    } = s
+
+    if has_residency {
+        if q4 is .Some(q4_ref) {
+            if rs is .Some(rs_ref) {
+                let _ = try { q4_ref.remove_residency_set(rs_ref)?; true } catch {
+                    blood_metal_rt.MetalError { .. } => false
+                }
+            }
+        }
+    }
+    match move rs {
+        .Some(r) => blood_metal_rt.ResidencySet.release(move r)
+        .None => ()
+    }
+    match move ctx4 {
+        .Some(c) => blood_metal_rt.ComputeContext4.release(move c)
+        .None => ()
+    }
+    match move q4 {
+        .Some(q4_v) => blood_metal_rt.CommandQueue4.release(move q4_v)
+        .None => ()
+    }
+    ex_release_tensors(move tensors)
+    match move arena_buf {
+        .Some(ab) => blood_metal_rt.Buffer.release(move ab)
+        .None => ()
+    }
+    ex_drop_opt_buf(move persistent_tasks_buf)
+    ex_drop_opt_buf(move persistent_cursor_buf)
+    ex_drop_opt_buf(move persistent_events_buf)
+    ex_release_bufs(move dedicated_bufs)
+    ex_release_bufs(move scratch_bufs)
+    ex_release_bufs(move input_bufs)
+    ex_release_bufs(move param_bufs)
+    ex_release_bufs(move state_bufs)
+    ex_release_bufs(move output_bufs)
+    ex_release_psos(move psos)
+    ex_release_libs(move libs)
+    blood_metal_rt.CommandQueue.release(move q)
+    blood_metal_rt.Device.release(move dev)
+}
+
+priv fn ex_bind_loc(mut pass: blood_metal_rt.ComputePass, slot: u64, s: GpuSession, loc: SlotLoc) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    match loc.pool {
+        .Arena => {
+            let .Some(ab) = s.arena_buf else {
+                fail model_err("arena buffer missing at dispatch bind")
+            }
+            pass.set_buffer(slot, ab, loc.offset)
+        }
+        .Dedicated => pass.set_buffer(slot, s.dedicated_bufs[loc.buf_idx], loc.offset)
+        .Scratch => pass.set_buffer(slot, s.scratch_bufs[loc.buf_idx], loc.offset)
+        .Input => pass.set_buffer(slot, s.input_bufs[loc.buf_idx], loc.offset)
+        .Param => pass.set_buffer(slot, s.param_bufs[loc.buf_idx], loc.offset)
+        .State => pass.set_buffer(slot, s.state_bufs[loc.buf_idx], loc.offset)
+        .Output => pass.set_buffer(slot, s.output_bufs[loc.buf_idx], loc.offset)
+    }
+}
+
+priv fn ex_blit_fill_loc(mut pass: blood_metal_rt.ComputePass, s: GpuSession, loc: SlotLoc, val: u8) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if loc.size == 0 {
+        return
+    }
+    match loc.pool {
+        .Arena => {
+            let .Some(ab) = s.arena_buf else {
+                fail model_err("arena buffer missing at blit_fill")
+            }
+            pass.blit_fill(ab, loc.offset, loc.size, val)
+        }
+        .Dedicated => pass.blit_fill(s.dedicated_bufs[loc.buf_idx], loc.offset, loc.size, val)
+        .Scratch => pass.blit_fill(s.scratch_bufs[loc.buf_idx], loc.offset, loc.size, val)
+        .Input => pass.blit_fill(s.input_bufs[loc.buf_idx], loc.offset, loc.size, val)
+        .Param => pass.blit_fill(s.param_bufs[loc.buf_idx], loc.offset, loc.size, val)
+        .State => pass.blit_fill(s.state_bufs[loc.buf_idx], loc.offset, loc.size, val)
+        .Output => pass.blit_fill(s.output_bufs[loc.buf_idx], loc.offset, loc.size, val)
+    }
+}
+
+priv fn ex_encode_graph(mut pass: blood_metal_rt.ComputePass, s: GpuSession, has_prior_dispatch: bool) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let any_dispatched = has_prior_dispatch
+    if s.has_zero_init_scratch {
+        if any_dispatched {
+            pass.barrier(blood_metal_rt.STAGE_DISPATCH, blood_metal_rt.STAGE_BLIT, blood_metal_rt.VISIBILITY_DEVICE)
+        }
+        for sci in 0..s.plan.codegen.scratches.len() {
+            let sc = s.plan.codegen.scratches[sci]
+            if sc.zero_init && sc.bytes > 0 {
+                pass.blit_fill(s.scratch_bufs[sci], 0, sc.bytes, 0)
+            }
+        }
+        pass.barrier(blood_metal_rt.STAGE_BLIT, blood_metal_rt.STAGE_DISPATCH, blood_metal_rt.VISIBILITY_DEVICE)
+    }
+
+    let n_steps = s.plan.codegen.dispatches.len()
+    for si in 0..n_steps {
+        let step = s.plan.codegen.dispatches[si]
+        let kid = step.kernel_id.to_u64()
+        if kid >= s.kernel_pso_idx.len() {
+            fail model_err("dispatch step $si ('${step.name}') kernel_id $kid out of range")
+        }
+        let .Some(pidx) = s.kernel_pso_idx[kid] else {
+            fail model_err("dispatch step $si ('${step.name}') has no compiled PSO for kernel $kid (persistent=${step.is_persistent})")
+        }
+        if step.is_persistent && s.rec_persistent_tgs[kid] == 0 {
+            fail model_err("dispatch step $si ('${step.name}') is persistent, but device reported 0 recommended persistent threadgroups")
+        }
+
+        if step.zero_outputs_before {
+            let did_fill = false
+            for bi in 0..step.bindings.len() {
+                let bd = step.bindings[bi]
+                if !bd.is_write {
+                    continue
+                }
+                if !did_fill && any_dispatched {
+                    pass.barrier(blood_metal_rt.STAGE_DISPATCH, blood_metal_rt.STAGE_BLIT, blood_metal_rt.VISIBILITY_DEVICE)
+                }
+                match bd.kind {
+                    .NodeSlot | .TensorNodeSlot => {
+                        let key = ex_slot_key(bd.node_id, bd.aux_idx)
+                        if s.slot_map.lookup(key) is .Some(loc) && loc.size > 0 {
+                            ex_blit_fill_loc(mut pass, s, loc, 0)?
+                            did_fill = true
+                        }
+                    }
+                    .Scratch | .TensorScratchSlot => {
+                        let sc_i = bd.scratch_idx.to_u64()
+                        if sc_i < s.plan.codegen.scratches.len() {
+                            let bsz = s.plan.codegen.scratches[sc_i].bytes
+                            if bsz > 0 {
+                                pass.blit_fill(s.scratch_bufs[sc_i], 0, bsz, 0)
+                                did_fill = true
+                            }
+                        }
+                    }
+                    .InlineParams => ()
+                }
+            }
+            if did_fill {
+                pass.barrier(blood_metal_rt.STAGE_BLIT, blood_metal_rt.STAGE_DISPATCH, blood_metal_rt.VISIBILITY_DEVICE)
+            }
+        }
+
+        pass.set_pipeline(s.psos[pidx])
+        for bi in 0..step.bindings.len() {
+            let bd = step.bindings[bi]
+            let slot = bd.slot.to_u64()
+            match bd.kind {
+                .NodeSlot => {
+                    let key = ex_slot_key(bd.node_id, bd.aux_idx)
+                    let .Some(loc) = s.slot_map.lookup(key) else {
+                        fail model_err("step '${step.name}' binding slot $slot: node (%${bd.node_id.idx}, aux=${bd.aux_idx}) not in slot map")
+                    }
+                    ex_bind_loc(mut pass, slot, s, loc)?
+                }
+                .Scratch => {
+                    let sc_i = bd.scratch_idx.to_u64()
+                    if sc_i >= s.scratch_bufs.len() {
+                        fail model_err("step '${step.name}' binding slot $slot: scratch $sc_i out of range")
+                    }
+                    pass.set_buffer(slot, s.scratch_bufs[sc_i], 0)
+                }
+                .TensorNodeSlot => {
+                    let key = ex_slot_key(bd.node_id, bd.aux_idx)
+                    let .Some(tidx) = s.tensor_map.lookup(key) else {
+                        fail model_err("step '${step.name}' binding slot $slot: tensor (%${bd.node_id.idx}, aux=${bd.aux_idx}) not found")
+                    }
+                    pass.set_tensor(slot, s.tensors[tidx])
+                }
+                .TensorScratchSlot => {
+                    let sc_i = bd.scratch_idx.to_u64()
+                    let .Some(tidx) = s.scratch_tensor_map.lookup(sc_i) else {
+                        fail model_err("step '${step.name}' binding slot $slot: scratch tensor $sc_i not found")
+                    }
+                    pass.set_tensor(slot, s.tensors[tidx])
+                }
+                .InlineParams => {
+                    let nbytes = step.param_words.len() * 4
+                    if nbytes > MAX_INLINE_PARAM_BYTES {
+                        fail model_err("step '${step.name}' inline params ($nbytes B) exceed 4096 B limit")
+                    }
+                    if nbytes > 0 {
+                        pass.set_u32s(slot, step.param_words)
+                    }
+                }
+            }
+        }
+
+        if step.is_indirect {
+            let sc_i = step.indirect_scratch_idx.to_u64()
+            if sc_i >= s.scratch_bufs.len() {
+                fail model_err("step '${step.name}' indirect scratch $sc_i out of range")
+            }
+            pass.dispatch_indirect(
+                s.scratch_bufs[sc_i],
+                step.indirect_offset,
+                step.tg_x.to_u64(),
+                step.tg_y.to_u64(),
+                step.tg_z.to_u64(),
+            )
+            any_dispatched = true
+        } else if step.grid_x > 0 && step.grid_y > 0 && step.grid_z > 0 {
+            pass.dispatch_grid(
+                step.grid_x.to_u64(),
+                step.grid_y.to_u64(),
+                step.grid_z.to_u64(),
+                step.tg_x.to_u64(),
+                step.tg_y.to_u64(),
+                step.tg_z.to_u64(),
+            )
+            any_dispatched = true
+        }
+
+        if step.barrier_after {
+            pass.memory_barrier()
+        }
+    }
+}
+
+priv fn ex_submit_pass(mut s: GpuSession, pass: blood_metal_rt.ComputePass) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.use_metal4 {
+        let ctx_opt = std.mem.replace(mut s.ctx4, .None)
+        match move ctx_opt {
+            .Some(ctx4) => {
+                let flags = if s.has_residency { blood_metal_rt.COMPUTE_FLAG_NO_AUTO_RESIDENCY } else { blood_metal_rt.COMPUTE_FLAG_NONE }
+                let submit_res: Result<u64, ModelError> = if s.q4 is .Some(q4) {
+                    try {
+                        try { q4.submit_compute_pass_with_ctx(mut ctx4, pass, flags)? } catch {
+                            e => fail wrap_metal_err("submit Metal 4 compute pass", e)
+                        }
+                    }
+                } else {
+                    .Err(model_err("Metal 4 command queue missing"))
+                }
+                let old_c = std.mem.replace(mut s.ctx4, .Some(move ctx4))
+                ex_drop_opt_ctx4(move old_c)
+                return submit_res?
+            }
+            .None => {
+                let .Some(q4) = s.q4 else {
+                    fail model_err("Metal 4 command queue missing")
+                }
+                return try { q4.submit_compute_pass(pass)? } catch {
+                    e => fail wrap_metal_err("submit Metal 4 compute pass", e)
+                }
+            }
+        }
+    }
+    try { s.q.submit_compute_pass(pass)? } catch {
+        e => fail wrap_metal_err("submit classic compute pass", e)
+    }
+}
+
+/// Executes the compiled plan once in a single `ComputePass` and returns GPU time in nanoseconds.
+/// When `s.persistent_active` is true (Apple10+ with `recommended_persistent_threadgroups > 0`),
+/// launches the persistent megakernel shell and checks its watchdog timeout counter.
+pub fn GpuSession.run(mut s: GpuSession) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.persistent_active {
+        let .Some(pkid) = s.plan.codegen.persistent_kernel_id else {
+            fail model_err("persistent_active is true but persistent_kernel_id is None")
+        }
+        let .Some(pidx) = s.kernel_pso_idx[pkid.to_u64()] else {
+            fail model_err("persistent megakernel PSO missing for kernel $pkid")
+        }
+        let nt = s.plan.codegen.persistent_tasks.len().to_u32()
+        let ne = if s.plan.codegen.persistent_num_events > 0 { s.plan.codegen.persistent_num_events } else { 1 }
+        let ev_bytes = if ne.to_u64() * 4 < 16 { 16 } else { ne.to_u64() * 4 }
+        let pass = blood_metal_rt.ComputePass.new()
+        let ok_bound = false
+        if s.persistent_tasks_buf is .Some(tbuf) {
+            if s.persistent_cursor_buf is .Some(cbuf) {
+                if s.persistent_events_buf is .Some(ebuf) {
+                    if s.arena_buf is .Some(abuf) {
+                        pass.blit_fill(cbuf, 0, 16, 0)
+                        pass.blit_fill(ebuf, 0, ev_bytes, 0)
+                        pass.barrier(blood_metal_rt.STAGE_BLIT, blood_metal_rt.STAGE_DISPATCH, blood_metal_rt.VISIBILITY_DEVICE)
+                        pass.set_pipeline(s.psos[pidx])
+                        pass.set_buffer(0, tbuf, 0)
+                        pass.set_buffer(1, cbuf, 0)
+                        pass.set_buffer(2, ebuf, 0)
+                        pass.set_buffer(3, abuf, 0)
+                        pass.set_u32s(4, [nt, ne, 1_000_000])
+                        pass.dispatch_grid(s.persistent_grid_tgs.to_u64(), 1, 1, 128, 1, 1)
+                        ok_bound = true
+                    }
+                }
+            }
+        }
+        if !ok_bound {
+            fail model_err("persistent megakernel buffers missing")
+        }
+        let gpu_ns = ex_submit_pass(mut s, pass)?
+        let timed_out = false
+        if s.persistent_cursor_buf is .Some(cbuf) {
+            let cur = try { cbuf.read_u32s(0, 2)? } catch {
+                e => fail wrap_metal_err("read persistent cursor", e)
+            }
+            if cur[1] != 0 {
+                timed_out = true
+            }
+        }
+        if timed_out {
+            fail model_err("persistent megakernel watchdog timeout")
+        }
+        return gpu_ns
+    }
+    let pass = blood_metal_rt.ComputePass.new()
+    ex_encode_graph(mut pass, s, false)?
+    ex_submit_pass(mut s, pass)?
+}
+
+priv fn ex_detect_device_chip(dev: blood_metal_rt.Device) -> blood_metal.ChipSpec needs { blood_metal_rt.MetalSys } {
+    if blood_metal.detect_chip_model(dev.name(), 0) is .Some(cm) {
+        return cm.spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE11) {
+        return blood_metal.default_chip_for_family(.Apple(11)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE10) {
+        return blood_metal.default_chip_for_family(.Apple(10)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE9) {
+        return blood_metal.default_chip_for_family(.Apple(9)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE8) {
+        return blood_metal.default_chip_for_family(.Apple(8)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE7) {
+        return blood_metal.default_chip_for_family(.Apple(7)).spec()
+    }
+    blood_metal.ChipModel.M3Ultra.spec()
+}
+
+/// Compiles and executes the non-persistent MSL 4.1 task-graph shell (`emit_task_graph_emu_shell`,
+/// sharing 100% of the persistent shell loop body without `@persistent` or `yield_simdgroup`)
+/// live on the default Metal GPU (including Apple9 / M3 Ultra).
+/// Returns `(out_arena, final_cursor, timeout_count)`.
+pub fn run_task_graph_emulated(
+    tasks: [blood_metal_graph.PersistentTaskWord],
+    num_events: u32,
+    init_arena: [f32],
+    grid_tgs: u32,
+    max_spins: u32,
+) -> (Vec<f32>, u32, u32) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if grid_tgs == 0 {
+        fail model_err("run_task_graph_emulated requires grid_tgs >= 1")
+    }
+    if tasks.len() > std.u32.MAX.to_u64() {
+        fail model_err("run_task_graph_emulated: task count exceeds u32::MAX")
+    }
+    let arena_len = init_arena.len()
+    for i in 0..tasks.len() {
+        let t = tasks[i]
+        if t.op_kind > 7 {
+            fail model_err("run_task_graph_emulated: task $i has invalid op_kind ${t.op_kind} (max 7)")
+        }
+        let n = t.n.to_u64()
+        let out_off = t.out_off.to_u64()
+        if out_off > arena_len || n > arena_len - out_off {
+            fail model_err("run_task_graph_emulated: task $i out range [$out_off, +$n) exceeds arena length $arena_len")
+        }
+        if t.op_kind >= 1 && t.op_kind <= 6 {
+            let a_off = t.a_off.to_u64()
+            if a_off > arena_len || n > arena_len - a_off {
+                fail model_err("run_task_graph_emulated: task $i input A range [$a_off, +$n) exceeds arena length $arena_len")
+            }
+        }
+        if t.op_kind == 2 || t.op_kind == 3 || t.op_kind == 6 {
+            let b_off = t.b_off.to_u64()
+            if b_off > arena_len || n > arena_len - b_off {
+                fail model_err("run_task_graph_emulated: task $i input B range [$b_off, +$n) exceeds arena length $arena_len")
+            }
+        }
+    }
+
+    let dev = try { blood_metal_rt.Device.default()? } catch {
+        e => fail wrap_metal_err("default Metal device", e)
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+
+    let nt = tasks.len().to_u32()
+    let ne = if num_events > 0 { num_events } else { 1 }
+    let em = blood_metal_graph.emit_task_graph_emu_shell("tg_emu", nt, ne, max_spins)
+    let chip = ex_detect_device_chip(dev)
+    let opts = blood_metal.Options.default()
+        .with_version(.Metal4_1)
+        .with_chip(chip.model)
+        .with_gpu_family(chip.family)
+        .with_deployment_os(blood_metal.default_deployment_os_version(.Metal4_1))
+    let cres = blood_metal.compile(em.source, opts)
+    if !cres.ok {
+        let msg = if cres.diagnostics.is_empty() { "unknown blood_metal compile error" } else { cres.diagnostics[0].message }
+        fail model_err("compile tg_emu failed: $msg")
+    }
+
+    let lib = try { blood_metal_rt.Library.from_source(dev, cres.msl, 0x40001)? } catch {
+        e => fail wrap_metal_err("compile tg_emu MSL 4.1", e)
+    }
+    defer { blood_metal_rt.Library.release(move lib) }
+    let func = try { lib.function("tg_emu")? } catch {
+        e => fail wrap_metal_err("lookup tg_emu function", e)
+    }
+    defer { blood_metal_rt.Function.release(move func) }
+    let pso = try { blood_metal_rt.ComputePipeline.new(dev, func)? } catch {
+        e => fail wrap_metal_err("create tg_emu PSO", e)
+    }
+    defer { blood_metal_rt.ComputePipeline.release(move pso) }
+
+    let words = blood_metal_graph.pack_persistent_task_words(tasks)
+    let (tbuf, _) = ex_alloc_zero_buf(dev, words.len() * 4, "emu_tasks")?
+    defer { blood_metal_rt.Buffer.release(move tbuf) }
+    if !words.is_empty() {
+        try { tbuf.write_u32s(0, words)? } catch {
+            e => fail wrap_metal_err("write emu_tasks", e)
+        }
+    }
+    let (cbuf, _) = ex_alloc_zero_buf(dev, 16, "emu_cursor")?
+    defer { blood_metal_rt.Buffer.release(move cbuf) }
+    let ev_bytes = if ne.to_u64() * 4 < 16 { 16 } else { ne.to_u64() * 4 }
+    let (ebuf, _) = ex_alloc_zero_buf(dev, ev_bytes, "emu_events")?
+    defer { blood_metal_rt.Buffer.release(move ebuf) }
+    let (abuf, _) = ex_alloc_zero_buf(dev, init_arena.len() * 4, "emu_arena")?
+    defer { blood_metal_rt.Buffer.release(move abuf) }
+    if !init_arena.is_empty() {
+        try { abuf.write_f32s(0, init_arena)? } catch {
+            e => fail wrap_metal_err("write emu_arena", e)
+        }
+    }
+
+    let pass = blood_metal_rt.ComputePass.new()
+    pass.blit_fill(cbuf, 0, 16, 0)
+    pass.blit_fill(ebuf, 0, ev_bytes, 0)
+    pass.barrier(blood_metal_rt.STAGE_BLIT, blood_metal_rt.STAGE_DISPATCH, blood_metal_rt.VISIBILITY_DEVICE)
+    pass.set_pipeline(pso)
+    pass.set_buffer(0, tbuf, 0)
+    pass.set_buffer(1, cbuf, 0)
+    pass.set_buffer(2, ebuf, 0)
+    pass.set_buffer(3, abuf, 0)
+    pass.set_u32s(4, [nt, ne, max_spins])
+    pass.dispatch_grid(grid_tgs.to_u64(), 1, 1, 128, 1, 1)
+
+    if dev.supports_metal4() {
+        let q4 = try { blood_metal_rt.Device.new_command_queue_4(dev)? } catch {
+            e => fail wrap_metal_err("create Metal 4 queue for tg_emu", e)
+        }
+        defer { blood_metal_rt.CommandQueue4.release(move q4) }
+        let _ = try { q4.submit_compute_pass(pass)? } catch {
+            e => fail wrap_metal_err("submit tg_emu (Metal 4)", e)
+        }
+    } else {
+        let q = try { blood_metal_rt.CommandQueue.new(dev)? } catch {
+            e => fail wrap_metal_err("create classic queue for tg_emu", e)
+        }
+        defer { blood_metal_rt.CommandQueue.release(move q) }
+        let _ = try { q.submit_compute_pass(pass)? } catch {
+            e => fail wrap_metal_err("submit tg_emu (classic)", e)
+        }
+    }
+
+    let out_arena: Vec<f32> = if init_arena.is_empty() {
+        []
+    } else {
+        try { abuf.read_f32s(0, init_arena.len())? } catch {
+            e => fail wrap_metal_err("read emu_arena", e)
+        }
+    }
+    let cur = try { cbuf.read_u32s(0, 2)? } catch {
+        e => fail wrap_metal_err("read emu_cursor", e)
+    }
+    (out_arena, cur[0], cur[1])
+}
+
+priv fn ex_summarize_samples(warmup: u32, samples: Vec<u64>, used_heap: bool) -> TimingStats {
+    let n = samples.len()
+    if n == 0 {
+        return TimingStats { warmup, iters: 0, min_ns: 0, median_ns: 0, mean_ns: 0, max_ns: 0, used_counter_heap: used_heap }
+    }
+    let sorted = samples.clone()
+    ex_sort_u64(mut sorted)
+    let sum: u64 = 0
+    for i in 0..n {
+        if sum > std.u64.MAX - sorted[i] {
+            sum = std.u64.MAX
+        } else {
+            sum += sorted[i]
+        }
+    }
+    TimingStats {
+        warmup
+        iters: n.to_u32()
+        min_ns: sorted[0]
+        median_ns: sorted[n / 2]
+        mean_ns: sum / n
+        max_ns: sorted[n - 1]
+        used_counter_heap: used_heap
+    }
+}
+
+/// Benchmarks `s` with `warmup` untimed runs followed by `iters` timed iterations.
+/// Uses Metal 4 `CounterHeap` precise timestamps bracketing all `iters` inside one
+/// `ComputePass` when available; otherwise falls back to per-call `run()` GPU nanoseconds.
+pub fn GpuSession.bench(
+    mut s: GpuSession,
+    warmup: u32,
+    iters: u32,
+) -> TimingStats needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    for _ in 0..warmup {
+        let _ = s.run()?
+    }
+    if iters == 0 {
+        return TimingStats { warmup, iters: 0, min_ns: 0, median_ns: 0, mean_ns: 0, max_ns: 0, used_counter_heap: false }
+    }
+    let iters_u64 = iters.to_u64()
+    let freq = s.dev.timestamp_frequency()
+    let ops_per_iter: u64 = 2 + (if s.has_zero_init_scratch { s.plan.codegen.scratches.len() + 2 } else { 0 })
+    for di in 0..s.plan.codegen.dispatches.len() {
+        let st = s.plan.codegen.dispatches[di]
+        ops_per_iter += 2 + st.bindings.len() + (if st.barrier_after { 1 } else { 0 })
+    }
+    let can_single_pass = !s.persistent_active && iters_u64 <= 100_000 && (ops_per_iter == 0 || iters_u64 <= 60_000 / ops_per_iter)
+    if s.use_metal4 && freq > 0 && can_single_pass {
+        let n_ts: u64 = iters_u64 + 1
+        let heap = try { blood_metal_rt.CounterHeap.new_timestamp(s.dev, n_ts)? } catch {
+            e => fail wrap_metal_err("create timestamp CounterHeap", e)
+        }
+        defer { blood_metal_rt.CounterHeap.release(move heap) }
+        let pass = blood_metal_rt.ComputePass.new()
+        for it in 0..iters_u64 {
+            pass.sample_timestamp(heap, it, true)
+            ex_encode_graph(mut pass, s, it > 0)?
+            pass.barrier(
+                blood_metal_rt.STAGE_DISPATCH | blood_metal_rt.STAGE_BLIT,
+                blood_metal_rt.STAGE_DISPATCH | blood_metal_rt.STAGE_BLIT,
+                blood_metal_rt.VISIBILITY_DEVICE,
+            )
+        }
+        pass.sample_timestamp(heap, iters_u64, true)
+        let _ = ex_submit_pass(mut s, pass)?
+        let ts = try { heap.resolve_timestamps(0, n_ts)? } catch {
+            e => fail wrap_metal_err("resolve CounterHeap timestamps", e)
+        }
+        let samples: Vec<u64> = Vec.with_capacity(iters_u64)
+        let any_nonzero = for i in 0..ts.len() {
+            if ts[i] > 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_nonzero {
+            for it in 0..iters_u64 {
+                let t0 = ts[it]
+                let t1 = ts[it + 1]
+                let dt = if t1 >= t0 { t1 - t0 } else { 0 }
+                samples.push(ex_ticks_to_ns(dt, freq))
+            }
+            return ex_summarize_samples(warmup, samples, true)
+        }
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity(iters.to_u64())
+    for _ in 0..iters {
+        samples.push(s.run()?)
+    }
+    ex_summarize_samples(warmup, samples, false)
+}
+
+// --- Buffer I/O helpers ---
+
+priv fn ex_resolve_loc(s: GpuSession, id: blood_metal_graph.NodeId) -> SlotLoc fails { ModelError } {
+    let (pid, aux) = blood_metal_graph.resolve_node_slot(s.plan.graph, id)
+    let key = ex_slot_key(pid, aux)
+    let .Some(loc) = s.slot_map.lookup(key) else {
+        fail model_err("node %${id.idx} (resolved %${pid.idx}, aux=$aux) has no allocated buffer slot")
+    }
+    loc
+}
+
+priv fn ex_write_loc_bytes_at(mut s: GpuSession, loc: SlotLoc, dst_off: u64, data: [u8]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if data.is_empty() {
+        return
+    }
+    if dst_off > loc.size || data.len() > loc.size - dst_off {
+        fail model_err("write of ${data.len()} B at offset $dst_off exceeds slot logical size ${loc.size} B")
+    }
+    let abs_off = loc.offset + dst_off
+    if data.len() > loc.alloc_size || abs_off > loc.alloc_size - data.len() {
+        fail model_err("write of ${data.len()} B at offset $abs_off exceeds allocation ${loc.alloc_size} B")
+    }
+    match loc.pool {
+        .Arena => {
+            let ab_opt = std.mem.replace(mut s.arena_buf, .None)
+            match move ab_opt {
+                .Some(ab) => {
+                    let wres = try { ab.write_bytes(abs_off, data)? }
+                    let old_a = std.mem.replace(mut s.arena_buf, .Some(move ab))
+                    ex_drop_opt_buf(move old_a)
+                    if wres is .Err(e) {
+                        fail wrap_metal_err("write arena", e)
+                    }
+                }
+                .None => fail model_err("arena buffer missing")
+            }
+        }
+        .Dedicated => try { s.dedicated_bufs[loc.buf_idx].write_bytes(abs_off, data)? } catch { e => fail wrap_metal_err("write dedicated", e) }
+        .Scratch => try { s.scratch_bufs[loc.buf_idx].write_bytes(abs_off, data)? } catch { e => fail wrap_metal_err("write scratch", e) }
+        .Input => try { s.input_bufs[loc.buf_idx].write_bytes(abs_off, data)? } catch { e => fail wrap_metal_err("write input", e) }
+        .Param => try { s.param_bufs[loc.buf_idx].write_bytes(abs_off, data)? } catch { e => fail wrap_metal_err("write param", e) }
+        .State => try { s.state_bufs[loc.buf_idx].write_bytes(abs_off, data)? } catch { e => fail wrap_metal_err("write state", e) }
+        .Output => try { s.output_bufs[loc.buf_idx].write_bytes(abs_off, data)? } catch { e => fail wrap_metal_err("write output", e) }
+    }
+}
+
+priv fn ex_write_loc_bytes(mut s: GpuSession, loc: SlotLoc, data: [u8]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    ex_write_loc_bytes_at(mut s, loc, 0, data)?
+}
+
+/// Patches `valid_kv_len` in-place on every KV-cache-backed attention dispatch step
+/// (`SDPA` and `MLAAttend` tagged with `kv_valid_len_word_idx >= 0`). Returns the count patched.
+pub fn GpuSession.set_sdpa_valid_kv_len(mut s: GpuSession, valid_kv_len: u32) -> u64 {
+    let patched: u64 = 0
+    for i in 0..s.plan.codegen.dispatches.len() {
+        let widx = s.plan.codegen.dispatches[i].kv_valid_len_word_idx
+        if widx >= 0 && widx.to_u64() < s.plan.codegen.dispatches[i].param_words.len() {
+            s.plan.codegen.dispatches[i].param_words[widx.to_u64()] = valid_kv_len
+            patched += 1
+        }
+    }
+    patched
+}
+
+/// Returns the minimum compiled KV-cache capacity across all tagged KV-cache attention
+/// dispatch steps, or `.None` if the session has no KV-cache-backed attention steps.
+pub fn GpuSession.compiled_kv_cap(s: GpuSession) -> Option<u64> {
+    let found = false
+    let min_cap: u64 = 0
+    for i in 0..s.plan.codegen.dispatches.len() {
+        let st = s.plan.codegen.dispatches[i]
+        if st.kv_valid_len_word_idx >= 0 {
+            let cap = st.kv_cache_cap.to_u64()
+            if !found || cap < min_cap {
+                min_cap = cap
+                found = true
+            }
+        }
+    }
+    if found { .Some(min_cap) } else { .None }
+}
+
+/// Returns the number of graph parameter tensors.
+pub fn GpuSession.param_count(s: GpuSession) -> u64 { s.plan.graph.params.len() }
+
+/// Returns the name of graph parameter `idx`.
+pub fn GpuSession.param_name(s: GpuSession, idx: u64) -> str fails { ModelError } {
+    if idx >= s.plan.graph.params.len() { fail model_err("param index $idx out of bounds") }
+    s.plan.graph.nodes[s.plan.graph.params[idx].to_u64()].name.clone()
+}
+
+/// Returns the `TensorMeta` of graph parameter `idx`.
+pub fn GpuSession.param_meta(s: GpuSession, idx: u64) -> blood_metal_graph.TensorMeta fails { ModelError } {
+    if idx >= s.plan.graph.params.len() { fail model_err("param index $idx out of bounds") }
+    s.plan.graph.nodes[s.plan.graph.params[idx].to_u64()].meta.clone()
+}
+
+/// Returns the number of graph input tensors.
+pub fn GpuSession.input_count(s: GpuSession) -> u64 { s.plan.graph.inputs.len() }
+
+/// Returns the name of graph input `idx`.
+pub fn GpuSession.input_name(s: GpuSession, idx: u64) -> str fails { ModelError } {
+    if idx >= s.plan.graph.inputs.len() { fail model_err("input index $idx out of bounds") }
+    s.plan.graph.nodes[s.plan.graph.inputs[idx].to_u64()].name.clone()
+}
+
+/// Returns the `TensorMeta` of graph input `idx`.
+pub fn GpuSession.input_meta(s: GpuSession, idx: u64) -> blood_metal_graph.TensorMeta fails { ModelError } {
+    if idx >= s.plan.graph.inputs.len() { fail model_err("input index $idx out of bounds") }
+    s.plan.graph.nodes[s.plan.graph.inputs[idx].to_u64()].meta.clone()
+}
+
+/// Returns the number of graph output tensors.
+pub fn GpuSession.output_count(s: GpuSession) -> u64 { s.plan.graph.outputs.len() }
+
+/// Returns the `TensorMeta` of graph output `idx`.
+pub fn GpuSession.output_meta(s: GpuSession, idx: u64) -> blood_metal_graph.TensorMeta fails { ModelError } {
+    if idx >= s.plan.graph.outputs.len() { fail model_err("output index $idx out of bounds") }
+    let (pid, aux) = blood_metal_graph.resolve_node_slot(s.plan.graph, s.plan.graph.outputs[idx])
+    let nd = s.plan.graph.nodes[pid.to_u64()]
+    if aux == 0 || (aux - 1).to_u64() >= nd.aux_metas.len() {
+        nd.meta.clone()
+    } else {
+        nd.aux_metas[(aux - 1).to_u64()].clone()
+    }
+}
+
+/// Writes raw bytes into graph parameter `param_idx` starting at byte offset `dst_off`.
+pub fn GpuSession.write_param_bytes_at(
+    mut s: GpuSession,
+    param_idx: u64,
+    dst_off: u64,
+    data: [u8],
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if param_idx >= s.plan.graph.params.len() {
+        fail model_err("param index $param_idx out of bounds (${s.plan.graph.params.len()})")
+    }
+    let loc = ex_resolve_loc(s, s.plan.graph.params[param_idx])?
+    ex_write_loc_bytes_at(mut s, loc, dst_off, data)?
+}
+
+/// Zero-copy `mmap`s `path` read-only onto the session's Metal device.
+pub fn GpuSession.mmap_ro_file(s: GpuSession, path: str) -> (blood_metal_rt.Buffer, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    try { blood_metal_rt.Buffer.from_mmap_ro(s.dev, path)? } catch {
+        e => fail wrap_metal_err("mmap_ro_file '$path'", e)
+    }
+}
+
+priv fn ex_submit_upload_pass(s: GpuSession, pass: blood_metal_rt.ComputePass) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.use_metal4 {
+        if s.q4 is .Some(q4) {
+            // Submit with default flags (auto-residency) so transient mmap_ro shard buffers
+            // do not need to be added to the long-lived `ResidencySet`.
+            let _ = try { q4.submit_compute_pass(pass)? } catch {
+                e => fail wrap_metal_err("submit Metal 4 blit upload", e)
+            }
+            return
+        }
+    }
+    let _ = try { s.q.submit_compute_pass(pass)? } catch {
+        e => fail wrap_metal_err("submit classic blit upload", e)
+    }
+}
+
+priv fn ex_loc_gpu_address(s: GpuSession, loc: SlotLoc) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    match loc.pool {
+        .Param => s.param_bufs[loc.buf_idx].gpu_address()
+        .Arena => {
+            let .Some(ab) = s.arena_buf else { fail model_err("arena buffer missing") }
+            ab.gpu_address()
+        }
+        .Dedicated => s.dedicated_bufs[loc.buf_idx].gpu_address()
+        .Scratch => s.scratch_bufs[loc.buf_idx].gpu_address()
+        .Input => s.input_bufs[loc.buf_idx].gpu_address()
+        .State => s.state_bufs[loc.buf_idx].gpu_address()
+        .Output => s.output_bufs[loc.buf_idx].gpu_address()
+    }
+}
+
+/// Encodes `(param_idx, src_off, len)` GPU blit copies from `src_buf` into parameter buffers
+/// in batches of at most 4096 operations (counting blit barriers, staying under `BM_COP_MAX_OPS`).
+/// Validates every copy against `min(src_buf.length(), src_logical_len)` and destination bounds
+/// before submitting any batch, and inserts `STAGE_BLIT -> STAGE_BLIT` barriers on overlapping
+/// destination ranges within a batch.
+pub fn GpuSession.blit_upload_params(
+    mut s: GpuSession,
+    src_buf: blood_metal_rt.Buffer,
+    src_logical_len: u64,
+    copies: [(u64, u64, u64)],
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if copies.is_empty() { return }
+    let buf_len = src_buf.length()
+    let eff_src_len = if src_logical_len < buf_len { src_logical_len } else { buf_len }
+    let src_addr = src_buf.gpu_address()
+    let resolved: Vec<(SlotLoc, u64, u64)> = Vec.with_capacity(copies.len())
+    for i in 0..copies.len() {
+        let (param_idx, src_off, len) = copies[i]
+        if param_idx >= s.plan.graph.params.len() {
+            fail model_err("blit_upload_params: param index $param_idx out of bounds")
+        }
+        let loc = ex_resolve_loc(s, s.plan.graph.params[param_idx])?
+        if src_off > eff_src_len || len > eff_src_len - src_off {
+            fail model_err("blit_upload_params: source range [$src_off, +$len) exceeds logical length $eff_src_len B")
+        }
+        if len > loc.size {
+            fail model_err("blit_upload_params: copy of $len B exceeds param $param_idx size ${loc.size} B")
+        }
+        if loc.offset > loc.alloc_size || len > loc.alloc_size - loc.offset {
+            fail model_err("blit_upload_params: copy of $len B at offset ${loc.offset} exceeds allocation ${loc.alloc_size} B")
+        }
+        if len == 0 { continue }
+        let dst_addr = ex_loc_gpu_address(s, loc)?
+        if src_addr != 0 && dst_addr == src_addr {
+            if src_off < loc.offset + len && loc.offset < src_off + len {
+                fail model_err("blit_upload_params: self-overlapping copy between src [$src_off, +$len) and dst [${loc.offset}, +$len)")
+            }
+        }
+        resolved.push((loc, src_off, len))
+    }
+
+    let pass = blood_metal_rt.ComputePass.new()
+    let op_count: u64 = 0
+    let wave: Vec<(PoolKind, u64, u64, u64)> = []
+    for i in 0..resolved.len() {
+        let (loc, src_off, len) = resolved[i]
+        let dst_start = loc.offset
+        let dst_end = loc.offset + len
+        let overlaps = for wi in 0..wave.len() {
+            let (wp, wb, ws, we) = wave[wi]
+            if wp == loc.pool && wb == loc.buf_idx && dst_start < we && ws < dst_end {
+                break true
+            }
+        } else {
+            false
+        }
+        if overlaps {
+            if op_count + 2 > 4096 {
+                ex_submit_upload_pass(s, pass)?
+                pass = blood_metal_rt.ComputePass.new()
+                op_count = 0
+                wave.clear()
+            } else {
+                pass.barrier(blood_metal_rt.STAGE_BLIT, blood_metal_rt.STAGE_BLIT, blood_metal_rt.VISIBILITY_DEVICE)
+                op_count += 1
+                wave.clear()
+            }
+        } else if op_count + 1 > 4096 {
+            ex_submit_upload_pass(s, pass)?
+            pass = blood_metal_rt.ComputePass.new()
+            op_count = 0
+            wave.clear()
+        }
+        match loc.pool {
+            .Param => pass.blit_copy(src_buf, src_off, s.param_bufs[loc.buf_idx], loc.offset, len)
+            .Arena => {
+                let .Some(ab) = s.arena_buf else { fail model_err("arena buffer missing") }
+                pass.blit_copy(src_buf, src_off, ab, loc.offset, len)
+            }
+            .Dedicated => pass.blit_copy(src_buf, src_off, s.dedicated_bufs[loc.buf_idx], loc.offset, len)
+            .Scratch => pass.blit_copy(src_buf, src_off, s.scratch_bufs[loc.buf_idx], loc.offset, len)
+            .Input => pass.blit_copy(src_buf, src_off, s.input_bufs[loc.buf_idx], loc.offset, len)
+            .State => pass.blit_copy(src_buf, src_off, s.state_bufs[loc.buf_idx], loc.offset, len)
+            .Output => pass.blit_copy(src_buf, src_off, s.output_bufs[loc.buf_idx], loc.offset, len)
+        }
+        op_count += 1
+        wave.push((loc.pool, loc.buf_idx, dst_start, dst_end))
+    }
+    if op_count > 0 {
+        ex_submit_upload_pass(s, pass)?
+    }
+}
+
+priv fn ex_read_loc_bytes(s: GpuSession, loc: SlotLoc, len: u64) -> Vec<u8> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if len == 0 {
+        return []
+    }
+    match loc.pool {
+        .Arena => {
+            let .Some(ab) = s.arena_buf else { fail model_err("arena buffer missing") }
+            try { ab.read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read arena", e) }
+        }
+        .Dedicated => try { s.dedicated_bufs[loc.buf_idx].read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read dedicated", e) }
+        .Scratch => try { s.scratch_bufs[loc.buf_idx].read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read scratch", e) }
+        .Input => try { s.input_bufs[loc.buf_idx].read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read input", e) }
+        .Param => try { s.param_bufs[loc.buf_idx].read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read param", e) }
+        .State => try { s.state_bufs[loc.buf_idx].read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read state", e) }
+        .Output => try { s.output_bufs[loc.buf_idx].read_bytes(loc.offset, len)? } catch { e => fail wrap_metal_err("read output", e) }
+    }
+}
+
+priv fn ex_pack_f32s(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for i in 0..vals.len() {
+        b.push_u32_le(blood_metal_graph.f32_to_bits(vals[i]))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ex_pack_i32s(vals: [i32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for i in 0..vals.len() {
+        let x: i64 = vals[i].to_i64()
+        let bits: u32 = if x < 0 { (4294967296 + x).to_u32() } else { x.to_u32() }
+        b.push_u32_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ex_unpack_f32s(raw: [u8]) -> Vec<f32> {
+    let n = raw.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(blood_metal_graph.f32_from_bits(ex_read_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn ex_unpack_i32s(raw: [u8]) -> Vec<i32> {
+    let n = raw.len() / 4
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let bits = ex_read_u32_le(raw, i * 4)
+        let iv: i32 = if bits < 0x8000_0000 { bits.to_i32() } else { (bits.to_i64() - 0x1_0000_0000).to_i32() }
+        out.push(iv)
+    }
+    out
+}
+
+/// Writes raw bytes into the backing buffer slice of `id`.
+pub fn GpuSession.write_node_bytes(mut s: GpuSession, id: blood_metal_graph.NodeId, data: [u8]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let loc = ex_resolve_loc(s, id)?
+    ex_write_loc_bytes(mut s, loc, data)?
+}
+
+/// Reads the logical byte slice of `id` from its backing buffer.
+pub fn GpuSession.read_node_bytes(s: GpuSession, id: blood_metal_graph.NodeId) -> Vec<u8> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let loc = ex_resolve_loc(s, id)?
+    ex_read_loc_bytes(s, loc, loc.size)?
+}
+
+/// Writes `f32` elements into the backing buffer slice of `id`.
+pub fn GpuSession.write_node_f32(mut s: GpuSession, id: blood_metal_graph.NodeId, vals: [f32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let loc = ex_resolve_loc(s, id)?
+    ex_write_loc_bytes(mut s, loc, ex_pack_f32s(vals))?
+}
+
+/// Reads `f32` elements from the backing buffer slice of `id`.
+pub fn GpuSession.read_node_f32(s: GpuSession, id: blood_metal_graph.NodeId) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let raw = s.read_node_bytes(id)?
+    ex_unpack_f32s(raw)
+}
+
+/// Reads elements from the backing buffer slice of `id`, decoding any supported dtype to `f64`.
+pub fn ex_read_node_f64(s: GpuSession, id: blood_metal_graph.NodeId) -> Vec<f64> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let (pid, aux) = blood_metal_graph.resolve_node_slot(s.plan.graph, id)
+    let (dt, sh) = ex_node_dtype_shape(s.plan.graph, pid, aux)
+    let raw = s.read_node_bytes(id)?
+    ex_dtype_bytes_to_f64s(raw, dt, sh.numel())?
+}
+
+/// Writes `i32` elements into the backing buffer slice of `id`.
+pub fn GpuSession.write_node_i32(mut s: GpuSession, id: blood_metal_graph.NodeId, vals: [i32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let loc = ex_resolve_loc(s, id)?
+    ex_write_loc_bytes(mut s, loc, ex_pack_i32s(vals))?
+}
+
+/// Reads `i32` elements from the backing buffer slice of `id`.
+pub fn GpuSession.read_node_i32(s: GpuSession, id: blood_metal_graph.NodeId) -> Vec<i32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let raw = s.read_node_bytes(id)?
+    ex_unpack_i32s(raw)
+}
+
+/// Writes `f32` values into graph input `idx`.
+pub fn GpuSession.write_input_f32(mut s: GpuSession, idx: u64, vals: [f32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if idx >= s.plan.graph.inputs.len() {
+        fail model_err("input index $idx out of bounds (${s.plan.graph.inputs.len()})")
+    }
+    let id = s.plan.graph.inputs[idx]
+    s.write_node_f32(id, vals)?
+}
+
+/// Writes `i32` values into graph input `idx`.
+pub fn GpuSession.write_input_i32(mut s: GpuSession, idx: u64, vals: [i32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if idx >= s.plan.graph.inputs.len() {
+        fail model_err("input index $idx out of bounds (${s.plan.graph.inputs.len()})")
+    }
+    let id = s.plan.graph.inputs[idx]
+    s.write_node_i32(id, vals)?
+}
+
+/// Writes `f32` values into graph parameter `idx`.
+pub fn GpuSession.write_param_f32(mut s: GpuSession, idx: u64, vals: [f32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if idx >= s.plan.graph.params.len() {
+        fail model_err("param index $idx out of bounds (${s.plan.graph.params.len()})")
+    }
+    let id = s.plan.graph.params[idx]
+    s.write_node_f32(id, vals)?
+}
+
+/// Writes `f32` values into the named graph parameter `name`.
+pub fn GpuSession.write_param_by_name_f32(mut s: GpuSession, name: str, vals: [f32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let .Some(id) = s.plan.graph.lookup_param(name) else {
+        fail model_err("parameter '$name' not found in compiled graph")
+    }
+    s.write_node_f32(id, vals)?
+}
+
+/// Reads `f32` values from graph output `idx`.
+pub fn GpuSession.read_output_f32(s: GpuSession, idx: u64) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if idx >= s.plan.graph.outputs.len() {
+        fail model_err("output index $idx out of bounds (${s.plan.graph.outputs.len()})")
+    }
+    let id = s.plan.graph.outputs[idx]
+    s.read_node_f32(id)?
+}
+
+/// Reads `f32` values from graph parameter `idx`.
+pub fn GpuSession.read_param_f32(s: GpuSession, idx: u64) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if idx >= s.plan.graph.params.len() {
+        fail model_err("param index $idx out of bounds (${s.plan.graph.params.len()})")
+    }
+    let id = s.plan.graph.params[idx]
+    s.read_node_f32(id)?
+}
+
+/// Writes `f32` values into persistent state `slot`.
+pub fn GpuSession.write_state_f32(mut s: GpuSession, slot: u32, vals: [f32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let su = slot.to_u64()
+    if su >= s.state_bufs.len() {
+        fail model_err("state slot $slot out of bounds (${s.state_bufs.len()})")
+    }
+    try { s.state_bufs[su].write_f32s(0, vals)? } catch {
+        e => fail wrap_metal_err("write state slot $slot", e)
+    }
+}
+
+/// Reads `f32` values from persistent state `slot`.
+pub fn GpuSession.read_state_f32(s: GpuSession, slot: u32) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let su = slot.to_u64()
+    if su >= s.state_bufs.len() {
+        fail model_err("state slot $slot out of bounds (${s.state_bufs.len()})")
+    }
+    let count = s.state_logical_sizes[su] / 4
+    try { s.state_bufs[su].read_f32s(0, count)? } catch {
+        e => fail wrap_metal_err("read state slot $slot", e)
+    }
+}
+
+/// Zero-fills every persistent state buffer in `s`.
+pub fn GpuSession.reset_states(mut s: GpuSession) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    for i in 0..s.state_bufs.len() {
+        let sz = s.state_bufs[i].length()
+        if sz > 0 {
+            try { s.state_bufs[i].fill_zero(0, sz)? } catch {
+                e => fail wrap_metal_err("reset state slot $i", e)
+            }
+        }
+    }
+}
+
+/// Captures raw-byte snapshots of every persistent state slot in `s`.
+pub fn GpuSession.snapshot_states(s: GpuSession) -> Vec<StateSnapshot> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let out: Vec<StateSnapshot> = Vec.with_capacity(s.state_bufs.len())
+    for i in 0..s.state_bufs.len() {
+        let sz = s.state_logical_sizes[i]
+        let data = try { s.state_bufs[i].read_bytes(0, sz)? } catch {
+            e => fail wrap_metal_err("snapshot state slot $i", e)
+        }
+        out.push(StateSnapshot { slot: i.to_u32(), data })
+    }
+    out
+}
+
+/// Restores persistent state slots from a slice of `StateSnapshot`s.
+pub fn GpuSession.restore_states(mut s: GpuSession, snaps: [StateSnapshot]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    for i in 0..snaps.len() {
+        let sn = snaps[i]
+        let su = sn.slot.to_u64()
+        if su >= s.state_bufs.len() {
+            fail model_err("restore state slot ${sn.slot} out of bounds (${s.state_bufs.len()})")
+        }
+        if !sn.data.is_empty() {
+            try { s.state_bufs[su].write_bytes(0, sn.data)? } catch {
+                e => fail wrap_metal_err("restore state slot ${sn.slot}", e)
+            }
+        }
+    }
+}
+
+priv fn ex_blit_copy_locs(
+    mut pass: blood_metal_rt.ComputePass,
+    s: GpuSession,
+    src: SlotLoc,
+    dst: SlotLoc,
+    len: u64,
+) fails { ModelError } {
+    if len == 0 {
+        return
+    }
+    match (src.pool, dst.pool) {
+        (.Output, .Param) => pass.blit_copy(s.output_bufs[src.buf_idx], src.offset, s.param_bufs[dst.buf_idx], dst.offset, len)
+        (.Output, .State) => pass.blit_copy(s.output_bufs[src.buf_idx], src.offset, s.state_bufs[dst.buf_idx], dst.offset, len)
+        (.Arena, .Param) => {
+            let .Some(ab) = s.arena_buf else { fail model_err("arena buffer missing") }
+            pass.blit_copy(ab, src.offset, s.param_bufs[dst.buf_idx], dst.offset, len)
+        }
+        (.Dedicated, .Param) => pass.blit_copy(s.dedicated_bufs[src.buf_idx], src.offset, s.param_bufs[dst.buf_idx], dst.offset, len)
+        (.Param, .Param) => pass.blit_copy(s.param_bufs[src.buf_idx], src.offset, s.param_bufs[dst.buf_idx], dst.offset, len)
+        _ => fail model_err("unsupported GPU blit pool pair")
+    }
+}
+
+/// Copies graph output `out_idx` into graph parameter `param_idx` (GPU-side blit copy).
+pub fn GpuSession.copy_output_to_param(mut s: GpuSession, out_idx: u64, param_idx: u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if out_idx >= s.plan.graph.outputs.len() {
+        fail model_err("output index $out_idx out of bounds")
+    }
+    if param_idx >= s.plan.graph.params.len() {
+        fail model_err("param index $param_idx out of bounds")
+    }
+    let src_loc = ex_resolve_loc(s, s.plan.graph.outputs[out_idx])?
+    let dst_loc = ex_resolve_loc(s, s.plan.graph.params[param_idx])?
+    let len = if src_loc.size < dst_loc.size { src_loc.size } else { dst_loc.size }
+    if len == 0 {
+        return
+    }
+    if (src_loc.pool is .Output) && (dst_loc.pool is .Param) {
+        let pass = blood_metal_rt.ComputePass.new()
+        pass.blit_copy(s.output_bufs[src_loc.buf_idx], src_loc.offset, s.param_bufs[dst_loc.buf_idx], dst_loc.offset, len)
+        let _ = ex_submit_pass(mut s, pass)?
+    } else {
+        let raw = ex_read_loc_bytes(s, src_loc, len)?
+        ex_write_loc_bytes(mut s, dst_loc, raw)?
+    }
+}
+
+priv fn ex_ranges_overlap(a: SlotLoc, a_len: u64, b: (PoolKind, u64, u64, u64)) -> bool {
+    if a.pool != b.0 || a.buf_idx != b.1 || a_len == 0 || b.2 >= b.3 {
+        return false
+    }
+    let a_end = if a.offset > std.u64.MAX - a_len { std.u64.MAX } else { a.offset + a_len }
+    a.offset < b.3 && b.2 < a_end
+}
+
+priv fn ex_can_blit_pool_pair(src: PoolKind, dst: PoolKind) -> bool {
+    match (src, dst) {
+        (.Output, .Param) | (.Output, .State) | (.Arena, .Param) | (.Dedicated, .Param) | (.Param, .Param) => true
+        _ => false
+    }
+}
+
+/// Copies multiple `(src_node, dst_node)` pairs in sequential order using GPU blit passes
+/// (inserting blit barriers on buffer overlaps and flushing before any CPU fallback copy).
+pub fn GpuSession.copy_node_pairs(
+    mut s: GpuSession,
+    pairs: [(blood_metal_graph.NodeId, blood_metal_graph.NodeId)],
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if pairs.is_empty() {
+        return
+    }
+    let pass = blood_metal_rt.ComputePass.new()
+    let has_blit = false
+    let prior_ranges: Vec<(PoolKind, u64, u64, u64)> = []
+    for i in 0..pairs.len() {
+        let src_loc = ex_resolve_loc(s, pairs[i].0)?
+        let dst_loc = ex_resolve_loc(s, pairs[i].1)?
+        let len = if src_loc.size < dst_loc.size { src_loc.size } else { dst_loc.size }
+        if len == 0 {
+            continue
+        }
+        // Skip exact self-copies.
+        if src_loc.pool == dst_loc.pool && src_loc.buf_idx == dst_loc.buf_idx && src_loc.offset == dst_loc.offset {
+            continue
+        }
+        let dst_end = if dst_loc.offset > std.u64.MAX - len { std.u64.MAX } else { dst_loc.offset + len }
+        let src_end = if src_loc.offset > std.u64.MAX - len { std.u64.MAX } else { src_loc.offset + len }
+        let self_overlap = src_loc.pool == dst_loc.pool && src_loc.buf_idx == dst_loc.buf_idx && src_loc.offset < dst_end && dst_loc.offset < src_end
+        let use_blit = !self_overlap && ex_can_blit_pool_pair(src_loc.pool, dst_loc.pool) && (!(src_loc.pool is .Arena) || s.has_arena)
+        if use_blit {
+            let needs_bar = for ri in 0..prior_ranges.len() {
+                if ex_ranges_overlap(src_loc, len, prior_ranges[ri]) || ex_ranges_overlap(dst_loc, len, prior_ranges[ri]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if needs_bar {
+                pass.barrier(blood_metal_rt.STAGE_BLIT, blood_metal_rt.STAGE_BLIT, blood_metal_rt.VISIBILITY_DEVICE)
+                prior_ranges.clear()
+            }
+            ex_blit_copy_locs(mut pass, s, src_loc, dst_loc, len)?
+            prior_ranges.push((src_loc.pool, src_loc.buf_idx, src_loc.offset, src_end))
+            prior_ranges.push((dst_loc.pool, dst_loc.buf_idx, dst_loc.offset, dst_end))
+            has_blit = true
+        } else {
+            if has_blit {
+                let _ = ex_submit_pass(mut s, pass)?
+                pass = blood_metal_rt.ComputePass.new()
+                has_blit = false
+                prior_ranges.clear()
+            }
+            let raw = ex_read_loc_bytes(s, src_loc, len)?
+            ex_write_loc_bytes(mut s, dst_loc, raw)?
+        }
+    }
+    if has_blit {
+        let _ = ex_submit_pass(mut s, pass)?
+    }
+}
+
+/// Executes `plan` on the Metal GPU and on the CPU FP64 reference interpreter
+/// (`eval_graph_cpu_f64`), comparing every output tensor under `preset`.
+/// Returns `(all_passed, per_output_metrics, gpu_ns)`.
+pub fn verify_gpu_vs_cpu(
+    plan: blood_metal_graph.CompiledPlan,
+    env: blood_metal_graph.EvalEnv,
+    preset: blood_metal_graph.GatePreset,
+    prefer_metal4: bool,
+) -> (bool, Vec<blood_metal_graph.DiffMetrics>, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let cpu_res = try { blood_metal_graph.eval_graph_cpu_f64(plan.graph, env)? } catch {
+        e => fail wrap_graph_err("CPU FP64 reference eval", e)
+    }
+
+    let g_ref_nodes = plan.graph.nodes.len()
+    let session = GpuSession.new(plan, prefer_metal4)?
+    defer { GpuSession.release(move session) }
+
+    // Upload all bound tensors in `env.tensors` (matching node dtype).
+    let tkeys = env.tensors.keys_view()
+    for i in 0..tkeys.len() {
+        let nidx = tkeys[i]
+        if nidx.to_u64() >= g_ref_nodes {
+            continue
+        }
+        let nid = blood_metal_graph.NodeId.new(nidx)
+        let (pid, aux) = blood_metal_graph.resolve_node_slot(session.plan.graph, nid)
+        let key = ex_slot_key(pid, aux)
+        let .Some(loc) = session.slot_map.lookup(key) else {
+            continue
+        }
+        if env.tensors.get_view(nidx) is .Some(vals) {
+            let (dt, _) = ex_node_dtype_shape(session.plan.graph, pid, aux)
+            let bytes = ex_f64s_to_dtype_bytes(vals.view_of(), dt)?
+            ex_write_loc_bytes(mut session, loc, bytes)?
+        }
+    }
+
+    // Upload all bound initial states in `env.states`.
+    let skeys = env.states.keys_view()
+    for i in 0..skeys.len() {
+        let sslot = skeys[i]
+        let su = sslot.to_u64()
+        if su >= session.state_bufs.len() {
+            continue
+        }
+        if env.states.get_view(sslot) is .Some(vals) {
+            let dt: blood_metal_graph.DType = .F32
+            for j in 0..session.plan.graph.states.len() {
+                if session.plan.graph.states[j].slot == sslot {
+                    dt = session.plan.graph.states[j].meta.dtype
+                    break
+                }
+            }
+            let bytes = ex_f64s_to_dtype_bytes(vals.view_of(), dt)?
+            try { session.state_bufs[su].write_bytes(0, bytes)? } catch {
+                e => fail wrap_metal_err("upload state slot $sslot", e)
+            }
+        }
+    }
+
+    let gpu_ns = session.run()?
+
+    let all_ok = true
+    let metrics: Vec<blood_metal_graph.DiffMetrics> = Vec.with_capacity(session.plan.graph.outputs.len())
+    for oi in 0..session.plan.graph.outputs.len() {
+        let oid = session.plan.graph.outputs[oi]
+        let (pid, aux) = blood_metal_graph.resolve_node_slot(session.plan.graph, oid)
+        let (dt, sh) = ex_node_dtype_shape(session.plan.graph, pid, aux)
+        let numel = sh.numel()
+        let raw = session.read_node_bytes(oid)?
+        let actual = ex_dtype_bytes_to_f64s(raw, dt, numel)?
+        let expected = if oi < cpu_res.outputs.len() {
+            cpu_res.outputs[oi].clone()
+        } else {
+            try { cpu_res.get_slot_cloned(pid, aux)? } catch {
+                e => fail wrap_graph_err("read CPU output $oi", e)
+            }
+        }
+        let (ok, m) = blood_metal_graph.compare_tensors(actual, expected, preset)
+        if !ok {
+            all_ok = false
+        }
+        metrics.push(m)
+    }
+
+    (all_ok, metrics, gpu_ns)
+}

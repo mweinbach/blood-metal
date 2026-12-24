@@ -1,0 +1,1651 @@
+namespace blood_metal
+
+priv fn digest_to_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = d[i]
+        out.push_byte(diag_hex_digit(b / 16))
+        out.push_byte(diag_hex_digit(b % 16))
+    }
+    bytes_into_text(move out)
+}
+
+priv fn u64_to_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    while i < 16 {
+        let shift: u64 = (15 - i) * 4
+        let nib: u8 = ((v >> shift) & 15).to_u8()
+        out.push_byte(diag_hex_digit(nib))
+        i += 1
+    }
+    bytes_into_text(move out)
+}
+
+priv fn temp_nonce(seed: str, idx: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(seed.len() + 8)
+    b.push_str(seed)
+    b.push_u64_le(idx)
+    u64_to_hex16(std.hash.fnv1a(b))
+}
+
+priv fn pick_temp_base(prefix: str, seed: str, suffixes: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let chosen = "${prefix}${temp_nonce(seed, 0)}"
+    let max_attempts: u64 = 64
+    for attempt in 0..max_attempts {
+        let base = "${prefix}${temp_nonce(seed, attempt)}"
+        let taken = for suf in suffixes {
+            if !suf.is_empty() && std.sys.Fs.exists("${base}${suf}")? {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken {
+            chosen = base
+            break
+        }
+    }
+    chosen
+}
+
+priv fn push_dep_escaped(mut out: std.bytes.Bytes, s: str, is_target: bool) {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' {
+            let start = i
+            while i < n && s.byte(i) == '\\' {
+                i += 1
+            }
+            let k = i - start
+            if i < n && (s.byte(i) == ' ' || s.byte(i) == '#') {
+                for _ in 0..k {
+                    out.push_byte('\\')
+                    out.push_byte('\\')
+                }
+                out.push_byte('\\')
+                out.push_byte(s.byte(i))
+                i += 1
+            } else {
+                for _ in 0..k {
+                    out.push_byte('\\')
+                }
+            }
+            continue
+        }
+        if c == '$' {
+            out.push_byte('$')
+            out.push_byte('$')
+        } else if c == '#' {
+            out.push_byte('\\')
+            out.push_byte('#')
+        } else if c == ' ' {
+            out.push_byte('\\')
+            out.push_byte(' ')
+        } else if c == '\t' {
+            out.push_byte('\\')
+            out.push_byte('\t')
+        } else if is_target && c == ':' {
+            out.push_byte('\\')
+            out.push_byte(':')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+/// Formats a Makefile-syntax dependency file, escaping special characters and deduplicating normalized `deps`.
+pub fn format_depfile(target: str, deps: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_dep_escaped(mut out, target, true)
+    out.push_byte(':')
+    let seen: Set<str> = Set.new()
+    for d in deps {
+        if d.is_empty() { continue }
+        let norm = std.path.normalize(d)
+        if norm.is_empty() { continue }
+        if seen.insert(norm.clone()) {
+            out.push_byte(' ')
+            push_dep_escaped(mut out, norm, false)
+        }
+    }
+    out.push_byte('\n')
+    bytes_into_text(move out)
+}
+
+priv fn hash_file_or_zero(path: str) -> [u8; 32] needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read(path)?
+        std.hash.blake3(data)
+    } catch {
+        std.sys.IoError { .. } => [0u8; 32]
+    }
+}
+
+/// Reads each path and hashes its contents with BLAKE3; unreadable/missing files map to `[0u8; 32]`.
+pub fn snapshot_file_hashes(paths: [str]) -> Map<str, [u8; 32]> needs { std.sys.Fs } {
+    let snap: Map<str, [u8; 32]> = Map.new()
+    for p in paths {
+        if snap.contains(p) { continue }
+        snap.insert(p.clone(), hash_file_or_zero(p))
+    }
+    snap
+}
+
+/// Returns `true` if two BLAKE3 file-hash snapshots differ in tracked paths or any digest byte.
+pub fn snapshots_differ(a: Map<str, [u8; 32]>, b: Map<str, [u8; 32]>) -> bool {
+    if a.len() != b.len() {
+        return true
+    }
+    let keys = a.keys()
+    for k in keys {
+        let .Some(da) = a.lookup(k) else { return true }
+        let .Some(db) = b.lookup(k) else { return true }
+        for i in 0..32 {
+            if da[i] != db[i] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv struct BuildOpts {
+    inputs: Vec<str>
+    output: str
+    cache_dir: str
+    no_cache: bool
+    emit_depfile: bool
+    depfile_out: Option<str>
+    reflect_out: Option<str>
+    blood_header_out: Option<str>
+    c_header_out: Option<str>
+    watch_once: bool
+    interval_ms: u64
+    opts: Options
+    pp_cfg: PreprocessConfig
+}
+
+priv struct ParsedBuild {
+    ok: bool
+    exit_code: u8
+    opts: BuildOpts
+}
+
+priv fn empty_build_opts() -> BuildOpts {
+    BuildOpts {
+        inputs: []
+        output: ""
+        cache_dir: ".blood-metal-cache"
+        no_cache: false
+        emit_depfile: false
+        depfile_out: .None
+        reflect_out: .None
+        blood_header_out: .None
+        c_header_out: .None
+        watch_once: false
+        interval_ms: 300
+        opts: Options.default()
+        pp_cfg: PreprocessConfig.empty()
+    }
+}
+
+priv fn build_parse_fail(code: u8) -> ParsedBuild {
+    ParsedBuild { ok: false, exit_code: code, opts: empty_build_opts() }
+}
+
+priv fn parse_build_opts(args: [str], allow_watch: bool) -> ParsedBuild needs { std.sys.Stdio, std.sys.Process } {
+    let inputs: Vec<str> = []
+    let output: Option<str> = .None
+    let cache_dir: str = ".blood-metal-cache"
+    let no_cache = false
+    let emit_depfile = false
+    let depfile_out: Option<str> = .None
+    let reflect_out: Option<str> = .None
+    let blood_header_out: Option<str> = .None
+    let c_header_out: Option<str> = .None
+    let watch_once = false
+    let interval_ms: u64 = 300
+    let opts = Options.default()
+    let pp_cfg = PreprocessConfig.empty()
+    let platform_explicit = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return build_parse_fail(write_stdout_or_err(usage_text()))
+        } else if a == "-o" || a == "--output" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires a file path")
+                return build_parse_fail(2)
+            }
+            output = .Some(args[i].clone())
+        } else if a == "--cache-dir" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--cache-dir` requires a directory path")
+                return build_parse_fail(2)
+            }
+            cache_dir = args[i].clone()
+        } else if a.starts_with("--cache-dir=") {
+            let s: view str = a[12..]
+            cache_dir = s.to_owned()
+        } else if a == "--no-cache" {
+            no_cache = true
+        } else if a == "-MD" {
+            emit_depfile = true
+        } else if a == "-MF" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `-MF` requires a depfile path")
+                return build_parse_fail(2)
+            }
+            emit_depfile = true
+            depfile_out = .Some(args[i].clone())
+        } else if a == "--reflect" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--reflect` requires a file path")
+                return build_parse_fail(2)
+            }
+            reflect_out = .Some(args[i].clone())
+        } else if a == "--blood-header" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--blood-header` requires a file path")
+                return build_parse_fail(2)
+            }
+            blood_header_out = .Some(args[i].clone())
+        } else if a == "--c-header" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `--c-header` requires a file path")
+                return build_parse_fail(2)
+            }
+            c_header_out = .Some(args[i].clone())
+        } else if allow_watch && a == "--once" {
+            watch_once = true
+        } else if allow_watch && (a == "--interval-ms" || a.starts_with("--interval-ms=")) {
+            let ns = if a.starts_with("--interval-ms=") {
+                let s: view str = a[14..]
+                s.to_owned()
+            } else {
+                i += 1
+                if i >= args.len() {
+                    std.sys.Stdio.eprintln("error: `--interval-ms` requires an integer millisecond interval")
+                    return build_parse_fail(2)
+                }
+                args[i].clone()
+            }
+            let parsed_n: Option<u64> = try { .Some(std.num.parse_u64(ns)?) } catch {
+                Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if parsed_n is .Some(n) {
+                interval_ms = if n < 50 { 50 } else if n > 10000 { 10000 } else { n }
+            } else {
+                std.sys.Stdio.eprintln("error: invalid integer for `--interval-ms`: `$ns`")
+                return build_parse_fail(2)
+            }
+        } else {
+            match try_parse_common_flag(args, i, opts, mut pp_cfg, mut platform_explicit) {
+                .Matched { next_i, updated } => {
+                    opts = updated
+                    i = next_i
+                    continue
+                }
+                .Error => return build_parse_fail(2)
+                .Unmatched => {
+                    if a.starts_with("-") {
+                        std.sys.Stdio.eprintln("error: unknown flag `$a`")
+                        return build_parse_fail(2)
+                    }
+                    inputs.push(a)
+                }
+            }
+        }
+        i += 1
+    }
+
+    if inputs.is_empty() {
+        std.sys.Stdio.eprintln("error: missing input `.blood` file")
+        return build_parse_fail(2)
+    }
+    let .Some(out_path) = output else {
+        std.sys.Stdio.eprintln("error: missing required `-o <out.metallib>` option")
+        return build_parse_fail(2)
+    }
+    if out_path.is_empty() {
+        std.sys.Stdio.eprintln("error: `-o` / `--output` path must not be empty")
+        return build_parse_fail(2)
+    }
+    if cache_dir.is_empty() {
+        std.sys.Stdio.eprintln("error: `--cache-dir` path must not be empty")
+        return build_parse_fail(2)
+    }
+    ParsedBuild {
+        ok: true
+        exit_code: 0
+        opts: BuildOpts {
+            inputs
+            output: out_path
+            cache_dir
+            no_cache
+            emit_depfile
+            depfile_out
+            reflect_out
+            blood_header_out
+            c_header_out
+            watch_once
+            interval_ms
+            opts
+            pp_cfg
+        }
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+}
+
+priv fn add_dep(mut deps: Vec<str>, mut seen: Set<str>, path: str) {
+    if !path.is_empty() && seen.insert(path.clone()) {
+        deps.push(path.clone())
+    }
+}
+
+priv fn push_key_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_key_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1 } else { 0 })
+}
+
+/// Queries the installed `xcrun metal --version` string, returning `"unknown"` on failure.
+pub fn query_metal_toolchain_version() -> str needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let res = run_xcrun_capture(["metal", "--version"])?
+        if res.0 == 0 { res.1.trim() } else { "unknown" }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("warning: failed to query xcrun metal version ($kind)")
+            "unknown"
+        }
+    }
+}
+
+/// Computes the BLAKE3 hex cache key for compiling `msl` to `.air` under `opts` and `toolchain_ver`.
+pub fn compute_air_cache_key(opts: Options, msl: str, in_path: str, toolchain_ver: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(msl.len() + 256)
+    let raw_chip_spec = opts.chip.spec()
+    let eff_chip_spec = effective_chip_spec(opts)
+    push_key_str(mut b, "blood-metal-air-v3")
+    push_key_str(mut b, VERSION)
+    push_key_str(mut b, toolchain_ver)
+    push_key_str(mut b, opts.version.std_flag())
+    push_key_str(mut b, opts.gpu_family.canonical_name())
+    if opts.chip is .Any {
+        push_key_str(mut b, "any")
+    } else {
+        push_key_str(mut b, raw_chip_spec.id)
+    }
+    push_key_str(mut b, eff_chip_spec.id)
+    push_key_str(mut b, opts.arch.as_str())
+    push_key_str(mut b, platform_str(opts.platform))
+    push_key_str(mut b, std.text.show(opts.deployment_os_version.to_u64()))
+    b.push_byte(opts.opt_level)
+    push_key_bool(mut b, opts.assume_noalias)
+    push_key_str(mut b, math_mode_str(opts.math_mode))
+    push_key_str(mut b, fp32_functions_str(opts.fp32_functions))
+    push_key_bool(mut b, opts.bounds_check)
+    push_key_bool(mut b, opts.emit_line_directives)
+    push_key_bool(mut b, opts.record_sources)
+    push_key_bool(mut b, opts.debug_info)
+    push_key_bool(mut b, opts.optimize_metal_size)
+    push_key_bool(mut b, opts.preserve_invariance)
+    push_key_bool(mut b, opts.rtz_fp_conversion)
+    push_key_bool(mut b, opts.enable_logging)
+    push_key_str(mut b, tex_write_rounding_str(opts.tex_write_rounding))
+    let pflags = build_portable_metal_args(opts)
+    b.push_u64_le(pflags.len())
+    for fl in pflags {
+        push_key_str(mut b, fl)
+    }
+    if opts.record_sources || opts.debug_info {
+        push_key_str(mut b, in_path)
+    }
+    push_key_str(mut b, msl)
+    digest_to_hex(std.hash.blake3(b))
+}
+
+/// Writes `msl` to `tmp_metal`, invokes `xcrun metal -c` into `air_tmp`, removes `tmp_metal`, and returns the exit code.
+pub fn compile_msl_to_air(msl: str, tmp_metal: str, air_tmp: str, opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(tmp_metal, msl)?
+    defer {
+        let _ = try_remove_file(tmp_metal)
+    }
+    let m_args = build_portable_metal_args(opts)
+    m_args.push("-c")
+    m_args.push(tmp_metal.clone())
+    m_args.push("-o")
+    m_args.push(air_tmp.clone())
+    run_xcrun(m_args)?
+}
+
+priv fn execute_build_inner(bopts: BuildOpts, mut deps: Vec<str>, mut temp_airs: Vec<str>, mut read_hashes: Map<str, [u8; 32]>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let opts = bopts.opts
+    let seen_deps: Set<str> = Set.new()
+    for p in bopts.inputs {
+        add_dep(mut deps, mut seen_deps, p)
+    }
+
+    let air_files: Vec<str> = []
+    let reflections: Vec<(str, str)> = []
+    let blood_hdrs: Vec<(str, str)> = []
+    let c_hdrs: Vec<(str, str)> = []
+    let cached: u64 = 0
+    let empty_pipes: Vec<PipelineCheck> = []
+    let queried_toolchain = false
+    let toolchain_ver: str = ""
+
+    try {
+        if !bopts.no_cache && !bopts.cache_dir.is_empty() {
+            std.sys.Fs.make_dir_all(bopts.cache_dir)?
+        }
+        if bopts.no_cache {
+            ensure_parent_dir(bopts.output)?
+        }
+
+        for idx in 0..bopts.inputs.len() {
+            let in_path = bopts.inputs[idx].clone()
+            let raw_bytes = try {
+                std.sys.Fs.read(in_path)?
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    if !read_hashes.contains(in_path) {
+                        read_hashes.insert(in_path.clone(), [0u8; 32])
+                    }
+                    std.sys.Stdio.eprintln("error: failed to read `$path`: $kind")
+                    return 1
+                }
+            }
+            if !read_hashes.contains(in_path) {
+                read_hashes.insert(in_path.clone(), std.hash.blake3(raw_bytes))
+            }
+            let src = try {
+                std.text.from_utf8(raw_bytes)?
+            } catch {
+                Malformed { at } => {
+                    std.sys.Stdio.eprintln("error: input `$in_path` is not valid UTF-8 (byte $at)")
+                    return 1
+                }
+            }
+
+            let pp = preprocess_with_fs(src, in_path, opts, bopts.pp_cfg)
+            for inc in pp.included_files {
+                add_dep(mut deps, mut seen_deps, inc)
+                if !read_hashes.contains(inc) {
+                    read_hashes.insert(inc.clone(), hash_file_or_zero(inc))
+                }
+            }
+            let res = compile_preprocessed_mapped(pp.source, move pp.source_map, opts, empty_pipes, pp.diagnostics)
+            emit_cli_diagnostics(in_path, res.preprocessed, res.source_map, res.diagnostics, opts.json_diagnostics)
+            if !res.ok {
+                return 1
+            }
+            if opts.opt_report && !opts.json_diagnostics && !res.opt_report.is_empty() {
+                let rep_txt = if res.opt_report.ends_with("\n") {
+                    let v: view str = res.opt_report[0..(res.opt_report.len() - 1)]
+                    v.to_owned()
+                } else {
+                    res.opt_report.clone()
+                }
+                std.sys.Stdio.eprintln(rep_txt)
+            }
+
+            if bopts.reflect_out.is_some() {
+                reflections.push((in_path.clone(), res.reflection_json.clone()))
+            }
+            if bopts.blood_header_out.is_some() {
+                blood_hdrs.push((in_path.clone(), res.blood_header.clone()))
+            }
+            if bopts.c_header_out.is_some() {
+                c_hdrs.push((in_path.clone(), res.c_header.clone()))
+            }
+
+            if !bopts.no_cache {
+                if !queried_toolchain {
+                    toolchain_ver = query_metal_toolchain_version()
+                    queried_toolchain = true
+                }
+                let key = compute_air_cache_key(opts, res.msl, in_path, toolchain_ver)
+                let cache_air = std.path.join(bopts.cache_dir, "${key}.air")
+                if std.sys.Fs.exists(cache_air)? {
+                    cached += 1
+                    air_files.push(cache_air)
+                } else {
+                    let seed = "${key}|${idx}|${bopts.output}|${in_path}"
+                    let prefix = "${std.path.join(bopts.cache_dir, key)}."
+                    let base = pick_temp_base(prefix, seed, [".tmp.metal", ".tmp.air"])?
+                    let tmp_metal = "${base}.tmp.metal"
+                    let air_tmp = "${base}.tmp.air"
+                    temp_airs.push(air_tmp.clone())
+                    let rc = compile_msl_to_air(res.msl, tmp_metal, air_tmp, opts)?
+                    if rc != 0 {
+                        return rc
+                    }
+                    std.sys.Fs.rename(air_tmp, cache_air)?
+                    air_files.push(cache_air)
+                }
+            } else {
+                let seed = "nocache|${idx}|${bopts.output}|${in_path}|${res.msl.len()}"
+                let base = pick_temp_base("${bopts.output}.", seed, [".tmp.metal", ".tmp.air"])?
+                let tmp_metal = "${base}.tmp.metal"
+                let air_tmp = "${base}.tmp.air"
+                temp_airs.push(air_tmp.clone())
+                let rc = compile_msl_to_air(res.msl, tmp_metal, air_tmp, opts)?
+                if rc != 0 {
+                    return rc
+                }
+                air_files.push(air_tmp)
+            }
+        }
+
+        ensure_parent_dir(bopts.output)?
+        let lib_seed = "link|${bopts.output}|${air_files.len()}"
+        let lib_base = pick_temp_base("${bopts.output}.", lib_seed, [".tmp.metallib"])?
+        let tmp_lib = "${lib_base}.tmp.metallib"
+        temp_airs.push(tmp_lib.clone())
+        let link_args: Vec<str> = ["metallib"]
+        for af in air_files {
+            link_args.push(af.clone())
+        }
+        link_args.push("-o")
+        link_args.push(tmp_lib.clone())
+        let lrc = run_xcrun(link_args)?
+        if lrc != 0 {
+            let _ = try_remove_file(tmp_lib)
+            return lrc
+        }
+        std.sys.Fs.rename(tmp_lib, bopts.output)?
+
+        if bopts.reflect_out is .Some(rp) {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"blood_metal_version\":")
+            diag_json_str(mut jb, VERSION)
+            jb.push_str(",\"output\":")
+            diag_json_str(mut jb, bopts.output)
+            jb.push_str(",\"modules\":[")
+            for ri in 0..reflections.len() {
+                if ri > 0 { jb.push_byte(',') }
+                jb.push_str("{\"source\":")
+                diag_json_str(mut jb, reflections[ri].0)
+                jb.push_str(",\"reflection\":")
+                jb.push_str(reflections[ri].1)
+                jb.push_byte('}')
+            }
+            jb.push_str("]}\n")
+            ensure_parent_dir(rp)?
+            std.sys.write_text(rp, bytes_into_text(move jb))?
+        }
+
+        if bopts.blood_header_out is .Some(bp) {
+            ensure_parent_dir(bp)?
+            std.sys.write_text(bp, emit_merged_blood_header(blood_hdrs))?
+        }
+
+        if bopts.c_header_out is .Some(cp) {
+            ensure_parent_dir(cp)?
+            std.sys.write_text(cp, emit_merged_c_header(c_hdrs))?
+        }
+
+        if bopts.emit_depfile {
+            let dp = if bopts.depfile_out is .Some(p) { p.clone() } else { "${bopts.output}.d" }
+            ensure_parent_dir(dp)?
+            std.sys.write_text(dp, format_depfile(bopts.output, deps))?
+        }
+
+        if !opts.json_diagnostics {
+            std.sys.Stdio.eprintln("built ${bopts.output} (${bopts.inputs.len()} file(s), $cached cached)")
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: I/O failed for `$path`: $kind")
+            1
+        }
+    }
+}
+
+priv fn execute_build(bopts: BuildOpts) -> (u8, Vec<str>, Map<str, [u8; 32]>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let deps: Vec<str> = []
+    let temp_airs: Vec<str> = []
+    let read_hashes: Map<str, [u8; 32]> = Map.new()
+    let rc = execute_build_inner(bopts, mut deps, mut temp_airs, mut read_hashes)
+    for ta in temp_airs {
+        let _ = try_remove_file(ta)
+    }
+    (rc, deps, read_hashes)
+}
+
+priv fn merge_deps(existing: [str], incoming: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in existing {
+        add_dep(mut out, mut seen, p)
+    }
+    for p in incoming {
+        add_dep(mut out, mut seen, p)
+    }
+    out
+}
+
+priv fn watch_snapshot(deps: [str], read_hashes: Map<str, [u8; 32]>) -> Map<str, [u8; 32]> needs { std.sys.Fs } {
+    let snap: Map<str, [u8; 32]> = Map.new()
+    let missing: Vec<str> = []
+    for p in deps {
+        if snap.contains(p) { continue }
+        if read_hashes.lookup(p) is .Some(d) {
+            snap.insert(p.clone(), d)
+        } else {
+            missing.push(p.clone())
+        }
+    }
+    if !missing.is_empty() {
+        let extra = snapshot_file_hashes(missing)
+        for k in missing {
+            if !snap.contains(k) {
+                if extra.lookup(k) is .Some(d) {
+                    snap.insert(k.clone(), d)
+                }
+            }
+        }
+    }
+    snap
+}
+
+/// Runs the multi-file `blood-metal build` subcommand (parsing `args` starting at index `1`).
+pub fn run_build_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let parsed = parse_build_opts(args, false)
+    if !parsed.ok {
+        return parsed.exit_code
+    }
+    let res = execute_build(parsed.opts)
+    res.0
+}
+
+/// Runs the `blood-metal watch` subcommand (parsing `args` starting at index `1`).
+pub fn run_watch_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let parsed = parse_build_opts(args, true)
+    if !parsed.ok {
+        return parsed.exit_code
+    }
+    let bopts = parsed.opts
+    let initial = execute_build(bopts)
+    let rc = initial.0
+    let deps = initial.1.clone()
+    if !bopts.opts.json_diagnostics {
+        std.sys.Stdio.eprintln("watching ${deps.len()} file(s)...")
+    }
+    let prev = watch_snapshot(deps, initial.2)
+    let delay = std.time.millis(bopts.interval_ms.to_i64())
+    while !bopts.watch_once {
+        std.sys.Clock.sleep(delay)
+        let cur = snapshot_file_hashes(deps)
+        if snapshots_differ(prev, cur) {
+            if !bopts.opts.json_diagnostics {
+                std.sys.Stdio.eprintln("change detected, rebuilding...")
+            }
+            let next = execute_build(bopts)
+            rc = next.0
+            deps = if rc == 0 { next.1.clone() } else { merge_deps(deps, next.1) }
+            prev = watch_snapshot(deps, next.2)
+        }
+    }
+    rc
+}
+
+priv struct EntryStats {
+    name: str
+    api_name: str
+    stage: str
+    param_count: u64
+    buffer_bindings: u64
+    texture_bindings: u64
+    sampler_bindings: u64
+    static_tg_mem_bytes: u64
+}
+
+priv struct ModuleStats {
+    min_gpu_family: str
+    min_gpu_family_mtl: str
+    struct_count: u64
+    fn_const_count: u64
+    total_fn_count: u64
+    entries: Vec<EntryStats>
+}
+
+priv struct AirStats {
+    rc: u8
+    air_bytes: u64
+    metallib_bytes: u64
+    symbols: Vec<str>
+}
+
+priv fn collect_module_stats(checked: CheckedModule) -> ModuleStats {
+    let fn_const_count: u64 = 0
+    for ci in checked.const_infos {
+        if ci.kind is .FnConst { .. } {
+            fn_const_count += 1
+        }
+    }
+    let entries: Vec<EntryStats> = []
+    for fi in checked.fn_infos {
+        if !stage_is_qualified(fi.stage) { continue }
+        let bufs: u64 = 0
+        let texs: u64 = 0
+        let smps: u64 = 0
+        for p in fi.params {
+            if p.binding is .Resource { kind, .. } {
+                match kind {
+                    .Buffer => bufs += 1
+                    .Texture => texs += 1
+                    .Sampler => smps += 1
+                    .Threadgroup => ()
+                }
+            }
+        }
+        entries.push(EntryStats {
+            name: fi.name.clone()
+            api_name: fi.api_name.clone()
+            stage: stage_name(fi.stage)
+            param_count: fi.params.len()
+            buffer_bindings: bufs
+            texture_bindings: texs
+            sampler_bindings: smps
+            static_tg_mem_bytes: fi.static_tg_mem_bytes
+        })
+    }
+    ModuleStats {
+        min_gpu_family: checked.min_gpu_family.canonical_name()
+        min_gpu_family_mtl: checked.min_gpu_family.mtl_enum_name()
+        struct_count: checked.struct_order.len()
+        fn_const_count
+        total_fn_count: checked.fn_infos.len()
+        entries
+    }
+}
+
+priv fn parse_nm_symbols(stdout: str) -> Vec<str> {
+    let syms: Vec<str> = []
+    for line in stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            syms.push(t)
+        }
+    }
+    syms
+}
+
+priv fn measure_air_stats(msl: str, in_path: str, opts: Options) -> AirStats needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let seed = "${in_path}|${msl.len()}"
+    let base = pick_temp_base("/tmp/bm_stats_", seed, [".metal", ".air", ".metallib"])?
+    let tmp_metal = "${base}.metal"
+    let tmp_air = "${base}.air"
+    let tmp_lib = "${base}.metallib"
+    defer {
+        let _ = try_remove_file(tmp_metal)
+        let _ = try_remove_file(tmp_air)
+        let _ = try_remove_file(tmp_lib)
+    }
+    let rc1 = compile_msl_to_air(msl, tmp_metal, tmp_air, opts)?
+    if rc1 != 0 {
+        return AirStats { rc: rc1, air_bytes: 0, metallib_bytes: 0, symbols: [] }
+    }
+    let air_bytes = std.sys.Fs.stat(tmp_air)?.len
+    let rc2 = run_xcrun(["metallib", tmp_air.clone(), "-o", tmp_lib.clone()])?
+    if rc2 != 0 {
+        return AirStats { rc: rc2, air_bytes: 0, metallib_bytes: 0, symbols: [] }
+    }
+    let metallib_bytes = std.sys.Fs.stat(tmp_lib)?.len
+    let nm = run_xcrun_capture(["metal-nm", tmp_lib.clone()])?
+    if nm.0 != 0 {
+        if !nm.2.is_empty() {
+            std.sys.Stdio.eprintln(nm.2)
+        }
+        return AirStats { rc: nm.0, air_bytes: 0, metallib_bytes: 0, symbols: [] }
+    }
+    AirStats { rc: 0, air_bytes, metallib_bytes, symbols: parse_nm_symbols(nm.1) }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn push_padded(mut b: std.bytes.Bytes, s: str, width: u64) {
+    b.push_str(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            b.push_byte(' ')
+        }
+    }
+}
+
+priv fn push_json_str_array(mut b: std.bytes.Bytes, items: [str]) {
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        diag_json_str(mut b, items[i])
+    }
+    b.push_byte(']')
+}
+
+priv fn run_binary_stats(in_path: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let kind = if in_path.ends_with(".metallib") { "metallib" } else { "air" }
+    let size_bytes = try {
+        std.sys.Fs.stat(in_path)?.len
+    } catch {
+        std.sys.IoError { path, kind: err_kind } => {
+            std.sys.Stdio.eprintln("error: failed to stat `$path`: $err_kind")
+            return 1
+        }
+    }
+    let nm = try {
+        run_xcrun_capture(["metal-nm", in_path.clone()])?
+    } catch {
+        std.sys.IoError { path, kind: err_kind } => {
+            std.sys.Stdio.eprintln("error: failed to run `xcrun metal-nm` for `$path`: $err_kind")
+            return 1
+        }
+    }
+    if nm.0 != 0 {
+        if !nm.2.is_empty() {
+            std.sys.Stdio.eprintln(nm.2)
+        }
+        return nm.0
+    }
+    let symbols = parse_nm_symbols(nm.1)
+    let out = std.bytes.Bytes.new()
+    if json {
+        out.push_str("{\"input\":")
+        diag_json_str(mut out, in_path)
+        out.push_str(",\"kind\":")
+        diag_json_str(mut out, kind)
+        out.push_str(",\"bytes\":")
+        out.push_u64(size_bytes)
+        out.push_str(",\"symbols\":")
+        push_json_str_array(mut out, symbols)
+        out.push_str("}\n")
+    } else {
+        out.push_str("input: ")
+        out.push_str(in_path)
+        out.push_str("\nkind: ")
+        out.push_str(kind)
+        out.push_str("\nbytes: ")
+        out.push_u64(size_bytes)
+        out.push_str("\nsymbols: ")
+        out.push_u64(symbols.len())
+        out.push_byte('\n')
+        for sym in symbols {
+            out.push_str("  ")
+            out.push_str(sym)
+            out.push_byte('\n')
+        }
+    }
+    write_stdout_or_err(bytes_into_text(move out))
+}
+
+priv fn format_module_stats_text(in_path: str, opts: Options, src_bytes: u64, msl_bytes: u64, ms: ModuleStats, include_air: bool, air: AirStats) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("input: ")
+    out.push_str(in_path)
+    out.push_str("\nkind: blood\nstd: ")
+    out.push_str(opts.version.std_flag())
+    out.push_str("  opt: -O")
+    out.push_u64(opts.opt_level.to_u64())
+    out.push_str("  min_gpu_family: ")
+    out.push_str(ms.min_gpu_family)
+    out.push_str("\nsource_bytes: ")
+    out.push_u64(src_bytes)
+    out.push_str("  msl_bytes: ")
+    out.push_u64(msl_bytes)
+    out.push_str("  structs: ")
+    out.push_u64(ms.struct_count)
+    out.push_str("  fn_consts: ")
+    out.push_u64(ms.fn_const_count)
+    out.push_str("  functions: ")
+    out.push_u64(ms.total_fn_count)
+    out.push_str(" (")
+    out.push_u64(ms.entries.len())
+    out.push_str(" entry point(s))\n")
+    if include_air {
+        out.push_str("air_bytes: ")
+        out.push_u64(air.air_bytes)
+        out.push_str("  metallib_bytes: ")
+        out.push_u64(air.metallib_bytes)
+        out.push_byte('\n')
+    }
+    if !ms.entries.is_empty() {
+        let w_stage: u64 = 5
+        let w_name: u64 = 4
+        let w_api: u64 = 8
+        for e in ms.entries {
+            w_stage = max_u64(w_stage, e.stage.len())
+            w_name = max_u64(w_name, e.name.len())
+            w_api = max_u64(w_api, e.api_name.len())
+        }
+        out.push_str("entry points:\n  ")
+        push_padded(mut out, "stage", w_stage + 2)
+        push_padded(mut out, "name", w_name + 2)
+        push_padded(mut out, "api_name", w_api + 2)
+        out.push_str("params  buffers  textures  samplers  static_tg_bytes\n")
+        for e in ms.entries {
+            out.push_str("  ")
+            push_padded(mut out, e.stage, w_stage + 2)
+            push_padded(mut out, e.name, w_name + 2)
+            push_padded(mut out, e.api_name, w_api + 2)
+            push_padded(mut out, std.text.show(e.param_count), 8)
+            push_padded(mut out, std.text.show(e.buffer_bindings), 9)
+            push_padded(mut out, std.text.show(e.texture_bindings), 10)
+            push_padded(mut out, std.text.show(e.sampler_bindings), 10)
+            out.push_u64(e.static_tg_mem_bytes)
+            out.push_byte('\n')
+        }
+    }
+    if include_air {
+        out.push_str("symbols: ")
+        out.push_u64(air.symbols.len())
+        out.push_byte('\n')
+        for sym in air.symbols {
+            out.push_str("  ")
+            out.push_str(sym)
+            out.push_byte('\n')
+        }
+    }
+    bytes_into_text(move out)
+}
+
+priv fn format_module_stats_json(in_path: str, opts: Options, src_bytes: u64, msl_bytes: u64, ms: ModuleStats, include_air: bool, air: AirStats, mem_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"input\":")
+    diag_json_str(mut out, in_path)
+    out.push_str(",\"kind\":\"blood\",\"language_version\":")
+    diag_json_str(mut out, opts.version.std_flag())
+    out.push_str(",\"opt_level\":")
+    out.push_u64(opts.opt_level.to_u64())
+    out.push_str(",\"min_gpu_family\":")
+    diag_json_str(mut out, ms.min_gpu_family)
+    out.push_str(",\"min_gpu_family_mtl\":")
+    diag_json_str(mut out, ms.min_gpu_family_mtl)
+    out.push_str(",\"source_bytes\":")
+    out.push_u64(src_bytes)
+    out.push_str(",\"msl_bytes\":")
+    out.push_u64(msl_bytes)
+    out.push_str(",\"struct_count\":")
+    out.push_u64(ms.struct_count)
+    out.push_str(",\"function_constant_count\":")
+    out.push_u64(ms.fn_const_count)
+    out.push_str(",\"total_function_count\":")
+    out.push_u64(ms.total_fn_count)
+    out.push_str(",\"entry_points\":[")
+    for ei in 0..ms.entries.len() {
+        if ei > 0 { out.push_byte(',') }
+        let e = ms.entries[ei].clone()
+        out.push_str("{\"name\":")
+        diag_json_str(mut out, e.name)
+        out.push_str(",\"api_name\":")
+        diag_json_str(mut out, e.api_name)
+        out.push_str(",\"stage\":")
+        diag_json_str(mut out, e.stage)
+        out.push_str(",\"params\":")
+        out.push_u64(e.param_count)
+        out.push_str(",\"buffers\":")
+        out.push_u64(e.buffer_bindings)
+        out.push_str(",\"textures\":")
+        out.push_u64(e.texture_bindings)
+        out.push_str(",\"samplers\":")
+        out.push_u64(e.sampler_bindings)
+        out.push_str(",\"static_tg_mem_bytes\":")
+        out.push_u64(e.static_tg_mem_bytes)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if !(opts.chip is .Any) {
+        let spec = effective_chip_spec(opts)
+        out.push_str(",\"chip\":{\"id\":")
+        diag_json_str(mut out, spec.id)
+        out.push_str(",\"name\":")
+        diag_json_str(mut out, spec.name)
+        out.push_str(",\"gpu_cores\":")
+        out.push_u64(spec.gpu_cores.to_u64())
+        out.push_str(",\"dram_bw_quoted_gbps\":")
+        out.push_u64(spec.dram_bw_quoted_gbps)
+        out.push_str(",\"slc_bytes\":")
+        out.push_u64(spec.slc_bytes)
+        out.push_str(",\"dram_ridge_fp32_x10\":")
+        out.push_u64(spec.dram_ridge_fp32_x10())
+        out.push_str(",\"peak_fp32_gflops\":")
+        out.push_u64(spec.peak_fp32_gflops())
+        out.push_byte('}')
+    }
+    if !mem_json.is_empty() {
+        out.push_str(",\"memory\":")
+        out.push_str(mem_json)
+    }
+    if include_air {
+        out.push_str(",\"air_bytes\":")
+        out.push_u64(air.air_bytes)
+        out.push_str(",\"metallib_bytes\":")
+        out.push_u64(air.metallib_bytes)
+        out.push_str(",\"symbols\":")
+        push_json_str_array(mut out, air.symbols)
+    }
+    out.push_str("}\n")
+    bytes_into_text(move out)
+}
+
+/// Runs the `blood-metal stats` subcommand (parsing `args` starting at index `1`).
+pub fn run_stats_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let input: Option<str> = .None
+    let include_air = false
+    let opts = Options.default()
+    let pp_cfg = PreprocessConfig.empty()
+    let platform_explicit = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return write_stdout_or_err(usage_text())
+        } else if a == "--air" {
+            include_air = true
+        } else {
+            match try_parse_common_flag(args, i, opts, mut pp_cfg, mut platform_explicit) {
+                .Matched { next_i, updated } => {
+                    opts = updated
+                    i = next_i
+                    continue
+                }
+                .Error => return 2
+                .Unmatched => {
+                    if a.starts_with("-") {
+                        std.sys.Stdio.eprintln("error: unknown flag `$a`")
+                        return 2
+                    } else if input.is_none() {
+                        input = .Some(a)
+                    } else {
+                        std.sys.Stdio.eprintln("error: unexpected extra argument `$a`")
+                        return 2
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    let .Some(in_path) = input else {
+        std.sys.Stdio.eprintln("error: missing input file (`.blood`, `.metallib`, or `.air`)")
+        return 2
+    }
+    if in_path.ends_with(".metallib") || in_path.ends_with(".air") {
+        return run_binary_stats(in_path, opts.json_diagnostics)
+    }
+
+    let src = try {
+        std.sys.Fs.read_text(in_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to read `$path`: $kind")
+            return 1
+        }
+        Malformed { at } => {
+            std.sys.Stdio.eprintln("error: input `$in_path` is not valid UTF-8 (byte $at)")
+            return 1
+        }
+    }
+
+    let pp = preprocess_with_fs(src, in_path, opts, pp_cfg)
+    let empty_pipes: Vec<PipelineCheck> = []
+    let res = compile_preprocessed_mapped(pp.source, pp.source_map.clone(), opts, empty_pipes, pp.diagnostics)
+    emit_cli_diagnostics(in_path, res.preprocessed, res.source_map, res.diagnostics, opts.json_diagnostics)
+    if !res.ok {
+        return 1
+    }
+
+    let all_init = validate_options(opts)
+    for d in pp.diagnostics {
+        all_init.push(d.clone())
+    }
+    let parsed = parse(pp.source)
+    for d in parsed.diagnostics {
+        all_init.push(d.clone())
+    }
+    let checked = check_ast(move parsed.ast, move all_init, opts)
+    let ms = collect_module_stats(checked)
+    let air = AirStats { rc: 0, air_bytes: 0, metallib_bytes: 0, symbols: [] }
+    if include_air {
+        let measured = try {
+            measure_air_stats(res.msl, in_path, opts)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: failed to inspect AIR/metallib for `$path`: $kind")
+                return 1
+            }
+        }
+        if measured.rc != 0 {
+            return measured.rc
+        }
+        air = measured
+    }
+
+    let has_mem = !(opts.chip is .Any) && !has_errors(checked.diagnostics)
+    let mem_reports: Vec<KernelMemReport> = []
+    if has_mem {
+        if opts.opt_level >= 1 {
+            optimize_checked(mut checked)
+        }
+        if opts.opt_level >= 2 {
+            let _ = optimize_memory_checked(mut checked)
+        }
+        let empty_applied: Vec<str> = []
+        mem_reports = analyze_module_memory(checked, empty_applied)
+    }
+
+    let report = if opts.json_diagnostics {
+        let mem_json = if has_mem {
+            format_mem_reports_json(mem_reports, effective_chip_spec(opts)).trim()
+        } else {
+            ""
+        }
+        format_module_stats_json(in_path, opts, src.len(), res.msl.len(), ms, include_air, air, mem_json)
+    } else {
+        let base = format_module_stats_text(in_path, opts, src.len(), res.msl.len(), ms, include_air, air)
+        if has_mem {
+            let mem_txt = format_mem_reports_text(mem_reports, effective_chip_spec(opts))
+            if !mem_txt.is_empty() {
+                let combined = std.bytes.Bytes.new()
+                combined.push_str(base)
+                combined.push_byte('\n')
+                combined.push_str(mem_txt)
+                bytes_into_text(move combined)
+            } else {
+                base
+            }
+        } else {
+            base
+        }
+    }
+    write_stdout_or_err(report)
+}
+
+/// Runs the `blood-metal chips` subcommand (parsing `args` starting at index `1`).
+pub fn run_chips_cmd(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "-h" || args[i] == "--help" {
+            return write_stdout_or_err(usage_text())
+        } else if args[i] == "--format=json" {
+            json = true
+        } else if args[i] == "--format=text" {
+            json = false
+        } else {
+            std.sys.Stdio.eprintln("error: unknown argument for chips: `${args[i]}`")
+            return 2
+        }
+        i += 1
+    }
+    let text = if json {
+        let j = format_chips_json()
+        if j.ends_with("\n") { j } else { "$j\n" }
+    } else {
+        format_chips_table()
+    }
+    write_stdout_or_err(text)
+}
+
+/// Runs the `blood-metal formats` subcommand (parsing `args` starting at index `1`).
+pub fn run_formats_cmd(args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let opts = Options.default()
+    let pp_cfg = PreprocessConfig.empty()
+    let platform_explicit = false
+    let want_json = false
+    let pi: u64 = 1
+    while pi < args.len() {
+        if args[pi] == "--chip" || args[pi] == "-mcpu" {
+            pi += 2
+            continue
+        }
+        if args[pi] == "-h" || args[pi] == "--help" {
+            return write_stdout_or_err(usage_text())
+        }
+        if args[pi] == "--format=json" {
+            want_json = true
+        } else if args[pi] == "--format=text" {
+            want_json = false
+        }
+        pi += 1
+    }
+    opts = Options { json_diagnostics: want_json, ..opts }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--format=json" || a == "--format=text" {
+            ()
+        } else if a == "--chip" || a == "-mcpu" || a.starts_with("--chip=") || a.starts_with("-mcpu=") {
+            match try_parse_common_flag(args, i, opts, mut pp_cfg, mut platform_explicit) {
+                .Matched { next_i, updated } => {
+                    opts = updated
+                    i = next_i
+                    continue
+                }
+                .Error => return 2
+                .Unmatched => ()
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: unknown argument for formats: `$a`")
+            return 2
+        }
+        i += 1
+    }
+    let spec = effective_chip_spec(opts)
+    let text = if want_json {
+        let j = format_quant_json(spec)
+        if j.ends_with("\n") { j } else { "$j\n" }
+    } else {
+        let t = format_quant_table(spec)
+        if t.ends_with("\n") { t } else { "$t\n" }
+    }
+    write_stdout_or_err(text)
+}
+
+/// Runs the `blood-metal analyze` subcommand (parsing `args` starting at index `1`).
+pub fn run_analyze_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let opts = Options.default()
+    let pp_cfg = PreprocessConfig.empty()
+    let platform_explicit = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return write_stdout_or_err(usage_text())
+        } else if a == "-o" || a == "--output" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires a file path")
+                return 2
+            }
+            output = .Some(args[i].clone())
+        } else {
+            match try_parse_common_flag(args, i, opts, mut pp_cfg, mut platform_explicit) {
+                .Matched { next_i, updated } => {
+                    opts = updated
+                    i = next_i
+                    continue
+                }
+                .Error => return 2
+                .Unmatched => {
+                    if a.starts_with("-") && a != "-" {
+                        std.sys.Stdio.eprintln("error: unknown flag `$a`")
+                        return 2
+                    } else if input.is_none() {
+                        input = .Some(a)
+                    } else {
+                        std.sys.Stdio.eprintln("error: unexpected extra argument `$a`")
+                        return 2
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    let .Some(in_path) = input else {
+        std.sys.Stdio.eprintln("error: missing input `.blood` file")
+        return 2
+    }
+
+    let src = try {
+        read_input(in_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to read `$path`: $kind")
+            return 1
+        }
+        Malformed { at } => {
+            std.sys.Stdio.eprintln("error: input `$in_path` is not valid UTF-8 (byte $at)")
+            return 1
+        }
+    }
+
+    let display_name = if in_path == "-" { "<stdin>" } else { in_path.clone() }
+    let pp = preprocess_with_fs(src, display_name, opts, pp_cfg)
+    let all_init = validate_options(opts)
+    for d in pp.diagnostics {
+        all_init.push(d.clone())
+    }
+    if has_errors(all_init) {
+        emit_cli_diagnostics(display_name, pp.source, pp.source_map, finalize_diagnostics(all_init, opts), opts.json_diagnostics)
+        return 1
+    }
+    let parsed = parse(pp.source)
+    for d in parsed.diagnostics {
+        all_init.push(d.clone())
+    }
+    if has_errors(all_init) {
+        emit_cli_diagnostics(display_name, pp.source, pp.source_map, finalize_diagnostics(all_init, opts), opts.json_diagnostics)
+        return 1
+    }
+    let checked = check_ast(move parsed.ast, move all_init, opts)
+    let diags = finalize_diagnostics(checked.diagnostics, opts)
+    emit_cli_diagnostics(display_name, pp.source, pp.source_map, diags, opts.json_diagnostics)
+    if has_errors(diags) {
+        return 1
+    }
+
+    let applied: Vec<str> = []
+    if opts.opt_level >= 1 {
+        applied = optimize_checked_with_report(mut checked)
+        let r_applied = optimize_render_checked(mut checked)
+        for item in r_applied {
+            applied.push(item.clone())
+        }
+    }
+    if opts.opt_level >= 2 {
+        let mem_applied = optimize_memory_checked(mut checked)
+        for item in mem_applied {
+            applied.push(item.clone())
+        }
+    }
+
+    let spec = effective_chip_spec(opts)
+    let reports = analyze_module_memory(checked, applied)
+    let out_text = if opts.json_diagnostics {
+        let j = format_mem_reports_json(reports, spec)
+        if j.ends_with("\n") { j } else { "$j\n" }
+    } else if opts.opt_report {
+        format_opt_report(reports, applied, spec)
+    } else {
+        format_mem_reports_text(reports, spec)
+    }
+
+    try {
+        write_output(output, out_text)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to write `$path`: $kind")
+            1
+        }
+    }
+}
+
+priv fn write_render_output(output: Option<str>, raw: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = if raw.ends_with("\n") { raw.clone() } else { "$raw\n" }
+    try {
+        write_output(output, text)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to write `$path`: $kind")
+            1
+        }
+    }
+}
+
+priv fn render_flag_takes_value(a: str) -> bool {
+    a == "--chip"
+        || a == "-mcpu"
+        || a == "--tile-budget"
+        || a == "--samples"
+        || a == "--std"
+        || a == "-D"
+        || a == "-I"
+        || a == "-gpu-family"
+        || a == "--gpu-family"
+        || a == "-arch"
+        || a == "--arch"
+        || a == "--deployment-target"
+        || a == "--platform"
+        || a == "-o"
+        || a == "--output"
+}
+
+/// Runs the `blood-metal render` subcommand (parsing `args` starting at index `1`).
+pub fn run_render_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let want_json = false
+    let pi: u64 = 1
+    while pi < args.len() {
+        let pa = args[pi].clone()
+        if render_flag_takes_value(pa) {
+            pi += 2
+            continue
+        }
+        if pa == "-h" || pa == "--help" {
+            return write_stdout_or_err(usage_text())
+        }
+        if pa == "--format=json" {
+            want_json = true
+        } else if pa == "--format=text" {
+            want_json = false
+        }
+        pi += 1
+    }
+
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let want_pixel_formats = false
+    let tile_budget_raw: Option<str> = .None
+    let samples: u64 = 1
+    let samples_explicit = false
+    let opts = Options { json_diagnostics: want_json, ..Options.default() }
+    let pp_cfg = PreprocessConfig.empty()
+    let platform_explicit = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--pixel-formats" {
+            want_pixel_formats = true
+        } else if a == "--tile-budget" || a.starts_with("--tile-budget=") {
+            let val = if a.starts_with("--tile-budget=") {
+                let s: view str = a[14..]
+                s.to_owned()
+            } else {
+                i += 1
+                if i >= args.len() {
+                    std.sys.Stdio.eprintln("error: `--tile-budget` requires `<fmt1,fmt2,...>`")
+                    return 2
+                }
+                args[i].clone()
+            }
+            tile_budget_raw = .Some(val)
+        } else if a == "--samples" || a.starts_with("--samples=") {
+            let val = if a.starts_with("--samples=") {
+                let s: view str = a[10..]
+                s.to_owned()
+            } else {
+                i += 1
+                if i >= args.len() {
+                    std.sys.Stdio.eprintln("error: `--samples` requires `1`, `2`, `4`, or `8`")
+                    return 2
+                }
+                args[i].clone()
+            }
+            let parsed_s: Option<u64> = try { .Some(std.num.parse_u64(val.trim())?) } catch {
+                Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            let .Some(sv) = parsed_s else {
+                std.sys.Stdio.eprintln("error: invalid `--samples` value `$val` (expected 1, 2, 4, or 8)")
+                return 2
+            }
+            if sv != 1 && sv != 2 && sv != 4 && sv != 8 {
+                std.sys.Stdio.eprintln("error: invalid `--samples` value `$val` (expected 1, 2, 4, or 8)")
+                return 2
+            }
+            samples = sv
+            samples_explicit = true
+        } else if a == "-o" || a == "--output" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: `$a` requires a file path")
+                return 2
+            }
+            output = .Some(args[i].clone())
+        } else {
+            match try_parse_common_flag(args, i, opts, mut pp_cfg, mut platform_explicit) {
+                .Matched { next_i, updated } => {
+                    opts = updated
+                    i = next_i
+                    continue
+                }
+                .Error => return 2
+                .Unmatched => {
+                    if a.starts_with("-") && a != "-" {
+                        std.sys.Stdio.eprintln("error: unknown flag `$a`")
+                        return 2
+                    } else if input.is_none() {
+                        input = .Some(a)
+                    } else {
+                        std.sys.Stdio.eprintln("error: unexpected extra argument `$a`")
+                        return 2
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    let mode_count: u64 = 0
+    if want_pixel_formats { mode_count += 1 }
+    if tile_budget_raw.is_some() { mode_count += 1 }
+    if input.is_some() { mode_count += 1 }
+    if mode_count > 1 {
+        std.sys.Stdio.eprintln("error: specify only one of `--pixel-formats`, `--tile-budget`, or an input `.blood` file")
+        return 2
+    }
+    if samples_explicit && tile_budget_raw.is_none() {
+        std.sys.Stdio.eprintln("error: --samples requires --tile-budget")
+        return 2
+    }
+
+    if want_pixel_formats {
+        let raw = if opts.json_diagnostics {
+            format_pixel_formats_json()
+        } else {
+            format_pixel_formats_table()
+        }
+        return write_render_output(output, raw)
+    }
+
+    if tile_budget_raw is .Some(spec_str) {
+        if spec_str.trim().is_empty() {
+            std.sys.Stdio.eprintln("error: `--tile-budget` requires a comma-separated list of pixel formats")
+            return 2
+        }
+        let fmts: Vec<str> = []
+        for part in spec_str.split(",") {
+            let trimmed = part.trim()
+            if trimmed.is_empty() {
+                std.sys.Stdio.eprintln("error: empty pixel format in `--tile-budget` (`$spec_str`)")
+                return 2
+            }
+            fmts.push(trimmed)
+        }
+        let chip = effective_chip_spec(opts)
+        let res = compute_tile_budget(fmts, samples, chip)
+        if !res.ok {
+            if opts.json_diagnostics {
+                let err_json = format_tile_budget_json(res, chip)
+                let line = if err_json.ends_with("\n") { err_json } else { "$err_json\n" }
+                let _ = write_stdout_or_err(line)
+            } else {
+                let msg = if res.error.is_empty() { "invalid tile budget specification" } else { res.error.clone() }
+                std.sys.Stdio.eprintln("error: $msg")
+            }
+            return 2
+        }
+        let raw = if opts.json_diagnostics {
+            format_tile_budget_json(res, chip)
+        } else {
+            format_tile_budget_text(res, chip)
+        }
+        return write_render_output(output, raw)
+    }
+
+    let .Some(in_path) = input else {
+        std.sys.Stdio.eprintln("error: missing input `.blood` file (or pass `--pixel-formats` / `--tile-budget`)")
+        return 2
+    }
+
+    let src = try {
+        read_input(in_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("error: failed to read `$path`: $kind")
+            return 1
+        }
+        Malformed { at } => {
+            std.sys.Stdio.eprintln("error: input `$in_path` is not valid UTF-8 (byte $at)")
+            return 1
+        }
+    }
+
+    let display_name = if in_path == "-" { "<stdin>" } else { in_path.clone() }
+    let pp = preprocess_with_fs(src, display_name, opts, pp_cfg)
+    let all_init = validate_options(opts)
+    for d in pp.diagnostics {
+        all_init.push(d.clone())
+    }
+    if has_errors(all_init) {
+        emit_cli_diagnostics(display_name, pp.source, pp.source_map, finalize_diagnostics(all_init, opts), opts.json_diagnostics)
+        return 1
+    }
+    let parsed = parse(pp.source)
+    for d in parsed.diagnostics {
+        all_init.push(d.clone())
+    }
+    if has_errors(all_init) {
+        emit_cli_diagnostics(display_name, pp.source, pp.source_map, finalize_diagnostics(all_init, opts), opts.json_diagnostics)
+        return 1
+    }
+    let checked = check_ast(move parsed.ast, move all_init, opts)
+    let diags = finalize_diagnostics(checked.diagnostics, opts)
+    emit_cli_diagnostics(display_name, pp.source, pp.source_map, diags, opts.json_diagnostics)
+    if has_errors(diags) {
+        return 1
+    }
+
+    if opts.opt_level >= 1 {
+        optimize_checked(mut checked)
+        let _ = optimize_render_checked(mut checked)
+    }
+    if opts.opt_level >= 2 {
+        let _ = optimize_memory_checked(mut checked)
+    }
+
+    let spec = effective_chip_spec(opts)
+    let reports = analyze_module_render(checked)
+    let raw = if opts.json_diagnostics {
+        format_render_reports_json(reports, spec)
+    } else {
+        format_render_reports_text(reports, spec)
+    }
+    write_render_output(output, raw)
+}

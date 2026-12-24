@@ -1,0 +1,1529 @@
+namespace blood_metal
+
+/// Output of the MSL C++17 preprocessor pass (MSL §1.5.3, §1.6.1–§1.6.2, §1.6.13).
+pub struct PreprocessResult {
+    pub source: str
+    pub pragmas: Vec<str>
+    pub diagnostics: Vec<Diagnostic>
+    pub included_files: Vec<str>
+    pub source_map: SourceMap = SourceMap.empty()
+}
+
+priv struct MacroDef {
+    is_fn: bool
+    is_variadic: bool = false
+    va_name: str = "__VA_ARGS__"
+    params: Vec<str>
+    body: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct CondFrame {
+    parent_active: bool
+    branch_active: bool
+    any_taken: bool
+    saw_else: bool
+    open_out_off: u64 = 0
+}
+
+priv struct Preprocessor {
+    macros: Map<str, MacroDef>
+    cond_stack: Vec<CondFrame>
+    once_files: Set<str>
+    imported_files: Set<str>
+    include_dirs: Vec<str>
+    virtual_files: Map<str, str>
+    allow_fs: bool
+    platform: Platform
+    out: std.bytes.Bytes
+    origins: Vec<LineOrigin>
+    pragmas: Vec<str>
+    diags: Vec<Diagnostic>
+    included_files: Vec<str>
+    cur_file: str
+    phys_file: str
+    cur_line: u64
+    depth: u64
+    in_import: bool = false
+}
+
+priv fn pp_push_newline(mut pp: Preprocessor, file: str, line: u64) {
+    pp.out.push_byte('\n')
+    pp.origins.push(LineOrigin { file: file.clone(), line })
+}
+
+priv fn pp_push_text(mut pp: Preprocessor, text: str, file: str, line: u64) {
+    pp.out.push_str(text)
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            pp.origins.push(LineOrigin { file: file.clone(), line })
+        }
+    }
+}
+
+priv fn pp_emit_line(mut pp: Preprocessor, text: str, file: str, line: u64) {
+    pp_push_text(mut pp, text, file, line)
+    pp_push_newline(mut pp, file, line)
+}
+
+priv fn pp_emit_blank_line(mut pp: Preprocessor, file: str, line: u64) {
+    pp_push_newline(mut pp, file, line)
+}
+
+priv fn pp_is_active(pp: Preprocessor) -> bool {
+    if pp.cond_stack.len() == 0 { return true }
+    let top = pp.cond_stack[pp.cond_stack.len() - 1]
+    top.parent_active && top.branch_active
+}
+
+priv fn pp_is_id_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn pp_is_id_cont(c: u8) -> bool {
+    pp_is_id_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn pp_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+priv fn pp_strip_line_comment(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    let in_str: u8 = 0
+    while i < n {
+        let c = line.byte(i)
+        if in_str != 0 {
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_str = c
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            let s: view str = line[0..i]
+            return s.to_owned()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn pp_escape_for_str(raw: str) -> str {
+    let t = raw.trim()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let i: u64 = 0
+    let prev_ws = false
+    while i < t.len() {
+        let c = t.byte(i)
+        if pp_is_space(c) {
+            if !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            prev_ws = false
+            if c == '\\' || c == '"' {
+                out.push_byte('\\')
+            }
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    bytes_into_text(move out)
+}
+
+priv fn pp_substitute_body(pp: Preprocessor, body: str, params: [str], is_variadic: bool, va_name: str, raw_args: [str], hiding: Set<str>) -> str {
+    let va_parts: Vec<str> = []
+    if is_variadic && raw_args.len() > params.len() {
+        for vi in params.len()..raw_args.len() {
+            va_parts.push(raw_args[vi].trim())
+        }
+    }
+    let va_raw = std.text.join(va_parts, ", ")
+    let va_nonempty = !va_raw.trim().is_empty()
+
+    let expanded = std.bytes.Bytes.new()
+    let n = body.len()
+    let i: u64 = 0
+    let in_str: u8 = 0
+    while i < n {
+        let c = body.byte(i)
+        if in_str != 0 {
+            expanded.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                expanded.push_byte(body.byte(i + 1))
+                i += 2
+                continue
+            }
+            if c == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_str = c
+            expanded.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && body.byte(i + 1) == '/' {
+            let rest: view str = body[i..n]
+            expanded.push_str(rest)
+            break
+        }
+        if c == '#' && i + 1 < n && body.byte(i + 1) == '#' {
+            // Token paste; also handle GNU/Clang `, ## __VA_ARGS__` eliding trailing comma when variadic args are empty.
+            let cur = bytes_into_text(move expanded)
+            let trimmed = cur.trim()
+            i += 2
+            while i < n && pp_is_space(body.byte(i)) { i += 1 }
+            let next_start = i
+            let next_end = i
+            while next_end < n && pp_is_id_cont(body.byte(next_end)) { next_end += 1 }
+            let next_id: view str = body[next_start..next_end]
+            expanded = std.bytes.Bytes.new()
+            if is_variadic && !va_nonempty && trimmed.ends_with(",") && next_id == va_name {
+                let without_comma: view str = trimmed[0..(trimmed.len() - 1)]
+                expanded.push_str(without_comma)
+                i = next_end
+            } else {
+                expanded.push_str(trimmed)
+            }
+            continue
+        }
+        if c == '#' {
+            // Stringify `#param` or `#__VA_ARGS__`
+            let j = i + 1
+            while j < n && pp_is_space(body.byte(j)) { j += 1 }
+            let start = j
+            while j < n && pp_is_id_cont(body.byte(j)) { j += 1 }
+            if j > start {
+                let pv: view str = body[start..j]
+                let pname = pv.to_owned()
+                if is_variadic && pname == va_name {
+                    expanded.push_str(pp_escape_for_str(va_raw))
+                    i = j
+                    continue
+                }
+                let pidx: Option<u64> = for k in 0..params.len() {
+                    if params[k] == pname { break .Some(k) }
+                } else { .None }
+                if pidx is .Some(pi) {
+                    let arg = if pi < raw_args.len() { raw_args[pi].clone() } else { "" }
+                    expanded.push_str(pp_escape_for_str(arg))
+                    i = j
+                    continue
+                }
+            }
+            expanded.push_byte(c)
+            i += 1
+            continue
+        }
+        if pp_is_id_start(c) {
+            // Respect Blood raw identifiers `r#name` without treating `#` as stringify.
+            if c == 'r' && i + 1 < n && body.byte(i + 1) == '#' {
+                expanded.push_str("r#")
+                i += 2
+                while i < n && pp_is_id_cont(body.byte(i)) {
+                    expanded.push_byte(body.byte(i))
+                    i += 1
+                }
+                continue
+            }
+            let start = i
+            i += 1
+            while i < n && pp_is_id_cont(body.byte(i)) { i += 1 }
+            let iv: view str = body[start..i]
+            let ident = iv.to_owned()
+            if is_variadic && ident == "__VA_OPT__" {
+                let j = i
+                while j < n && pp_is_space(body.byte(j)) { j += 1 }
+                if j < n && body.byte(j) == '(' {
+                    j += 1
+                    let cs = j
+                    let d: u64 = 1
+                    while j < n && d > 0 {
+                        if body.byte(j) == '(' { d += 1 }
+                        else if body.byte(j) == ')' { d -= 1 }
+                        if d > 0 { j += 1 }
+                    }
+                    let inner_v: view str = body[cs..j]
+                    if j < n && body.byte(j) == ')' { j += 1 }
+                    if va_nonempty {
+                        expanded.push_str(pp_substitute_body(pp, inner_v.to_owned(), params, is_variadic, va_name, raw_args, hiding))
+                    }
+                    i = j
+                    continue
+                }
+            }
+            if is_variadic && ident == va_name {
+                let k = i
+                while k < n && pp_is_space(body.byte(k)) { k += 1 }
+                let before_paste = k + 1 < n && body.byte(k) == '#' && body.byte(k + 1) == '#'
+                let p = start
+                while p > 0 && pp_is_space(body.byte(p - 1)) { p -= 1 }
+                let after_paste = p >= 2 && body.byte(p - 1) == '#' && body.byte(p - 2) == '#'
+                if before_paste || after_paste {
+                    expanded.push_str(va_raw)
+                } else {
+                    expanded.push_str(pp_expand_text(pp, va_raw, hiding, 0))
+                }
+                continue
+            }
+            let pidx: Option<u64> = for k in 0..params.len() {
+                if params[k] == ident { break .Some(k) }
+            } else { .None }
+            if pidx is .Some(pi) {
+                let raw = if pi < raw_args.len() { raw_args[pi].trim() } else { "" }
+                // Check if adjacent to `##` (if so, skip pre-expansion per C17 §16.3.1).
+                let k = i
+                while k < n && pp_is_space(body.byte(k)) { k += 1 }
+                let before_paste = k + 1 < n && body.byte(k) == '#' && body.byte(k + 1) == '#'
+                let p = start
+                while p > 0 && pp_is_space(body.byte(p - 1)) { p -= 1 }
+                let after_paste = p >= 2 && body.byte(p - 1) == '#' && body.byte(p - 2) == '#'
+                if before_paste || after_paste {
+                    expanded.push_str(raw)
+                } else {
+                    expanded.push_str(pp_expand_text(pp, raw, hiding, 0))
+                }
+            } else {
+                expanded.push_str(ident)
+            }
+            continue
+        }
+        expanded.push_byte(c)
+        i += 1
+    }
+    bytes_into_text(move expanded)
+}
+
+priv fn pp_expand_text(pp: Preprocessor, text: str, hiding: Set<str>, rec: u64) -> str {
+    if rec > 64 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0
+    let in_str: u8 = 0
+    while i < n {
+        let c = text.byte(i)
+        if in_str != 0 {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                out.push_byte(text.byte(i + 1))
+                i += 2
+                continue
+            }
+            if c == in_str { in_str = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            in_str = c
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            let rest: view str = text[i..n]
+            out.push_str(rest)
+            break
+        }
+        if pp_is_id_start(c) {
+            if c == 'r' && i + 1 < n && text.byte(i + 1) == '#' {
+                out.push_str("r#")
+                i += 2
+                while i < n && pp_is_id_cont(text.byte(i)) {
+                    out.push_byte(text.byte(i))
+                    i += 1
+                }
+                continue
+            }
+            let start = i
+            i += 1
+            while i < n && pp_is_id_cont(text.byte(i)) { i += 1 }
+            let iv: view str = text[start..i]
+            let ident = iv.to_owned()
+            if ident == "__LINE__" {
+                out.push_u64(pp.cur_line)
+                continue
+            }
+            if ident == "__FILE__" {
+                out.push_byte('"')
+                out.push_str(pp.cur_file.replace("\\", "\\\\").replace("\"", "\\\""))
+                out.push_byte('"')
+                continue
+            }
+            if !hiding.contains(ident) {
+                if pp.macros.lookup(ident) is .Some(mdef) {
+                    if !mdef.is_fn {
+                        let next_hide = hiding.clone()
+                        let _ = next_hide.insert(ident)
+                        out.push_str(pp_expand_text(pp, mdef.body, next_hide, rec + 1))
+                        continue
+                    }
+                    // Function-like macro invocation: skip horizontal whitespace before `(`.
+                    let j = i
+                    while j < n && pp_is_space(text.byte(j)) { j += 1 }
+                    if j < n && text.byte(j) == '(' {
+                        j += 1
+                        let args: Vec<str> = []
+                        let arg_start = j
+                        let pdepth: u64 = 1
+                        let astr: u8 = 0
+                        while j < n && pdepth > 0 {
+                            let ac = text.byte(j)
+                            if astr != 0 {
+                                if ac == '\\' && j + 1 < n { j += 2; continue }
+                                if ac == astr { astr = 0 }
+                                j += 1
+                                continue
+                            }
+                            if ac == '"' || ac == '\'' {
+                                astr = ac
+                            } else if ac == '(' {
+                                pdepth += 1
+                            } else if ac == ')' {
+                                pdepth -= 1
+                                if pdepth == 0 {
+                                    let av: view str = text[arg_start..j]
+                                    let as_str = av.to_owned()
+                                    if !(args.len() == 0 && mdef.params.len() == 0 && as_str.trim().is_empty()) {
+                                        args.push(as_str)
+                                    }
+                                    j += 1
+                                    break
+                                }
+                            } else if ac == ',' && pdepth == 1 {
+                                let av: view str = text[arg_start..j]
+                                args.push(av.to_owned())
+                                arg_start = j + 1
+                            }
+                            j += 1
+                        }
+                        if pdepth == 0 {
+                            let sub = pp_substitute_body(pp, mdef.body, mdef.params, mdef.is_variadic, mdef.va_name, args, hiding)
+                            let next_hide = hiding.clone()
+                            let _ = next_hide.insert(ident)
+                            out.push_str(pp_expand_text(pp, sub, next_hide, rec + 1))
+                            i = j
+                            continue
+                        }
+                    }
+                }
+            }
+            out.push_str(ident)
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    bytes_into_text(move out)
+}
+
+// --- `#if` / `#elif` constant-expression evaluator (C17 §16.1) ---
+
+priv struct IfEval {
+    s: str
+    pos: u64
+    err: Option<str>
+    depth: u64 = 0
+    too_deep: bool = false
+}
+
+priv fn ev_skip(mut ev: IfEval) {
+    while ev.pos < ev.s.len() && (pp_is_space(ev.s.byte(ev.pos)) || ev.s.byte(ev.pos) == '\n') {
+        ev.pos += 1
+    }
+}
+
+priv fn ev_peek(ev: IfEval, off: u64) -> u8 {
+    let idx = ev.pos + off
+    if idx < ev.s.len() { ev.s.byte(idx) } else { 0 }
+}
+
+priv fn ev_eat2(mut ev: IfEval, a: u8, b: u8) -> bool {
+    ev_skip(mut ev)
+    if ev_peek(ev, 0) == a && ev_peek(ev, 1) == b {
+        ev.pos += 2
+        true
+    } else {
+        false
+    }
+}
+
+priv fn ev_i64_min() -> i64 {
+    let m: i64 = -9223372036854775807
+    m - 1
+}
+
+priv fn ev_i64_wrap_neg(a: i64) -> i64 {
+    (a.to_u64() ^ std.u64.MAX).wrapping_add(1).to_i64()
+}
+
+priv fn ev_i64_wrap_add(a: i64, b: i64) -> i64 {
+    a.to_u64().wrapping_add(b.to_u64()).to_i64()
+}
+
+priv fn ev_i64_wrap_sub(a: i64, b: i64) -> i64 {
+    a.to_u64().wrapping_add(ev_i64_wrap_neg(b).to_u64()).to_i64()
+}
+
+priv fn ev_i64_wrap_mul(a: i64, b: i64) -> i64 {
+    a.to_u64().wrapping_mul(b.to_u64()).to_i64()
+}
+
+priv fn ev_parse_int(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.len() == 0 { return 0 }
+    let base: u64 = 10
+    let start: u64 = 0
+    if s.len() >= 2 && s.byte(0) == '0' {
+        let b1 = s.byte(1)
+        if b1 == 'x' || b1 == 'X' { base = 16; start = 2 }
+        else if b1 == 'b' || b1 == 'B' { base = 2; start = 2 }
+        else if b1 >= '0' && b1 <= '7' { base = 8; start = 1 }
+    }
+    let acc: u64 = 0
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == '_' || c == '\'' { continue }
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u64()
+        } else {
+            break
+        }
+        if d >= base { break }
+        if acc > (std.u64.MAX - d) / base {
+            acc = std.u64.MAX
+        } else {
+            acc = acc * base + d
+        }
+    }
+    acc.to_i64()
+}
+
+priv fn ev_primary(mut ev: IfEval) -> i64 {
+    if ev.too_deep { return 0 }
+    if ev.depth > 256 {
+        ev.too_deep = true
+        return 0
+    }
+    ev.depth += 1
+    let v = ev_primary_inner(mut ev)
+    ev.depth -= 1
+    v
+}
+
+priv fn ev_primary_inner(mut ev: IfEval) -> i64 {
+    ev_skip(mut ev)
+    if ev.pos >= ev.s.len() {
+        if ev.err.is_none() { ev.err = .Some("expected expression in `#if` directive") }
+        return 0
+    }
+    let c = ev_peek(ev, 0)
+    if c == '(' {
+        ev.pos += 1
+        let v = ev_ternary(mut ev)
+        ev_skip(mut ev)
+        if ev_peek(ev, 0) == ')' {
+            ev.pos += 1
+        } else if ev.err.is_none() {
+            ev.err = .Some("missing `)` in `#if` directive")
+        }
+        return v
+    }
+    if c == '\'' {
+        ev.pos += 1
+        let ch: i64 = 0
+        if ev.pos < ev.s.len() {
+            let b = ev_peek(ev, 0)
+            ev.pos += 1
+            if b == '\\' && ev.pos < ev.s.len() {
+                let e = ev_peek(ev, 0)
+                ev.pos += 1
+                ch = match e {
+                    'n' => 10
+                    'r' => 13
+                    't' => 9
+                    '0' => 0
+                    '\\' => 92
+                    '\'' => 39
+                    _ => e.to_i64()
+                }
+            } else {
+                ch = b.to_i64()
+            }
+        }
+        if ev_peek(ev, 0) == '\'' { ev.pos += 1 }
+        return ch
+    }
+    if c >= '0' && c <= '9' {
+        let start = ev.pos
+        while ev.pos < ev.s.len() && (pp_is_id_cont(ev_peek(ev, 0)) || ev_peek(ev, 0) == '\'') {
+            ev.pos += 1
+        }
+        let sv: view str = ev.s[start..ev.pos]
+        return ev_parse_int(sv.to_owned())
+    }
+    if pp_is_id_start(c) {
+        let start = ev.pos
+        while ev.pos < ev.s.len() && pp_is_id_cont(ev_peek(ev, 0)) { ev.pos += 1 }
+        let iv: view str = ev.s[start..ev.pos]
+        let ident = iv.to_owned()
+        if ident == "true" { return 1 }
+        return 0
+    }
+    if ev.err.is_none() { ev.err = .Some("unexpected token in `#if` expression") }
+    ev.pos += 1
+    0
+}
+
+priv fn ev_unary(mut ev: IfEval) -> i64 {
+    if ev.too_deep { return 0 }
+    if ev.depth > 256 {
+        ev.too_deep = true
+        return 0
+    }
+    ev.depth += 1
+    let v = ev_unary_inner(mut ev)
+    ev.depth -= 1
+    v
+}
+
+priv fn ev_unary_inner(mut ev: IfEval) -> i64 {
+    ev_skip(mut ev)
+    let c = ev_peek(ev, 0)
+    if c == '!' && ev_peek(ev, 1) != '=' {
+        ev.pos += 1
+        return if ev_unary(mut ev) == 0 { 1 } else { 0 }
+    }
+    if c == '~' {
+        ev.pos += 1
+        return ~ev_unary(mut ev)
+    }
+    if c == '+' && ev_peek(ev, 1) != '+' {
+        ev.pos += 1
+        return ev_unary(mut ev)
+    }
+    if c == '-' && ev_peek(ev, 1) != '-' {
+        ev.pos += 1
+        return ev_i64_wrap_neg(ev_unary(mut ev))
+    }
+    ev_primary(mut ev)
+}
+
+priv fn ev_mul(mut ev: IfEval) -> i64 {
+    let v = ev_unary(mut ev)
+    while true {
+        ev_skip(mut ev)
+        let c = ev_peek(ev, 0)
+        if c == '*' {
+            ev.pos += 1
+            v = ev_i64_wrap_mul(v, ev_unary(mut ev))
+        } else if c == '/' {
+            ev.pos += 1
+            let r = ev_unary(mut ev)
+            if r == 0 {
+                if ev.err.is_none() { ev.err = .Some("division by zero in `#if` expression") }
+                v = 0
+            } else if v == ev_i64_min() && r == -1 {
+                v = ev_i64_min()
+            } else {
+                v /= r
+            }
+        } else if c == '%' {
+            ev.pos += 1
+            let r = ev_unary(mut ev)
+            if r == 0 {
+                if ev.err.is_none() { ev.err = .Some("modulo by zero in `#if` expression") }
+                v = 0
+            } else if v == ev_i64_min() && r == -1 {
+                v = 0
+            } else {
+                v %= r
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_add(mut ev: IfEval) -> i64 {
+    let v = ev_mul(mut ev)
+    while true {
+        ev_skip(mut ev)
+        let c = ev_peek(ev, 0)
+        if c == '+' {
+            ev.pos += 1
+            v = ev_i64_wrap_add(v, ev_mul(mut ev))
+        } else if c == '-' {
+            ev.pos += 1
+            v = ev_i64_wrap_sub(v, ev_mul(mut ev))
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_shift(mut ev: IfEval) -> i64 {
+    let v = ev_add(mut ev)
+    while true {
+        if ev_eat2(mut ev, '<', '<') {
+            let r = ev_add(mut ev)
+            if r < 0 || r >= 64 {
+                v = 0
+            } else {
+                v = (v.to_u64() << r.to_u64()).to_i64()
+            }
+        } else if ev_eat2(mut ev, '>', '>') {
+            let r = ev_add(mut ev)
+            if r < 0 {
+                v = 0
+            } else if r >= 64 {
+                v = if v < 0 { -1 } else { 0 }
+            } else {
+                v = v >> r
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_rel(mut ev: IfEval) -> i64 {
+    let v = ev_shift(mut ev)
+    while true {
+        if ev_eat2(mut ev, '<', '=') {
+            v = if v <= ev_shift(mut ev) { 1 } else { 0 }
+        } else if ev_eat2(mut ev, '>', '=') {
+            v = if v >= ev_shift(mut ev) { 1 } else { 0 }
+        } else {
+            ev_skip(mut ev)
+            if ev_peek(ev, 0) == '<' && ev_peek(ev, 1) != '<' {
+                ev.pos += 1
+                v = if v < ev_shift(mut ev) { 1 } else { 0 }
+            } else if ev_peek(ev, 0) == '>' && ev_peek(ev, 1) != '>' {
+                ev.pos += 1
+                v = if v > ev_shift(mut ev) { 1 } else { 0 }
+            } else {
+                break
+            }
+        }
+    }
+    v
+}
+
+priv fn ev_eq(mut ev: IfEval) -> i64 {
+    let v = ev_rel(mut ev)
+    while true {
+        if ev_eat2(mut ev, '=', '=') {
+            v = if v == ev_rel(mut ev) { 1 } else { 0 }
+        } else if ev_eat2(mut ev, '!', '=') {
+            v = if v != ev_rel(mut ev) { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_bitand(mut ev: IfEval) -> i64 {
+    let v = ev_eq(mut ev)
+    while true {
+        ev_skip(mut ev)
+        if ev_peek(ev, 0) == '&' && ev_peek(ev, 1) != '&' {
+            ev.pos += 1
+            v = v & ev_eq(mut ev)
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_bitxor(mut ev: IfEval) -> i64 {
+    let v = ev_bitand(mut ev)
+    while true {
+        ev_skip(mut ev)
+        if ev_peek(ev, 0) == '^' {
+            ev.pos += 1
+            v = v ^ ev_bitand(mut ev)
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_bitor(mut ev: IfEval) -> i64 {
+    let v = ev_bitxor(mut ev)
+    while true {
+        ev_skip(mut ev)
+        if ev_peek(ev, 0) == '|' && ev_peek(ev, 1) != '|' {
+            ev.pos += 1
+            v = v | ev_bitxor(mut ev)
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn ev_and(mut ev: IfEval) -> i64 {
+    let v = ev_bitor(mut ev)
+    while ev_eat2(mut ev, '&', '&') {
+        let r = ev_bitor(mut ev)
+        v = if v != 0 && r != 0 { 1 } else { 0 }
+    }
+    v
+}
+
+priv fn ev_or(mut ev: IfEval) -> i64 {
+    let v = ev_and(mut ev)
+    while ev_eat2(mut ev, '|', '|') {
+        let r = ev_and(mut ev)
+        v = if v != 0 || r != 0 { 1 } else { 0 }
+    }
+    v
+}
+
+priv fn ev_ternary(mut ev: IfEval) -> i64 {
+    if ev.too_deep { return 0 }
+    if ev.depth > 256 {
+        ev.too_deep = true
+        return 0
+    }
+    ev.depth += 1
+    let v = ev_ternary_inner(mut ev)
+    ev.depth -= 1
+    v
+}
+
+priv fn ev_ternary_inner(mut ev: IfEval) -> i64 {
+    let c = ev_or(mut ev)
+    ev_skip(mut ev)
+    if ev_peek(ev, 0) == '?' {
+        ev.pos += 1
+        let t = ev_ternary(mut ev)
+        ev_skip(mut ev)
+        if ev_peek(ev, 0) == ':' {
+            ev.pos += 1
+        } else if ev.err.is_none() {
+            ev.err = .Some("expected `:` in `#if` ternary expression")
+        }
+        let e = ev_ternary(mut ev)
+        return if c != 0 { t } else { e }
+    }
+    c
+}
+
+priv fn pp_resolve_defined(pp: Preprocessor, expr: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        let c = expr.byte(i)
+        if pp_is_id_start(c) {
+            let start = i
+            i += 1
+            while i < n && pp_is_id_cont(expr.byte(i)) { i += 1 }
+            let iv: view str = expr[start..i]
+            let ident = iv.to_owned()
+            if ident == "defined" {
+                while i < n && pp_is_space(expr.byte(i)) { i += 1 }
+                let has_paren = i < n && expr.byte(i) == '('
+                if has_paren {
+                    i += 1
+                    while i < n && pp_is_space(expr.byte(i)) { i += 1 }
+                }
+                let ns = i
+                while i < n && pp_is_id_cont(expr.byte(i)) { i += 1 }
+                let nv: view str = expr[ns..i]
+                let target = nv.to_owned()
+                if has_paren {
+                    while i < n && pp_is_space(expr.byte(i)) { i += 1 }
+                    if i < n && expr.byte(i) == ')' { i += 1 }
+                }
+                let is_def = target == "__LINE__" || target == "__FILE__" || pp.macros.contains(target)
+                out.push_str(if is_def { "1" } else { "0" })
+                continue
+            }
+            out.push_str(ident)
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    bytes_into_text(move out)
+}
+
+priv fn pp_eval_if(mut pp: Preprocessor, raw_expr: str, line_offset: u64) -> bool {
+    let no_comment = pp_strip_line_comment(raw_expr)
+    let with_def = pp_resolve_defined(pp, no_comment)
+    let empty: Set<str> = Set.new()
+    let expanded = pp_expand_text(pp, with_def, empty, 0)
+    let ev = IfEval { s: expanded, pos: 0, err: .None, depth: 0, too_deep: false }
+    let val = ev_ternary(mut ev)
+    if ev.too_deep {
+        pp.diags.push(diag_error("pp_depth", "§1.5.3", Span.at(line_offset), "`#if` expression nesting exceeds maximum depth of 256"))
+        return false
+    }
+    if ev.err is .Some(msg) {
+        pp.diags.push(diag_error("pp_if_expr", "§1.5.3", Span.at(line_offset), msg))
+        return false
+    }
+    val != 0
+}
+
+priv fn pp_define_obj(mut pp: Preprocessor, name: str, body: str) {
+    pp.macros.insert(name.clone(), MacroDef { is_fn: false, params: [], body: body.clone() })
+}
+
+priv fn pp_define_target_conditionals(mut pp: Preprocessor) {
+    pp_define_obj(mut pp, "TARGET_OS_MAC", "1")
+    match pp.platform {
+        .IOS => {
+            pp_define_obj(mut pp, "TARGET_OS_OSX", "0")
+            pp_define_obj(mut pp, "TARGET_OS_IPHONE", "1")
+            pp_define_obj(mut pp, "TARGET_OS_IOS", "1")
+        }
+        _ => {
+            pp_define_obj(mut pp, "TARGET_OS_OSX", "1")
+            pp_define_obj(mut pp, "TARGET_OS_IPHONE", "0")
+            pp_define_obj(mut pp, "TARGET_OS_IOS", "0")
+        }
+    }
+    pp_define_obj(mut pp, "TARGET_OS_TV", "0")
+    pp_define_obj(mut pp, "TARGET_OS_MACCATALYST", "0")
+    pp_define_obj(mut pp, "TARGET_OS_SIMULATOR", "0")
+    pp_define_obj(mut pp, "TARGET_OS_VISION", "0")
+}
+
+priv fn pp_try_read(pp: Preprocessor, cand: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let norm = std.path.normalize(cand)
+    if pp.virtual_files.lookup(norm) is .Some(txt) {
+        return .Some((norm, txt))
+    }
+    if norm != cand {
+        if pp.virtual_files.lookup(cand) is .Some(txt) {
+            return .Some((norm, txt))
+        }
+    }
+    if pp.allow_fs {
+        let loaded: Option<str> = try {
+            if std.sys.Fs.exists(norm)? {
+                .Some(std.sys.Fs.read_text(norm)?)
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+            Malformed { .. } => .None
+        }
+        if loaded is .Some(txt) {
+            return .Some((norm, txt))
+        }
+    }
+    .None
+}
+
+priv fn pp_parse_dec_line(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (2147483647 - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    if acc == 0 { .None } else { .Some(acc) }
+}
+
+priv fn pp_unescape_line_file(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < raw.len() {
+            let nxt = raw.byte(i + 1)
+            if nxt == '\\' || nxt == '"' {
+                out.push_byte(nxt)
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    bytes_into_text(move out)
+}
+
+priv fn pp_handle_directive(mut pp: Preprocessor, rest: str, line_offset: u64) needs { std.sys.Fs } {
+    let trimmed = rest.trim()
+    if trimmed.is_empty() { return }
+    let i: u64 = 0
+    while i < trimmed.len() && pp_is_id_cont(trimmed.byte(i)) { i += 1 }
+    let dv: view str = trimmed[0..i]
+    let dir = dv.to_owned()
+    let tail_v: view str = if i < trimmed.len() { trimmed[i..] } else { "" }
+    let tail = tail_v.trim()
+
+    let parent_ok = pp_is_active(pp)
+    if dir == "ifdef" || dir == "ifndef" {
+        let name = pp_strip_line_comment(tail).trim()
+        let is_def = name == "__LINE__" || name == "__FILE__" || pp.macros.contains(name)
+        let cond = if dir == "ifdef" { is_def } else { !is_def }
+        let take = parent_ok && cond
+        pp.cond_stack.push(CondFrame { parent_active: parent_ok, branch_active: take, any_taken: take, saw_else: false, open_out_off: pp.out.len() })
+        return
+    }
+    if dir == "if" {
+        let cond = if parent_ok { pp_eval_if(mut pp, tail, line_offset) } else { false }
+        let take = parent_ok && cond
+        pp.cond_stack.push(CondFrame { parent_active: parent_ok, branch_active: take, any_taken: take, saw_else: false, open_out_off: pp.out.len() })
+        return
+    }
+    if dir == "elif" {
+        if pp.cond_stack.len() == 0 {
+            pp.diags.push(diag_error("pp_unexpected_elif", "§1.5.3", Span.at(line_offset), "`#elif` without matching `#if`"))
+            return
+        }
+        let idx = pp.cond_stack.len() - 1
+        let f = pp.cond_stack[idx]
+        if f.saw_else {
+            pp.diags.push(diag_error("pp_elif_after_else", "§1.5.3", Span.at(line_offset), "`#elif` after `#else`"))
+            return
+        }
+        let cond = if f.parent_active && !f.any_taken { pp_eval_if(mut pp, tail, line_offset) } else { false }
+        pp.cond_stack[idx] = CondFrame {
+            parent_active: f.parent_active
+            branch_active: cond
+            any_taken: f.any_taken || cond
+            saw_else: false
+            open_out_off: f.open_out_off
+        }
+        return
+    }
+    if dir == "else" {
+        if pp.cond_stack.len() == 0 {
+            pp.diags.push(diag_error("pp_unexpected_else", "§1.5.3", Span.at(line_offset), "`#else` without matching `#if`"))
+            return
+        }
+        let idx = pp.cond_stack.len() - 1
+        let f = pp.cond_stack[idx]
+        if f.saw_else {
+            pp.diags.push(diag_error("pp_duplicate_else", "§1.5.3", Span.at(line_offset), "duplicate `#else` directive"))
+            return
+        }
+        pp.cond_stack[idx] = CondFrame {
+            parent_active: f.parent_active
+            branch_active: f.parent_active && !f.any_taken
+            any_taken: true
+            saw_else: true
+            open_out_off: f.open_out_off
+        }
+        return
+    }
+    if dir == "endif" {
+        if pp.cond_stack.len() == 0 {
+            pp.diags.push(diag_error("pp_unexpected_endif", "§1.5.3", Span.at(line_offset), "`#endif` without matching `#if`"))
+            return
+        }
+        pp.cond_stack.truncate(pp.cond_stack.len() - 1)
+        return
+    }
+
+    if !parent_ok { return }
+
+    if dir == "define" {
+        let j: u64 = 0
+        while j < tail.len() && pp_is_id_cont(tail.byte(j)) { j += 1 }
+        if j == 0 {
+            pp.diags.push(diag_error("pp_define", "§1.5.3", Span.at(line_offset), "expected macro name after `#define`"))
+            return
+        }
+        let nv: view str = tail[0..j]
+        let name = nv.to_owned()
+        // Function-like iff `(` immediately follows `name` with no whitespace.
+        if j < tail.len() && tail.byte(j) == '(' {
+            j += 1
+            let params: Vec<str> = []
+            let is_variadic = false
+            let va_name: str = "__VA_ARGS__"
+            while j < tail.len() && tail.byte(j) != ')' {
+                let prev_j = j
+                while j < tail.len() && pp_is_space(tail.byte(j)) { j += 1 }
+                if j + 2 < tail.len() && tail.byte(j) == '.' && tail.byte(j + 1) == '.' && tail.byte(j + 2) == '.' {
+                    is_variadic = true
+                    va_name = "__VA_ARGS__"
+                    j += 3
+                    while j < tail.len() && tail.byte(j) != ')' { j += 1 }
+                    break
+                }
+                let ps = j
+                while j < tail.len() && pp_is_id_cont(tail.byte(j)) { j += 1 }
+                if j > ps {
+                    let pv: view str = tail[ps..j]
+                    let pname = pv.to_owned()
+                    if j + 2 < tail.len() && tail.byte(j) == '.' && tail.byte(j + 1) == '.' && tail.byte(j + 2) == '.' {
+                        is_variadic = true
+                        va_name = pname
+                        j += 3
+                        while j < tail.len() && tail.byte(j) != ')' { j += 1 }
+                        break
+                    }
+                    params.push(pname)
+                }
+                while j < tail.len() && pp_is_space(tail.byte(j)) { j += 1 }
+                if j < tail.len() && tail.byte(j) == ',' { j += 1 }
+                if j == prev_j {
+                    pp.diags.push(diag_error("pp_define", "§1.5.3", Span.at(line_offset), "unexpected character in `#define` parameter list"))
+                    return
+                }
+            }
+            if j < tail.len() && tail.byte(j) == ')' { j += 1 }
+            let bv: view str = if j < tail.len() { tail[j..] } else { "" }
+            let body = pp_strip_line_comment(bv.to_owned()).trim()
+            pp.macros.insert(name, MacroDef { is_fn: true, is_variadic, va_name, params, body })
+        } else {
+            let bv: view str = if j < tail.len() { tail[j..] } else { "" }
+            let body = pp_strip_line_comment(bv.to_owned()).trim()
+            pp.macros.insert(name, MacroDef { is_fn: false, params: [], body })
+        }
+        return
+    }
+    if dir == "undef" {
+        let name = pp_strip_line_comment(tail).trim()
+        let _ = pp.macros.remove(name)
+        return
+    }
+    if dir == "pragma" {
+        let pbody = pp_strip_line_comment(tail).trim()
+        if pbody == "once" {
+            let _ = pp.once_files.insert(pp.phys_file.clone())
+            return
+        }
+        let line_text = "#pragma $pbody"
+        pp.pragmas.push(line_text.clone())
+        let pfile = pp.cur_file.clone()
+        let pline = pp.cur_line
+        pp_push_text(mut pp, line_text, pfile, pline)
+        return
+    }
+    if dir == "error" {
+        pp.diags.push(diag_error("pp_error", "§1.5.3", Span.at(line_offset), "#error ${tail}"))
+        return
+    }
+    if dir == "warning" {
+        pp.diags.push(diag_warning("pp_warning", "§1.5.3", Span.at(line_offset), "#warning ${tail}"))
+        return
+    }
+    if dir == "line" {
+        let empty: Set<str> = Set.new()
+        let ltext = pp_expand_text(pp, pp_strip_line_comment(tail), empty, 0).trim()
+        let k: u64 = 0
+        while k < ltext.len() && !pp_is_space(ltext.byte(k)) { k += 1 }
+        let nv: view str = ltext[0..k]
+        let .Some(ln) = pp_parse_dec_line(nv.to_owned()) else {
+            pp.diags.push(diag_error("pp_line", "§1.5.3", Span.at(line_offset), "`#line` requires a base-10 line number in 1..=2147483647"))
+            return
+        }
+        pp.cur_line = ln - 1
+        while k < ltext.len() && pp_is_space(ltext.byte(k)) { k += 1 }
+        if k < ltext.len() {
+            let fv_raw: view str = ltext[k..]
+            let fstr = fv_raw.trim()
+            if fstr.starts_with("\"") && fstr.ends_with("\"") && fstr.len() >= 2 {
+                let fv: view str = fstr[1..(fstr.len() - 1)]
+                pp.cur_file = pp_unescape_line_file(fv.to_owned())
+            }
+        }
+        return
+    }
+    if dir == "include" {
+        if pp.depth >= 64 {
+            pp.diags.push(diag_error("pp_include_depth", "§1.5.3", Span.at(line_offset), "`#include` nesting depth exceeds 64 (possible cyclic include)"))
+            return
+        }
+        let empty: Set<str> = Set.new()
+        let exp = pp_expand_text(pp, pp_strip_line_comment(tail), empty, 0).trim()
+        if exp == "<TargetConditionals.h>" {
+            pp_define_target_conditionals(mut pp)
+            return
+        }
+        if exp.starts_with("\"") && exp.ends_with("\"") && exp.len() >= 2 {
+            let pv: view str = exp[1..(exp.len() - 1)]
+            let rel = pv.to_owned()
+            let found: Option<(str, str)> = pp_resolve_quoted_file(pp, rel)
+            let .Some(hit) = found else {
+                pp.diags.push(diag_error("pp_include_not_found", "§1.6.1", Span.at(line_offset), "could not find `#include \"$rel\"`"))
+                return
+            }
+            if pp.once_files.contains(hit.0) { return }
+            pp.included_files.push(hit.0.clone())
+            let saved_file = pp.cur_file.clone()
+            let saved_phys = pp.phys_file.clone()
+            let saved_line = pp.cur_line
+            let saved_in_import = pp.in_import
+            pp.cur_file = hit.0.clone()
+            pp.phys_file = hit.0
+            pp.cur_line = 0
+            pp.in_import = false
+            pp.depth += 1
+            pp_process_buffer(mut pp, hit.1)
+            pp.depth -= 1
+            pp.cur_file = saved_file
+            pp.phys_file = saved_phys
+            pp.cur_line = saved_line
+            pp.in_import = saved_in_import
+            return
+        }
+        if exp.starts_with("<") && exp.ends_with(">") {
+            // Standard Metal headers are injected automatically by `emit_msl`.
+            return
+        }
+        pp.diags.push(diag_error("pp_include_syntax", "§1.5.3", Span.at(line_offset), "expected `\"file\"` or `<header>` after `#include`"))
+        return
+    }
+    pp.diags.push(diag_error("pp_directive", "§1.5.3", Span.at(line_offset), "unknown preprocessor directive `#$dir`"))
+}
+
+priv fn pp_resolve_quoted_file(pp: Preprocessor, rel: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let is_abs = rel.starts_with("/")
+    if is_abs {
+        if pp_try_read(pp, rel) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    let pdir_opt: Option<str> = try { .Some(std.path.parent(pp.phys_file)?) } catch { NotFound { .. } => .None }
+    if pdir_opt is .Some(base) && !base.is_empty() {
+        if pp_try_read(pp, std.path.join(base, rel)) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    if pp.cur_file != pp.phys_file {
+        let cdir_opt: Option<str> = try { .Some(std.path.parent(pp.cur_file)?) } catch { NotFound { .. } => .None }
+        if cdir_opt is .Some(base) && !base.is_empty() {
+            if pp_try_read(pp, std.path.join(base, rel)) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+    for idir in pp.include_dirs {
+        if pp_try_read(pp, std.path.join(idir, rel)) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    if !is_abs {
+        if pp_try_read(pp, rel) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+priv fn pp_is_import_stmt(trimmed: str) -> bool {
+    if !trimmed.starts_with("import") || trimmed.len() <= 6 { return false }
+    if !pp_is_space(trimmed.byte(6)) { return false }
+    let j: u64 = 6
+    while j < trimmed.len() && pp_is_space(trimmed.byte(j)) { j += 1 }
+    j < trimmed.len() && trimmed.byte(j) == '"'
+}
+
+priv fn pp_handle_import(mut pp: Preprocessor, trimmed: str, line_offset: u64, orig_file: str, start_line: u64, emit_nl: bool) needs { std.sys.Fs } {
+    let no_comment = pp_strip_line_comment(trimmed).trim()
+    let after_kw_v: view str = no_comment[6..]
+    let after_kw = after_kw_v.trim()
+    let rel_opt: Option<str> = .None
+    if after_kw.starts_with("\"") {
+        let q: u64 = 1
+        let close_idx: Option<u64> = .None
+        while q < after_kw.len() {
+            let ch = after_kw.byte(q)
+            if ch == '\\' && q + 1 < after_kw.len() {
+                q += 2
+                continue
+            }
+            if ch == '"' {
+                close_idx = .Some(q)
+                break
+            }
+            q += 1
+        }
+        if close_idx is .Some(ci) {
+            let rest_v: view str = if ci + 1 < after_kw.len() { after_kw[(ci + 1)..] } else { "" }
+            let rest_t = rest_v.trim()
+            if rest_t.is_empty() || rest_t == ";" {
+                let pv: view str = after_kw[1..ci]
+                rel_opt = .Some(pv.to_owned())
+            }
+        }
+    }
+    let .Some(rel) = rel_opt else {
+        pp.diags.push(diag_error("pp_import_syntax", "", Span.at(line_offset), "expected `\"file\"` after `import`"))
+        if emit_nl {
+            pp_emit_blank_line(mut pp, orig_file, start_line)
+        } else {
+            pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+        }
+        return
+    }
+    if pp.depth > 32 {
+        pp.diags.push(diag_error("pp_import_depth", "", Span.at(line_offset), "`import` nesting depth exceeds 32 (possible cyclic import)"))
+        if emit_nl {
+            pp_emit_blank_line(mut pp, orig_file, start_line)
+        } else {
+            pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+        }
+        return
+    }
+    let .Some(hit) = pp_resolve_quoted_file(pp, rel) else {
+        pp.diags.push(diag_error("pp_import_not_found", "", Span.at(line_offset), "could not find `import \"$rel\"`"))
+        if emit_nl {
+            pp_emit_blank_line(mut pp, orig_file, start_line)
+        } else {
+            pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+        }
+        return
+    }
+    let norm_hit = std.path.normalize(hit.0)
+    if pp.imported_files.contains(hit.0) || pp.imported_files.contains(norm_hit) {
+        if emit_nl {
+            pp_emit_blank_line(mut pp, orig_file, start_line)
+        } else {
+            pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+        }
+        return
+    }
+    let _ = pp.imported_files.insert(hit.0.clone())
+    let _ = pp.imported_files.insert(norm_hit)
+    let already_inc = for inc in pp.included_files {
+        if inc == hit.0 { break true }
+    } else { false }
+    if !already_inc {
+        pp.included_files.push(hit.0.clone())
+    }
+    pp_emit_blank_line(mut pp, orig_file, start_line)
+    let saved_file = pp.cur_file.clone()
+    let saved_phys = pp.phys_file.clone()
+    let saved_line = pp.cur_line
+    let saved_in_import = pp.in_import
+    pp.cur_file = hit.0.clone()
+    pp.phys_file = hit.0
+    pp.cur_line = 0
+    pp.in_import = true
+    pp.depth += 1
+    pp_process_buffer(mut pp, hit.1)
+    pp.depth -= 1
+    pp.cur_file = saved_file
+    pp.phys_file = saved_phys
+    pp.cur_line = saved_line
+    pp.in_import = saved_in_import
+}
+
+priv fn pp_process_buffer(mut pp: Preprocessor, src: str) needs { std.sys.Fs } {
+    let lines = src.split("\n")
+    let entry_depth = pp.cond_stack.len()
+    let i: u64 = 0
+    let num_lines = lines.len()
+    while i < num_lines {
+        let out_off = pp.out.len()
+        let raw = lines[i].clone()
+        let orig_file = pp.cur_file.clone()
+        pp.cur_line += 1
+        let start_line = pp.cur_line
+        let joined: u64 = 0
+        // Handle trailing `\` line continuation (C17 §5.1.1.2 phase 2).
+        while i + 1 < num_lines {
+            let no_cr = if raw.ends_with("\r") {
+                let s: view str = raw[0..(raw.len() - 1)]
+                s.to_owned()
+            } else { raw.clone() }
+            if no_cr.ends_with("\\") && !no_cr.ends_with("\\\\") {
+                let prefix: view str = no_cr[0..(no_cr.len() - 1)]
+                let next_line = lines[i + 1].clone()
+                raw = "${prefix}${next_line}"
+                i += 1
+                joined += 1
+                pp.cur_line += 1
+            } else {
+                break
+            }
+        }
+        let emit_nl = i + 1 < num_lines || pp.depth > 0
+        let trimmed = raw.trim()
+        if trimmed.starts_with("#") {
+            let rest: view str = trimmed[1..]
+            pp_handle_directive(mut pp, rest.to_owned(), out_off)
+            if emit_nl {
+                pp_emit_blank_line(mut pp, orig_file, start_line)
+            } else {
+                pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+            }
+        } else if pp_is_active(pp) && pp_is_import_stmt(trimmed) {
+            pp_handle_import(mut pp, trimmed, out_off, orig_file, start_line, emit_nl)
+        } else if pp_is_active(pp) && pp.in_import && (trimmed.starts_with("namespace ") || trimmed.starts_with("namespace\t")) {
+            let nc = pp_strip_line_comment(trimmed)
+            let semi_pos: Option<u64> = try { .Some(nc.find(";")?) } catch { NotFound { .. } => .None }
+            let after_ns = if semi_pos is .Some(sp) && sp + 1 < nc.len() {
+                let av: view str = nc[(sp + 1)..]
+                av.to_owned()
+            } else {
+                ""
+            }
+            if !after_ns.trim().is_empty() {
+                let empty: Set<str> = Set.new()
+                let expanded = pp_expand_text(pp, after_ns, empty, 0)
+                if emit_nl {
+                    pp_emit_line(mut pp, expanded, orig_file, start_line)
+                } else {
+                    pp_push_text(mut pp, expanded, orig_file, start_line)
+                    pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+                }
+            } else if emit_nl {
+                pp_emit_blank_line(mut pp, orig_file, start_line)
+            } else {
+                pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+            }
+        } else if pp_is_active(pp) {
+            let empty: Set<str> = Set.new()
+            let expanded = pp_expand_text(pp, raw, empty, 0)
+            if emit_nl {
+                pp_emit_line(mut pp, expanded, orig_file, start_line)
+            } else {
+                pp_push_text(mut pp, expanded, orig_file, start_line)
+                pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+            }
+        } else if emit_nl {
+            pp_emit_blank_line(mut pp, orig_file, start_line)
+        } else {
+            pp.origins.push(LineOrigin { file: orig_file.clone(), line: start_line })
+        }
+        if emit_nl {
+            for ji in 0..joined {
+                pp_emit_blank_line(mut pp, orig_file, start_line + 1 + ji)
+            }
+        }
+        i += 1
+    }
+    if pp.cond_stack.len() > entry_depth {
+        let top = pp.cond_stack[pp.cond_stack.len() - 1]
+        pp.diags.push(diag_error("pp_unterminated_if", "§1.5.3", Span.at(top.open_out_off), "unterminated `#if`/`#ifdef`/`#ifndef` directive"))
+        pp.cond_stack.truncate(entry_depth)
+    }
+}
+
+priv fn pp_make(file_name: str, opts: Options, cfg: PreprocessConfig, allow_fs: bool) -> Preprocessor {
+    let imported_files: Set<str> = Set.new()
+    let _ = imported_files.insert(file_name.clone())
+    let _ = imported_files.insert(std.path.normalize(file_name))
+    let pp = Preprocessor {
+        macros: Map.new()
+        cond_stack: []
+        once_files: Set.new()
+        imported_files
+        include_dirs: cfg.include_dirs.clone()
+        virtual_files: cfg.virtual_files.clone()
+        allow_fs
+        platform: opts.platform
+        out: std.bytes.Bytes.new()
+        origins: []
+        pragmas: []
+        diags: []
+        included_files: []
+        cur_file: file_name.clone()
+        phys_file: file_name.clone()
+        cur_line: 0
+        depth: 0
+        in_import: false
+    }
+    // Predefined macros per MSL §1.6.2.
+    pp_define_obj(mut pp, "__METAL_VERSION__", "${opts.version.code()}")
+    if opts.version.at_least(.Metal3_0) {
+        pp_define_obj(mut pp, "__METAL__", "1")
+    }
+    match opts.platform {
+        .MacOS => pp_define_obj(mut pp, "__METAL_MACOS__", "1")
+        .IOS => pp_define_obj(mut pp, "__METAL_IOS__", "1")
+        .Unified => pp_define_obj(mut pp, "__METAL_COMMON__", "1")
+    }
+    if opts.math_mode is .Fast {
+        pp_define_obj(mut pp, "__FAST_MATH__", "1")
+    }
+    // Deployment target macro used by MetalPerformancePrimitives (`MPPTensorOpsAvailability.h`).
+    pp_define_obj(mut pp, "__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__", "${opts.deployment_os_version}")
+    if opts.gpu_family.raw_value() is .Some(raw_fam) {
+        pp_define_obj(mut pp, "BLOOD_METAL_GPU_FAMILY_RAW", "$raw_fam")
+        if opts.gpu_family is .Apple(gen) {
+            pp_define_obj(mut pp, "BLOOD_METAL_GPU_FAMILY_APPLE", "$gen")
+        }
+    }
+    // Exact `__HAVE_*` feature-test macros matching GPUCompiler 32023 `metal_config`.
+    define_metal_config_macros(mut pp, opts)
+    for def in cfg.defines {
+        pp_define_obj(mut pp, def.0, def.1)
+    }
+    pp
+}
+
+/// Runs the MSL preprocessor with filesystem `#include` resolution enabled.
+pub fn preprocess_with_fs(src: str, file_name: str, opts: Options, cfg: PreprocessConfig) -> PreprocessResult needs { std.sys.Fs } {
+    if !src.contains("#") && cfg.defines.len() == 0
+        && !src.contains("__METAL") && !src.contains("__LINE__")
+        && !src.contains("__FILE__") && !src.contains("__FAST_MATH__")
+        && !src.contains("__HAVE_") && !src.contains("__ENVIRONMENT_")
+        && !src.contains("BLOOD_METAL_") && !src.contains("import")
+    {
+        return PreprocessResult { source: src.clone(), pragmas: [], diagnostics: [], included_files: [], source_map: SourceMap.for_file(file_name) }
+    }
+    let pp = pp_make(file_name, opts, cfg, true)
+    pp_process_buffer(mut pp, src)
+    PreprocessResult {
+        source: bytes_into_text(move pp.out)
+        pragmas: pp.pragmas
+        diagnostics: pp.diags
+        included_files: pp.included_files
+        source_map: SourceMap { origins: pp.origins }
+    }
+}
+
+/// Runs the MSL preprocessor without filesystem access (resolves `cfg.virtual_files` and `<TargetConditionals.h>`).
+pub fn preprocess(src: str, file_name: str, opts: Options, cfg: PreprocessConfig) -> PreprocessResult {
+    if !src.contains("#") && cfg.defines.len() == 0
+        && !src.contains("__METAL") && !src.contains("__LINE__")
+        && !src.contains("__FILE__") && !src.contains("__FAST_MATH__")
+        && !src.contains("__HAVE_") && !src.contains("__ENVIRONMENT_")
+        && !src.contains("BLOOD_METAL_") && !src.contains("import")
+    {
+        return PreprocessResult { source: src.clone(), pragmas: [], diagnostics: [], included_files: [], source_map: SourceMap.for_file(file_name) }
+    }
+    provide { std.sys.MemFs } {
+        let pp = pp_make(file_name, opts, cfg, false)
+        pp_process_buffer(mut pp, src)
+        PreprocessResult {
+            source: bytes_into_text(move pp.out)
+            pragmas: pp.pragmas
+            diagnostics: pp.diags
+            included_files: pp.included_files
+            source_map: SourceMap { origins: pp.origins }
+        }
+    }
+}

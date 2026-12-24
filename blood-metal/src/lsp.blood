@@ -1,0 +1,1831 @@
+namespace blood_metal
+
+/// In-memory session state for the minimal `blood-metal` stdio LSP server.
+pub struct LspState {
+    pub docs: Map<str, str>
+    pub shutdown: bool
+    pub exited: bool
+}
+
+/// Creates a fresh LSP session with no open documents.
+pub fn LspState.new() -> LspState {
+    LspState {
+        docs: Map.new()
+        shutdown: false
+        exited: false
+    }
+}
+
+priv struct LspHoverToken {
+    offset: u64
+    is_attr: bool
+    ident: Option<str>
+}
+
+priv fn lsp_infer_options(text: str) -> Options {
+    if text.contains("Tensor")
+        || text.contains("tensor")
+        || text.contains("MatMul2d")
+        || text.contains("Conv2d")
+        || text.contains("bf16")
+        || text.contains("block_read")
+        || text.contains("persistent")
+        || text.contains("Generic")
+        || text.contains("CooperativeTensor")
+        || text.contains("__METAL_VERSION__ >= 400")
+    {
+        Options.default().with_version(.Metal4_1)
+    } else {
+        Options.default().with_version(.Metal3_2)
+    }
+}
+
+priv fn lsp_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn lsp_percent_decode(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let changed = false
+    while i < n {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < n {
+            if lsp_hex_val(s.byte(i + 1)) is .Some(hi) {
+                if lsp_hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if !changed {
+        return s.clone()
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn lsp_uri_display_name(uri: str) -> str {
+    if uri.starts_with("file://") {
+        let raw_path: str = if uri.starts_with("file://localhost/") {
+            let tail: view str = uri[16..]
+            tail.to_owned()
+        } else {
+            let tail: view str = uri[7..]
+            tail.to_owned()
+        }
+        lsp_percent_decode(raw_path)
+    } else {
+        uri.clone()
+    }
+}
+
+priv fn lsp_is_ident_cont(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn lsp_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn lsp_span_contains(sp: Span, offset: u64) -> bool {
+    sp.start <= offset && offset < sp.end
+}
+
+priv fn lsp_safe_lexeme(src: str, tok: Token) -> Option<str> {
+    if tok.span.start > tok.span.end || tok.span.end > src.len() {
+        return .None
+    }
+    if !src.is_char_boundary(tok.span.start) || !src.is_char_boundary(tok.span.end) {
+        return .None
+    }
+    .Some(token_lexeme(src, tok))
+}
+
+priv fn lsp_is_word_kind(k: TokenKind) -> bool {
+    match k {
+        .Ident
+        | .KwNamespace
+        | .KwPub
+        | .KwPriv
+        | .KwFn
+        | .KwStruct
+        | .KwEnum
+        | .KwType
+        | .KwConst
+        | .KwLet
+        | .KwMut
+        | .KwMove
+        | .KwIf
+        | .KwElse
+        | .KwFor
+        | .KwIn
+        | .KwWhile
+        | .KwLoop
+        | .KwMatch
+        | .KwReturn
+        | .KwBreak
+        | .KwContinue
+        | .KwTrue
+        | .KwFalse => true
+        _ => false
+    }
+}
+
+priv fn lsp_pos_to_offset(src: str, target_line: u64, target_char: u64) -> u64 {
+    let n = src.len()
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < n && line < target_line {
+        if src.byte(i) == '\n' {
+            line += 1
+        }
+        i += 1
+    }
+    if line < target_line {
+        return n
+    }
+    let col: u64 = 0
+    while i < n && col < target_char {
+        let c = src.byte(i)
+        if c == '\n' || c == '\r' {
+            break
+        }
+        if c < 128 {
+            i += 1
+            col += 1
+        } else {
+            let step = std.text.scalar_len(c)
+            let adv: u64 = if step == 0 { 1 } else { step }
+            if adv > n - i {
+                break
+            }
+            let units: u64 = if adv >= 4 { 2 } else { 1 }
+            if col + units > target_char {
+                break
+            }
+            i += adv
+            col += units
+        }
+    }
+    i
+}
+
+priv fn lsp_offset_to_line_utf16(src: str, offset: u64) -> (u64, u64) {
+    let limit = if offset > src.len() { src.len() } else { offset }
+    let line: u64 = 0
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            col = 0
+            i += 1
+        } else if b < 0x80 {
+            col += 1
+            i += 1
+        } else if b >= 0xC0 && b < 0xE0 {
+            let step: u64 = if limit - i < 2 { limit - i } else { 2 }
+            col += 1
+            i += step
+        } else if b >= 0xE0 && b < 0xF0 {
+            let step: u64 = if limit - i < 3 { limit - i } else { 3 }
+            col += 1
+            i += step
+        } else if b >= 0xF0 {
+            let step: u64 = if limit - i < 4 { limit - i } else { 4 }
+            col += 2
+            i += step
+        } else {
+            col += 1
+            i += 1
+        }
+    }
+    (line, col)
+}
+
+priv fn lsp_find_hover_token(src: str, offset: u64) -> LspHoverToken {
+    let lexed = lex(src)
+    let toks = lexed.tokens
+    let n = toks.len()
+    let exact: Option<u64> = for i in 0..n {
+        let t = toks[i]
+        if !(t.kind is .Eof) && t.span.start <= offset && offset < t.span.end {
+            break .Some(i)
+        }
+    } else { .None }
+    let idx_opt: Option<u64> = if exact.is_some() {
+        exact
+    } else if offset > 0 {
+        for i in 0..n {
+            let t = toks[i]
+            if !(t.kind is .Eof) && t.span.start < offset && offset == t.span.end {
+                break .Some(i)
+            }
+        } else { .None }
+    } else {
+        .None
+    }
+
+    let .Some(idx) = idx_opt else {
+        return LspHoverToken { offset, is_attr: false, ident: .None }
+    }
+    let tok = toks[idx]
+    if (tok.kind is .At) && idx + 1 < n {
+        let next = toks[idx + 1]
+        if lsp_is_word_kind(next.kind) {
+            return LspHoverToken {
+                offset: next.span.start
+                is_attr: true
+                ident: lsp_safe_lexeme(src, next)
+            }
+        }
+    }
+    let is_attr = (idx > 0 && (toks[idx - 1].kind is .At))
+        || (tok.span.start > 0 && tok.span.start <= src.len() && src.byte(tok.span.start - 1) == '@')
+    let ident: Option<str> = if is_attr && lsp_is_word_kind(tok.kind) {
+        lsp_safe_lexeme(src, tok)
+    } else if tok.kind is .Ident {
+        lsp_safe_lexeme(src, tok)
+    } else {
+        .None
+    }
+    LspHoverToken {
+        offset: tok.span.start
+        is_attr
+        ident
+    }
+}
+
+priv fn lsp_is_json_object(root: std.json.Cursor) -> bool {
+    try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn lsp_get_id(root: std.json.Cursor) -> Option<str> {
+    try {
+        let id_c = root.field("id")?
+        match id_c.kind()? {
+            .Str => {
+                let s = id_c.as_str()?
+                let b = std.bytes.Bytes.new()
+                diag_json_str(mut b, s)
+                .Some(bytes_into_text(move b))
+            }
+            .Number => {
+                let as_i: Option<i64> = try { .Some(id_c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+                if as_i is .Some(v) {
+                    let b = std.bytes.Bytes.new()
+                    b.push_i64(v)
+                    .Some(bytes_into_text(move b))
+                } else {
+                    let u = id_c.as_u64()?
+                    let b = std.bytes.Bytes.new()
+                    b.push_u64(u)
+                    .Some(bytes_into_text(move b))
+                }
+            }
+            .Null => .Some("null")
+            _ => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn lsp_get_method(root: std.json.Cursor) -> Option<str> {
+    try {
+        let m_c = root.field("method")?
+        .Some(m_c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn lsp_get_td_uri(root: std.json.Cursor) -> Option<str> {
+    try {
+        let params = root.field("params")?
+        let td = params.field("textDocument")?
+        let uri_c = td.field("uri")?
+        .Some(uri_c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn lsp_get_td_text(root: std.json.Cursor) -> Option<str> {
+    try {
+        let params = root.field("params")?
+        let td = params.field("textDocument")?
+        let txt_c = td.field("text")?
+        .Some(txt_c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn lsp_get_last_change_text(root: std.json.Cursor) -> Option<str> {
+    try {
+        let params = root.field("params")?
+        let changes = params.field("contentChanges")?
+        if !(changes.kind()? is .Array) {
+            .None
+        } else {
+            let last_text: Option<str> = .None
+            let idx: u64 = 0
+            while true {
+                let step: (bool, Option<str>) = try {
+                    let entry = changes.index(idx)?
+                    let txt_opt: Option<str> = try {
+                        let txt_c = entry.field("text")?
+                        .Some(txt_c.as_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    (true, txt_opt)
+                } catch {
+                    std.json.Bad { .. } => (false, .None)
+                }
+                if !step.0 { break }
+                last_text = step.1
+                idx += 1
+            }
+            last_text
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn lsp_get_position(root: std.json.Cursor) -> Option<(u64, u64)> {
+    try {
+        let params = root.field("params")?
+        let pos = params.field("position")?
+        let line_c = pos.field("line")?
+        let ch_c = pos.field("character")?
+        let line = line_c.as_u64()?
+        let ch = ch_c.as_u64()?
+        .Some((line, ch))
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn lsp_error_response(id_json: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    diag_json_str(mut out, message)
+    out.push_str("}}")
+    bytes_into_text(move out)
+}
+
+priv fn lsp_publish_empty_diagnostics(uri: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    diag_json_str(mut out, uri)
+    out.push_str(",\"diagnostics\":[]}}")
+    bytes_into_text(move out)
+}
+
+priv fn lsp_publish_diagnostics(uri: str, text: str) -> str {
+    let display_name = lsp_uri_display_name(uri)
+    let opts = lsp_infer_options(text)
+    let empty_pipes: Vec<PipelineCheck> = []
+    let res = compile_full(text, display_name, opts, PreprocessConfig.empty(), empty_pipes)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    diag_json_str(mut out, uri)
+    out.push_str(",\"diagnostics\":[")
+    let first = true
+    for d in res.diagnostics {
+        if !first { out.push_byte(',') }
+        first = false
+        let lc_start = lsp_offset_to_line_utf16(res.preprocessed, d.span.start)
+        let orig_start = res.source_map.resolve(lc_start.0 + 1, display_name)
+        let lc_end = if d.span.end > d.span.start {
+            lsp_offset_to_line_utf16(res.preprocessed, d.span.end)
+        } else {
+            lc_start
+        }
+        let orig_end = res.source_map.resolve(lc_end.0 + 1, display_name)
+        let s_line: u64 = if orig_start.line > 0 { orig_start.line - 1 } else { 0 }
+        let s_char: u64 = lc_start.1
+        let e_line_raw: u64 = if orig_end.line > 0 { orig_end.line - 1 } else { 0 }
+        let e_char_raw: u64 = lc_end.1
+        let e_line = if e_line_raw < s_line { s_line } else { e_line_raw }
+        let e_char = if e_line == s_line && e_char_raw < s_char { s_char } else { e_char_raw }
+        let sev: u64 = match d.severity {
+            .Error => 1
+            .Warning => 2
+        }
+
+        out.push_str("{\"range\":{\"start\":{\"line\":")
+        out.push_u64(s_line)
+        out.push_str(",\"character\":")
+        out.push_u64(s_char)
+        out.push_str("},\"end\":{\"line\":")
+        out.push_u64(e_line)
+        out.push_str(",\"character\":")
+        out.push_u64(e_char)
+        out.push_str("}},\"severity\":")
+        out.push_u64(sev)
+        out.push_str(",\"code\":")
+        diag_json_str(mut out, d.code)
+        out.push_str(",\"source\":\"blood-metal\",\"message\":")
+        diag_json_str(mut out, d.message)
+        out.push_byte('}')
+    }
+    out.push_str("]}}")
+    bytes_into_text(move out)
+}
+
+priv fn lsp_attr_doc(name: str) -> Option<str> {
+    if name == "kernel" { return .Some("**`@kernel`** — Compute (or tile) shader entry point returning `void` (MSL §5.1.1).") }
+    if name == "vertex" { return .Some("**`@vertex`** — Vertex shader stage function (MSL §5.1.2).") }
+    if name == "fragment" { return .Some("**`@fragment`** — Fragment shader stage function (MSL §5.1.3).") }
+    if name == "visible" { return .Some("**`@visible`** — Function callable indirectly via a `visible_function_table` (MSL §5.1.4).") }
+    if name == "stitchable" { return .Some("**`@stitchable`** — Function eligible for dynamic function stitching graphs (MSL §5.1.5).") }
+    if name == "object" { return .Some("**`@object`** — Mesh pipeline object (amplification) shader stage (MSL §5.1.6).") }
+    if name == "mesh" { return .Some("**`@mesh`** — Mesh pipeline mesh shader stage emitting vertices and primitives (MSL §5.1.7).") }
+    if name == "intersection" { return .Some("**`@intersection`** — Custom ray-tracing intersection function (MSL §5.1.8).") }
+    if name == "threadgroup" { return .Some("**`@threadgroup`** — Threadgroup address-space variable or `[[threadgroup(N)]]` binding (MSL §4.4, §5.2.1).") }
+    if name == "device" { return .Some("**`@device`** — Device address-space qualifier (MSL §4.1).") }
+    if name == "constant" { return .Some("**`@constant`** — Read-only constant address-space qualifier (MSL §4.2).") }
+    if name == "thread" { return .Some("**`@thread`** — Per-thread private address-space qualifier (MSL §4.3).") }
+    if name == "stage_in" { return .Some("**`@stage_in`** — Per-vertex, per-fragment, or per-patch interpolated stage input (MSL §5.2.3.1).") }
+    if name == "persistent" { return .Some("**`@persistent`** — Marks a compute kernel as a persistent kernel (MSL 4.1 §5.1.1).") }
+    if name == "forward_progress_usage" { return .Some("**`@forward_progress_usage`** — Declares forward-progress contract on a persistent kernel (MSL 4.1).") }
+    if name == "contention_relief" { return .Some("**`@contention_relief`** — Hints contention relief behavior on a persistent kernel (MSL 4.1).") }
+    if name == "buffer" { return .Some("**`@buffer(N)`** — Binds a pointer or reference parameter to buffer slot `N` (MSL §5.2.1).") }
+    if name == "texture" { return .Some("**`@texture(N)`** — Binds a texture parameter to texture slot `N` (MSL §5.2.1).") }
+    if name == "sampler" { return .Some("**`@sampler(N)`** — Binds a sampler parameter to sampler slot `N` (MSL §5.2.1).") }
+    if name == "id" { return .Some("**`@id(N)`** — Assigns explicit argument-buffer field index `N` (MSL §2.13).") }
+    if name == "attribute" { return .Some("**`@attribute(N)`** — Maps a `@stage_in` struct field to vertex descriptor attribute `N` (MSL §5.2.3.1).") }
+    if name == "position" { return .Some("**`@position`** — Clip-space vertex output / window-space fragment input position `float4` (MSL §5.2.3).") }
+    if name == "color" { return .Some("**`@color(N)`** — Color attachment input/output binding `N` (MSL §5.2.3.4).") }
+    if name == "depth" { return .Some("**`@depth(any|greater|less)`** — Fragment depth output qualifier (MSL §5.2.3.4).") }
+    if name == "stencil" { return .Some("**`@stencil`** — Fragment stencil reference output qualifier (MSL §5.2.3.4).") }
+    if name == "user" { return .Some("**`@user(name)`** — Links a vertex/mesh output field to a matching fragment input field (MSL §5.2.3.3).") }
+    if name == "flat" { return .Some("**`@flat`** — Disables interpolation across a primitive (MSL §5.4).") }
+    if name == "center_perspective" { return .Some("**`@center_perspective`** — Perspective-correct interpolation at pixel center (MSL §5.4).") }
+    if name == "center_no_perspective" { return .Some("**`@center_no_perspective`** — Linear screen-space interpolation at pixel center (MSL §5.4).") }
+    if name == "centroid_perspective" { return .Some("**`@centroid_perspective`** — Perspective-correct interpolation at covered centroid (MSL §5.4).") }
+    if name == "centroid_no_perspective" { return .Some("**`@centroid_no_perspective`** — Linear interpolation at covered centroid (MSL §5.4).") }
+    if name == "sample_perspective" { return .Some("**`@sample_perspective`** — Per-sample perspective-correct interpolation (MSL §5.4).") }
+    if name == "sample_no_perspective" { return .Some("**`@sample_no_perspective`** — Per-sample linear interpolation (MSL §5.4).") }
+    if name == "invariant" { return .Some("**`@invariant`** — Requests identical position computation across pipelines (MSL §5.5).") }
+    if name == "point_size" { return .Some("**`@point_size`** — Vertex output specifying rasterized point diameter in pixels (MSL §5.2.3.2).") }
+    if name == "clip_distance" { return .Some("**`@clip_distance`** — User-defined vertex clip plane distance output (MSL §5.2.3.2).") }
+    if name == "early_fragment_tests" { return .Some("**`@early_fragment_tests`** — Forces depth/stencil tests before fragment shader execution (MSL §5.1.3).") }
+    if name == "post_depth_coverage" { return .Some("**`@post_depth_coverage`** — Restricts fragment `sample_mask` input to samples passing depth/stencil (MSL §5.2.3.3).") }
+    if name == "raster_order_group" { return .Some("**`@raster_order_group(N)`** — Serializes overlapping fragment accesses in group `N` (MSL §5.6).") }
+    if name == "function_constant" { return .Some("**`@function_constant(N)`** — Pipeline-specialized program-scope constant at index `N` (MSL §5.8).") }
+    if name == "max_total_threads_per_threadgroup" { return .Some("**`@max_total_threads_per_threadgroup(N)`** — Upper bound on threads per threadgroup for register allocation (MSL §5.1.1).") }
+    if name == "required_threads_per_threadgroup" { return .Some("**`@required_threads_per_threadgroup(X, Y, Z)`** — Exact required threadgroup dimensions (MSL §5.1.1).") }
+    if name == "max_total_threadgroups_per_mesh_grid" { return .Some("**`@max_total_threadgroups_per_mesh_grid(N)`** — Maximum mesh threadgroups dispatched per grid (MSL §5.1.7).") }
+    if name == "patch" { return .Some("**`@patch(quad|triangle, N)`** — Marks a post-tessellation vertex function and control-point count (MSL §5.1.2).") }
+    if name == "payload" { return .Some("**`@payload`** — Binds an `object_data` payload between object and mesh stages, or ray-tracing payload (MSL §5.2.3).") }
+    if name == "imageblock_data" { return .Some("**`@imageblock_data`** — Binds per-pixel imageblock data in a fragment/tile shader (MSL §5.2.3.3).") }
+    if name == "host_name" { return .Some("**`@host_name(\"name\")`** — Overrides the exported Metal API function name (MSL §5.1.11).") }
+    if name == "user_annotation" { return .Some("**`@user_annotation(\"text\")`** — Attaches developer metadata reflected in the Metal library (MSL §5.1).") }
+    if name == "function_groups" { return .Some("**`@function_groups(...)`** — Associates a visible/intersection function table with named groups (MSL §5.1.4).") }
+    if name == "align" { return .Some("**`@align(N)`** — Sets minimum byte alignment `N` (power of two) on a struct, field, or variable (MSL §2.5).") }
+    if name == "bits" { return .Some("**`@bits(N)`** — Declares a struct bit-field of width `N` bits (MSL §2.11).") }
+    if name == "repr" { return .Some("**`@repr(C)`** — Controls struct memory representation (e.g. `C` or packed layout).") }
+    if name == "coherent" { return .Some("**`@coherent(device)`** — Declares cross-threadgroup memory coherence (Metal 3.2+, MSL §4.8).") }
+    if name == "volatile" { return .Some("**`@volatile`** — Qualifies a pointer or variable as volatile (MSL §4).") }
+    if name == "restrict" { return .Some("**`@restrict`** — Marks a pointer parameter as non-aliasing (MSL §4).") }
+    if name == "inline" { return .Some("**`@inline`** — Hints that a helper function should be inlined.") }
+    if name == "always_inline" { return .Some("**`@always_inline`** — Forces inlining of a helper function.") }
+    if name == "noinline" { return .Some("**`@noinline`** — Prevents inlining of a helper function.") }
+    if name == "nodiscard" { return .Some("**`@nodiscard`** — Warns if the caller discards the return value.") }
+    if name == "maybe_unused" { return .Some("**`@maybe_unused`** — Suppresses unused parameter or variable warnings.") }
+    if name == "accept_intersection" { return .Some("**`@accept_intersection`** — Ray-tracing intersection result acceptance flag (MSL Table 5.11).") }
+    if name == "continue_search" { return .Some("**`@continue_search`** — Ray-tracing intersection result traversal continuation flag (MSL Table 5.11).") }
+    if name == "primitive_culled" { return .Some("**`@primitive_culled`** — Mesh shader per-primitive cull flag output (MSL Table 5.9).") }
+    if name == "thread_position_in_grid" { return .Some("**`@thread_position_in_grid`** — Global thread index within the dispatch grid (MSL Table 5.8).") }
+    if name == "thread_position_in_threadgroup" { return .Some("**`@thread_position_in_threadgroup`** — Local thread index within its threadgroup (MSL Table 5.8).") }
+    if name == "threadgroup_position_in_grid" { return .Some("**`@threadgroup_position_in_grid`** — Threadgroup index within the dispatch grid (MSL Table 5.8).") }
+    if name == "threads_per_grid" { return .Some("**`@threads_per_grid`** — Total dispatched threads per grid dimension (MSL Table 5.8).") }
+    if name == "threads_per_threadgroup" { return .Some("**`@threads_per_threadgroup`** — Threadgroup size per dimension (MSL Table 5.8).") }
+    if name == "thread_index_in_threadgroup" { return .Some("**`@thread_index_in_threadgroup`** — Linear 1D thread index inside its threadgroup (MSL Table 5.8).") }
+    if name == "thread_index_in_simdgroup" { return .Some("**`@thread_index_in_simdgroup`** — Lane index inside the SIMD-group (MSL Table 5.8).") }
+    if name == "threads_per_simdgroup" { return .Some("**`@threads_per_simdgroup`** — Execution width (lanes) of a SIMD-group (MSL Table 5.8).") }
+    if name == "simdgroup_index_in_threadgroup" { return .Some("**`@simdgroup_index_in_threadgroup`** — SIMD-group index within its threadgroup (MSL Table 5.8).") }
+    if name == "vertex_id" { return .Some("**`@vertex_id`** — Per-vertex index input to a vertex shader (MSL Table 5.2).") }
+    if name == "instance_id" { return .Some("**`@instance_id`** — Per-instance index input (MSL Table 5.2).") }
+    if name == "front_facing" { return .Some("**`@front_facing`** — `true` if the fragment belongs to a front-facing primitive (MSL Table 5.4).") }
+    if name == "point_coord" { return .Some("**`@point_coord`** — Normalized `[0, 1]` 2D coordinate inside a rasterized point (MSL Table 5.4).") }
+    if name == "sample_id" { return .Some("**`@sample_id`** — Multisample index for per-sample fragment shading (MSL Table 5.4).") }
+    if name == "sample_mask" { return .Some("**`@sample_mask`** — Multisample coverage bitmask input/output (MSL Tables 5.4–5.5).") }
+    if name == "barycentric_coord" { return .Some("**`@barycentric_coord`** — Barycentric coordinates within the primitive (MSL Table 5.4).") }
+    if name == "primitive_id" { return .Some("**`@primitive_id`** — Index of the current primitive (MSL Table 5.4).") }
+    if lookup_builtin_input(name) is .Some(bs) {
+        return .Some("**`@$name`** — Metal built-in stage input (${builtin_shape_desc(bs.shape)}, min ${bs.min_version.label()}, MSL Tables 5.2–5.13).")
+    }
+    .None
+}
+
+priv fn lsp_builtin_type_doc(name: str) -> Option<str> {
+    if name == "Vec2" { return .Some("**`Vec2<T>`** — 2-component Metal vector (`T2`, MSL Table 2.3).") }
+    if name == "Vec3" { return .Some("**`Vec3<T>`** — 3-component Metal vector (`T3`; size and alignment match `Vec4<T>`, MSL Table 2.3).") }
+    if name == "Vec4" { return .Some("**`Vec4<T>`** — 4-component Metal vector (`T4`, MSL Table 2.3).") }
+    if name == "Packed2" || name == "Packed3" || name == "Packed4" {
+        return .Some("**`$name<T>`** — Tightly packed Metal vector with element alignment `alignof(T)` (MSL Table 2.4).")
+    }
+    if name == "PackedVec" {
+        return .Some("**`PackedVec<T, N>`** — Tightly packed `N`-component Metal vector (`packed_vec<T, N>`) with element alignment `alignof(T)` (MSL Table 2.4).")
+    }
+    if name == "Mat2x2" || name == "Mat2x3" || name == "Mat2x4"
+        || name == "Mat3x2" || name == "Mat3x3" || name == "Mat3x4"
+        || name == "Mat4x2" || name == "Mat4x3" || name == "Mat4x4"
+    {
+        return .Some("**`$name<T>`** — Column-major Metal matrix type (MSL Table 2.5).")
+    }
+    if name == "Device" { return .Some("**`Device<T>`** — Pointer into the `device` address space (`device T*`, MSL §4.1).") }
+    if name == "DeviceRef" { return .Some("**`DeviceRef<T>`** — Reference into the `device` address space (`device T&`, MSL §4.1).") }
+    if name == "Constant" { return .Some("**`Constant<T>`** — Read-only pointer into the `constant` address space (`constant T*`, MSL §4.2).") }
+    if name == "ConstantRef" { return .Some("**`ConstantRef<T>`** — Read-only reference into the `constant` address space (`constant T&`, MSL §4.2).") }
+    if name == "Thread" { return .Some("**`Thread<T>`** — Pointer into the per-thread `thread` address space (`thread T*`, MSL §4.3).") }
+    if name == "ThreadRef" { return .Some("**`ThreadRef<T>`** — Reference into the per-thread `thread` address space (`thread T&`, MSL §4.3).") }
+    if name == "Threadgroup" { return .Some("**`Threadgroup<T>`** — Pointer into shared `threadgroup` memory (`threadgroup T*`, MSL §4.4).") }
+    if name == "ThreadgroupRef" { return .Some("**`ThreadgroupRef<T>`** — Reference into shared `threadgroup` memory (`threadgroup T&`, MSL §4.4).") }
+    if name == "ThreadgroupImageblock" { return .Some("**`ThreadgroupImageblock<T>`** — Pointer into `threadgroup_imageblock` tile memory (MSL §4.5).") }
+    if name == "RayData" { return .Some("**`RayData<T>`** — Pointer/reference into ray-tracing `ray_data` memory (MSL §4.6).") }
+    if name == "ObjectData" { return .Some("**`ObjectData<T>`** — Pointer/reference into `object_data` payload memory (MSL §4.7).") }
+    if name == "Generic" { return .Some("**`Generic<T>`** — Address-space-generic pointer/reference (`T*`, Metal 4.0+).") }
+    if name == "Texture2d" { return .Some("**`Texture2d<T, Access>`** — 2D Metal texture (`texture2d<T, access>`, MSL §2.9).") }
+    if name == "Texture1d" || name == "Texture1dArray" || name == "Texture2dArray"
+        || name == "Texture3d" || name == "TextureCube" || name == "TextureCubeArray"
+        || name == "Texture2dMs" || name == "Texture2dMsArray" || name == "TextureBuffer"
+        || name == "Depth2d" || name == "Depth2dArray" || name == "Depth2dMs"
+        || name == "Depth2dMsArray" || name == "DepthCube" || name == "DepthCubeArray"
+    {
+        return .Some("**`$name<T, Access>`** — Metal texture resource object (MSL §2.9).")
+    }
+    if name == "Sampler" { return .Some("**`Sampler`** — Texture sampling state object (`metal::sampler`, MSL §2.10).") }
+    if name == "Uniform" { return .Some("**`Uniform<T>`** — Value guaranteed uniform across threads (`metal::uniform<T>`, MSL §2.6).") }
+    if name == "Option" { return .Some("**`Option<T>`** — Optional value (`.Some(v)` / `.None`).") }
+    if name == "Tensor" { return .Some("**`Tensor<T, Extents, ...>`** — Multi-dimensional Metal 4 tensor view/handle (`<metal_tensor>`, MSL 4.0+).") }
+    if name == "Extents" || name == "DExtents" { return .Some("**`$name<Idx, ...>`** — Static or dynamic tensor extents descriptor (`<metal_tensor>`, MSL 4.0+).") }
+    if name == "CooperativeTensor" { return .Some("**`CooperativeTensor<T, ...>`** — SIMD-group/threadgroup cooperative tensor for MPP (`<metal_cooperative_tensor>`, MSL 4.0+).") }
+    if name == "MatMul2d" || name == "MatMul2dDescriptor" { return .Some("**`$name`** — Metal Performance Primitives 2D matrix multiply operator/descriptor (MSL 4.0+ §7).") }
+    if name == "Conv2d" || name == "Conv2dDescriptor" { return .Some("**`$name`** — Metal Performance Primitives 2D convolution operator/descriptor (MSL 4.0+ §7).") }
+    if name == "Mesh" { return .Some("**`Mesh<V, P, MaxV, MaxP, Topology>`** — Output mesh object for `@mesh` shaders (`metal::mesh`, MSL §2.18).") }
+    if name == "MeshGridProperties" { return .Some("**`MeshGridProperties`** — Controls mesh grid dispatch dimensions from `@object` shaders (MSL §2.18).") }
+    if name == "Atomic" { return .Some("**`Atomic<T>`** — Atomic integer/float object (`atomic_<T>`, MSL §2.14, §6.16).") }
+    if name == "ArrayRef" { return .Some("**`ArrayRef<T>`** — Bounded non-owning slice view (`metal::array_ref<T>`, MSL §2.22).") }
+    if name == "SimdgroupMatrix" { return .Some("**`SimdgroupMatrix<T, C, R>`** — 8x8 SIMD-group cooperative matrix (`<metal_simdgroup_matrix>`, MSL §6.8).") }
+    if name == "Imageblock" || name == "ImageblockSlice" { return .Some("**`$name<T, Layout>`** — Tile-memory imageblock handle (MSL §2.16).") }
+    if name == "Interpolant" { return .Some("**`Interpolant<T, Mode>`** — Explicit fragment interpolation wrapper (`<metal_interpolate>`, MSL §2.19).") }
+    if name == "VertexValue" { return .Some("**`VertexValue<T>`** — Per-vertex uninterpolated primitive values (`<metal_vertex_value>`).") }
+    if name == "PatchControlPoint" { return .Some("**`PatchControlPoint<T>`** — Tessellation patch control-point array (`patch_control_point<T>`).") }
+    if name == "VisibleFunctionTable" { return .Some("**`VisibleFunctionTable<Sig>`** — Indirect table of `@visible` functions (MSL §5.1.4).") }
+    if name == "IntersectionFunctionTable" { return .Some("**`IntersectionFunctionTable<Tags...>`** — Table of ray-tracing `@intersection` functions (MSL §2.17).") }
+    if name == "AccelerationStructure" { return .Some("**`AccelerationStructure<Tags...>`** — Ray-tracing BVH acceleration structure (MSL §2.17).") }
+    if name == "Intersector" || name == "IntersectionQuery" || name == "IntersectionResult" || name == "Ray" {
+        return .Some("**`$name`** — Metal ray-tracing type (`<metal_raytracing>`, MSL §2.17).")
+    }
+    if name == "CommandBuffer" || name == "RenderCommand" || name == "ComputeCommand" {
+        return .Some("**`$name`** — Indirect command buffer encoding type (`<metal_command_buffer>`, MSL §2.15).")
+    }
+    if name == "OsLog" { return .Some("**`OsLog`** — Shader logging handle (`metal::os_log`, Metal 3.2+, MSL §6.20).") }
+    if name == "MemFlags" { return .Some("**`MemFlags`** — Memory barrier scope flags (`mem_flags`, MSL Table 6.13).") }
+    if name == "MemoryOrder" { return .Some("**`MemoryOrder`** — Atomic memory ordering qualifier (`memory_order`, MSL Table 6.26).") }
+    if name == "ThreadScope" { return .Some("**`ThreadScope`** — Atomic synchronization scope (`thread_scope`, MSL §6.16.2).") }
+    if name == "f16" { return .Some("**`f16`** — IEEE 754 binary16 half-precision float (`half`, 2 bytes, MSL Table 2.1).") }
+    if name == "bf16" { return .Some("**`bf16`** — Brain floating-point 16-bit (`bfloat`, 2 bytes, Metal 3.1+, MSL Table 2.1).") }
+    if name == "f32" { return .Some("**`f32`** — IEEE 754 binary32 single-precision float (`float`, 4 bytes, MSL Table 2.1).") }
+    if name == "bool" || name == "i8" || name == "u8" || name == "i16" || name == "u16"
+        || name == "i32" || name == "u32" || name == "i64" || name == "u64"
+    {
+        if parse_scalar_name(name) is .Some(sc) {
+            return .Some("**`$name`** — Metal scalar `${scalar_msl(sc)}` (${scalar_size(sc)} bytes, MSL Table 2.1).")
+        }
+    }
+    .None
+}
+
+priv fn lsp_std_fn_doc(name: str, kind: StdFnKind) -> str {
+    let desc = match kind {
+        .FloatUnary => "floating-point unary math function `T -> T` (MSL §6.6)"
+        .FloatBinary => "floating-point binary math function `(T, T) -> T` (MSL §6.6)"
+        .FloatTernary => "floating-point ternary math/common function `(T, T, T) -> T` (MSL §6.3, §6.6)"
+        .FloatOrIntUnary => "numeric unary function `T -> T` (MSL §6.3–6.4)"
+        .FloatOrIntBinary => "numeric binary function `(T, T) -> T` (MSL §6.3–6.4)"
+        .FloatOrIntTernary => "numeric ternary function `(T, T, T) -> T` (MSL §6.3–6.4)"
+        .IntUnary | .IntBinary | .IntTernary | .IntQuaternary | .AbsDiff => "integer bitwise/arithmetic function (MSL §6.4)"
+        .Deinterleave | .Interleave => "bit interleave/deinterleave function (MSL 4.1 §6.4)"
+        .Ilogb => "unbiased floating-point exponent extraction (MSL §6.6)"
+        .FloatOutRef => "math function writing a secondary result through a mutable reference (MSL §6.6)"
+        .RelVecUnary | .RelVecBinary | .RelAnyAll | .Select => "relational/selection function (MSL §6.5)"
+        .Dot => "vector dot product `(vecN<F>, vecN<F>) -> F` (MSL §6.9)"
+        .Cross => "3D vector cross product `(vec3<F>, vec3<F>) -> vec3<F>` (MSL §6.9)"
+        .Length | .Distance => "vector length/distance function returning scalar float (MSL §6.9)"
+        .Normalize => "unit-length vector normalization (MSL §6.9)"
+        .Reflect | .Refract | .Faceforward => "geometric vector reflection/refraction function (MSL §6.9)"
+        .Determinant | .Transpose | .MakeFilledMatrix => "matrix operation (MSL §6.7)"
+        .SimdgroupMatVoid | .SimdgroupMatFill => "SIMD-group matrix operation (`<metal_simdgroup_matrix>`, MSL §6.8)"
+        .Barrier => "execution and memory synchronization barrier (MSL §6.10, Table 6.13)"
+        .YieldSimdgroup => "yields execution of the current SIMD-group (MSL 4.1 §6.10)"
+        .CriticalSection => "executes a predicated critical section (MSL 4.1 §6.10)"
+        .SimdReduce | .SimdShuffle | .SimdShuffleFill | .SimdBoolPred | .SimdIsFirst | .SimdVoteFn | .QuadVoteFn => "SIMD-group or quad-group collective operation (MSL §6.10)"
+        .SimdIsHelper => "returns whether the lane is a helper fragment thread (MSL §6.10)"
+        .FragDeriv => "fragment-only screen-space partial derivative (MSL §6.11)"
+        .FragDiscard => "fragment-only instruction that discards the current fragment (MSL §6.11)"
+        .FragNumSamples | .FragSamplePos => "fragment-only multisample query (MSL §6.11)"
+        .PackToU32 | .PackToU32V4 | .PackToU16 | .UnpackToF32Vec4 | .UnpackToF32Vec4V4 | .UnpackToF32Vec2 | .UnpackToF16Vec4 | .UnpackToF16Vec4V4 | .UnpackToF16Vec2 | .UnpackToF32Vec3 | .UnpackToF16Vec3 => "normalized vector pack/unpack conversion (MSL §6.15)"
+        .AtomicLoad | .AtomicStore | .AtomicFetchOp | .AtomicModify64 | .AtomicCasWeak | .AtomicFence => "atomic memory operation (MSL §6.16)"
+        .AtomicNotify | .AtomicWait | .AtomicWaitVal | .AtomicWaitPred => "SIMD-group atomic wait/notify synchronization (MSL 4.1 §6.16)"
+        .MakeUniform => "marks a value as `metal::uniform<T>` (MSL §2.6)"
+        .MakeArrayRef => "constructs a bounded `metal::array_ref<T>` (MSL §2.22)"
+        .AsConst => "returns a `const`-qualified view (MSL 4.0+)"
+        .MetalMove => "casts to an rvalue reference (`metal::move`)"
+        .TupleGet => "extracts element `I` from a tuple (`metal::get<I>`, MSL 4.1+)"
+        .AssertCall => "shader assertion (`<metal_assert>`)"
+        .CopyCmd => "copies an indirect command (`<metal_command_buffer>`, MSL 2.3+)"
+        .IsFnConstDefined => "returns whether a `@function_constant` is defined (MSL §5.8.1)"
+        .AsType => "bit-preserving reinterpret cast `as_type<T>(x)` (MSL §6.2)"
+        .StaticCast => "explicit C++/MSL `static_cast<T>(x)` conversion"
+        .SizeOf => "compile-time byte size `sizeof(T)` (MSL §2.5)"
+        .AlignOf => "compile-time byte alignment `alignof(T)` (MSL §2.5)"
+        .PlacementNew => "in-place object construction `placement_new<T>(ptr)` (MSL 4.1)"
+        .SampleLod => "texture sampling LOD/gradient modifier (MSL §6.13)"
+        .NullCheck => "tests whether a Metal resource handle is null (MSL §6.13, §2.17)"
+        .CurveEval => "parametric curve evaluation (`<metal_curves>`, MSL 3.1+ §6.19.7)"
+        .PackedNumPack | .PackedNumUnpack => "packed numeric type conversion (MSL 4.1 §2.21)"
+        .QuantHelper => "quantization/microscaling conversion helper (UE8M0, INT2, FP8, NVFP4, MXFP4/MXFP8)"
+        .RenderHelper => "fast-rendering inline helper (octahedral normals, HDR packing, visibility buffer, culling, Morton/SIMD locality)"
+        .MppReduce | .MppBoolFn | .MatMul2dDescCtor | .Conv2dDescCtor => "Metal Performance Primitives helper/constructor (MSL 4.0+ §7)"
+        .RayCtor | .RenderCmdCtor | .ComputeCmdCtor | .VrrDecoderCtor | .OsLogCtor => "Metal object constructor (MSL §2)"
+    }
+    "**`$name`** — MSL $desc."
+}
+
+priv fn lsp_safe_msl_type(ts: TypeStore, ty: TyId) -> str {
+    if ty.idx < ts.nodes.len() { format_msl_type(ts, ty) } else { "auto" }
+}
+
+priv fn lsp_format_fn_hover(cm: CheckedModule, fi: FnInfo) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("```msl\n")
+    let stg = stage_name(fi.stage)
+    if stage_is_qualified(fi.stage) {
+        out.push_str(stg)
+        out.push_byte(' ')
+    }
+    out.push_str(lsp_safe_msl_type(cm.ts, fi.ret_ty))
+    out.push_byte(' ')
+    out.push_str(fi.name)
+    out.push_byte('(')
+    let first = true
+    for p in fi.params {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_str(lsp_safe_msl_type(cm.ts, p.ty))
+        if !p.name.is_empty() {
+            out.push_byte(' ')
+            out.push_str(p.name)
+        }
+    }
+    out.push_str(")\n```\nstage: `")
+    out.push_str(stg)
+    out.push_byte('`')
+    if fi.api_name != fi.name && !fi.api_name.is_empty() {
+        out.push_str(" | host_name: `")
+        out.push_str(fi.api_name)
+        out.push_byte('`')
+    }
+    if fi.static_tg_mem_bytes > 0 {
+        out.push_str(" | static_tg_mem_bytes=")
+        out.push_u64(fi.static_tg_mem_bytes)
+    }
+    if fi.persistent {
+        out.push_str(" | `@persistent`")
+    }
+    if fi.max_threads_per_tg is .Some(mt) {
+        out.push_str(" | max_total_threads_per_threadgroup=")
+        out.push_u64(mt)
+    }
+    bytes_into_text(move out)
+}
+
+priv fn lsp_format_record_hover(kw: str, name: str, layout: StructLayout) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("```msl\n")
+    out.push_str(kw)
+    out.push_byte(' ')
+    out.push_str(name)
+    if !layout.fields.is_empty() {
+        out.push_str(" {\n")
+        let limit: u64 = if layout.fields.len() > 16 { 16 } else { layout.fields.len() }
+        for i in 0..limit {
+            let f = layout.fields[i].clone()
+            out.push_str("    ")
+            out.push_str(f.msl_type)
+            out.push_byte(' ')
+            out.push_str(f.name)
+            out.push_byte('\n')
+        }
+        if layout.fields.len() > 16 {
+            out.push_str("    // ...\n")
+        }
+        out.push_byte('}')
+    } else {
+        out.push_str(" {}")
+    }
+    out.push_str("\n```\n")
+    if layout.is_arg_buffer {
+        out.push_str("argument buffer (`")
+        out.push_u64(layout.fields.len())
+        out.push_str("` fields)")
+    } else {
+        out.push_str("size=")
+        out.push_u64(layout.size)
+        out.push_str(", align=")
+        out.push_u64(layout.align)
+    }
+    bytes_into_text(move out)
+}
+
+priv fn lsp_format_enum_hover(ts: TypeStore, info: EnumInfo) -> str {
+    let out = std.bytes.Bytes.new()
+    if info.is_tagged {
+        out.push_str("```msl\nenum ")
+        out.push_str(info.name)
+        out.push_str(" { /* tagged union */")
+        if !info.variants.is_empty() {
+            out.push_byte(' ')
+            let first = true
+            for vi in 0..info.variants.len() {
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_str(info.variants[vi].0)
+                if vi < info.payload_tys.len() && !info.payload_tys[vi].is_empty() {
+                    let ptys = info.payload_tys[vi].clone()
+                    let has_fields = vi < info.payload_fields.len() && !info.payload_fields[vi].is_empty()
+                    if has_fields {
+                        let pfields = info.payload_fields[vi].clone()
+                        out.push_str(" { ")
+                        for pi in 0..ptys.len() {
+                            if pi > 0 { out.push_str(", ") }
+                            if pi < pfields.len() {
+                                out.push_str(pfields[pi])
+                                out.push_str(": ")
+                            }
+                            out.push_str(lsp_safe_msl_type(ts, ptys[pi]))
+                        }
+                        out.push_str(" }")
+                    } else {
+                        out.push_byte('(')
+                        for pi in 0..ptys.len() {
+                            if pi > 0 { out.push_str(", ") }
+                            out.push_str(lsp_safe_msl_type(ts, ptys[pi]))
+                        }
+                        out.push_byte(')')
+                    }
+                }
+            }
+        }
+        out.push_str(" }\n```")
+    } else {
+        out.push_str("```msl\nenum class ")
+        out.push_str(info.name)
+        out.push_str(" : ")
+        out.push_str(scalar_msl(info.underlying))
+        out.push_str(" { ")
+        let first = true
+        for v in info.variants {
+            if !first { out.push_str(", ") }
+            first = false
+            out.push_str(v.0)
+            out.push_str(" = ")
+            out.push_i64(v.1)
+        }
+        out.push_str(" }\n```")
+    }
+    bytes_into_text(move out)
+}
+
+priv fn lsp_attrs_contain(attrs: [Attr], offset: u64) -> bool {
+    for i in 0..attrs.len() {
+        if lsp_span_contains(attrs[i].span, offset) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lsp_offset_at_or_after(sp: Span, decl_start: u64, offset: u64) -> bool {
+    sp.start < sp.end && sp.start > decl_start && offset >= sp.start
+}
+
+priv fn lsp_is_concrete_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && !is_type_error(ty) && !is_type_auto(ty)
+}
+
+priv fn lsp_is_call_callee(ast: Ast, expr_idx: u64) -> bool {
+    for ei in 0..ast.exprs.len() {
+        match ast.exprs[ei].kind {
+            .Call { callee, .. } if callee.idx == expr_idx => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn lsp_is_global_value_ident(cm: CheckedModule, name: str) -> bool {
+    for ci in 0..cm.const_infos.len() {
+        if !cm.const_infos[ci].name.is_empty() && cm.const_infos[ci].name == name {
+            return true
+        }
+    }
+    for fi in 0..cm.fn_infos.len() {
+        if !cm.fn_infos[fi].name.is_empty() && (cm.fn_infos[fi].name == name || cm.fn_infos[fi].api_name == name) {
+            return true
+        }
+    }
+    for ei in 0..cm.enum_infos.len() {
+        if cm.enum_infos[ei].name == name {
+            return true
+        }
+    }
+    lookup_math_const(name).is_some() || lsp_builtin_type_doc(name).is_some()
+}
+
+priv fn lsp_is_local_ident(cm: CheckedModule, offset: u64, name: str) -> bool {
+    for fi_idx in 0..cm.ast.fns.len() {
+        if !lsp_span_contains(cm.ast.fns[fi_idx].span, offset) { continue }
+        for pi in 0..cm.ast.fns[fi_idx].params.len() {
+            if cm.ast.fns[fi_idx].params[pi].name == name && cm.ast.fns[fi_idx].params[pi].span.end <= offset {
+                return true
+            }
+        }
+    }
+    for bi in 0..cm.ast.blocks.len() {
+        if !lsp_span_contains(cm.ast.blocks[bi].span, offset) { continue }
+        let n_stmts = cm.ast.blocks[bi].stmts.len()
+        for si_k in 0..n_stmts {
+            let sid = cm.ast.blocks[bi].stmts[si_k]
+            if sid.idx >= cm.ast.stmts.len() { continue }
+            if cm.ast.stmts[sid.idx].span.end > offset { continue }
+            let st = cm.ast.stmts[sid.idx].clone()
+            match st.kind {
+                .Let { name: ln, .. } if ln == name => return true
+                .LetElse { pattern, .. } => {
+                    let binds: Vec<str> = []
+                    pat_collect_bindings(pattern, mut binds)
+                    for b in binds {
+                        if b == name { return true }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for si in 0..cm.ast.stmts.len() {
+        if !lsp_span_contains(cm.ast.stmts[si].span, offset) { continue }
+        match cm.ast.stmts[si].kind.clone() {
+            .For { var, body, .. } | .ForEach { var, body, .. } => {
+                if var == name && body.idx < cm.ast.blocks.len() && lsp_span_contains(cm.ast.blocks[body.idx].span, offset) {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    for ei in 0..cm.ast.exprs.len() {
+        if !lsp_span_contains(cm.ast.exprs[ei].span, offset) { continue }
+        match cm.ast.exprs[ei].kind.clone() {
+            .Loop { bindings, body } => {
+                if body.idx < cm.ast.blocks.len() && lsp_span_contains(cm.ast.blocks[body.idx].span, offset) {
+                    for lb in bindings {
+                        if lb.name == name { return true }
+                    }
+                }
+            }
+            .Lambda { params, body, .. } => {
+                if body.idx < cm.ast.exprs.len() && lsp_span_contains(cm.ast.exprs[body.idx].span, offset) {
+                    for lp in params {
+                        if lp.name == name { return true }
+                    }
+                }
+            }
+            .Match { arms, .. } => {
+                for arm in arms {
+                    if lsp_span_contains(arm.span, offset) {
+                        let binds: Vec<str> = []
+                        pat_collect_bindings(arm.pattern, mut binds)
+                        for b in binds {
+                            if b == name { return true }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn lsp_hover_checked(cm: CheckedModule, offset: u64, is_attr: bool, ident_opt: Option<str>) -> Option<str> {
+    // 1. `@attr` directly under cursor.
+    if is_attr {
+        if ident_opt is .Some(attr_name) {
+            return lsp_attr_doc(attr_name)
+        }
+        return .None
+    }
+
+    // 2. Local `let` binding, function parameter, and struct/union field declarations.
+    if ident_opt is .Some(ident) {
+        for si in 0..cm.ast.stmts.len() {
+            let st_sp = cm.ast.stmts[si].span
+            if !lsp_span_contains(st_sp, offset) { continue }
+            let st = cm.ast.stmts[si].clone()
+            match st.kind {
+                .Let { attrs, name, ty, init, .. } if name == ident => {
+                    if lsp_attrs_contain(attrs, offset) { continue }
+                    let in_ty = if ty is .Some(tid) && tid.idx < cm.ast.types.len() {
+                        lsp_offset_at_or_after(cm.ast.types[tid.idx].span, st_sp.start, offset)
+                    } else { false }
+                    let in_init = if init is .Some(eid) && eid.idx < cm.ast.exprs.len() {
+                        lsp_offset_at_or_after(cm.ast.exprs[eid.idx].span, st_sp.start, offset)
+                    } else { false }
+                    if in_ty || in_init { continue }
+                    let resolved_ty: Option<TyId> = if si < cm.stmt_tys.len() && lsp_is_concrete_ty(cm.ts, cm.stmt_tys[si]) {
+                        .Some(cm.stmt_tys[si])
+                    } else if init is .Some(eid) && eid.idx < cm.expr_tys.len() && lsp_is_concrete_ty(cm.ts, cm.expr_tys[eid.idx]) {
+                        .Some(cm.expr_tys[eid.idx])
+                    } else {
+                        .None
+                    }
+                    if resolved_ty is .Some(rty) {
+                        return .Some("```msl\n${lsp_safe_msl_type(cm.ts, rty)} $ident\n```")
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        for fi_idx in 0..cm.ast.fns.len() {
+            if fi_idx >= cm.fn_infos.len() { break }
+            if !lsp_span_contains(cm.ast.fns[fi_idx].span, offset) { continue }
+            let n_params = cm.ast.fns[fi_idx].params.len()
+            for pi in 0..n_params {
+                let pd = cm.ast.fns[fi_idx].params[pi].clone()
+                if pd.name == ident && lsp_span_contains(pd.span, offset) && pi < cm.fn_infos[fi_idx].params.len() {
+                    if lsp_attrs_contain(pd.attrs, offset) { continue }
+                    let in_ty = if pd.ty.idx < cm.ast.types.len() {
+                        lsp_offset_at_or_after(cm.ast.types[pd.ty.idx].span, pd.span.start, offset)
+                    } else { false }
+                    let in_def = if pd.default_val is .Some(deid) && deid.idx < cm.ast.exprs.len() {
+                        lsp_offset_at_or_after(cm.ast.exprs[deid.idx].span, pd.span.start, offset)
+                    } else { false }
+                    if in_ty || in_def { continue }
+                    let pty = cm.fn_infos[fi_idx].params[pi].ty
+                    if lsp_is_concrete_ty(cm.ts, pty) {
+                        return .Some("```msl\n${lsp_safe_msl_type(cm.ts, pty)} $ident\n```\nparameter")
+                    }
+                }
+            }
+        }
+
+        for si in 0..cm.ast.structs.len() {
+            if !lsp_span_contains(cm.ast.structs[si].span, offset) { continue }
+            let sname = cm.ast.structs[si].name.clone()
+            for fi in 0..cm.ast.structs[si].fields.len() {
+                let fd = cm.ast.structs[si].fields[fi].clone()
+                if fd.name == ident && lsp_span_contains(fd.span, offset) {
+                    if lsp_attrs_contain(fd.attrs, offset) { continue }
+                    let in_ty = if fd.ty.idx < cm.ast.types.len() {
+                        lsp_offset_at_or_after(cm.ast.types[fd.ty.idx].span, fd.span.start, offset)
+                    } else { false }
+                    let in_def = if fd.default_val is .Some(deid) && deid.idx < cm.ast.exprs.len() {
+                        lsp_offset_at_or_after(cm.ast.exprs[deid.idx].span, fd.span.start, offset)
+                    } else { false }
+                    if in_ty || in_def { continue }
+                    if si < cm.ts.structs.len() && fi < cm.ts.structs[si].fields.len() {
+                        let fl = cm.ts.structs[si].fields[fi].clone()
+                        return .Some("```msl\n${fl.msl_type} $sname.${fl.name}\n```\noffset=${fl.offset}, size=${fl.size}, align=${fl.align}")
+                    }
+                }
+            }
+        }
+        for ui in 0..cm.ast.unions.len() {
+            if !lsp_span_contains(cm.ast.unions[ui].span, offset) { continue }
+            let uname = cm.ast.unions[ui].name.clone()
+            for fi in 0..cm.ast.unions[ui].fields.len() {
+                let fd = cm.ast.unions[ui].fields[fi].clone()
+                if fd.name == ident && lsp_span_contains(fd.span, offset) {
+                    if lsp_attrs_contain(fd.attrs, offset) { continue }
+                    let in_ty = if fd.ty.idx < cm.ast.types.len() {
+                        lsp_offset_at_or_after(cm.ast.types[fd.ty.idx].span, fd.span.start, offset)
+                    } else { false }
+                    let in_def = if fd.default_val is .Some(deid) && deid.idx < cm.ast.exprs.len() {
+                        lsp_offset_at_or_after(cm.ast.exprs[deid.idx].span, fd.span.start, offset)
+                    } else { false }
+                    if in_ty || in_def { continue }
+                    if ui < cm.ts.unions.len() && fi < cm.ts.unions[ui].fields.len() {
+                        let fl = cm.ts.unions[ui].fields[fi].clone()
+                        return .Some("```msl\n${fl.msl_type} $uname.${fl.name}\n```\noffset=${fl.offset}, size=${fl.size}, align=${fl.align}")
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Smallest covering expression with a concrete non-error/non-auto type.
+    // Pick the true innermost covering expression before filtering so skipping a bare
+    // call callee or method call does not climb into an enclosing call/binary/block.
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = std.u64.MAX
+    let n_exprs = cm.ast.exprs.len()
+    for ei in 0..n_exprs {
+        let sp = cm.ast.exprs[ei].span
+        if sp.start <= offset && offset < sp.end {
+            let span_len = sp.end - sp.start
+            if best_idx.is_none() || span_len < best_len {
+                best_len = span_len
+                best_idx = .Some(ei)
+            }
+        }
+    }
+    if best_idx is .Some(ei) && ei < cm.expr_tys.len() && !lsp_is_call_callee(cm.ast, ei) {
+        let ty = cm.expr_tys[ei]
+        if lsp_is_concrete_ty(cm.ts, ty) {
+            match cm.ast.exprs[ei].kind.clone() {
+                .Ident { name: ename } => {
+                    if !lsp_is_global_value_ident(cm, ename) || lsp_is_local_ident(cm, offset, ename) {
+                        return .Some("```msl\n${lsp_safe_msl_type(cm.ts, ty)} $ename\n```")
+                    }
+                }
+                .MethodCall { .. } | .VariantStructLit { .. } | .TypeMember { .. } | .VarTemplate { .. } | .Block(_) => ()
+                .Call { .. } | .If { .. } | .Match { .. } | .Loop { .. } | .Lambda { .. } => {
+                    if ident_opt.is_none() && ty != cm.ts.ty_void {
+                        return .Some("```msl\n${lsp_safe_msl_type(cm.ts, ty)}\n```")
+                    }
+                }
+                .StructLit { name: sname, .. } => {
+                    let on_name = if ident_opt is .Some(ident) { ident == sname } else { false }
+                    if !on_name {
+                        return .Some("```msl\n${lsp_safe_msl_type(cm.ts, ty)}\n```")
+                    }
+                }
+                .Path { parts } => {
+                    let on_head_decl = if !parts.is_empty() {
+                        if ident_opt is .Some(ident) {
+                            parts[0] == ident && lsp_is_global_value_ident(cm, ident)
+                        } else { false }
+                    } else { false }
+                    if !on_head_decl {
+                        return .Some("```msl\n${lsp_safe_msl_type(cm.ts, ty)}\n```")
+                    }
+                }
+                _ => {
+                    return .Some("```msl\n${lsp_safe_msl_type(cm.ts, ty)}\n```")
+                }
+            }
+        }
+    }
+
+    // 4. User declarations (structs, unions, enums, consts, aliases, fns).
+    // 5. Standard library functions, built-in types, and math constants.
+    if ident_opt is .Some(ident) {
+        for si in 0..cm.ast.structs.len() {
+            if cm.ast.structs[si].name == ident && si < cm.ts.structs.len() {
+                let kw = if cm.ast.structs[si].is_class { "class" } else { "struct" }
+                return .Some(lsp_format_record_hover(kw, ident, cm.ts.structs[si]))
+            }
+        }
+        for ui in 0..cm.ast.unions.len() {
+            if cm.ast.unions[ui].name == ident && ui < cm.ts.unions.len() {
+                return .Some(lsp_format_record_hover("union", ident, cm.ts.unions[ui]))
+            }
+        }
+        for ei in 0..cm.enum_infos.len() {
+            if cm.enum_infos[ei].name == ident {
+                return .Some(lsp_format_enum_hover(cm.ts, cm.enum_infos[ei]))
+            }
+        }
+        for ci in 0..cm.const_infos.len() {
+            if !cm.const_infos[ci].name.is_empty() && cm.const_infos[ci].name == ident {
+                let info = cm.const_infos[ci].clone()
+                let ty_s = lsp_safe_msl_type(cm.ts, info.ty)
+                let out = std.bytes.Bytes.new()
+                out.push_str("```msl\nconstant ")
+                out.push_str(ty_s)
+                out.push_byte(' ')
+                out.push_str(info.name)
+                out.push_str("\n```")
+                match info.kind {
+                    .FnConst { index } => {
+                        out.push_str("\n`[[function_constant(")
+                        out.push_u64(index)
+                        out.push_str(")]]`")
+                    }
+                    .GlobalBuiltin { attr } => {
+                        out.push_str("\n`[[")
+                        out.push_str(attr)
+                        out.push_str("]]`")
+                    }
+                    .GlobalBinding { kind, index } => {
+                        out.push_str("\n`[[")
+                        out.push_str(binding_kind_attr(kind))
+                        out.push_byte('(')
+                        out.push_u64(index)
+                        out.push_str(")]]`")
+                    }
+                    _ => ()
+                }
+                if info.const_int is .Some(cv) {
+                    out.push_str("\nvalue: `")
+                    out.push_u64(cv)
+                    out.push_byte('`')
+                }
+                return .Some(bytes_into_text(move out))
+            }
+        }
+        for ai in 0..cm.ast.aliases.len() {
+            if cm.ast.aliases[ai].name == ident && ai < cm.alias_msl.len() {
+                return .Some("```msl\nusing $ident = ${cm.alias_msl[ai]}\n```")
+            }
+        }
+        for fi_idx in 0..cm.fn_infos.len() {
+            let fn_name = cm.fn_infos[fi_idx].name.clone()
+            let api_name = cm.fn_infos[fi_idx].api_name.clone()
+            if !fn_name.is_empty() && (fn_name == ident || api_name == ident) {
+                return .Some(lsp_format_fn_hover(cm, cm.fn_infos[fi_idx]))
+            }
+        }
+
+        if lookup_std_fn(ident) is .Some(sk) {
+            return .Some(lsp_std_fn_doc(ident, sk))
+        }
+        if lsp_builtin_type_doc(ident) is .Some(tdoc) {
+            return .Some(tdoc)
+        }
+        if lookup_math_const(ident) is .Some(sc) {
+            return .Some("**`$ident`** — MSL math constant (`${scalar_msl(sc)}`, MSL Tables 6.5–6.7).")
+        }
+    }
+
+    .None
+}
+
+priv fn lsp_hover_ast_fallback(ast: Ast, ident: str) -> Option<str> {
+    for si in 0..ast.structs.len() {
+        if ast.structs[si].name == ident {
+            let kw = if ast.structs[si].is_class { "class" } else { "struct" }
+            return .Some("```msl\n$kw $ident\n```")
+        }
+    }
+    for ui in 0..ast.unions.len() {
+        if ast.unions[ui].name == ident {
+            return .Some("```msl\nunion $ident\n```")
+        }
+    }
+    for ei in 0..ast.enums.len() {
+        if ast.enums[ei].name == ident {
+            return .Some("```msl\nenum $ident\n```")
+        }
+    }
+    for ci in 0..ast.consts.len() {
+        if ast.consts[ci].name == ident {
+            return .Some("```msl\nconst $ident\n```")
+        }
+    }
+    for fi in 0..ast.fns.len() {
+        if ast.fns[fi].name == ident {
+            return .Some("```msl\nfn $ident(...)\n```")
+        }
+    }
+    if lookup_std_fn(ident) is .Some(sk) {
+        return .Some(lsp_std_fn_doc(ident, sk))
+    }
+    if lsp_builtin_type_doc(ident) is .Some(tdoc) {
+        return .Some(tdoc)
+    }
+    if lookup_math_const(ident) is .Some(sc) {
+        return .Some("**`$ident`** — MSL math constant (`${scalar_msl(sc)}`, MSL Tables 6.5–6.7).")
+    }
+    .None
+}
+
+priv fn lsp_hover(uri: str, text: str, line: u64, ch: u64) -> Option<str> {
+    let offset = lsp_pos_to_offset(text, line, ch)
+    let hit = lsp_find_hover_token(text, offset)
+    if hit.is_attr {
+        if hit.ident is .Some(attr_name) {
+            return lsp_attr_doc(attr_name)
+        }
+        return .None
+    }
+    let opts = lsp_infer_options(text)
+    let check_src = text.clone()
+    let check_offset = hit.offset
+    if (text.contains("#") || text.contains("import")) && line < std.u64.MAX {
+        let display_name = lsp_uri_display_name(uri)
+        let pp = preprocess(text, display_name, opts, PreprocessConfig.empty())
+        let orig_line = line + 1
+        let mapped_line: Option<u64> = for oi in 0..pp.source_map.origins.len() {
+            if pp.source_map.origins[oi].file == display_name && pp.source_map.origins[oi].line == orig_line {
+                break .Some(oi)
+            }
+        } else { .None }
+        if mapped_line is .Some(ml) {
+            let hit_lc = lsp_offset_to_line_utf16(text, hit.offset)
+            let col_u16 = if hit_lc.0 == line { hit_lc.1 } else { ch }
+            let pp_off = lsp_pos_to_offset(pp.source, ml, col_u16)
+            check_offset = lsp_find_hover_token(pp.source, pp_off).offset
+            check_src = pp.source.clone()
+        }
+    }
+    let parsed = parse(check_src)
+    if !has_errors(parsed.diagnostics) {
+        let init_diags: Vec<Diagnostic> = []
+        let cm = check_ast(move parsed.ast, move init_diags, opts)
+        lsp_hover_checked(cm, check_offset, hit.is_attr, hit.ident)
+    } else if hit.ident is .Some(ident) {
+        lsp_hover_ast_fallback(parsed.ast, ident)
+    } else {
+        .None
+    }
+}
+
+priv fn lsp_push_comp_item(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    mut seen: Set<str>,
+    label: str,
+    kind: u64,
+    detail: str
+) {
+    if label.is_empty() { return }
+    if !seen.insert(label.clone()) { return }
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str("{\"label\":")
+    diag_json_str(mut out, label)
+    out.push_str(",\"kind\":")
+    out.push_u64(kind)
+    if !detail.is_empty() {
+        out.push_str(",\"detail\":")
+        diag_json_str(mut out, detail)
+    }
+    out.push_byte('}')
+}
+
+priv fn lsp_push_attr_completions(mut out: std.bytes.Bytes, mut first: bool, mut seen: Set<str>) {
+    let k: u64 = 14
+    lsp_push_comp_item(mut out, mut first, mut seen, "kernel", k, "compute shader stage (MSL §5.1.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "vertex", k, "vertex shader stage (MSL §5.1.2)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "fragment", k, "fragment shader stage (MSL §5.1.3)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "visible", k, "visible table function (MSL §5.1.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "stitchable", k, "stitchable graph function (MSL §5.1.5)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "object", k, "mesh object stage (MSL §5.1.6)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "mesh", k, "mesh shader stage (MSL §5.1.7)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "intersection", k, "ray-tracing intersection fn (MSL §5.1.8)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "persistent", k, "persistent compute kernel (MSL 4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "forward_progress_usage", k, "persistent kernel progress (MSL 4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "contention_relief", k, "persistent kernel contention hint (MSL 4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "buffer", k, "buffer slot binding (MSL §5.2.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "texture", k, "texture slot binding (MSL §5.2.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "sampler", k, "sampler slot binding (MSL §5.2.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "threadgroup", k, "threadgroup memory/binding (MSL §4.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "device", k, "device address space (MSL §4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "constant", k, "constant address space (MSL §4.2)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "thread", k, "thread address space (MSL §4.3)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "stage_in", k, "per-vertex/fragment input (MSL §5.2.3.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "attribute", k, "vertex attribute index (MSL §5.2.3.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "position", k, "vertex/fragment position (MSL §5.2.3)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "color", k, "color attachment binding (MSL §5.2.3.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "depth", k, "fragment depth output (MSL §5.2.3.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "stencil", k, "fragment stencil output (MSL §5.2.3.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "user", k, "stage I/O link tag (MSL §5.2.3.3)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "id", k, "argument buffer field ID (MSL §2.13)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "flat", k, "no interpolation (MSL §5.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "center_perspective", k, "interpolation (MSL §5.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "center_no_perspective", k, "interpolation (MSL §5.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "centroid_perspective", k, "interpolation (MSL §5.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "sample_perspective", k, "interpolation (MSL §5.4)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "invariant", k, "invariant position output (MSL §5.5)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "point_size", k, "vertex point size output")
+    lsp_push_comp_item(mut out, mut first, mut seen, "clip_distance", k, "vertex clip distance output")
+    lsp_push_comp_item(mut out, mut first, mut seen, "early_fragment_tests", k, "early depth/stencil test (MSL §5.1.3)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "post_depth_coverage", k, "post-depth sample mask")
+    lsp_push_comp_item(mut out, mut first, mut seen, "raster_order_group", k, "raster order group (MSL §5.6)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "function_constant", k, "specialization constant (MSL §5.8)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "max_total_threads_per_threadgroup", k, "max threadgroup size (MSL §5.1.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "required_threads_per_threadgroup", k, "required threadgroup size (MSL §5.1.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "max_total_threadgroups_per_mesh_grid", k, "max mesh threadgroups (MSL §5.1.7)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "patch", k, "tessellation patch vertex fn (MSL §5.1.2)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "payload", k, "object/ray payload binding")
+    lsp_push_comp_item(mut out, mut first, mut seen, "imageblock_data", k, "imageblock data binding")
+    lsp_push_comp_item(mut out, mut first, mut seen, "host_name", k, "exported Metal API name (MSL §5.1.11)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "user_annotation", k, "reflected metadata annotation")
+    lsp_push_comp_item(mut out, mut first, mut seen, "align", k, "byte alignment (MSL §2.5)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "bits", k, "bit-field width (MSL §2.11)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "coherent", k, "memory coherence (Metal 3.2+)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "inline", k, "inline hint")
+    lsp_push_comp_item(mut out, mut first, mut seen, "always_inline", k, "force inline")
+    lsp_push_comp_item(mut out, mut first, mut seen, "noinline", k, "prevent inline")
+    lsp_push_comp_item(mut out, mut first, mut seen, "thread_position_in_grid", k, "global thread index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "thread_position_in_threadgroup", k, "local thread index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "threadgroup_position_in_grid", k, "threadgroup index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "threads_per_grid", k, "total grid size")
+    lsp_push_comp_item(mut out, mut first, mut seen, "threads_per_threadgroup", k, "threadgroup size")
+    lsp_push_comp_item(mut out, mut first, mut seen, "thread_index_in_threadgroup", k, "linear local thread index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "thread_index_in_simdgroup", k, "SIMD lane index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "threads_per_simdgroup", k, "SIMD-group width")
+    lsp_push_comp_item(mut out, mut first, mut seen, "vertex_id", k, "vertex index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "instance_id", k, "instance index")
+    lsp_push_comp_item(mut out, mut first, mut seen, "front_facing", k, "front-facing fragment flag")
+    lsp_push_comp_item(mut out, mut first, mut seen, "point_coord", k, "point sprite coordinate")
+    lsp_push_comp_item(mut out, mut first, mut seen, "barycentric_coord", k, "barycentric coordinates")
+    lsp_push_comp_item(mut out, mut first, mut seen, "primitive_id", k, "primitive index")
+}
+
+priv fn lsp_push_dot_completions(mut out: std.bytes.Bytes, mut first: bool, mut seen: Set<str>, text: str) {
+    let ek: u64 = 20
+    lsp_push_comp_item(mut out, mut first, mut seen, "Threadgroup", ek, "MemFlags / ThreadScope")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Device", ek, "MemFlags / ThreadScope")
+    lsp_push_comp_item(mut out, mut first, mut seen, "None", ek, "MemFlags / Option / mip_filter")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Texture", ek, "MemFlags")
+    lsp_push_comp_item(mut out, mut first, mut seen, "ThreadgroupImageblock", ek, "MemFlags")
+    lsp_push_comp_item(mut out, mut first, mut seen, "ObjectData", ek, "MemFlags")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Relaxed", ek, "MemoryOrder")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Acquire", ek, "MemoryOrder (MSL 4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Release", ek, "MemoryOrder (MSL 4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "AcqRel", ek, "MemoryOrder (MSL 4.1)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "SeqCst", ek, "MemoryOrder (MSL 3.2)")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Thread", ek, "ThreadScope")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Simdgroup", ek, "ThreadScope")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Some", ek, "Option")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Nearest", ek, "sampler filter")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Linear", ek, "sampler filter")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Bicubic", ek, "sampler filter")
+    lsp_push_comp_item(mut out, mut first, mut seen, "ClampToEdge", ek, "sampler address")
+    lsp_push_comp_item(mut out, mut first, mut seen, "ClampToZero", ek, "sampler address")
+    lsp_push_comp_item(mut out, mut first, mut seen, "ClampToBorder", ek, "sampler address")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Repeat", ek, "sampler address")
+    lsp_push_comp_item(mut out, mut first, mut seen, "MirroredRepeat", ek, "sampler address")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Normalized", ek, "sampler coord")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Pixel", ek, "sampler coord")
+
+    let parsed = parse(text)
+    for e in parsed.ast.enums {
+        for v in e.variants {
+            lsp_push_comp_item(mut out, mut first, mut seen, v.name, ek, e.name)
+        }
+    }
+    let fk: u64 = 5
+    for s in parsed.ast.structs {
+        for f in s.fields {
+            lsp_push_comp_item(mut out, mut first, mut seen, f.name, fk, s.name)
+        }
+    }
+    for u in parsed.ast.unions {
+        for f in u.fields {
+            lsp_push_comp_item(mut out, mut first, mut seen, f.name, fk, u.name)
+        }
+    }
+}
+
+priv fn lsp_push_general_completions(mut out: std.bytes.Bytes, mut first: bool, mut seen: Set<str>, text: str) {
+    let kw: u64 = 14
+    lsp_push_comp_item(mut out, mut first, mut seen, "namespace", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "pub", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "priv", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "fn", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "struct", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "enum", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "type", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "const", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "let", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "mut", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "move", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "if", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "else", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "for", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "in", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "while", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "loop", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "match", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "return", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "break", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "continue", kw, "keyword")
+    lsp_push_comp_item(mut out, mut first, mut seen, "true", kw, "bool literal")
+    lsp_push_comp_item(mut out, mut first, mut seen, "false", kw, "bool literal")
+
+    let fnk: u64 = 3
+    lsp_push_comp_item(mut out, mut first, mut seen, "threadgroup_barrier", fnk, "MSL §6.10")
+    lsp_push_comp_item(mut out, mut first, mut seen, "simdgroup_barrier", fnk, "MSL §6.10")
+    lsp_push_comp_item(mut out, mut first, mut seen, "fma", fnk, "MSL §6.6")
+    lsp_push_comp_item(mut out, mut first, mut seen, "dot", fnk, "MSL §6.9")
+    lsp_push_comp_item(mut out, mut first, mut seen, "cross", fnk, "MSL §6.9")
+    lsp_push_comp_item(mut out, mut first, mut seen, "normalize", fnk, "MSL §6.9")
+    lsp_push_comp_item(mut out, mut first, mut seen, "length", fnk, "MSL §6.9")
+    lsp_push_comp_item(mut out, mut first, mut seen, "mix", fnk, "MSL §6.3")
+    lsp_push_comp_item(mut out, mut first, mut seen, "clamp", fnk, "MSL §6.3")
+    lsp_push_comp_item(mut out, mut first, mut seen, "saturate", fnk, "MSL §6.3")
+    lsp_push_comp_item(mut out, mut first, mut seen, "smoothstep", fnk, "MSL §6.3")
+    lsp_push_comp_item(mut out, mut first, mut seen, "dfdx", fnk, "MSL §6.11")
+    lsp_push_comp_item(mut out, mut first, mut seen, "dfdy", fnk, "MSL §6.11")
+    lsp_push_comp_item(mut out, mut first, mut seen, "fwidth", fnk, "MSL §6.11")
+    lsp_push_comp_item(mut out, mut first, mut seen, "discard_fragment", fnk, "MSL §6.11")
+    lsp_push_comp_item(mut out, mut first, mut seen, "as_type", fnk, "MSL §6.2")
+    lsp_push_comp_item(mut out, mut first, mut seen, "static_cast", fnk, "MSL conversion")
+    lsp_push_comp_item(mut out, mut first, mut seen, "size_of", fnk, "MSL §2.5")
+    lsp_push_comp_item(mut out, mut first, mut seen, "align_of", fnk, "MSL §2.5")
+
+    let tk: u64 = 22
+    lsp_push_comp_item(mut out, mut first, mut seen, "Vec2", tk, "core type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Vec3", tk, "core type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Vec4", tk, "core type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Mat4x4", tk, "core type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Device", tk, "address space")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Constant", tk, "address space")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Threadgroup", tk, "address space")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Texture2d", tk, "texture type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Sampler", tk, "sampler type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Uniform", tk, "uniform qualifier")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Option", tk, "optional type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Tensor", tk, "MSL 4.0+ tensor")
+    lsp_push_comp_item(mut out, mut first, mut seen, "CooperativeTensor", tk, "MSL 4.0+ tensor")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Mesh", tk, "mesh output")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Atomic", tk, "atomic type")
+    lsp_push_comp_item(mut out, mut first, mut seen, "Generic", tk, "MSL 4.0+ pointer")
+    lsp_push_comp_item(mut out, mut first, mut seen, "f32", tk, "float")
+    lsp_push_comp_item(mut out, mut first, mut seen, "f16", tk, "half")
+    lsp_push_comp_item(mut out, mut first, mut seen, "bf16", tk, "bfloat")
+    lsp_push_comp_item(mut out, mut first, mut seen, "i32", tk, "int")
+    lsp_push_comp_item(mut out, mut first, mut seen, "u32", tk, "uint")
+    lsp_push_comp_item(mut out, mut first, mut seen, "bool", tk, "bool")
+
+    let parsed = parse(text)
+    for s in parsed.ast.structs {
+        lsp_push_comp_item(mut out, mut first, mut seen, s.name, tk, "struct")
+    }
+    for u in parsed.ast.unions {
+        lsp_push_comp_item(mut out, mut first, mut seen, u.name, tk, "union")
+    }
+    let ek: u64 = 13
+    for e in parsed.ast.enums {
+        lsp_push_comp_item(mut out, mut first, mut seen, e.name, ek, "enum")
+    }
+    for a in parsed.ast.aliases {
+        lsp_push_comp_item(mut out, mut first, mut seen, a.name, tk, "type")
+    }
+    let ck: u64 = 21
+    for c in parsed.ast.consts {
+        lsp_push_comp_item(mut out, mut first, mut seen, c.name, ck, "const")
+    }
+    for f in parsed.ast.fns {
+        lsp_push_comp_item(mut out, mut first, mut seen, f.name, fnk, "fn")
+    }
+}
+
+priv fn lsp_completion_json(id_json: str, text: str, line: u64, ch: u64) -> str {
+    let offset = lsp_pos_to_offset(text, line, ch)
+    let word_start = offset
+    while word_start > 0 && lsp_is_ident_cont(text.byte(word_start - 1)) {
+        word_start -= 1
+    }
+    let prev: u8 = if word_start > 0 { text.byte(word_start - 1) } else { 0 }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"result\":{\"isIncomplete\":false,\"items\":[")
+    let first = true
+    let seen: Set<str> = Set.new()
+    if prev == '@' {
+        lsp_push_attr_completions(mut out, mut first, mut seen)
+    } else if prev == '.' {
+        lsp_push_dot_completions(mut out, mut first, mut seen, text)
+    } else {
+        lsp_push_general_completions(mut out, mut first, mut seen, text)
+    }
+    out.push_str("]}}")
+    bytes_into_text(move out)
+}
+
+/// Processes a single JSON-RPC 2.0 LSP message body and returns zero or more response or
+/// notification JSON payloads.
+pub fn lsp_handle_message(mut state: LspState, body: str) -> Vec<str> {
+    let root = std.json.Cursor.new(body)
+    if !lsp_is_json_object(root) {
+        return []
+    }
+    let id_opt = lsp_get_id(root)
+    let method_opt = lsp_get_method(root)
+    let .Some(method) = method_opt else {
+        if id_opt is .Some(id_json) {
+            return [lsp_error_response(id_json, -32600, "invalid request: missing method")]
+        }
+        return []
+    }
+
+    if state.shutdown && method != "exit" {
+        if id_opt is .Some(id_json) {
+            return [lsp_error_response(id_json, -32600, "invalid request: server is shutting down")]
+        }
+        return []
+    }
+
+    if method == "initialize" {
+        let .Some(id_json) = id_opt else { return [] }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        out.push_str(id_json)
+        out.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\"@\",\".\"]}},\"serverInfo\":{\"name\":\"blood-metal\",\"version\":")
+        diag_json_str(mut out, VERSION)
+        out.push_str("}}}")
+        return [bytes_into_text(move out)]
+    }
+    if method == "initialized" {
+        return []
+    }
+    if method == "shutdown" {
+        state.shutdown = true
+        let .Some(id_json) = id_opt else { return [] }
+        return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":null}"]
+    }
+    if method == "exit" {
+        state.exited = true
+        return []
+    }
+    if method == "textDocument/didOpen" {
+        let .Some(uri) = lsp_get_td_uri(root) else { return [] }
+        let .Some(text) = lsp_get_td_text(root) else { return [] }
+        let diag = lsp_publish_diagnostics(uri, text)
+        state.docs.insert(move uri, move text)
+        return [diag]
+    }
+    if method == "textDocument/didChange" {
+        let .Some(uri) = lsp_get_td_uri(root) else { return [] }
+        let .Some(text) = lsp_get_last_change_text(root) else { return [] }
+        let diag = lsp_publish_diagnostics(uri, text)
+        state.docs.insert(move uri, move text)
+        return [diag]
+    }
+    if method == "textDocument/didClose" {
+        let .Some(uri) = lsp_get_td_uri(root) else { return [] }
+        let _ = state.docs.remove(uri)
+        return [lsp_publish_empty_diagnostics(uri)]
+    }
+    if method == "textDocument/hover" {
+        let .Some(id_json) = id_opt else { return [] }
+        let .Some(uri) = lsp_get_td_uri(root) else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":null}"]
+        }
+        let .Some(pos) = lsp_get_position(root) else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":null}"]
+        }
+        let doc_opt: Option<str> = if state.docs.get_view(uri) is .Some(v) {
+            .Some(v.to_owned())
+        } else {
+            .None
+        }
+        let .Some(text) = doc_opt else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":null}"]
+        }
+        let .Some(md) = lsp_hover(uri, text, pos.0, pos.1) else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":null}"]
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        out.push_str(id_json)
+        out.push_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":")
+        diag_json_str(mut out, md)
+        out.push_str("}}}")
+        return [bytes_into_text(move out)]
+    }
+    if method == "textDocument/completion" {
+        let .Some(id_json) = id_opt else { return [] }
+        let .Some(uri) = lsp_get_td_uri(root) else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"isIncomplete\":false,\"items\":[]}}"]
+        }
+        let .Some(pos) = lsp_get_position(root) else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"isIncomplete\":false,\"items\":[]}}"]
+        }
+        let doc_opt: Option<str> = if state.docs.get_view(uri) is .Some(v) {
+            .Some(v.to_owned())
+        } else {
+            .None
+        }
+        let .Some(text) = doc_opt else {
+            return ["{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"isIncomplete\":false,\"items\":[]}}"]
+        }
+        return [lsp_completion_json(id_json, text, pos.0, pos.1)]
+    }
+
+    if id_opt is .Some(id_json) {
+        return [lsp_error_response(id_json, -32601, "method not found: $method")]
+    }
+    []
+}
+
+priv fn lsp_find_header_end(buf: std.bytes.Bytes, start: u64) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i = start
+    while i < n {
+        let c = buf.byte(i)
+        if c == '\r' && i + 3 < n && buf.byte(i + 1) == '\n' && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n' {
+            return .Some((i, i + 4))
+        }
+        if c == '\n' && i + 1 < n && buf.byte(i + 1) == '\n' {
+            return .Some((i, i + 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn lsp_starts_with_ci(buf: std.bytes.Bytes, start: u64, end: u64, lower_prefix: str) -> bool {
+    let plen = lower_prefix.len()
+    if end - start < plen {
+        return false
+    }
+    for i in 0..plen {
+        if lsp_ascii_lower(buf.byte(start + i)) != lower_prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lsp_parse_content_length(buf: std.bytes.Bytes, start: u64, end: u64) -> Option<u64> {
+    let max_len: u64 = 16777216
+    let found: Option<u64> = .None
+    let pos = start
+    while pos < end {
+        let ls = pos
+        let le = pos
+        while le < end && buf.byte(le) != '\n' {
+            le += 1
+        }
+        pos = if le < end { le + 1 } else { end }
+        while le > ls && buf.byte(le - 1) == '\r' {
+            le -= 1
+        }
+        if lsp_starts_with_ci(buf, ls, le, "content-length:") {
+            if found.is_some() {
+                return .None
+            }
+            let p = ls + 15
+            while p < le && (buf.byte(p) == ' ' || buf.byte(p) == '\t') {
+                p += 1
+            }
+            let q = le
+            while q > p && (buf.byte(q - 1) == ' ' || buf.byte(q - 1) == '\t') {
+                q -= 1
+            }
+            if p == q {
+                return .None
+            }
+            let val: u64 = 0
+            for k in p..q {
+                let ch = buf.byte(k)
+                if ch < '0' || ch > '9' {
+                    return .None
+                }
+                if val > max_len / 10 {
+                    return .None
+                }
+                let next_val = val * 10 + (ch - '0').to_u64()
+                if next_val > max_len {
+                    return .None
+                }
+                val = next_val
+            }
+            found = .Some(val)
+        }
+    }
+    found
+}
+
+priv fn lsp_slice_utf8(buf: std.bytes.Bytes, start: u64, end: u64) -> Option<str> {
+    if start > end || end > buf.len() {
+        return .None
+    }
+    try {
+        let v = buf.view_of()
+        .Some(std.text.from_utf8_slice(v[start..end])?)
+    } catch {
+        Malformed { .. } => .None
+    }
+}
+
+priv fn lsp_write_frame(body: str) -> bool needs { std.sys.Stdio } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("Content-Length: ")
+    frame.push_u64(body.len())
+    frame.push_str("\r\n\r\n")
+    frame.push_str(body)
+    try {
+        std.sys.Stdio.write_out(frame.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Runs the minimal stdio JSON-RPC LSP loop until `exit` or EOF.
+pub fn run_lsp() -> u8 needs { std.sys.Stdio } {
+    let state = LspState.new()
+    let pending = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let max_header_bytes: u64 = 65536
+
+    while !state.exited {
+        let need_more = false
+        while !state.exited && !need_more {
+            if cursor >= pending.len() {
+                pending.clear()
+                cursor = 0
+                need_more = true
+                continue
+            }
+            let hdr_opt = lsp_find_header_end(pending, cursor)
+            if hdr_opt is .Some(hdr) {
+                let hdr_end = hdr.0
+                let body_start = hdr.1
+                if hdr_end == cursor {
+                    cursor = body_start
+                    continue
+                }
+                let len_opt = lsp_parse_content_length(pending, cursor, hdr_end)
+                let .Some(content_len) = len_opt else {
+                    return if state.shutdown { 0 } else { 1 }
+                }
+                let avail = pending.len() - body_start
+                if avail < content_len {
+                    need_more = true
+                    continue
+                }
+                let body_end = body_start + content_len
+                let body_opt = lsp_slice_utf8(pending, body_start, body_end)
+                cursor = body_end
+                if body_opt is .Some(body) {
+                    let outs = lsp_handle_message(mut state, body)
+                    for out in outs {
+                        if !lsp_write_frame(out) {
+                            return if state.shutdown { 0 } else { 1 }
+                        }
+                    }
+                }
+            } else {
+                if pending.len() - cursor > max_header_bytes {
+                    return if state.shutdown { 0 } else { 1 }
+                }
+                need_more = true
+            }
+        }
+        if state.exited {
+            return if state.shutdown { 0 } else { 1 }
+        }
+        if cursor >= pending.len() {
+            pending.clear()
+            cursor = 0
+        } else if cursor > 4096 {
+            pending.consume(cursor)
+            cursor = 0
+        }
+        let read_res: Option<u64> = try {
+            .Some(std.sys.Stdio.read_in(mut pending)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(n_read) = read_res else {
+            return if state.shutdown { 0 } else { 1 }
+        }
+        if n_read == 0 {
+            break
+        }
+    }
+    0
+}

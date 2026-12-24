@@ -1,0 +1,33 @@
+namespace shaders.image_blur
+
+const WEIGHTS: [f32; 3] = [0.25, 0.5, 0.25]
+
+/// 3x3 separable-weight box/Gaussian blur over 2D textures (MSL §2.9, §6.13.3).
+@kernel
+pub fn blur_3x3(
+    @texture(0) src: Texture2d<f32, Read>,
+    @texture(1) dst: Texture2d<f32, Write>,
+    @thread_position_in_grid gid: Vec2<u32>,
+) {
+    let w = src.get_width()
+    let h = src.get_height()
+    if gid.x >= w || gid.y >= h {
+        return
+    }
+    let acc = Vec4<f32>(0.0)
+    let max_x = w.to_i32() - 1
+    let max_y = h.to_i32() - 1
+    let cx = gid.x.to_i32()
+    let cy = gid.y.to_i32()
+
+    for dy in -1i32..=1i32 {
+        let sy = clamp(cy + dy, 0, max_y).to_u32()
+        let wy = WEIGHTS[(dy + 1).to_u32()]
+        for dx in -1i32..=1i32 {
+            let sx = clamp(cx + dx, 0, max_x).to_u32()
+            let wx = WEIGHTS[(dx + 1).to_u32()]
+            acc += src.read(Vec2<u32>(sx, sy)) * (wx * wy)
+        }
+    }
+    dst.write(acc, gid)
+}

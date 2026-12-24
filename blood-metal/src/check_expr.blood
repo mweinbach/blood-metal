@@ -1,0 +1,1900 @@
+namespace blood_metal
+
+priv fn c_unwrap_ref(ts: TypeStore, ty: TyId) -> TyId {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 16 && cur.idx < ts.nodes.len() {
+        match ts.nodes[cur.idx] {
+            .Ptr { kind: .Ref, elem, .. } => { cur = elem; steps += 1 }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn c_join_branch_uniform(ts: TypeStore, ct: TyId, tt: TyId, et: TyId) -> TyId {
+    let cu = c_unwrap_ref(ts, ct)
+    let cond_is_unif = cu.idx < ts.nodes.len() && (ts.nodes[cu.idx] is .Uniform(_))
+    let tu = c_unwrap_ref(ts, tt)
+    let eu = c_unwrap_ref(ts, et)
+    let t_unif_inner: Option<TyId> = match ts.nodes[tu.idx] { .Uniform(i) => .Some(i), _ => .None }
+    let e_unif_inner: Option<TyId> = match ts.nodes[eu.idx] { .Uniform(i) => .Some(i), _ => .None }
+    if t_unif_inner is .Some(ti) {
+        if e_unif_inner.is_some() && cond_is_unif { tu } else { ti }
+    } else if e_unif_inner is .Some(ei) {
+        ei
+    } else if tt == ts.ty_int_lit || tt == ts.ty_float_lit {
+        et
+    } else {
+        tt
+    }
+}
+
+priv fn c_is_tagged_enum_ty(c: Checker, ty: TyId) -> bool {
+    if ty.idx >= c.ts.nodes.len() { return false }
+    let eff = c_unwrap_uniform(c.ts, ty)
+    if eff.idx < c.ts.nodes.len() {
+        if c.ts.nodes[eff.idx] is .Enum { name, .. } {
+            if c.enum_map.lookup(name) is .Some(ei) {
+                return c.enum_infos[ei].is_tagged
+            }
+        }
+    }
+    false
+}
+
+priv fn c_unwrap_uniform(ts: TypeStore, ty: TyId) -> TyId {
+    match ts.nodes[ty.idx] {
+        .Uniform(inner) => c_unwrap_uniform(ts, inner)
+        .Ptr { kind: .Ref, elem, .. } => c_unwrap_uniform(ts, elem)
+        .SizeT => ts.ty_u64
+        .PtrDiffT => ts.ty_i64
+        _ => ty
+    }
+}
+
+priv fn c_is_unsigned_scalar(ts: TypeStore, ty: TyId) -> bool {
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(s) => scalar_is_unsigned_int(s)
+        _ => false
+    }
+}
+
+priv fn c_scalar_of_num(ts: TypeStore, ty: TyId) -> Option<(Scalar, u8)> {
+    match ts.nodes[c_unwrap_uniform(ts, ty).idx] {
+        .Scalar(s) => .Some((s, 1))
+        .Vec { elem, len } => .Some((elem, len))
+        .PackedVec { elem, len } => .Some((elem, len))
+        _ => .None
+    }
+}
+
+priv fn c_check_bin_types(mut c: Checker, op: BinOp, raw_l: TyId, raw_r: TyId, le: ExprId, re: ExprId, span: Span) -> TyId {
+    if is_type_error(raw_l) || is_type_error(raw_r) { return c.ts.ty_error }
+    if is_type_auto(raw_l) || is_type_auto(raw_r)
+        || (c.ts.nodes[raw_l.idx] is .TypeParam(_) | .RawMsl(_))
+        || (c.ts.nodes[raw_r.idx] is .TypeParam(_) | .RawMsl(_))
+    {
+        if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or { return c.ts.ty_bool }
+        return if c.ts.nodes[raw_l.idx] is .TypeParam(_) { raw_l } else if c.ts.nodes[raw_r.idx] is .TypeParam(_) { raw_r } else { c.ts.ty_auto }
+    }
+
+    let l = c_unwrap_uniform(c.ts, raw_l)
+    let r = c_unwrap_uniform(c.ts, raw_r)
+
+    // Pointer arithmetic (§3)
+    if (c.ts.nodes[l.idx] is .Ptr { .. }) && (op is .Add | .Sub) {
+        if c.ts.nodes[r.idx] is .Ptr { .. } { return c.ts.ty_ptrdiff_t }
+        return l
+    }
+
+    if l == c.ts.ty_int_lit || l == c.ts.ty_float_lit {
+        let peer_sc: Option<Scalar> = if c_scalar_of_num(c.ts, r) is .Some(rs) {
+            .Some(rs.0)
+        } else {
+            match c.ts.nodes[r.idx] { .Mat { elem, .. } => .Some(elem), _ => .None }
+        }
+        if peer_sc is .Some(ps) {
+            let st = c.ts.scalar(ps)
+            if c_types_compat(c.ts, st, l) {
+                c_unify_lit(mut c, le, st)
+                l = st
+            }
+        } else if r == l {
+            let def = c_default_lit_ty(c.ts, l)
+            c_unify_lit(mut c, le, def)
+            c_unify_lit(mut c, re, def)
+            l = def
+            r = def
+        }
+    }
+    if r == c.ts.ty_int_lit || r == c.ts.ty_float_lit {
+        let peer_sc: Option<Scalar> = if c_scalar_of_num(c.ts, l) is .Some(ls) {
+            .Some(ls.0)
+        } else {
+            match c.ts.nodes[l.idx] { .Mat { elem, .. } => .Some(elem), _ => .None }
+        }
+        if peer_sc is .Some(ps) {
+            let st = c.ts.scalar(ps)
+            if c_types_compat(c.ts, st, r) {
+                c_unify_lit(mut c, re, st)
+                r = st
+            }
+        }
+    }
+    l = c_default_lit_ty(c.ts, l)
+    r = c_default_lit_ty(c.ts, r)
+
+    if op is .And | .Or {
+        if l != c.ts.ty_bool || r != c.ts.ty_bool {
+            c_err(mut c, "invalid_binop", "§3.1", span, "logical `&&`/`||` requires scalar `bool` operands")
+        }
+        return c.ts.ty_bool
+    }
+
+    if (op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) && (c_is_tagged_enum_ty(c, l) || c_is_tagged_enum_ty(c, r)) {
+        c_err(mut c, "invalid_binop", "§3.1", span, "cannot compare tagged enum values directly; use `match` or `if ... is`")
+        return c.ts.ty_error
+    }
+
+    match (c.ts.get(l), c.ts.get(r)) {
+        (.Mat { elem: el, cols: cl, rows: rl }, .Mat { elem: er, cols: cr, rows: rr }) => {
+            if el != er {
+                c_err(mut c, "mat_elem_mismatch", "§3.2", span, "matrix operand element types do not match")
+                return c.ts.ty_error
+            }
+            if op is .Add | .Sub {
+                if cl == cr && rl == rr { return l }
+                c_err(mut c, "mat_dim_mismatch", "§3.2", span, "matrix addition/subtraction requires matching dimensions")
+                return c.ts.ty_error
+            }
+            if op is .Mul {
+                if cl == rr {
+                    return c.ts.intern(.Mat { elem: el, cols: cr, rows: rl })
+                }
+                c_err(mut c, "mat_dim_mismatch", "§3.2", span, "cannot multiply ${cl}x${rl} matrix by ${cr}x${rr} matrix")
+                return c.ts.ty_error
+            }
+            c_err(mut c, "invalid_mat_op", "§3.2", span, "unsupported operator on matrices")
+            return c.ts.ty_error
+        }
+        (.Mat { elem: em, cols, rows }, .Vec { elem: ev, len }) => {
+            if (op is .Mul) && em == ev && cols == len {
+                return c.ts.intern(.Vec { elem: em, len: rows })
+            }
+            c_err(mut c, "mat_vec_mismatch", "§3.2", span, "cannot multiply ${cols}x${rows} matrix by ${len}-component vector")
+            return c.ts.ty_error
+        }
+        (.Vec { elem: ev, len }, .Mat { elem: em, cols, rows }) => {
+            if (op is .Mul) && em == ev && rows == len {
+                return c.ts.intern(.Vec { elem: em, len: cols })
+            }
+            c_err(mut c, "mat_vec_mismatch", "§3.2", span, "cannot multiply ${len}-component vector by ${cols}x${rows} matrix")
+            return c.ts.ty_error
+        }
+        (.Mat { elem, .. }, .Scalar(s)) | (.Scalar(s), .Mat { elem, .. }) => {
+            if (op is .Mul | .Div) && elem == s {
+                return if c.ts.nodes[l.idx] is .Mat { .. } { l } else { r }
+            }
+            c_err(mut c, "invalid_mat_op", "§3.2", span, "unsupported matrix-scalar operation")
+            return c.ts.ty_error
+        }
+        (.Pixel { alu, .. }, _) if (op is .Eq | .Ne) && c_types_compat(c.ts, alu, r) => return c.ts.ty_bool
+        (_, .Pixel { alu, .. }) if (op is .Eq | .Ne) && c_types_compat(c.ts, alu, l) => return c.ts.ty_bool
+        (.MemFlags, .MemFlags) if op is .BitOr | .BitAnd => return c.ts.ty_mem_flags
+        (.Enum { name: a, .. }, .Enum { name: b, .. }) if (op is .Eq | .Ne) && a == b => return c.ts.ty_bool
+        (.MslEnum(a), .MslEnum(b)) if (op is .Eq | .Ne) && a == b => return c.ts.ty_bool
+        _ => ()
+    }
+    if c_lookup_struct_op(c, l, c_binop_sym(op), 1) is .Some(hit) {
+        c.cur_calls.push(hit.0)
+        return hit.1
+    }
+
+    let .Some(li) = c_scalar_of_num(c.ts, l) else {
+        c_err(mut c, "invalid_binop", "§3.1", span, "unsupported binary operands `${format_msl_type(c.ts, l)}` and `${format_msl_type(c.ts, r)}`")
+        return c.ts.ty_error
+    }
+    let .Some(ri) = c_scalar_of_num(c.ts, r) else {
+        c_err(mut c, "invalid_binop", "§3.1", span, "unsupported binary operands `${format_msl_type(c.ts, l)}` and `${format_msl_type(c.ts, r)}`")
+        return c.ts.ty_error
+    }
+    let ls = li.0
+    let ll = li.1
+    let rs = ri.0
+    let rl = ri.1
+    if ls != rs {
+        let ok_widen = ll == 1 && rl == 1 && scalar_is_unsigned_int(ls) && scalar_is_unsigned_int(rs)
+            && (op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Shl | .Shr)
+        if !ok_widen {
+            c_err(mut c, "type_mismatch", "§3.1", span, "mismatched operand types `${format_msl_type(c.ts, l)}` and `${format_msl_type(c.ts, r)}`")
+            return c.ts.ty_error
+        }
+    }
+    let out_len: u8 = if ll == rl {
+        ll
+    } else if ll == 1 {
+        rl
+    } else if rl == 1 {
+        ll
+    } else {
+        c_err(mut c, "vec_len_mismatch", "§3.1", span, "cannot combine ${ll}-component and ${rl}-component vectors")
+        return c.ts.ty_error
+    }
+    if op is .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .Rem {
+        if !scalar_is_int(ls) {
+            c_err(mut c, "invalid_int_op", "§3.1", span, "operator requires integer operands")
+        }
+    }
+    let base = if op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge {
+        if out_len == 1 { c.ts.ty_bool } else { c.ts.intern(.Vec { elem: .Bool, len: out_len }) }
+    } else {
+        if out_len == 1 { c.ts.scalar(ls) } else { c.ts.intern(.Vec { elem: ls, len: out_len }) }
+    }
+    // Preserve `Uniform` when both operands are uniform or literals (§2.14.2).
+    let l_unif = (c.ts.nodes[raw_l.idx] is .Uniform(_)) || raw_l == c.ts.ty_int_lit || raw_l == c.ts.ty_float_lit
+    let r_unif = (c.ts.nodes[raw_r.idx] is .Uniform(_)) || raw_r == c.ts.ty_int_lit || raw_r == c.ts.ty_float_lit
+    if l_unif && r_unif && ((c.ts.nodes[raw_l.idx] is .Uniform(_)) || (c.ts.nodes[raw_r.idx] is .Uniform(_))) {
+        c.ts.intern(.Uniform(base))
+    } else {
+        base
+    }
+}
+
+priv fn c_check_vec_ctor(mut c: Checker, elem: Scalar, len: u8, packed: bool, args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    if packed && (elem is .Bool) {
+        c_err(mut c, "packed_bool", "§2.2.3", span, "Metal does not support packed boolean vectors")
+        return c.ts.ty_error
+    }
+    let et = c.ts.scalar(elem)
+    if args.len() == 0 {
+        let msl = if packed {
+            if len >= 2 && len <= 4 { "packed_${scalar_msl(elem)}$len" } else { "packed_vec<${scalar_msl(elem)}, $len>" }
+        } else {
+            if len <= 4 { "${scalar_msl(elem)}$len" } else { "vec<${scalar_msl(elem)}, $len>" }
+        }
+        c.expr_notes[eid.idx] = .VecCtor { msl_type: msl }
+        return c.ts.intern(if packed { TyKind.PackedVec { elem, len } } else { TyKind.Vec { elem, len } })
+    }
+    let total: u64 = 0
+    for a in args {
+        let hint: Option<TyId> = if args.len() == 1 { .None } else { .Some(et) }
+        let at = c_check_expr(mut c, a.expr, hint)
+        if at == c.ts.ty_int_lit || at == c.ts.ty_float_lit {
+            if c_types_compat(c.ts, et, at) {
+                c_unify_lit(mut c, a.expr, et)
+            }
+            total += 1
+        } else {
+            let eff = match c.ts.nodes[at.idx] {
+                .Pixel { alu, .. } => alu
+                .Uniform(u) => u
+                _ => at
+            }
+            match c.ts.nodes[eff.idx] {
+                .Scalar(_) => total += 1
+                .Vec { len: al, .. } | .PackedVec { len: al, .. } => total += al.to_u64()
+                .Error | .Auto | .TypeParam(_) => total += 1
+                _ => c_err(mut c, "invalid_vec_arg", "§2.2.2", a.span, "invalid argument to vector constructor")
+            }
+        }
+    }
+    if !(args.len() == 1 && total == 1) && total != len.to_u64() {
+        c_err(mut c, "vec_ctor_arity", "§2.2.2", span, "vector constructor expects 1 scalar or $len components, got $total")
+    }
+    let msl = if packed {
+        if len >= 2 && len <= 4 { "packed_${scalar_msl(elem)}$len" } else { "packed_vec<${scalar_msl(elem)}, $len>" }
+    } else {
+        if len <= 4 { "${scalar_msl(elem)}$len" } else { "vec<${scalar_msl(elem)}, $len>" }
+    }
+    c.expr_notes[eid.idx] = .VecCtor { msl_type: msl }
+    c.ts.intern(if packed { TyKind.PackedVec { elem, len } } else { TyKind.Vec { elem, len } })
+}
+
+priv fn c_check_mat_ctor(mut c: Checker, elem: Scalar, cols: u8, rows: u8, args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    let et = c.ts.scalar(elem)
+    let scalar_count: u64 = 0
+    let vec_count: u64 = 0
+    let mat_count: u64 = 0
+    for a in args {
+        let at = c_check_expr(mut c, a.expr, .Some(et))
+        if at == c.ts.ty_float_lit || at == c.ts.ty_int_lit {
+            c_unify_lit(mut c, a.expr, et)
+            scalar_count += 1
+        } else {
+            match c.ts.nodes[at.idx] {
+                .Scalar(_) => scalar_count += 1
+                .Vec { len, .. } => {
+                    if len != rows {
+                        c_err(mut c, "mat_ctor_vec", "§2.3.2", a.span, "column vector for ${cols}x${rows} matrix must have length $rows")
+                    }
+                    vec_count += 1
+                }
+                .Mat { cols: ac, rows: ar, .. } => {
+                    if ac != cols || ar != rows {
+                        c_err(mut c, "mat_ctor_dim", "§2.3.2", a.span, "matrix conversion expects matching ${cols}x${rows} dimensions")
+                    }
+                    mat_count += 1
+                }
+                .Error => ()
+                _ => c_err(mut c, "invalid_mat_arg", "§2.3.2", a.span, "invalid argument to matrix constructor")
+            }
+        }
+    }
+    let mixed = (scalar_count > 0 && vec_count > 0) || (mat_count > 0 && args.len() > 1)
+    if mixed {
+        c_err(mut c, "mat_ctor_mixed", "§2.3.2", span, "Metal cannot construct a matrix from a mix of vectors and scalars")
+    } else if args.len() > 0 {
+        let need = cols.to_u64() * rows.to_u64()
+        let ok = (args.len() == 1 && (scalar_count == 1 || mat_count == 1))
+            || (vec_count == cols.to_u64())
+            || (scalar_count == need)
+        if !ok {
+            c_err(mut c, "mat_ctor_arity", "§2.3.2", span, "matrix constructor expects 1 scalar, $cols column vectors, or $need scalars")
+        }
+    }
+    c.expr_notes[eid.idx] = .MatCtor { msl_type: "${scalar_msl(elem)}${cols}x${rows}" }
+    c.ts.intern(.Mat { elem, cols, rows })
+}
+
+priv fn c_sampler_float_text(mut c: Checker, eid: ExprId) -> str {
+    let _ = c_check_expr(mut c, eid, .Some(c.ts.ty_f32))
+    match c.ast.exprs[eid.idx].kind {
+        .FloatLit(raw) => e_format_number(raw, true, .Some(.F32))
+        .IntLit(raw) => e_format_number(raw, false, .Some(.F32))
+        .Ident(nm) => nm.clone()
+        _ => "0.0f"
+    }
+}
+
+priv fn c_check_sampler_ctor(mut c: Checker, args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    let emitted: Vec<str> = []
+    let is_pixel = false
+    let min_f = "nearest"
+    let mag_f = "nearest"
+    let mip_f = "none"
+    let addr_repeat = false
+
+    for a in args {
+        if a.label is .Some(key) {
+            if key == "max_anisotropy" {
+                let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_i32))
+                if c_try_static_u64(c, a.expr) is .Some(v) {
+                    emitted.push("max_anisotropy($v)")
+                } else {
+                    c_err(mut c, "invalid_sampler_arg", "§2.10", a.span, "`max_anisotropy` requires an integer literal")
+                }
+                continue
+            }
+            if key == "lod_clamp" {
+                match c.ast.exprs[a.expr.idx].kind.clone() {
+                    .Tuple(elems) if elems.len() == 2 => {
+                        let lo = c_sampler_float_text(mut c, elems[0])
+                        let hi = c_sampler_float_text(mut c, elems[1])
+                        emitted.push("lod_clamp($lo, $hi)")
+                    }
+                    _ => c_err(mut c, "invalid_sampler_arg", "§2.10", a.span, "`lod_clamp` expects a pair `(min, max)`")
+                }
+                continue
+            }
+            if key == "bias" {
+                c_require_version(mut c, .Metal4_0, "§2.10", a.span, "sampler `bias` state")
+                let bt = c_sampler_float_text(mut c, a.expr)
+                emitted.push("bias($bt)")
+                continue
+            }
+            let val_name = match c.ast.exprs[a.expr.idx].kind {
+                .DotVariant(vn) => vn.clone()
+                .Ident(vn) => vn.clone()
+                _ => {
+                    c_err(mut c, "invalid_sampler_arg", "§2.10", a.span, "sampler option `$key` expects a variant like `.Linear`")
+                    ""
+                }
+            }
+            if val_name.len() > 0 {
+                if resolve_sampler_option(key, val_name) is .Some(res) {
+                    c_require_version(mut c, res.1, "§2.10", a.span, "sampler option `$key`")
+                    emitted.push(res.0.clone())
+                    if res.0 == "coord::pixel" { is_pixel = true }
+                    if res.0 == "filter::linear" { min_f = "linear"; mag_f = "linear" }
+                    if res.0 == "filter::nearest" { min_f = "nearest"; mag_f = "nearest" }
+                    if res.0 == "min_filter::linear" { min_f = "linear" }
+                    if res.0 == "min_filter::nearest" { min_f = "nearest" }
+                    if res.0 == "mag_filter::linear" { mag_f = "linear" }
+                    if res.0 == "mag_filter::nearest" { mag_f = "nearest" }
+                    if key == "mip_filter" { mip_f = res.0.clone() }
+                    if res.0.ends_with("::repeat") || res.0.ends_with("::mirrored_repeat") { addr_repeat = true }
+                } else {
+                    c_err(mut c, "invalid_sampler_opt", "§2.10", a.span, "unknown sampler state `$key: $val_name`")
+                }
+            }
+        } else {
+            match c.ast.exprs[a.expr.idx].kind.clone() {
+                .Path(parts) if parts.len() == 2 => {
+                    if resolve_sampler_option(parts[0], parts[1]) is .Some(res) {
+                        emitted.push(res.0.clone())
+                        if res.0 == "coord::pixel" { is_pixel = true }
+                        if res.0.ends_with("::repeat") || res.0.ends_with("::mirrored_repeat") { addr_repeat = true }
+                    } else {
+                        c_err(mut c, "invalid_sampler_opt", "§2.10", a.span, "unknown sampler option `${parts[0]}::${parts[1]}`")
+                    }
+                }
+                _ => c_err(mut c, "invalid_sampler_arg", "§2.10", a.span, "sampler arguments must be labeled (e.g. `filter: .Linear`)")
+            }
+        }
+    }
+
+    if is_pixel {
+        if min_f != mag_f {
+            c_err(mut c, "pixel_sampler_filter", "§2.10", span, "when `coord` is `.Pixel`, `min_filter` and `mag_filter` must match")
+        }
+        if mip_f != "none" && mip_f != "mip_filter::none" {
+            c_err(mut c, "pixel_sampler_mip", "§2.10", span, "when `coord` is `.Pixel`, `mip_filter` must be `.None`")
+        }
+        if addr_repeat {
+            c_err(mut c, "pixel_sampler_addr", "§2.10", span, "when `coord` is `.Pixel`, address modes cannot be `repeat` or `mirrored_repeat`")
+        }
+    }
+
+    c.expr_notes[eid.idx] = .SamplerCtor(emitted)
+    c.ts.ty_sampler
+}
+
+priv fn c_check_atomic_order(mut c: Checker, order_expr: ExprId, has_mem_flags: bool, span: Span) {
+    if c.expr_notes[order_expr.idx] is .ResolvedEnum(msl) {
+        if msl != "memory_order_relaxed" {
+            if !has_mem_flags {
+                c_err_note(
+                    mut c,
+                    "atomic_order_relaxed",
+                    "§6.16.1",
+                    span,
+                    "3-argument atomic operation only permits `memory_order_relaxed` (got `$msl`)",
+                    "pass a `MemFlags` argument (Metal 4.1+) or emit an `atomic_thread_fence` (Metal 3.2+)"
+                )
+            } else {
+                c_require_version(mut c, .Metal4_1, "§6.16.1", span, "atomic `$msl` ordering")
+            }
+        }
+    }
+}
+
+
+priv fn c_find_enum_variant(c: Checker, ei: u64, vname: str) -> Option<u64> {
+    for vi in 0..c.enum_infos[ei].variants.len() {
+        if c.enum_infos[ei].variants[vi].0 == vname {
+            return .Some(vi)
+        }
+    }
+    .None
+}
+
+priv fn c_expected_opt_elem(ts: TypeStore, expected: Option<TyId>) -> Option<TyId> {
+    let et = expected?
+    let eff = c_unwrap_uniform(ts, et)
+    match ts.nodes[eff.idx] {
+        .Option(elem) => .Some(elem)
+        _ => .None
+    }
+}
+
+priv fn c_check_tagged_tuple_ctor(mut c: Checker, ei: u64, vname: str, args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    let ename = c.enum_infos[ei].name.clone()
+    let ety = c.ts.intern(.Enum { name: ename.clone(), underlying: c.enum_infos[ei].underlying })
+    let .Some(vi) = c_find_enum_variant(c, ei, vname) else {
+        c_err(mut c, "unknown_variant", "", span, "enum `$ename` has no variant `$vname`")
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        return c.ts.ty_error
+    }
+    if c.enum_infos[ei].payload_fields[vi].len() > 0 {
+        c_err(mut c, "invalid_variant_ctor", "", span, "variant `$ename.$vname` has named fields; construct it with `$ename.$vname { ... }`")
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        return c.ts.ty_error
+    }
+    let expected_tys = c.enum_infos[ei].payload_tys[vi].clone()
+    if args.len() != expected_tys.len() {
+        c_err(mut c, "arity_mismatch", "", span, "variant `$ename.$vname` expects ${expected_tys.len()} argument(s), found ${args.len()}")
+    }
+    let n = if args.len() < expected_tys.len() { args.len() } else { expected_tys.len() }
+    for i in 0..n {
+        let at = c_check_expr(mut c, args[i].expr, .Some(expected_tys[i]))
+        c_check_assignable(mut c, expected_tys[i], at, args[i].expr, "variant `$ename.$vname` payload")
+    }
+    for i in n..args.len() {
+        let _ = c_check_expr(mut c, args[i].expr, .None)
+    }
+    c.expr_notes[eid.idx] = .TaggedCtor { msl_fn: "_bm_mk_${escape_msl_ident(ename)}_${escape_msl_ident(vname)}" }
+    ety
+}
+
+priv fn c_check_option_some(mut c: Checker, elem_hint: Option<TyId>, args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    if args.len() != 1 {
+        c_err(mut c, "arity_mismatch", "", span, "`Option.Some` expects 1 argument, found ${args.len()}")
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        return c.ts.ty_error
+    }
+    let at = c_check_expr(mut c, args[0].expr, elem_hint)
+    let elem_ty = elem_hint ?? c_default_lit_ty(c.ts, at)
+    if elem_hint.is_some() {
+        c_check_assignable(mut c, elem_ty, at, args[0].expr, "`Option.Some` payload")
+    } else {
+        c_unify_lit(mut c, args[0].expr, elem_ty)
+    }
+    c.headers.uses_option = true
+    c.expr_notes[eid.idx] = .OptionSome { elem_msl: format_msl_type(c.ts, elem_ty) }
+    c.ts.intern(.Option(elem_ty))
+}
+
+priv fn c_check_field_or_variant(mut c: Checker, receiver: ExprId, name: str, expected: Option<TyId>, eid: ExprId, sp: Span) -> TyId {
+    if c.ast.exprs[receiver.idx].kind is .Ident { name: head_ref } {
+        let head = head_ref.clone()
+        if c_lookup_local(c, head).is_none() {
+            if head == "Option" {
+                if name == "None" {
+                    if c_expected_opt_elem(c.ts, expected) is .Some(elem) {
+                        c.headers.uses_option = true
+                        c.expr_notes[eid.idx] = .OptionNone { elem_msl: format_msl_type(c.ts, elem) }
+                        return c.ts.intern(.Option(elem))
+                    }
+                    c_err(mut c, "unresolved_variant", "", sp, "cannot infer element type for `Option.None` without a type hint")
+                    return c.ts.ty_error
+                }
+                if name == "Some" {
+                    c_err(mut c, "arity_mismatch", "", sp, "`Option.Some` requires 1 payload argument")
+                    return c.ts.ty_error
+                }
+                c_err(mut c, "unknown_variant", "", sp, "unknown `Option` variant `$name`")
+                return c.ts.ty_error
+            }
+            if c.enum_map.lookup(head) is .Some(ei) {
+                if c.enum_infos[ei].is_tagged {
+                    let .Some(vi) = c_find_enum_variant(c, ei, name) else {
+                        c_err(mut c, "unknown_variant", "", sp, "enum `$head` has no variant `$name`")
+                        return c.ts.ty_error
+                    }
+                    if c.enum_infos[ei].payload_tys[vi].len() > 0 {
+                        c_err(mut c, "arity_mismatch", "", sp, "variant `$head.$name` requires payload arguments")
+                    }
+                    c.expr_notes[eid.idx] = .TaggedCtor { msl_fn: "_bm_mk_${escape_msl_ident(head)}_${escape_msl_ident(name)}" }
+                    return c.ts.intern(.Enum { name: head, underlying: c.enum_infos[ei].underlying })
+                }
+            }
+        }
+    }
+    c_check_field(mut c, receiver, name, eid, sp)
+}
+
+priv fn c_check_method_call_or_variant(mut c: Checker, receiver: ExprId, method: str, type_args: [TypeArg], args: [CallArg], expected: Option<TyId>, eid: ExprId, sp: Span) -> TyId {
+    if type_args.len() == 0 && (c.ast.exprs[receiver.idx].kind is .Ident { .. }) {
+        let head = match c.ast.exprs[receiver.idx].kind { .Ident { name: h } => h.clone(), _ => "" }
+        if c_lookup_local(c, head).is_none() {
+            if head == "Option" {
+                if method == "Some" {
+                    return c_check_option_some(mut c, c_expected_opt_elem(c.ts, expected), args, eid, sp)
+                }
+                for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+                if method == "None" {
+                    c_err(mut c, "arity_mismatch", "", sp, "`Option.None` takes no arguments")
+                } else {
+                    c_err(mut c, "unknown_variant", "", sp, "unknown `Option` variant `$method`")
+                }
+                return c.ts.ty_error
+            }
+            if c.enum_map.lookup(head) is .Some(ei) {
+                if c.enum_infos[ei].is_tagged {
+                    return c_check_tagged_tuple_ctor(mut c, ei, method, args, eid, sp)
+                }
+            }
+        }
+    }
+    c_check_method_call(mut c, receiver, method, type_args, args, eid, sp)
+}
+
+priv fn c_block_diverges(c: Checker, bid: BlockId, depth: u64) -> bool {
+    if depth > 32 || bid.idx >= c.ast.blocks.len() { return false }
+    for sid in c.ast.blocks[bid.idx].stmts {
+        if sid.idx >= c.ast.stmts.len() { continue }
+        match c.ast.stmts[sid.idx].kind {
+            .Return { .. } | .Break { .. } | .Continue { .. } => return true
+            .Expr { expr, .. } => {
+                if c_expr_diverges(c, expr, depth + 1) { return true }
+            }
+            _ => ()
+        }
+    }
+    if c.ast.blocks[bid.idx].tail is .Some(te) {
+        c_expr_diverges(c, te, depth + 1)
+    } else {
+        false
+    }
+}
+
+priv fn c_expr_diverges(c: Checker, eid: ExprId, depth: u64) -> bool {
+    if depth > 32 || eid.idx >= c.ast.exprs.len() { return false }
+    match c.ast.exprs[eid.idx].kind {
+        .Block(bid) => c_block_diverges(c, bid, depth + 1)
+        .If { then_block, else_expr, .. } => {
+            if else_expr is .Some(ee) {
+                c_block_diverges(c, then_block, depth + 1) && c_expr_diverges(c, ee, depth + 1)
+            } else {
+                false
+            }
+        }
+        .Match { arms, .. } => {
+            if arms.len() == 0 { return false }
+            for arm in arms {
+                if !c_expr_diverges(c, arm.body, depth + 1) { return false }
+            }
+            true
+        }
+        .Call { callee, .. } => {
+            if callee.idx >= c.ast.exprs.len() { return false }
+            match c.ast.exprs[callee.idx].kind {
+                .Ident { name } => name == "discard_fragment" && !c.fn_map.contains(name) && c_lookup_local(c, name).is_none()
+                .Path { parts } => parts.len() == 2 && parts[0] == "metal" && parts[1] == "discard_fragment"
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn c_bind_pattern(mut c: Checker, sty: TyId, pat: Pattern) {
+    c_bind_pattern_ex(mut c, sty, pat, true)
+}
+
+priv fn c_bind_pattern_ex(mut c: Checker, sty: TyId, pat: Pattern, bind: bool) {
+    let eff = if sty.idx < c.ts.nodes.len() { c_unwrap_uniform(c.ts, sty) } else { c.ts.ty_error }
+    match pat {
+        .Variant { enum_name, variant, bindings, field_bindings, span } => {
+            match c.ts.get(eff) {
+                .Option(elem) => {
+                    if enum_name is .Some(en) && en != "Option" {
+                        c_err(mut c, "pattern_enum_mismatch", "", span, "pattern enum `$en` does not match scrutinee enum `Option`")
+                        return
+                    }
+                    if variant == "Some" {
+                        if bindings.len() != 1 || field_bindings.len() > 0 {
+                            c_err(mut c, "arity_mismatch", "", span, "`Option.Some` pattern expects 1 binding")
+                        }
+                        if bind && bindings.len() >= 1 {
+                            c_define_local(mut c, bindings[0].clone(), elem, true)
+                        }
+                    } else if variant == "None" {
+                        if bindings.len() > 0 || field_bindings.len() > 0 {
+                            c_err(mut c, "arity_mismatch", "", span, "`Option.None` carries no payload")
+                        }
+                    } else {
+                        c_err(mut c, "unknown_variant", "", span, "unknown `Option` variant `$variant`")
+                    }
+                }
+                .Enum { name: ename, .. } => {
+                    if enum_name is .Some(en) && en != ename {
+                        c_err(mut c, "pattern_enum_mismatch", "", span, "pattern enum `$en` does not match scrutinee enum `$ename`")
+                        return
+                    }
+                    if c.enum_map.lookup(ename) is .Some(ei) {
+                        let .Some(vi) = c_find_enum_variant(c, ei, variant) else {
+                            c_err(mut c, "unknown_variant", "", span, "enum `$ename` has no variant `$variant`")
+                            return
+                        }
+                        if c.enum_infos[ei].is_tagged {
+                            let ptys = c.enum_infos[ei].payload_tys[vi].clone()
+                            let pfields = c.enum_infos[ei].payload_fields[vi].clone()
+                            if ptys.len() == 0 && pfields.len() == 0 {
+                                if bindings.len() > 0 || field_bindings.len() > 0 {
+                                    c_err(mut c, "arity_mismatch", "", span, "unit enum variant `$ename.$variant` carries no payload")
+                                }
+                            } else if pfields.len() > 0 {
+                                if bindings.len() > 0 {
+                                    c_err(mut c, "arity_mismatch", "", span, "variant `$ename.$variant` has named fields; match it with `.$variant { ... }`")
+                                }
+                                for fbi in 0..field_bindings.len() {
+                                    let fnm = field_bindings[fbi].0.clone()
+                                    let lnm = field_bindings[fbi].1.clone()
+                                    let fidx: Option<u64> = for fi in 0..pfields.len() {
+                                        if pfields[fi] == fnm { break .Some(fi) }
+                                    } else { .None }
+                                    if fidx is .Some(fi) {
+                                        if bind {
+                                            c_define_local(mut c, lnm, ptys[fi], true)
+                                        }
+                                    } else {
+                                        c_err(mut c, "unknown_field", "", span, "variant `$ename.$variant` has no field `$fnm`")
+                                    }
+                                }
+                            } else {
+                                if field_bindings.len() > 0 {
+                                    c_err(mut c, "arity_mismatch", "", span, "variant `$ename.$variant` has positional fields; match it with `.$variant(...)`")
+                                }
+                                if bindings.len() != ptys.len() {
+                                    c_err(mut c, "arity_mismatch", "", span, "variant `$ename.$variant` expects ${ptys.len()} positional binding(s), found ${bindings.len()}")
+                                }
+                                if bind {
+                                    let n = if bindings.len() < ptys.len() { bindings.len() } else { ptys.len() }
+                                    for bi in 0..n {
+                                        c_define_local(mut c, bindings[bi].clone(), ptys[bi], true)
+                                    }
+                                }
+                            }
+                        } else if bindings.len() > 0 || field_bindings.len() > 0 {
+                            c_err(mut c, "arity_mismatch", "", span, "unit enum variant `$ename.$variant` carries no payload")
+                        }
+                    }
+                }
+                .MslEnum(_) | .MemFlags | .MemoryOrder | .ThreadScope => {
+                    if bindings.len() > 0 || field_bindings.len() > 0 {
+                        c_err(mut c, "arity_mismatch", "", span, "enum variant `.$variant` carries no payload")
+                    }
+                }
+                .Auto | .TypeParam(_) | .RawMsl(_) | .Error => {
+                    if bind {
+                        for b in bindings { c_define_local(mut c, b.clone(), c.ts.ty_auto, true) }
+                        for fb in field_bindings { c_define_local(mut c, fb.1.clone(), c.ts.ty_auto, true) }
+                    }
+                }
+                _ => {
+                    c_err(mut c, "pattern_mismatch", "", span, "variant pattern `.$variant` cannot match type `${format_msl_type(c.ts, sty)}`")
+                }
+            }
+        }
+        .Or { alts, span } => {
+            let has_bindings = for alt in alts {
+                let ab: Vec<str> = []
+                pat_collect_bindings(alt, mut ab)
+                if ab.len() > 0 { break true }
+            } else { false }
+            if has_bindings {
+                c_err(mut c, "or_pattern_bindings", "", span, "payload bindings inside `|` OR-patterns are not yet supported")
+            }
+            for alt in alts {
+                c_bind_pattern_ex(mut c, sty, alt, false)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn c_check_expr(mut c: Checker, eid: ExprId, expected: Option<TyId>) -> TyId {
+    let expr = c.ast.exprs[eid.idx].clone()
+    let sp = expr.span
+    let ty = match expr.kind {
+        .Error => c.ts.ty_error
+        .Unit => c.ts.ty_void
+        .StringLit { .. } => c.ts.ty_str_lit
+        .BoolLit { .. } => c.ts.ty_bool
+        .Tuple(elems) => {
+            for el in elems { let _ = c_check_expr(mut c, el, .None) }
+            c.ts.ty_auto
+        }
+        .VarTemplate { name, type_args } => {
+            if name == "dynamic_length_v" {
+                c_require_version(mut c, .Metal4_0, "§7.2.1", sp, "`dynamic_length_v`")
+                c.headers.mpp = true
+                let t = if type_args.len() == 1 {
+                    match type_args[0] { .Type(tt) => c_resolve_type(mut c, tt, false), _ => c.ts.ty_i32 }
+                } else {
+                    c.ts.ty_i32
+                }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "dynamic_length_v<${format_msl_type(c.ts, t)}>" }
+                t
+            } else if name == "is_numeric_format_v" || name == "is_cooperative_tensor_v" {
+                c_require_version(mut c, .Metal4_0, "§2.21", sp, "`$name`")
+                if name == "is_numeric_format_v" { c.headers.packed_numeric = true } else { c.headers.cooperative_tensor = true }
+                let inner_s = if type_args.len() >= 1 { c_resolve_type_arg_msl(mut c, type_args[0], sp) } else { "float" }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "$name<$inner_s>" }
+                c.ts.ty_bool
+            } else if name == "tuple_size_v" {
+                c_require_version(mut c, .Metal4_1, "§6", sp, "`tuple_size_v`")
+                c.headers.tuple = true
+                let parts: Vec<str> = []
+                for ta in type_args { parts.push(c_resolve_type_arg_msl(mut c, ta, sp)) }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "tuple_size_v<${std.text.join(parts, ", ")}>" }
+                c.ts.ty_size_t
+            } else if name == "is_device_coherent_v" {
+                c_require_version(mut c, .Metal4_1, "§6", sp, "`is_device_coherent_v`")
+                let parts: Vec<str> = []
+                for ta in type_args { parts.push(c_resolve_type_arg_msl(mut c, ta, sp)) }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "is_device_coherent_v<${std.text.join(parts, ", ")}>" }
+                c.ts.ty_bool
+            } else if name.starts_with("is_execution_") && name.ends_with("_v") {
+                c_require_version(mut c, .Metal4_0, "§7.1", sp, "`$name`")
+                c.headers.mpp = true
+                let parts: Vec<str> = []
+                for ta in type_args { parts.push(c_resolve_type_arg_msl(mut c, ta, sp)) }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "$name<${std.text.join(parts, ", ")}>" }
+                c.ts.ty_bool
+            } else if name == "is_simdgroup_matrix_element_v" {
+                c_require_version(mut c, .Metal2_3, "§6.8", sp, "`is_simdgroup_matrix_element_v`")
+                c.headers.simdgroup_matrix = true
+                let parts: Vec<str> = []
+                for ta in type_args { parts.push(c_resolve_type_arg_msl(mut c, ta, sp)) }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "$name<${std.text.join(parts, ", ")}>" }
+                c.ts.ty_bool
+            } else if name.ends_with("_v") {
+                let parts: Vec<str> = []
+                for ta in type_args { parts.push(c_resolve_type_arg_msl(mut c, ta, sp)) }
+                c.expr_notes[eid.idx] = .VarTemplate { msl_expr: "$name<${std.text.join(parts, ", ")}>" }
+                c.ts.ty_bool
+            } else {
+                c.ts.ty_auto
+            }
+        }
+        .IntLit(raw) => {
+            let suf = c_extract_literal_suffix(raw)
+            if suf.len() > 0 {
+                if c_suffix_to_scalar(mut c, suf, sp) is .Some(sc) {
+                    c.expr_notes[eid.idx] = .LiteralScalar(sc)
+                    c.ts.scalar(sc)
+                } else {
+                    c.ts.ty_error
+                }
+            } else if expected is .Some(et) {
+                let eff = c_unwrap_uniform(c.ts, et)
+                match c.ts.nodes[eff.idx] {
+                    .Scalar(sc) if scalar_is_int(sc) => {
+                        if sc is .U32 {
+                            match cc_parse_u64_checked(raw) {
+                                .Some(v) if v <= 4294967295 => {
+                                    c.expr_notes[eid.idx] = .LiteralScalar(sc)
+                                    eff
+                                }
+                                .Some(_) => {
+                                    c.expr_notes[eid.idx] = .LiteralScalar(.U64)
+                                    c.ts.ty_u64
+                                }
+                                .None => c.ts.ty_int_lit
+                            }
+                        } else {
+                            c.expr_notes[eid.idx] = .LiteralScalar(sc)
+                            eff
+                        }
+                    }
+                    _ => c.ts.ty_int_lit
+                }
+            } else {
+                c.ts.ty_int_lit
+            }
+        }
+        .FloatLit(raw) => {
+            let suf = c_extract_literal_suffix(raw)
+            if suf.len() > 0 {
+                if c_suffix_to_scalar(mut c, suf, sp) is .Some(sc) {
+                    c.expr_notes[eid.idx] = .LiteralScalar(sc)
+                    c.ts.scalar(sc)
+                } else {
+                    c.ts.ty_error
+                }
+            } else if expected is .Some(et) {
+                let eff = c_unwrap_uniform(c.ts, et)
+                match c.ts.nodes[eff.idx] {
+                    .Scalar(sc) if scalar_is_float(sc) => {
+                        c.expr_notes[eid.idx] = .LiteralScalar(sc)
+                        eff
+                    }
+                    _ => c.ts.ty_float_lit
+                }
+            } else {
+                c.ts.ty_float_lit
+            }
+        }
+        .DotVariant(vname) => {
+            if expected is .Some(et) {
+                let eff = c_unwrap_uniform(c.ts, et)
+                match c.ts.get(eff) {
+                    .Option(elem) => {
+                        if vname == "None" {
+                            c.headers.uses_option = true
+                            c.expr_notes[eid.idx] = .OptionNone { elem_msl: format_msl_type(c.ts, elem) }
+                            eff
+                        } else if vname == "Some" {
+                            c_err(mut c, "arity_mismatch", "", sp, "`.Some` requires 1 payload argument")
+                            c.ts.ty_error
+                        } else {
+                            c_err(mut c, "unknown_variant", "", sp, "unknown `Option` variant `.$vname`")
+                            c.ts.ty_error
+                        }
+                    }
+                    .MemFlags => {
+                        if resolve_mem_flag(vname) is .Some(msl) {
+                            c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                            c.ts.ty_mem_flags
+                        } else {
+                            c_err(mut c, "unknown_variant", "§6.10.1", sp, "unknown `MemFlags` variant `.$vname`")
+                            c.ts.ty_error
+                        }
+                    }
+                    .MemoryOrder => {
+                        if resolve_memory_order(vname) is .Some(res) {
+                            c.expr_notes[eid.idx] = .ResolvedEnum(res.0)
+                            c.ts.ty_mem_order
+                        } else {
+                            c_err(mut c, "unknown_variant", "§6.16.1", sp, "unknown `MemoryOrder` variant `.$vname`")
+                            c.ts.ty_error
+                        }
+                    }
+                    .ThreadScope => {
+                        if resolve_thread_scope(vname) is .Some(msl) {
+                            c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                            c.ts.ty_thread_scope
+                        } else {
+                            c_err(mut c, "unknown_variant", "§6.16.2", sp, "unknown `ThreadScope` variant `.$vname`")
+                            c.ts.ty_error
+                        }
+                    }
+                    .MslEnum(en) => {
+                        if resolve_msl_enum_variant(en, vname) is .Some(msl) {
+                            c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                            et
+                        } else {
+                            c_err(mut c, "unknown_variant", "§2", sp, "unknown `$en` variant `.$vname`")
+                            c.ts.ty_error
+                        }
+                    }
+                    .Enum { name: ename, .. } => {
+                        if c.enum_map.lookup(ename) is .Some(ei) {
+                            if c.enum_infos[ei].is_tagged {
+                                if c_find_enum_variant(c, ei, vname) is .Some(vi) {
+                                    if c.enum_infos[ei].payload_tys[vi].len() > 0 {
+                                        c_err(mut c, "arity_mismatch", "", sp, "variant `$ename.$vname` requires payload arguments")
+                                    }
+                                    c.expr_notes[eid.idx] = .TaggedCtor { msl_fn: "_bm_mk_${escape_msl_ident(ename)}_${escape_msl_ident(vname)}" }
+                                    eff
+                                } else {
+                                    c_err(mut c, "unknown_variant", "", sp, "enum `$ename` has no variant `$vname`")
+                                    c.ts.ty_error
+                                }
+                            } else {
+                                c.expr_notes[eid.idx] = .ResolvedEnum("${escape_msl_ident(ename)}::${escape_msl_ident(vname)}")
+                                et
+                            }
+                        } else {
+                            c.expr_notes[eid.idx] = .ResolvedEnum("${escape_msl_ident(ename)}::${escape_msl_ident(vname)}")
+                            et
+                        }
+                    }
+                    _ => {
+                        c_err(mut c, "unresolved_variant", "", sp, "cannot infer enum type for `.$vname`")
+                        c.ts.ty_error
+                    }
+                }
+            } else {
+                c_err(mut c, "unresolved_variant", "", sp, "cannot infer enum type for `.$vname` without a type hint")
+                c.ts.ty_error
+            }
+        }
+        .Ident(name) => {
+            if c_lookup_local(c, name) is .Some(lv) {
+                lv.ty
+            } else if c.const_map.lookup(name) is .Some(ci) {
+                if (c.const_infos[ci].kind is .FnConst { .. }) || c.const_infos[ci].depends_on_fn_const {
+                    c.cur_saw_fn_const = true
+                }
+                c.const_infos[ci].ty
+            } else if name == "os_log_default" {
+                c_require_version(mut c, .Metal3_2, "§6.20", sp, "`os_log_default`")
+                c.headers.logging = true
+                c.ts.ty_os_log
+            } else if name == "dynamic_extent" || name == "DynamicExtent" {
+                c.ts.ty_size_t
+            } else if name == "nullptr" {
+                c.ts.intern(.RawMsl("nullptr_t"))
+            } else if name.starts_with("MTLAccelerationStructureInstanceOption") {
+                c_require_version(mut c, .Metal3_1, "§6.19.6", sp, "`$name`")
+                c.headers.raytracing = true
+                c.ts.ty_u32
+            } else if lookup_math_const(name) is .Some(sc) {
+                if sc is .Bf16 { c_require_version(mut c, .Metal3_1, "§6.6", sp, "`$name`") }
+                c.ts.scalar(sc)
+            } else if resolve_mem_flag(name) is .Some(msl) && name.starts_with("mem_") {
+                c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                c.ts.ty_mem_flags
+            } else if resolve_memory_order(name) is .Some(res) && name.starts_with("memory_order_") {
+                c.expr_notes[eid.idx] = .ResolvedEnum(res.0)
+                c.ts.ty_mem_order
+            } else if resolve_thread_scope(name) is .Some(msl) && name.starts_with("thread_scope_") {
+                c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                c.ts.ty_thread_scope
+            } else if c.enum_map.lookup(name) is .Some(ei) {
+                c.ts.intern(.Enum { name: c.enum_infos[ei].name.clone(), underlying: c.enum_infos[ei].underlying })
+            } else if canonical_msl_enum(name) is .Some(en) {
+                c.ts.intern(.MslEnum(en))
+            } else if name == "MemFlags" {
+                c.ts.ty_mem_flags
+            } else if name == "MemoryOrder" {
+                c.ts.ty_mem_order
+            } else if name == "ThreadScope" {
+                c.ts.ty_thread_scope
+            } else if name == "Sampler" {
+                c.ts.ty_sampler
+            } else if c.active_type_params.contains(name) {
+                c.ts.intern(.TypeParam(name))
+            } else if c.fn_map.lookup(name) is .Some(cands) {
+                let fi = c.fn_infos[cands[0]].clone()
+                let ptys: Vec<TyId> = []
+                for p in fi.params { ptys.push(p.ty) }
+                c.ts.intern(.FnPtr { params: ptys, ret: fi.ret_ty })
+            } else {
+                c_err(mut c, "unbound_name", "", sp, "`$name` is not defined")
+                c.ts.ty_error
+            }
+        }
+        .TypeMember { base, member } => {
+            let bty = c_resolve_type(mut c, base, false)
+            if c.ts.nodes[bty.idx] is .Option(elem) {
+                if member == "None" {
+                    c.headers.uses_option = true
+                    c.expr_notes[eid.idx] = .OptionNone { elem_msl: format_msl_type(c.ts, elem) }
+                    bty
+                } else if member == "Some" {
+                    c_err(mut c, "arity_mismatch", "", sp, "`Option.Some` requires 1 payload argument")
+                    c.ts.ty_error
+                } else {
+                    c_err(mut c, "unknown_variant", "", sp, "unknown `Option` variant `$member`")
+                    c.ts.ty_error
+                }
+            } else {
+                let bmsl = format_msl_type(c.ts, bty)
+                c.expr_notes[eid.idx] = .ResolvedEnum("$bmsl::${escape_msl_ident(member)}")
+                c.ts.ty_auto
+            }
+        }
+        .Path(parts) => {
+            if parts.len() == 2 {
+                let head = parts[0].clone()
+                let tail = parts[1].clone()
+                if head == "mem_flags" || head == "MemFlags" {
+                    if resolve_mem_flag(tail) is .Some(msl) {
+                        c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                        c.ts.ty_mem_flags
+                    } else { c.ts.ty_error }
+                } else if canonical_msl_enum(head) is .Some(en) {
+                    if resolve_msl_enum_variant(en, tail) is .Some(msl) {
+                        c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                        c.ts.intern(.MslEnum(en))
+                    } else {
+                        c_err(mut c, "unknown_variant", "§2", sp, "unknown `$en` variant `$tail`")
+                        c.ts.ty_error
+                    }
+                } else if head == "Option" && tail == "None" {
+                    if c_expected_opt_elem(c.ts, expected) is .Some(elem) {
+                        c.headers.uses_option = true
+                        c.expr_notes[eid.idx] = .OptionNone { elem_msl: format_msl_type(c.ts, elem) }
+                        c.ts.intern(.Option(elem))
+                    } else {
+                        c_err(mut c, "unresolved_variant", "", sp, "cannot infer element type for `Option::None` without a type hint")
+                        c.ts.ty_error
+                    }
+                } else if c.enum_map.lookup(head) is .Some(ei) {
+                    if c.enum_infos[ei].is_tagged {
+                        if c_find_enum_variant(c, ei, tail) is .Some(vi) {
+                            if c.enum_infos[ei].payload_tys[vi].len() > 0 {
+                                c_err(mut c, "arity_mismatch", "", sp, "variant `$head.$tail` requires payload arguments")
+                            }
+                            c.expr_notes[eid.idx] = .TaggedCtor { msl_fn: "_bm_mk_${escape_msl_ident(head)}_${escape_msl_ident(tail)}" }
+                            c.ts.intern(.Enum { name: head, underlying: c.enum_infos[ei].underlying })
+                        } else {
+                            c_err(mut c, "unknown_variant", "", sp, "enum `$head` has no variant `$tail`")
+                            c.ts.ty_error
+                        }
+                    } else {
+                        c.expr_notes[eid.idx] = .ResolvedEnum("${escape_msl_ident(head)}::${escape_msl_ident(tail)}")
+                        c.ts.intern(.Enum { name: head, underlying: c.enum_infos[ei].underlying })
+                    }
+                } else if c.alias_map.lookup(head) is .Some(ai) {
+                    if c.alias_resolved[ai] is .Some(rt) {
+                        match c.ts.nodes[rt.idx] {
+                            .MslEnum(en) => {
+                                if resolve_msl_enum_variant(en, tail) is .Some(msl) {
+                                    c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                                    rt
+                                } else {
+                                    c_err(mut c, "unknown_variant", "§2", sp, "unknown `$en` variant `$tail`")
+                                    c.ts.ty_error
+                                }
+                            }
+                            _ => c.ts.ty_auto
+                        }
+                    } else { c.ts.ty_auto }
+                } else {
+                    c.ts.ty_auto
+                }
+            } else if parts.len() == 3 {
+                let prefix = "${parts[0]}::${parts[1]}"
+                let tail = parts[2].clone()
+                if canonical_msl_enum(prefix) is .Some(en) {
+                    if resolve_msl_enum_variant(en, tail) is .Some(msl) {
+                        c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                        c.ts.intern(.MslEnum(en))
+                    } else {
+                        c_err(mut c, "unknown_variant", "§2", sp, "unknown `$en` variant `$tail`")
+                        c.ts.ty_error
+                    }
+                } else {
+                    c.ts.ty_auto
+                }
+            } else {
+                c.ts.ty_auto
+            }
+        }
+        .Unary { op, expr: inner } => {
+            match op {
+                .Deref => {
+                    let it = c_check_expr(mut c, inner, .None)
+                    match c.ts.nodes[it.idx] {
+                        .Ptr { elem, .. } => elem
+                        .Auto => c.ts.ty_auto
+                        _ => {
+                            c_err(mut c, "cannot_deref", "§3", sp, "cannot dereference non-pointer type `${format_msl_type(c.ts, it)}`")
+                            c.ts.ty_error
+                        }
+                    }
+                }
+                .AddrOf => {
+                    let it = c_check_expr(mut c, inner, .None)
+                    match c.ts.nodes[it.idx] {
+                        .Ptr { .. } => it
+                        _ => c.ts.intern(.Ptr { space: .Thread, kind: .Ptr, mutable: true, volatile_qual: false, coherent: .Default, elem: it })
+                    }
+                }
+                .Neg => {
+                    let inner_exp: Option<TyId> = if expected is .Some(exp) {
+                        if c_is_unsigned_scalar(c.ts, exp) { .None } else { expected }
+                    } else {
+                        .None
+                    }
+                    let it = c_check_expr(mut c, inner, inner_exp)
+                    if c_lookup_struct_op(c, it, "-", 0) is .Some(hit) {
+                        c.cur_calls.push(hit.0)
+                        hit.1
+                    } else { it }
+                }
+                .Not => {
+                    let it = c_check_expr(mut c, inner, .None)
+                    if c_lookup_struct_op(c, it, "!", 0) is .Some(hit) {
+                        c.cur_calls.push(hit.0)
+                        hit.1
+                    } else {
+                        if it != c.ts.ty_bool && !is_type_error(it) && !is_type_auto(it) {
+                            c_err(mut c, "invalid_not", "§3.1", sp, "logical `!` requires `bool`")
+                        }
+                        c.ts.ty_bool
+                    }
+                }
+                .BitNot => {
+                    let it = c_check_expr(mut c, inner, expected)
+                    if c_lookup_struct_op(c, it, "~", 0) is .Some(hit) {
+                        c.cur_calls.push(hit.0)
+                        hit.1
+                    } else { it }
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            let bit_hint: Option<TyId> = if op is .BitOr | .BitAnd {
+                if expected is .Some(et) {
+                    if c.ts.nodes[et.idx] is .MemFlags { .Some(et) } else { .None }
+                } else { .None }
+            } else { .None }
+            let lt = c_check_expr(mut c, lhs, bit_hint)
+            let rhs_hint: Option<TyId> = if bit_hint.is_some() {
+                bit_hint
+            } else if (op is .Eq | .Ne) && (c.ts.nodes[lt.idx] is .MslEnum(_) | .Enum { .. }) {
+                .Some(lt)
+            } else {
+                .None
+            }
+            let rt = c_check_expr(mut c, rhs, rhs_hint)
+            c_check_bin_types(mut c, op, lt, rt, lhs, rhs, sp)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let ct = c_check_expr(mut c, cond, .Some(c.ts.ty_bool))
+            c_check_assignable(mut c, c.ts.ty_bool, ct, cond, "ternary condition")
+            let tt = c_check_expr(mut c, then_expr, expected)
+            let tu = c_unwrap_ref(c.ts, tt)
+            let et_hint: Option<TyId> = if tt == c.ts.ty_int_lit || tt == c.ts.ty_float_lit {
+                expected
+            } else if c.ts.nodes[tu.idx] is .Uniform(ti) {
+                .Some(ti)
+            } else {
+                .Some(tt)
+            }
+            let et = c_check_expr(mut c, else_expr, et_hint)
+            let res = c_default_lit_ty(c.ts, c_join_branch_uniform(c.ts, ct, tt, et))
+            c_unify_lit(mut c, then_expr, res)
+            c_unify_lit(mut c, else_expr, res)
+            res
+        }
+        .Call { callee, type_args, args } => c_check_call(mut c, callee, type_args, args, expected, eid, sp)
+        .MethodCall { receiver, method, type_args, args } => c_check_method_call_or_variant(mut c, receiver, method, type_args, args, expected, eid, sp)
+        .Field { receiver, name } => c_check_field_or_variant(mut c, receiver, name, expected, eid, sp)
+        .Index { receiver, indices } => {
+            let rty = c_check_expr(mut c, receiver, .None)
+            let inner = match c.ts.nodes[rty.idx] {
+                .Ptr { kind: .Ref, elem, .. } => elem
+                _ => rty
+            }
+            for ix in indices {
+                let idx_exp: Option<TyId> = match c.ast.exprs[ix.idx].kind {
+                    .IntLit(raw) => {
+                        if c_extract_literal_suffix(raw).is_empty() && !raw.starts_with("-") {
+                            if cc_parse_u64_checked(raw) is .Some(v) && v <= 4294967295 {
+                                .Some(c.ts.ty_u32)
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                    }
+                    _ => .None
+                }
+                let _ = c_check_expr(mut c, ix, idx_exp)
+            }
+            match c.ts.nodes[inner.idx] {
+                .Ptr { kind: .Ptr, elem, .. } => elem
+                .Array { elem, .. } | .MetalArray { elem, .. } | .ArrayRef(elem) | .PatchControlPoint(elem) => elem
+                .Vec { elem, .. } | .PackedVec { elem, .. } => c.ts.scalar(elem)
+                .Mat { elem, rows, .. } => c.ts.intern(.Vec { elem, len: rows })
+                .VisibleFnTable { params, ret } => c.ts.intern(.FnPtr { params: params.clone(), ret })
+                .Tensor { elem_ty, rank, .. } => {
+                    if rank > 0 && indices.len() != 1 && indices.len() != rank {
+                        c_err(mut c, "tensor_index_rank", "§2.22.2.3", sp, "tensor of rank $rank expects $rank indices, found ${indices.len()}")
+                    }
+                    elem_ty
+                }
+                .CooperativeTensor { elem_ty, .. } => elem_ty
+                .Struct { .. } => {
+                    if c_lookup_struct_op(c, inner, "[]", indices.len()) is .Some(hit) {
+                        c.cur_calls.push(hit.0)
+                        hit.1
+                    } else {
+                        c_err(mut c, "not_indexable", "§3.1", sp, "cannot index into type `${format_msl_type(c.ts, rty)}`")
+                        c.ts.ty_error
+                    }
+                }
+                .RawMsl(_) | .Auto | .TypeParam(_) => c.ts.ty_auto
+                .Error => c.ts.ty_error
+                _ => {
+                    c_err(mut c, "not_indexable", "§3.1", sp, "cannot index into type `${format_msl_type(c.ts, rty)}`")
+                    c.ts.ty_error
+                }
+            }
+        }
+        .StructLit { name, fields, rest } => {
+            let decl_opt: Option<(u64, str)> = if name == "Self" {
+                if c.cur_self_ty is .Some(st) {
+                    match c.ts.get(st) { .Struct { decl_idx, name: sn, .. } => .Some((decl_idx, sn)), _ => .None }
+                } else { .None }
+            } else if c.struct_map.lookup(name) is .Some(si) {
+                .Some((si, c.ast.structs[si].name.clone()))
+            } else if c.alias_map.lookup(name) is .Some(ai) {
+                if c.alias_resolved[ai] is .Some(rt) {
+                    match c.ts.get(rt) { .Struct { decl_idx, name: sn, .. } => .Some((decl_idx, sn)), _ => .None }
+                } else { .None }
+            } else { .None }
+            if decl_opt is .Some(dinfo) {
+                let si = dinfo.0
+                let sname = dinfo.1
+                let sty = c.ts.intern(.Struct { name: sname.clone(), decl_idx: si, type_args: [] })
+                c.expr_notes[eid.idx] = .StructResolved { decl_idx: si, name: sname.clone() }
+                let provided: Set<str> = Set.new()
+                for fi_init in fields {
+                    if !provided.insert(fi_init.name.clone()) {
+                        c_err(mut c, "duplicate_field_init", "", fi_init.span, "duplicate field `${fi_init.name}` in struct literal `$sname`")
+                    }
+                    let found_ty: Option<TyId> = .None
+                    for sfi in 0..c.ast.structs[si].fields.len() {
+                        if c.ast.structs[si].fields[sfi].name == fi_init.name {
+                            found_ty = .Some(c.struct_field_tys[si][sfi])
+                            break
+                        }
+                    }
+                    if found_ty is .Some(ft) {
+                        let vt = c_check_expr(mut c, fi_init.expr, .Some(ft))
+                        c_check_assignable(mut c, ft, vt, fi_init.expr, "field `${fi_init.name}`")
+                    } else {
+                        c_err(mut c, "unknown_field", "", fi_init.span, "struct `$sname` has no field `${fi_init.name}`")
+                        let _ = c_check_expr(mut c, fi_init.expr, .None)
+                    }
+                }
+                if rest is .Some(re) {
+                    let rt = c_check_expr(mut c, re, .Some(sty))
+                    c_check_assignable(mut c, sty, rt, re, "struct update `..`")
+                } else {
+                    for sfi in 0..c.ast.structs[si].fields.len() {
+                        let fnm = c.ast.structs[si].fields[sfi].name.clone()
+                        let has_def = c.ast.structs[si].fields[sfi].default_val.is_some()
+                        if !provided.contains(fnm) && !has_def {
+                            c_err(mut c, "missing_field", "", sp, "missing field `$fnm` in struct literal `$sname`")
+                        }
+                    }
+                }
+                sty
+            } else {
+                c_err(mut c, "unknown_struct", "", sp, "unknown struct `$name`")
+                c.ts.ty_error
+            }
+        }
+        .VariantStructLit { enum_name, variant, fields } => {
+            let ei_opt: Option<u64> = if enum_name is .Some(en) {
+                c.enum_map.lookup(en)
+            } else if expected is .Some(et) {
+                let eff = c_unwrap_uniform(c.ts, et)
+                match c.ts.nodes[eff.idx] {
+                    .Enum { name: en, .. } => c.enum_map.lookup(en)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+            if ei_opt is .Some(ei) {
+                let ename = c.enum_infos[ei].name.clone()
+                if c_find_enum_variant(c, ei, variant) is .Some(vi) {
+                    let is_struct_var = c.enum_infos[ei].is_tagged && c.ast.enums[ei].variants[vi].has_payload && c.ast.enums[ei].variants[vi].payload_tuple.len() == 0
+                    if !is_struct_var {
+                        c_err(mut c, "invalid_variant_ctor", "", sp, "variant `$ename.$variant` is not a struct variant")
+                        for f in fields { let _ = c_check_expr(mut c, f.expr, .None) }
+                        c.ts.ty_error
+                    } else {
+                        let pfields = c.enum_infos[ei].payload_fields[vi].clone()
+                        let ptys = c.enum_infos[ei].payload_tys[vi].clone()
+                        let provided: Set<str> = Set.new()
+                        for fi_init in fields {
+                            if !provided.insert(fi_init.name.clone()) {
+                                c_err(mut c, "duplicate_field_init", "", fi_init.span, "duplicate field `${fi_init.name}` in variant `$ename.$variant`")
+                            }
+                            let fidx: Option<u64> = for pfi in 0..pfields.len() {
+                                if pfields[pfi] == fi_init.name { break .Some(pfi) }
+                            } else { .None }
+                            if fidx is .Some(pfi) {
+                                let vt = c_check_expr(mut c, fi_init.expr, .Some(ptys[pfi]))
+                                c_check_assignable(mut c, ptys[pfi], vt, fi_init.expr, "field `${fi_init.name}` of `$ename.$variant`")
+                            } else {
+                                c_err(mut c, "unknown_field", "", fi_init.span, "variant `$ename.$variant` has no field `${fi_init.name}`")
+                                let _ = c_check_expr(mut c, fi_init.expr, .None)
+                            }
+                        }
+                        for pfi in 0..pfields.len() {
+                            if !provided.contains(pfields[pfi]) {
+                                c_err(mut c, "missing_field", "", sp, "missing field `${pfields[pfi]}` in variant `$ename.$variant`")
+                            }
+                        }
+                        c.expr_notes[eid.idx] = .TaggedCtor { msl_fn: "_bm_mk_${escape_msl_ident(ename)}_${escape_msl_ident(variant)}" }
+                        c.ts.intern(.Enum { name: ename, underlying: c.enum_infos[ei].underlying })
+                    }
+                } else {
+                    c_err(mut c, "unknown_variant", "", sp, "enum `$ename` has no variant `$variant`")
+                    for f in fields { let _ = c_check_expr(mut c, f.expr, .None) }
+                    c.ts.ty_error
+                }
+            } else {
+                if enum_name is .Some(en) {
+                    c_err(mut c, "unknown_enum", "", sp, "unknown enum `$en`")
+                } else {
+                    c_err(mut c, "unresolved_variant", "", sp, "cannot infer enum type for `.$variant { ... }`")
+                }
+                for f in fields { let _ = c_check_expr(mut c, f.expr, .None) }
+                c.ts.ty_error
+            }
+        }
+        .ArrayLit { elems } => {
+            let elem_hint: Option<TyId> = if expected is .Some(et) {
+                match c.ts.nodes[et.idx] { .Array { elem, .. } | .MetalArray { elem, .. } => .Some(elem), _ => .None }
+            } else { .None }
+            let inferred = elem_hint ?? c.ts.ty_error
+            for el in elems {
+                let et = c_check_expr(mut c, el, if is_type_error(inferred) { .None } else { .Some(inferred) })
+                if is_type_error(inferred) {
+                    inferred = c_default_lit_ty(c.ts, et)
+                    c_unify_lit(mut c, el, inferred)
+                } else {
+                    c_check_assignable(mut c, inferred, et, el, "array literal")
+                }
+            }
+            c.ts.intern(.Array { elem: inferred, len: elems.len() })
+        }
+        .ArrayRepeat { value, count_expr, count_val } => {
+            let len: u64 = if count_val is .Some(v) { v } else { c_eval_const_int_name(c, count_expr) ?? 1 }
+            let elem_hint: Option<TyId> = if expected is .Some(et) {
+                match c.ts.nodes[et.idx] { .Array { elem, .. } | .MetalArray { elem, .. } => .Some(elem), _ => .None }
+            } else { .None }
+            let vt = c_default_lit_ty(c.ts, c_check_expr(mut c, value, elem_hint))
+            c_unify_lit(mut c, value, vt)
+            c.ts.intern(.Array { elem: vt, len })
+        }
+        .Block(bid) => c_check_block(mut c, bid, expected)
+        .If { cond, then_block, else_expr } => {
+            let ct = c_check_expr(mut c, cond, .Some(c.ts.ty_bool))
+            c_check_assignable(mut c, c.ts.ty_bool, ct, cond, "`if` condition")
+            let tt = c_check_block(mut c, then_block, expected)
+            if else_expr is .Some(ee) {
+                let tu = c_unwrap_ref(c.ts, tt)
+                let ee_hint: Option<TyId> = if tt == c.ts.ty_void || tt == c.ts.ty_int_lit || tt == c.ts.ty_float_lit {
+                    expected
+                } else if c.ts.nodes[tu.idx] is .Uniform(ti) {
+                    .Some(ti)
+                } else {
+                    .Some(tt)
+                }
+                let et = c_check_expr(mut c, ee, ee_hint)
+                if tt == c.ts.ty_void || et == c.ts.ty_void {
+                    c.ts.ty_void
+                } else {
+                    let res = c_default_lit_ty(c.ts, c_join_branch_uniform(c.ts, ct, tt, et))
+                    if c.ast.blocks[then_block.idx].tail is .Some(then_tail) {
+                        c_unify_lit(mut c, then_tail, res)
+                    }
+                    c_unify_lit(mut c, ee, res)
+                    res
+                }
+            } else {
+                c.ts.ty_void
+            }
+        }
+        .Match { scrutinee, arms } => {
+            let sty = c_default_lit_ty(c.ts, c_check_expr(mut c, scrutinee, .None))
+            c_unify_lit(mut c, scrutinee, sty)
+            let is_void_ctx = if expected is .Some(et) { et == c.ts.ty_void } else { false }
+            let res_ty = if is_void_ctx { c.ts.ty_error } else { expected ?? c.ts.ty_error }
+            let saw_value = false
+            for arm in arms {
+                c_push_scope(mut c)
+                c_bind_pattern(mut c, sty, arm.pattern)
+                if arm.guard is .Some(ge) {
+                    let gt = c_check_expr(mut c, ge, .Some(c.ts.ty_bool))
+                    c_check_assignable(mut c, c.ts.ty_bool, gt, ge, "`match` guard")
+                }
+                let arm_exp: Option<TyId> = if is_void_ctx {
+                    .Some(c.ts.ty_void)
+                } else if is_type_error(res_ty) {
+                    .None
+                } else {
+                    .Some(res_ty)
+                }
+                let bt = c_check_expr(mut c, arm.body, arm_exp)
+                let diverges = c_expr_diverges(c, arm.body, 0)
+                c_pop_scope(mut c)
+                if is_void_ctx || diverges {
+                    continue
+                }
+                if !saw_value {
+                    if is_type_error(res_ty) {
+                        res_ty = c_default_lit_ty(c.ts, bt)
+                        c_unify_lit(mut c, arm.body, res_ty)
+                    } else {
+                        c_check_assignable(mut c, res_ty, bt, arm.body, "`match` arm")
+                    }
+                    saw_value = true
+                } else {
+                    c_check_assignable(mut c, res_ty, bt, arm.body, "`match` arm")
+                }
+            }
+            if is_void_ctx || !saw_value || is_type_error(res_ty) { c.ts.ty_void } else { res_ty }
+        }
+        .Loop { bindings, body } => {
+            c_push_scope(mut c)
+            let btys: Vec<TyId> = []
+            for b in bindings {
+                let bty = if b.ty is .Some(tid) {
+                    let rt = c_resolve_type(mut c, tid, false)
+                    let it = c_check_expr(mut c, b.init, .Some(rt))
+                    c_check_assignable(mut c, rt, it, b.init, "`loop` initializer")
+                    rt
+                } else {
+                    let it = c_default_lit_ty(c.ts, c_check_expr(mut c, b.init, .None))
+                    c_unify_lit(mut c, b.init, it)
+                    it
+                }
+                btys.push(bty)
+                c_define_local(mut c, b.name.clone(), bty, true)
+            }
+            let is_stateful = bindings.len() > 0
+            c.loops.push(LoopCtx { binding_tys: btys, break_ty: .None, is_stateful })
+            let _ = c_check_block(mut c, body, .Some(c.ts.ty_void))
+            let top = c.loops.len() - 1
+            let out_ty = c.loops[top].break_ty ?? c.ts.ty_void
+            c.loops.truncate(top)
+            c_pop_scope(mut c)
+            out_ty
+        }
+        .Lambda { params, ret_ty, body } => {
+            c_require_version(mut c, .Metal3_2, "§1.5.4", sp, "lambda expressions")
+            c_push_scope(mut c)
+            let p_msl: Vec<str> = []
+            let p_tys: Vec<TyId> = []
+            for lp in params {
+                let lt = if lp.ty is .Some(tid) { c_resolve_type(mut c, tid, false) } else { c.ts.ty_auto }
+                let msl = if lp.is_mut { "thread ${format_msl_type(c.ts, lt)}&" } else { format_msl_type(c.ts, lt) }
+                p_msl.push(msl)
+                p_tys.push(lt)
+                c_define_local(mut c, lp.name.clone(), lt, true)
+            }
+            let exp_ret: Option<TyId> = if ret_ty is .Some(rt) { .Some(c_resolve_type(mut c, rt, false)) } else { .None }
+            let saved_ret = c.cur_ret
+            c.cur_ret = exp_ret ?? c.ts.ty_auto
+            let bty = c_check_expr(mut c, body, exp_ret)
+            c.cur_ret = saved_ret
+            c_pop_scope(mut c)
+            let ret_msl: Option<str> = if exp_ret is .Some(er) { .Some(format_msl_type(c.ts, er)) } else { .None }
+            c.expr_notes[eid.idx] = .LambdaMeta { param_tys: p_msl, ret_ty: ret_msl }
+            c.ts.intern(.FnPtr { params: p_tys, ret: exp_ret ?? bty })
+        }
+    }
+    c.expr_tys[eid.idx] = ty
+    ty
+}
+
+priv fn c_check_call(mut c: Checker, callee: ExprId, targs: [TypeArg], args: [CallArg], expected: Option<TyId>, eid: ExprId, span: Span) -> TyId {
+    // Leading-dot variant tuple constructor: `.Some(x)` or `.B(x)`
+    if c.ast.exprs[callee.idx].kind is .DotVariant { name: vname_ref } {
+        let vname = vname_ref.clone()
+        if expected is .Some(et) {
+            let eff = c_unwrap_uniform(c.ts, et)
+            if c.ts.nodes[eff.idx] is .Enum { name: ename_ref, .. } {
+                let ename = ename_ref.clone()
+                if c.enum_map.lookup(ename) is .Some(ei) {
+                    if c.enum_infos[ei].is_tagged {
+                        if vname != "Some" || c_find_enum_variant(c, ei, vname).is_some() {
+                            return c_check_tagged_tuple_ctor(mut c, ei, vname, args, eid, span)
+                        }
+                    }
+                }
+            }
+        }
+        if vname == "Some" {
+            return c_check_option_some(mut c, c_expected_opt_elem(c.ts, expected), args, eid, span)
+        }
+        c_err(mut c, "unresolved_variant", "", span, "cannot infer enum type for `.$vname(...)`")
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        return c.ts.ty_error
+    }
+
+    // Specialized type static call: `Traits<f32>::value()`, `Option<f32>.Some(1.0)`, or `PairTraits<i32, i32>::code<2>()`.
+    if c.ast.exprs[callee.idx].kind.clone() is .TypeMember { base, member } {
+        let bty = c_resolve_type(mut c, base, false)
+        if c.ts.nodes[bty.idx] is .Option(elem) {
+            if member == "Some" {
+                return c_check_option_some(mut c, .Some(elem), args, eid, span)
+            }
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            if member == "None" {
+                c_err(mut c, "arity_mismatch", "", span, "`Option.None` takes no arguments")
+            } else {
+                c_err(mut c, "unknown_variant", "", span, "unknown `Option` variant `$member`")
+            }
+            return c.ts.ty_error
+        }
+        let bmsl = format_msl_type(c.ts, bty)
+        let ta_s: Vec<str> = []
+        for ta in targs {
+            match ta {
+                .Int { value, .. } => ta_s.push("$value")
+                .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+            }
+        }
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        c.expr_notes[eid.idx] = .StaticCall { callee_msl: "$bmsl::${escape_msl_ident(member)}", type_arg_msl: ta_s }
+        if c.ts.nodes[bty.idx] is .Struct { decl_idx, .. } {
+            for mfi in c.struct_methods[decl_idx] {
+                let mf = c.fn_infos[mfi].clone()
+                if mf.name == member && !mf.has_self {
+                    if !(c.ts.nodes[mf.ret_ty.idx] is .TypeParam(_)) {
+                        return mf.ret_ty
+                    }
+                    break
+                }
+            }
+        }
+        return c.ts.ty_auto
+    }
+
+    // Qualified path call: `fast::sin(x)`, `precise::cos(x)`, `mpp::tensor_ops::reduce_rows(...)`
+    if c.ast.exprs[callee.idx].kind is .Path(parts) {
+        let pcopy = parts.clone()
+        if pcopy.len() >= 2 {
+            let tail = pcopy[pcopy.len() - 1].clone()
+            let full = std.text.join(pcopy, "::")
+            if pcopy.len() == 2 && pcopy[0] == "Option" {
+                if tail == "Some" {
+                    return c_check_option_some(mut c, c_expected_opt_elem(c.ts, expected), args, eid, span)
+                }
+                for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+                if tail == "None" {
+                    c_err(mut c, "arity_mismatch", "", span, "`Option.None` takes no arguments")
+                } else {
+                    c_err(mut c, "unknown_variant", "", span, "unknown `Option` variant `$tail`")
+                }
+                return c.ts.ty_error
+            }
+            if pcopy.len() == 2 {
+                if c.enum_map.lookup(pcopy[0]) is .Some(ei) {
+                    if c.enum_infos[ei].is_tagged {
+                        return c_check_tagged_tuple_ctor(mut c, ei, tail, args, eid, span)
+                    }
+                }
+            }
+            if full.starts_with("mpp::") || full.starts_with("tensor_ops::") {
+                c.headers.mpp = true
+                c.headers.tensor = true
+            }
+            if lookup_std_fn(tail) is .Some(sk) {
+                let res = c_check_std_call(mut c, tail, sk, targs, args, eid, span)
+                if targs.len() > 0 {
+                    let ta_s: Vec<str> = []
+                    for ta in targs {
+                        match ta {
+                            .Int { value, .. } => ta_s.push("$value")
+                            .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+                        }
+                    }
+                    c.expr_notes[eid.idx] = .GenericCall { callee_msl: full, type_arg_msl: ta_s }
+                }
+                return res
+            }
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            if targs.len() > 0 {
+                let ta_s: Vec<str> = []
+                for ta in targs {
+                    match ta {
+                        .Int { value, .. } => ta_s.push("$value")
+                        .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+                    }
+                }
+                c.expr_notes[eid.idx] = .GenericCall { callee_msl: full.clone(), type_arg_msl: ta_s }
+            }
+            if pcopy.len() == 2 {
+                let head = pcopy[0].clone()
+                if c.struct_map.lookup(head) is .Some(si) {
+                    let cands: Vec<u64> = []
+                    for mfi in c.struct_methods[si] {
+                        if c.fn_infos[mfi].name == tail && !c.fn_infos[mfi].has_self && !c.fn_infos[mfi].is_constructor && !c.fn_infos[mfi].is_destructor {
+                            cands.push(mfi)
+                        }
+                    }
+                    if cands.len() > 0 {
+                        let chosen = c.fn_infos[cands[0]].clone()
+                        c.cur_calls.push(cands[0])
+                        return chosen.ret_ty
+                    }
+                } else if c.alias_map.contains(head) && (tail == "get_block_size" || tail == "get_static_extent" || tail == "get_rank") {
+                    return c.ts.ty_size_t
+                }
+            }
+            return c.ts.ty_auto
+        }
+    }
+
+    if c.ast.exprs[callee.idx].kind is .Ident(name_ref) {
+        let name = name_ref.clone()
+        // Local callable (lambda or `FnPtr`)
+        if c_lookup_local(c, name) is .Some(lv) {
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            return match c.ts.nodes[lv.ty.idx] {
+                .FnPtr { ret, .. } => ret
+                _ => c.ts.ty_auto
+            }
+        }
+        // Generic type parameter constructor `T(1)`
+        if c.active_type_params.contains(name) {
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .CastTo(name.clone())
+            return c.ts.intern(.TypeParam(name))
+        }
+        if name == "sampler" || name == "Sampler" {
+            return c_check_sampler_ctor(mut c, args, eid, span)
+        }
+        if parse_scalar_name(name) is .Some(sc) && targs.len() == 0 {
+            if sc is .Bf16 { c_require_version(mut c, .Metal3_1, "§2.1", span, "`bf16` conversion") }
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .CastTo(scalar_msl(sc))
+            return c.ts.scalar(sc)
+        }
+        if parse_vec_shorthand(name) is .Some(vi) && targs.len() == 0 {
+            return c_check_vec_ctor(mut c, vi.0, vi.1, vi.2, args, eid, span)
+        }
+        if parse_mat_shorthand(name) is .Some(mi) && targs.len() == 0 {
+            return c_check_mat_ctor(mut c, mi.0, mi.1, mi.2, args, eid, span)
+        }
+        // Generic MSL object constructors (`PackedNumeric<...>(...)`, `PackedFp4E2m1<8>(...)`, `Vec<f16, 8>(...)`, `Extents<...>(...)`, `Tensor<...>(...)`, ...)
+        if name == "PackedNumeric" || name == "packed_numeric_type"
+            || lookup_packed_numeric_alias(name).is_some()
+            || ((name == "Vec" || name == "vec" || name == "PackedVec" || name == "packed_vec") && targs.len() == 2)
+            || name == "Extents" || name == "extents"
+            || name == "Dextents" || name == "dextents"
+            || name == "TensorBlockwise" || name == "tensor_blockwise"
+            || name == "Tensor" || name == "tensor"
+            || name == "Array" || name == "array"
+            || name == "Uniform" || name == "uniform"
+            || name == "SimdgroupFloat8x8" || name == "simdgroup_float8x8"
+            || name == "SimdgroupHalf8x8" || name == "simdgroup_half8x8"
+            || name == "SimdgroupBfloat8x8" || name == "simdgroup_bfloat8x8"
+            || name == "SimdgroupMatrix" || name == "simdgroup_matrix"
+            || name == "SparseColor" || name == "sparse_color"
+        {
+            let resolved = c_resolve_named_type(mut c, name, targs.to_vec(), false, span)
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: format_msl_type(c.ts, resolved) }
+            return resolved
+        }
+        let fixed_vec: Option<(u8, bool)> = if name == "Vec2" {
+            .Some((2, false))
+        } else if name == "Vec3" {
+            .Some((3, false))
+        } else if name == "Vec4" {
+            .Some((4, false))
+        } else if name == "Packed2" {
+            .Some((2, true))
+        } else if name == "Packed3" {
+            .Some((3, true))
+        } else if name == "Packed4" {
+            .Some((4, true))
+        } else { .None }
+        if fixed_vec is .Some(fv) {
+            let sc = if targs.len() == 1 {
+                c_resolve_type_arg_scalar(mut c, targs[0], span, "`$name`") ?? Scalar.F32
+            } else if args.len() > 0 {
+                let first = c_check_expr(mut c, args[0].expr, .None)
+                match c.ts.nodes[first.idx] {
+                    .Scalar(s) => s
+                    .Vec { elem: s, .. } | .PackedVec { elem: s, .. } => s
+                    .IntLiteral => Scalar.I32
+                    _ => Scalar.F32
+                }
+            } else { Scalar.F32 }
+            return c_check_vec_ctor(mut c, sc, fv.0, fv.1, args, eid, span)
+        }
+        let fixed_mat: Option<(u8, u8)> = if name == "Mat2" || name == "Mat2x2" {
+            .Some((2, 2))
+        } else if name == "Mat2x3" {
+            .Some((2, 3))
+        } else if name == "Mat2x4" {
+            .Some((2, 4))
+        } else if name == "Mat3x2" {
+            .Some((3, 2))
+        } else if name == "Mat3" || name == "Mat3x3" {
+            .Some((3, 3))
+        } else if name == "Mat3x4" {
+            .Some((3, 4))
+        } else if name == "Mat4x2" {
+            .Some((4, 2))
+        } else if name == "Mat4x3" {
+            .Some((4, 3))
+        } else if name == "Mat4" || name == "Mat4x4" {
+            .Some((4, 4))
+        } else { .None }
+        if fixed_mat is .Some(fm) {
+            let sc = if targs.len() == 1 {
+                c_resolve_type_arg_scalar(mut c, targs[0], span, "`$name`") ?? Scalar.F32
+            } else { Scalar.F32 }
+            return c_check_mat_ctor(mut c, sc, fm.0, fm.1, args, eid, span)
+        }
+        if c.alias_map.lookup(name) is .Some(ai) && targs.len() == 0 {
+            if c.alias_resolved[ai] is .Some(rt) {
+                match c.ts.nodes[rt.idx] {
+                    .Scalar(sc) => {
+                        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+                        c.expr_notes[eid.idx] = .CastTo(scalar_msl(sc))
+                        return rt
+                    }
+                    .Vec { elem, len } => return c_check_vec_ctor(mut c, elem, len, false, args, eid, span)
+                    .PackedVec { elem, len } => return c_check_vec_ctor(mut c, elem, len, true, args, eid, span)
+                    .Mat { elem, cols, rows } => return c_check_mat_ctor(mut c, elem, cols, rows, args, eid, span)
+                    _ => ()
+                }
+            }
+        }
+        // User-defined function call (supports §1.5.1 overloading & default parameter values)
+        if c.fn_map.lookup(name) is .Some(cands) {
+            let chosen = c_pick_overload(mut c, cands, args)
+            let finfo = c.fn_infos[chosen].clone()
+            if stage_is_entry(finfo.stage) {
+                c_err(mut c, "call_entry_fn", "§5.1", span, "cannot call `@${stage_name(finfo.stage)}` function `$name` from another function")
+            }
+            c.cur_calls.push(chosen)
+            if targs.len() > 0 {
+                let ta_s: Vec<str> = []
+                for ta in targs {
+                    match ta {
+                        .Int { value, .. } => ta_s.push("$value")
+                        .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+                    }
+                }
+                c.expr_notes[eid.idx] = .GenericCall { callee_msl: escape_msl_ident(name), type_arg_msl: ta_s }
+            }
+            let min_req: u64 = 0
+            for p in finfo.params {
+                if !p.has_default { min_req += 1 }
+            }
+            if args.len() < min_req || args.len() > finfo.params.len() {
+                c_err(mut c, "arity_mismatch", "§5.1", span, "function `$name` expects ${min_req}..=${finfo.params.len()} arguments, found ${args.len()}")
+            }
+            let n = if args.len() < finfo.params.len() { args.len() } else { finfo.params.len() }
+            for i in 0..n {
+                let p = finfo.params[i].clone()
+                let at = c_check_expr(mut c, args[i].expr, .Some(p.ty))
+                if p.is_mut && !args[i].is_mut {
+                    c_err(mut c, "missing_mut", "", args[i].span, "parameter `${p.name}` is `mut`; write `mut` at the call site")
+                }
+                let is_generic_ref = match c.ts.nodes[p.ty.idx] {
+                    .Ptr { space: .Generic, kind: .Ref, elem, .. } => {
+                        if !(c.ts.nodes[at.idx] is .Ptr { .. }) {
+                            c_check_assignable(mut c, elem, at, args[i].expr, "argument `${p.name}` of `$name`")
+                            true
+                        } else { false }
+                    }
+                    _ => false
+                }
+                if !is_generic_ref {
+                    c_check_assignable(mut c, p.ty, at, args[i].expr, "argument `${p.name}` of `$name`")
+                }
+            }
+            if c.ast.fns[chosen].type_params.len() > 0 && (c.ts.nodes[finfo.ret_ty.idx] is .TypeParam(_)) {
+                return if targs.len() >= 1 {
+                    match targs[0] { .Type(tt) => c_resolve_type(mut c, tt, false), _ => c.ts.ty_auto }
+                } else { c.ts.ty_auto }
+            }
+            return finfo.ret_ty
+        }
+        if lookup_std_fn(name) is .Some(sk) {
+            return c_check_std_call(mut c, name, sk, targs, args, eid, span)
+        }
+        // User-defined `struct` / `class` constructor call `Complex(1.0, 2.0)` or `Box<f32>(x)`.
+        if c.struct_map.lookup(name) is .Some(si) {
+            let ta_s: Vec<str> = []
+            for ta in targs {
+                match ta {
+                    .Int { value, .. } => ta_s.push("$value")
+                    .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+                }
+            }
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            let sname = c.ast.structs[si].name.clone()
+            let msl = if ta_s.len() > 0 { "${escape_msl_ident(sname)}<${std.text.join(ta_s, ", ")}>" } else { escape_msl_ident(sname) }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: msl }
+            return c.ts.intern(.Struct { name: sname, decl_idx: si, type_args: ta_s })
+        }
+        if name == "Self" {
+            if c.cur_self_ty is .Some(st) {
+                for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+                c.expr_notes[eid.idx] = .RawCtor { msl_type: format_msl_type(c.ts, st) }
+                return st
+            }
+        }
+        c_err(mut c, "unknown_fn", "", span, "unknown function `$name`")
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        return c.ts.ty_error
+    }
+
+    // Indirect call expression such as `tbl[0](3.0)` or `get_fn()(x)`.
+    let cty = c_check_expr(mut c, callee, .None)
+    for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+    match c.ts.nodes[cty.idx] {
+        .FnPtr { ret, .. } => ret
+        .Auto | .TypeParam(_) | .RawMsl(_) => c.ts.ty_auto
+        .Struct { .. } => {
+            if c_lookup_struct_op(c, cty, "()", args.len()) is .Some(hit) {
+                c.cur_calls.push(hit.0)
+                hit.1
+            } else {
+                c_err(mut c, "not_callable", "", span, "expression of type `${format_msl_type(c.ts, cty)}` is not callable")
+                c.ts.ty_error
+            }
+        }
+        .Ptr { .. } => {
+            let lv_ty = match c.ts.nodes[cty.idx] { .Ptr { elem, .. } => elem, _ => cty }
+            if c_lookup_struct_op(c, lv_ty, "()", args.len()) is .Some(hit) {
+                c.cur_calls.push(hit.0)
+                hit.1
+            } else {
+                c_err(mut c, "not_callable", "", span, "expression of type `${format_msl_type(c.ts, cty)}` is not callable")
+                c.ts.ty_error
+            }
+        }
+        _ => {
+            c_err(mut c, "not_callable", "", span, "expression of type `${format_msl_type(c.ts, cty)}` is not callable")
+            c.ts.ty_error
+        }
+    }
+}
+

@@ -1,0 +1,1177 @@
+namespace blood_metal_train
+
+priv const NN_INV_SQRT3: f32 = 0.5773502691896258
+priv const NN_SQRT2: f32 = 1.4142135623730951
+
+/// Deterministic parameter initialization distribution specification.
+@derive(Copy, Show)
+pub enum InitSpec {
+    Zeros
+    Ones
+    Constant { value: f32 }
+    Normal { mean: f32, std: f32 }
+    Uniform { lo: f32, hi: f32 }
+    KaimingNormal { fan_in: u64, gain: f32 }
+    KaimingUniform { fan_in: u64, gain: f32 }
+    XavierNormal { fan_in: u64, fan_out: u64, gain: f32 }
+    XavierUniform { fan_in: u64, fan_out: u64, gain: f32 }
+}
+
+/// Samples `numel` `f32` values according to `spec` using `rng`.
+pub fn init_tensor_f32(spec: InitSpec, numel: u64, mut rng: SeededRng) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(numel)
+    match spec {
+        .Zeros => {
+            for _ in 0..numel {
+                out.push(0.0)
+            }
+        }
+        .Ones => {
+            for _ in 0..numel {
+                out.push(1.0)
+            }
+        }
+        .Constant { value } => {
+            for _ in 0..numel {
+                out.push(value)
+            }
+        }
+        .Normal { mean, std: sigma } => {
+            let m = mean.to_f64()
+            let s = sigma.to_f64()
+            for _ in 0..numel {
+                out.push((m + s * rng.next_normal_f64()).to_f32())
+            }
+        }
+        .Uniform { lo, hi } => {
+            let lo_f = lo.to_f64()
+            let hi_f = hi.to_f64()
+            for _ in 0..numel {
+                out.push(rng.uniform_f64(lo_f, hi_f).to_f32())
+            }
+        }
+        .KaimingNormal { fan_in, gain } => {
+            let denom: f64 = if fan_in > 0 { fan_in.to_f64() } else { 1.0 }
+            let sigma = gain.to_f64() / std.f64.sqrt(denom)
+            for _ in 0..numel {
+                out.push((sigma * rng.next_normal_f64()).to_f32())
+            }
+        }
+        .KaimingUniform { fan_in, gain } => {
+            let denom: f64 = if fan_in > 0 { fan_in.to_f64() } else { 1.0 }
+            let bound = gain.to_f64() * std.f64.sqrt(3.0 / denom)
+            let lo_f = -bound
+            for _ in 0..numel {
+                out.push(rng.uniform_f64(lo_f, bound).to_f32())
+            }
+        }
+        .XavierNormal { fan_in, fan_out, gain } => {
+            let sum_fan = fan_in + fan_out
+            let denom: f64 = if sum_fan > 0 { sum_fan.to_f64() } else { 1.0 }
+            let sigma = gain.to_f64() * std.f64.sqrt(2.0 / denom)
+            for _ in 0..numel {
+                out.push((sigma * rng.next_normal_f64()).to_f32())
+            }
+        }
+        .XavierUniform { fan_in, fan_out, gain } => {
+            let sum_fan = fan_in + fan_out
+            let denom: f64 = if sum_fan > 0 { sum_fan.to_f64() } else { 1.0 }
+            let bound = gain.to_f64() * std.f64.sqrt(6.0 / denom)
+            let lo_f = -bound
+            for _ in 0..numel {
+                out.push(rng.uniform_f64(lo_f, bound).to_f32())
+            }
+        }
+    }
+    out
+}
+
+/// Deterministically initializes every parameter in `specs` by sorting names lexicographically
+/// before drawing from `SeededRng.new(seed)`.
+pub fn sample_init_params(
+    specs: Map<str, (u64, InitSpec)>,
+    seed: u64,
+) -> Map<str, Vec<f32>> {
+    let raw_keys = specs.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(raw_keys.len())
+    for i in 0..raw_keys.len() {
+        keys.push(raw_keys[i].clone())
+    }
+    if keys.len() >= 2 {
+        keys.sort_by { a, b => a.cmp(b) }
+    }
+    let rng = SeededRng.new(seed)
+    let out: Map<str, Vec<f32>> = Map.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if specs.get_view(k) is .Some(entry) {
+            let numel: u64 = entry.0
+            let spec: InitSpec = entry.1
+            let vals = init_tensor_f32(spec, numel, mut rng)
+            out.insert(k.clone(), move vals)
+        }
+    }
+    out
+}
+
+/// Hierarchical graph-level module builder using PyTorch-compatible dotted parameter names
+/// (e.g. `encoder.stage0.conv.weight`) and recording deterministic `InitSpec` metadata.
+pub struct ModelBuilder {
+    pub g: blood_metal_graph.Graph
+    pub dtype: blood_metal_graph.DType
+    pub prefix_stack: Vec<str>
+    pub trainable: bool
+    pub inits: Map<str, (u64, InitSpec)>
+    pub probe_params: Vec<str>
+}
+
+/// Creates a new `ModelBuilder` with graph `name` and default parameter/input `dtype`.
+pub fn ModelBuilder.new(name: str, dtype: blood_metal_graph.DType) -> ModelBuilder {
+    ModelBuilder {
+        g: blood_metal_graph.Graph.new(name)
+        dtype
+        prefix_stack: []
+        trainable: true
+        inits: Map.new()
+        probe_params: []
+    }
+}
+
+/// Creates a new `ModelBuilder` named `"model"` with default `dtype`.
+pub fn ModelBuilder.root(dtype: blood_metal_graph.DType) -> ModelBuilder {
+    ModelBuilder.new("model", dtype)
+}
+
+/// Pushes a hierarchical scope segment onto `b.prefix_stack`.
+pub fn ModelBuilder.push(mut b: ModelBuilder, name: str) {
+    b.prefix_stack.push(name.clone())
+}
+
+/// Pops the most recent scope segment from `b.prefix_stack` (no-op when empty).
+pub fn ModelBuilder.pop(mut b: ModelBuilder) {
+    if !b.prefix_stack.is_empty() {
+        let next_len = b.prefix_stack.len() - 1
+        b.prefix_stack.truncate(next_len)
+    }
+}
+
+/// Formats `leaf` under `b.prefix_stack` using `.` separators (skipping empty segments).
+pub fn ModelBuilder.path(b: ModelBuilder, leaf: str) -> str {
+    let parts: Vec<str> = Vec.with_capacity(b.prefix_stack.len() + 1)
+    for i in 0..b.prefix_stack.len() {
+        let seg = b.prefix_stack[i]
+        if !seg.is_empty() {
+            parts.push(seg.clone())
+        }
+    }
+    if !leaf.is_empty() {
+        parts.push(leaf.clone())
+    }
+    std.text.join(parts, ".")
+}
+
+/// Alias for `ModelBuilder.path(b, name)`.
+pub fn ModelBuilder.scoped_name(b: ModelBuilder, name: str) -> str {
+    b.path(name)
+}
+
+/// Declares a parameter at `b.path(leaf)` with `b.dtype` and `b.trainable`, recording `init`.
+pub fn ModelBuilder.param(
+    mut b: ModelBuilder,
+    leaf: str,
+    shape: blood_metal_graph.Shape,
+    init: InitSpec,
+) -> blood_metal_graph.NodeId {
+    let req = b.trainable
+    b.param_opt(leaf, shape, init, req)
+}
+
+/// Declares (or reuses by full name) a parameter at `b.path(leaf)` with explicit `req_grad`.
+pub fn ModelBuilder.param_opt(
+    mut b: ModelBuilder,
+    leaf: str,
+    shape: blood_metal_graph.Shape,
+    init: InitSpec,
+    req_grad: bool,
+) -> blood_metal_graph.NodeId {
+    let full = b.path(leaf)
+    if !full.is_empty() && !b.inits.contains(full) {
+        let numel = shape.numel()
+        b.inits.insert(full.clone(), (numel, init))
+    }
+    b.g.param(full, b.dtype, shape, req_grad)
+}
+
+/// Sets default trainability for subsequently created parameters and returns the prior flag.
+pub fn ModelBuilder.set_trainable(mut b: ModelBuilder, req: bool) -> bool {
+    let prev = b.trainable
+    b.trainable = req
+    prev
+}
+
+/// Adds a runtime graph input using `b.dtype`.
+pub fn ModelBuilder.input(
+    mut b: ModelBuilder,
+    name: str,
+    shape: blood_metal_graph.Shape,
+) -> blood_metal_graph.NodeId {
+    b.g.input(name, b.dtype, shape)
+}
+
+/// Adds a runtime graph input with explicit dtype `dt`.
+pub fn ModelBuilder.input_dtype(
+    mut b: ModelBuilder,
+    name: str,
+    dt: blood_metal_graph.DType,
+    shape: blood_metal_graph.Shape,
+) -> blood_metal_graph.NodeId {
+    b.g.input(name, dt, shape)
+}
+
+/// Samples deterministic initial parameter tensors for all parameters registered in `b`.
+pub fn ModelBuilder.init_params(b: ModelBuilder, seed: u64) -> Map<str, Vec<f32>> {
+    sample_init_params(b.inits, seed)
+}
+
+/// Marks `id` as an output on `b.g`.
+pub fn ModelBuilder.mark_output(mut b: ModelBuilder, id: blood_metal_graph.NodeId) {
+    b.g.mark_output(id)
+}
+
+/// Records `name` in `b.probe_params` (if not already present) for gradient/value inspection.
+pub fn ModelBuilder.mark_probe(mut b: ModelBuilder, name: str) {
+    let full = b.path(name)
+    if !full.is_empty() && !b.probe_params.contains(full) {
+        b.probe_params.push(move full)
+    }
+}
+
+/// Consumes `b` and returns the underlying `blood_metal_graph.Graph`.
+pub fn ModelBuilder.into_graph(move b: ModelBuilder) -> blood_metal_graph.Graph {
+    let owned = b
+    let empty = blood_metal_graph.Graph.new("")
+    std.mem.replace(mut owned.g, move empty)
+}
+
+priv fn nn_slice_axis(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    axis: u64,
+    start: u64,
+    end: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = g.shape_of(x)
+    let r = sx.rank()
+    let starts: Vec<u64> = Vec.with_capacity(r)
+    let ends: Vec<u64> = Vec.with_capacity(r)
+    let steps: Vec<u64> = Vec.with_capacity(r)
+    for i in 0..r {
+        if i == axis {
+            starts.push(start)
+            ends.push(end)
+        } else {
+            starts.push(0)
+            ends.push(sx.dims[i])
+        }
+        steps.push(1)
+    }
+    g.slice(x, starts, ends, steps)
+}
+
+// Standard layers
+
+/// Dense linear projection `x @ weight^T + bias` (`weight: [out_f, in_f]`, `bias: [out_f]`).
+pub fn ModelBuilder.linear(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_f: u64,
+    out_f: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    b.push(name)
+    let w = b.param(
+        "weight",
+        blood_metal_graph.Shape.d2(out_f, in_f),
+        .KaimingUniform { fan_in: in_f, gain: NN_INV_SQRT3 },
+    )
+    let bias_opt: Option<blood_metal_graph.NodeId> = if bias {
+        let bv = b.param("bias", blood_metal_graph.Shape.d1(out_f), .Zeros)
+        .Some(bv)
+    } else {
+        .None
+    }
+    b.pop()
+    b.g.linear(x, w, bias_opt)
+}
+
+/// 2D NCHW convolution (`weight: [out_c, in_c / groups, kh, kw]`, optional `bias: [out_c]`).
+pub fn ModelBuilder.conv2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+    attr: blood_metal_graph.Conv2dAttr,
+    kh: u64,
+    kw: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let groups_u64: u64 = if attr.groups == 0 { 1 } else { attr.groups.to_u64() }
+    let in_per_g = in_c / groups_u64
+    let fan_in = in_per_g * kh * kw
+    b.push(name)
+    let w = b.param(
+        "weight",
+        blood_metal_graph.Shape.d4(out_c, in_per_g, kh, kw),
+        .KaimingNormal { fan_in, gain: NN_SQRT2 },
+    )
+    let bias_opt: Option<blood_metal_graph.NodeId> = if bias {
+        let bv = b.param("bias", blood_metal_graph.Shape.d1(out_c), .Zeros)
+        .Some(bv)
+    } else {
+        .None
+    }
+    b.pop()
+    b.g.conv2d(x, w, bias_opt, attr)
+}
+
+/// 2D NCHW convolution with symmetric padding `((k - 1) * dilation) / 2`.
+pub fn ModelBuilder.conv2d_same(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+    kh: u64,
+    kw: u64,
+    stride: u32,
+    dilation: u32,
+    groups: u32,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let dil: u32 = if dilation == 0 { 1 } else { dilation }
+    let st: u32 = if stride == 0 { 1 } else { stride }
+    let grp: u32 = if groups == 0 { 1 } else { groups }
+    let pad_h: u32 = if kh > 1 { (((kh - 1) * dil.to_u64()) / 2).to_u32() } else { 0 }
+    let pad_w: u32 = if kw > 1 { (((kw - 1) * dil.to_u64()) / 2).to_u32() } else { 0 }
+    let attr = blood_metal_graph.Conv2dAttr {
+        stride_h: st
+        stride_w: st
+        pad_h
+        pad_w
+        dilation_h: dil
+        dilation_w: dil
+        groups: grp
+        has_bias: bias
+    }
+    b.conv2d(name, x, in_c, out_c, attr, kh, kw, bias)
+}
+
+/// 3x3 2D NCHW convolution.
+pub fn ModelBuilder.conv2d_k3(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+    stride: u32,
+    pad: u32,
+    dilation: u32,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let attr = blood_metal_graph.Conv2dAttr {
+        stride_h: stride
+        stride_w: stride
+        pad_h: pad
+        pad_w: pad
+        dilation_h: dilation
+        dilation_w: dilation
+        groups: 1
+        has_bias: bias
+    }
+    b.conv2d(name, x, in_c, out_c, attr, 3, 3, bias)
+}
+
+/// 1x1 pointwise 2D NCHW convolution.
+pub fn ModelBuilder.conv2d_k1(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let attr = blood_metal_graph.Conv2dAttr {
+        stride_h: 1
+        stride_w: 1
+        pad_h: 0
+        pad_w: 0
+        dilation_h: 1
+        dilation_w: 1
+        groups: 1
+        has_bias: bias
+    }
+    b.conv2d(name, x, in_c, out_c, attr, 1, 1, bias)
+}
+
+/// Depthwise 2D NCHW convolution (`groups = c`).
+pub fn ModelBuilder.depthwise_conv2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    kh: u64,
+    kw: u64,
+    stride: u32,
+    pad: u32,
+    dilation: u32,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let attr = blood_metal_graph.Conv2dAttr {
+        stride_h: stride
+        stride_w: stride
+        pad_h: pad
+        pad_w: pad
+        dilation_h: dilation
+        dilation_w: dilation
+        groups: c.to_u32()
+        has_bias: bias
+    }
+    b.conv2d(name, x, c, c, attr, kh, kw, bias)
+}
+
+/// Depthwise-separable 2D NCHW convolution (`depthwise` followed by `pointwise` 1x1).
+pub fn ModelBuilder.depthwise_separable_conv2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+    kh: u64,
+    kw: u64,
+    stride: u32,
+    pad: u32,
+    dilation: u32,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    b.push(name)
+    let dw = b.depthwise_conv2d("depthwise", x, in_c, kh, kw, stride, pad, dilation, false)
+    let pw = b.conv2d_k1("pointwise", dw, in_c, out_c, bias)
+    b.pop()
+    pw
+}
+
+/// LayerNorm over the innermost axis (`weight: [dim]`, `bias: [dim]` when `affine` is `true`).
+pub fn ModelBuilder.layer_norm(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    dim: u64,
+    eps: f32,
+    affine: bool,
+) -> blood_metal_graph.NodeId {
+    if affine {
+        b.push(name)
+        let w = b.param("weight", blood_metal_graph.Shape.d1(dim), .Ones)
+        let bv = b.param("bias", blood_metal_graph.Shape.d1(dim), .Zeros)
+        b.pop()
+        return b.g.layernorm(x, .Some(w), .Some(bv), eps)
+    }
+    b.g.layernorm(x, .None, .None, eps)
+}
+
+/// Channel-wise LayerNorm for NCHW `[N, C, H, W]` tensors (`weight`/`bias` of shape `[C]`).
+pub fn ModelBuilder.layer_norm_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    eps: f32,
+    affine: bool,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let to_nhwc: Vec<u32> = [0, 2, 3, 1]
+    let to_nchw: Vec<u32> = [0, 3, 1, 2]
+    let xt = b.g.transpose(x, to_nhwc)
+    let yn = b.layer_norm(name, xt, c, eps, affine)
+    b.g.transpose(yn, to_nchw)
+}
+
+/// GroupNorm for NCHW `[N, C, H, W]` tensors (`weight`/`bias` of shape `[C]` when `affine`).
+pub fn ModelBuilder.group_norm(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    num_groups: u64,
+    eps: f32,
+    affine: bool,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let g_cnt: u64 = if num_groups == 0 { 1 } else { num_groups }
+    let group_elems = (c / g_cnt) * h * w
+    let xr = b.g.reshape(x, blood_metal_graph.Shape.d3(n, g_cnt, group_elems))
+    let normed = b.g.layernorm(xr, .None, .None, eps)
+    let y = b.g.reshape(normed, blood_metal_graph.Shape.d4(n, c, h, w))
+    if !affine {
+        return y
+    }
+    b.push(name)
+    let weight = b.param("weight", blood_metal_graph.Shape.d1(c), .Ones)
+    let bias = b.param("bias", blood_metal_graph.Shape.d1(c), .Zeros)
+    b.pop()
+    let c_shape = blood_metal_graph.Shape.d4(1, c, 1, 1)
+    let w4 = b.g.reshape(weight, c_shape)
+    let b4 = b.g.reshape(bias, blood_metal_graph.Shape.d4(1, c, 1, 1))
+    let scaled = b.g.mul(y, w4)
+    b.g.add(scaled, b4)
+}
+
+/// RMSNorm over the innermost axis (`rms(x) * (1 + w)` when `centered_one_plus_w`, else `rms(x) * w`).
+pub fn ModelBuilder.rms_norm(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    dim: u64,
+    eps: f32,
+    centered_one_plus_w: bool,
+) -> blood_metal_graph.NodeId {
+    let kind: blood_metal_graph.NormKind = if centered_one_plus_w { .RmsOnePlusW } else { .RmsW }
+    let init: InitSpec = if centered_one_plus_w { .Zeros } else { .Ones }
+    b.push(name)
+    let w = b.param("weight", blood_metal_graph.Shape.d1(dim), init)
+    b.pop()
+    let attr = blood_metal_graph.NormAttr.rms(kind, eps)
+    b.g.rmsnorm(x, .Some(w), attr)
+}
+
+/// L2 normalization over the innermost axis.
+pub fn ModelBuilder.l2_norm(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    b.g.l2norm(x, eps)
+}
+
+/// Rearranges `[N, C * r * r, H, W]` into `[N, C, H * r, W * r]` (matching `nn.PixelShuffle`).
+pub fn ModelBuilder.pixel_shuffle(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    upscale_factor: u64,
+) -> blood_metal_graph.NodeId {
+    if upscale_factor <= 1 {
+        return x
+    }
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let cin: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let r = upscale_factor
+    let cout = cin / (r * r)
+    let d6: Vec<u64> = [n, cout, r, r, h, w]
+    let xr = b.g.reshape(x, blood_metal_graph.Shape.new(move d6))
+    let perm: Vec<u32> = [0, 1, 4, 2, 5, 3]
+    let xt = b.g.transpose(xr, perm)
+    b.g.reshape(xt, blood_metal_graph.Shape.d4(n, cout, h * r, w * r))
+}
+
+/// Rearranges `[N, C, H * r, W * r]` into `[N, C * r * r, H, W]` (matching `nn.PixelUnshuffle`).
+pub fn ModelBuilder.pixel_unshuffle(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    downscale_factor: u64,
+) -> blood_metal_graph.NodeId {
+    if downscale_factor <= 1 {
+        return x
+    }
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let r = downscale_factor
+    let oh = h / r
+    let ow = w / r
+    let d6: Vec<u64> = [n, c, oh, r, ow, r]
+    let xr = b.g.reshape(x, blood_metal_graph.Shape.new(move d6))
+    let perm: Vec<u32> = [0, 1, 3, 5, 2, 4]
+    let xt = b.g.transpose(xr, perm)
+    b.g.reshape(xt, blood_metal_graph.Shape.d4(n, c * r * r, oh, ow))
+}
+
+/// 2D NCHW average pooling.
+pub fn ModelBuilder.avg_pool2d(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    kernel_h: u32,
+    kernel_w: u32,
+    stride_h: u32,
+    stride_w: u32,
+    pad_h: u32,
+    pad_w: u32,
+) -> blood_metal_graph.NodeId {
+    b.g.avg_pool2d(x, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w)
+}
+
+/// 2D NCHW max pooling (returns value slot `0`).
+pub fn ModelBuilder.max_pool2d(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    kernel_h: u32,
+    kernel_w: u32,
+    stride_h: u32,
+    stride_w: u32,
+    pad_h: u32,
+    pad_w: u32,
+) -> blood_metal_graph.NodeId {
+    b.g.max_pool2d(x, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w)
+}
+
+/// Adaptive 2D NCHW average pooling to `[N, C, out_h, out_w]`.
+///
+/// Uses `Reduce(.Mean)` for `1x1`, exact `Pool2d(.Avg)` when input dims divide evenly by
+/// `(out_h, out_w)`, and bilinear `Resize2d(align_corners = false)` otherwise.
+pub fn ModelBuilder.adaptive_avg_pool2d(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    out_h: u64,
+    out_w: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let ih: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let iw: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    if ih == out_h && iw == out_w {
+        return x
+    }
+    if out_h == 1 && out_w == 1 {
+        let mh = b.g.reduce(.Mean, x, 2, true)
+        return b.g.reduce(.Mean, mh, 3, true)
+    }
+    if ih > 0 && iw > 0 && out_h > 0 && out_w > 0 && (ih % out_h) == 0 && (iw % out_w) == 0 {
+        let kh = (ih / out_h).to_u32()
+        let kw = (iw / out_w).to_u32()
+        return b.g.avg_pool2d(x, kh, kw, kh, kw, 0, 0)
+    }
+    let attr = blood_metal_graph.Resize2dAttr {
+        mode: .Bilinear
+        out_h: out_h.to_u32()
+        out_w: out_w.to_u32()
+        align_corners: false
+    }
+    b.g.resize2d(x, attr)
+}
+
+/// Adaptive 2D NCHW max pooling to `[N, C, out_h, out_w]`.
+///
+/// Uses `Reduce(.Max)` for `1x1`, `Pool2d(.Max)` with `stride = floor(in / out)` and
+/// `kernel = in - (out - 1) * stride` when `out <= in`, and nearest-neighbor `Resize2d` when upsampling.
+pub fn ModelBuilder.adaptive_max_pool2d(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    out_h: u64,
+    out_w: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let ih: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let iw: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    if ih == out_h && iw == out_w {
+        return x
+    }
+    if out_h == 1 && out_w == 1 {
+        let mh = b.g.reduce(.Max, x, 2, true)
+        return b.g.reduce(.Max, mh, 3, true)
+    }
+    if out_h > 0 && out_w > 0 && out_h <= ih && out_w <= iw {
+        let sh = ih / out_h
+        let sw = iw / out_w
+        let kh = ih - (out_h - 1) * sh
+        let kw = iw - (out_w - 1) * sw
+        let attr = blood_metal_graph.Pool2dAttr {
+            kind: .Max
+            kernel_h: kh.to_u32()
+            kernel_w: kw.to_u32()
+            stride_h: sh.to_u32()
+            stride_w: sw.to_u32()
+            pad_h: 0
+            pad_w: 0
+            ceil_mode: false
+            count_include_pad: false
+        }
+        return b.g.pool2d(x, attr)
+    }
+    let attr = blood_metal_graph.Resize2dAttr {
+        mode: .Nearest
+        out_h: out_h.to_u32()
+        out_w: out_w.to_u32()
+        align_corners: false
+    }
+    b.g.resize2d(x, attr)
+}
+
+/// 2D NCHW spatial resize/upsample.
+pub fn ModelBuilder.upsample_2d(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    out_h: u32,
+    out_w: u32,
+    mode: blood_metal_graph.InterpMode,
+    align_corners: bool,
+) -> blood_metal_graph.NodeId {
+    let attr = blood_metal_graph.Resize2dAttr { mode, out_h, out_w, align_corners }
+    b.g.resize2d(x, attr)
+}
+
+/// Pads the last two dimensions of `x` in PyTorch `F.pad` order `(left, right, top, bottom)`.
+pub fn ModelBuilder.pad_2d(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    left: u64,
+    right: u64,
+    top: u64,
+    bottom: u64,
+    mode: blood_metal_graph.PadMode,
+    value: f32,
+) -> blood_metal_graph.NodeId {
+    if left == 0 && right == 0 && top == 0 && bottom == 0 {
+        return x
+    }
+    let sx = b.g.shape_of(x)
+    let r = sx.rank()
+    let before: Vec<u64> = Vec.with_capacity(r)
+    let after: Vec<u64> = Vec.with_capacity(r)
+    for i in 0..r {
+        if r >= 2 && i == r - 2 {
+            before.push(top)
+            after.push(bottom)
+        } else if r >= 1 && i == r - 1 {
+            before.push(left)
+            after.push(right)
+        } else {
+            before.push(0)
+            after.push(0)
+        }
+    }
+    let dt = b.g.dtype_of(x)
+    let bits = blood_metal_graph.encode_scalar_bits(value.to_f64(), dt)
+    b.g.pad_with_mode(x, mode, before, after, bits)
+}
+
+/// Softmax along `axis`.
+pub fn ModelBuilder.softmax(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    axis: i32,
+) -> blood_metal_graph.NodeId {
+    b.g.softmax(x, axis)
+}
+
+/// Numerically stable log-softmax `x - logsumexp(x, axis, keep_dim = true)`.
+pub fn ModelBuilder.log_softmax(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    axis: i32,
+) -> blood_metal_graph.NodeId {
+    let lse = b.g.reduce(.LogSumExp, x, axis, true)
+    b.g.sub(x, lse)
+}
+
+/// Identity placeholder for dropout in static-graph builds (no stochastic dropout mask is emitted).
+pub fn ModelBuilder.dropout_noop(
+    b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let _ = b.trainable
+    x
+}
+
+/// Elementwise exact GeLU activation.
+pub fn ModelBuilder.gelu(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.gelu(x)
+}
+
+/// Elementwise tanh-approximated GeLU activation.
+pub fn ModelBuilder.gelu_tanh(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.unary(.GeLUTanh, x)
+}
+
+/// Elementwise SiLU activation.
+pub fn ModelBuilder.silu(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.silu(x)
+}
+
+/// Elementwise ReLU activation.
+pub fn ModelBuilder.relu(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.relu(x)
+}
+
+/// Elementwise logistic sigmoid activation.
+pub fn ModelBuilder.sigmoid(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.sigmoid(x)
+}
+
+/// Elementwise hyperbolic tangent activation.
+pub fn ModelBuilder.tanh(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.tanh(x)
+}
+
+/// Elementwise softplus activation.
+pub fn ModelBuilder.softplus(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.unary(.Softplus, x)
+}
+
+/// Elementwise log-sigmoid activation.
+pub fn ModelBuilder.log_sigmoid(mut b: ModelBuilder, x: blood_metal_graph.NodeId) -> blood_metal_graph.NodeId {
+    b.g.unary(.LogSigmoid, x)
+}
+
+/// Elementwise clamp `min(max(x, lo), hi)`.
+pub fn ModelBuilder.clamp(
+    mut b: ModelBuilder,
+    x: blood_metal_graph.NodeId,
+    lo: f32,
+    hi: f32,
+) -> blood_metal_graph.NodeId {
+    b.g.clamp(x, lo, hi)
+}
+
+// Attention & composite vision/sequence blocks
+
+/// Multi-head self-attention (`[N, T, D] -> [N, T, D]`) using `SDPA` when `is_causal` is `true`
+/// and explicit batched matmul + softmax otherwise.
+pub fn ModelBuilder.multi_head_self_attention_with_causal(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    dim: u64,
+    num_heads: u64,
+    qkv_bias: bool,
+    is_causal: bool,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let t: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let heads: u64 = if num_heads == 0 { 1 } else { num_heads }
+    let dh = dim / heads
+    let scale: f32 = if dh > 0 { (1.0 / std.f64.sqrt(dh.to_f64())).to_f32() } else { 1.0 }
+
+    b.push(name)
+    let qkv = b.linear("qkv", x, dim, dim * 3, qkv_bias)
+    let q0 = nn_slice_axis(mut b.g, qkv, 2, 0, dim)
+    let k0 = nn_slice_axis(mut b.g, qkv, 2, dim, dim * 2)
+    let v0 = nn_slice_axis(mut b.g, qkv, 2, dim * 2, dim * 3)
+    let perm_bh: Vec<u32> = [0, 2, 1, 3]
+    let qr = b.g.reshape(q0, blood_metal_graph.Shape.d4(n, t, heads, dh))
+    let kr = b.g.reshape(k0, blood_metal_graph.Shape.d4(n, t, heads, dh))
+    let vr = b.g.reshape(v0, blood_metal_graph.Shape.d4(n, t, heads, dh))
+    let q = b.g.transpose(qr, perm_bh)
+    let k = b.g.transpose(kr, perm_bh)
+    let v = b.g.transpose(vr, perm_bh)
+
+    let attn_out = if is_causal {
+        let attr = blood_metal_graph.SdpaAttr {
+            num_q_heads: heads.to_u32()
+            num_kv_heads: heads.to_u32()
+            head_dim_qk: dh.to_u32()
+            head_dim_v: dh.to_u32()
+            scale_bits: blood_metal_graph.f32_to_bits(scale)
+            mask_kind: .Causal
+        }
+        b.g.sdpa(q, k, v, .None, .None, .None, attr)
+    } else {
+        let scores = b.g.bmm(q, k, false, true)
+        let scaled = b.g.scale_bias(scores, scale, 0.0)
+        let probs = b.g.softmax(scaled, -1)
+        b.g.bmm(probs, v, false, false)
+    }
+
+    let attn_t = b.g.transpose(attn_out, perm_bh)
+    let merged = b.g.reshape(attn_t, blood_metal_graph.Shape.d3(n, t, dim))
+    let out = b.linear("proj", merged, dim, dim, true)
+    b.pop()
+    out
+}
+
+/// Bidirectional multi-head self-attention (`[N, T, D] -> [N, T, D]`).
+pub fn ModelBuilder.multi_head_self_attention(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    dim: u64,
+    num_heads: u64,
+    qkv_bias: bool,
+) -> blood_metal_graph.NodeId {
+    b.multi_head_self_attention_with_causal(name, x, dim, num_heads, qkv_bias, false)
+}
+
+/// Multi-head cross-attention (`q_in: [N, Tq, Dq]`, `kv_in: [N, Tkv, Dkv]` -> `[N, Tq, dim]`).
+pub fn ModelBuilder.multi_head_cross_attention(
+    mut b: ModelBuilder,
+    name: str,
+    q_in: blood_metal_graph.NodeId,
+    kv_in: blood_metal_graph.NodeId,
+    dim: u64,
+    num_heads: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let sq = b.g.shape_of(q_in)
+    let skv = b.g.shape_of(kv_in)
+    let n: u64 = if sq.rank() >= 1 { sq.dims[0] } else { 1 }
+    let tq: u64 = if sq.rank() >= 2 { sq.dims[1] } else { 1 }
+    let dq_in: u64 = if sq.rank() >= 3 { sq.dims[2] } else { dim }
+    let tkv: u64 = if skv.rank() >= 2 { skv.dims[1] } else { 1 }
+    let dkv_in: u64 = if skv.rank() >= 3 { skv.dims[2] } else { dim }
+    let heads: u64 = if num_heads == 0 { 1 } else { num_heads }
+    let dh = dim / heads
+    let scale: f32 = if dh > 0 { (1.0 / std.f64.sqrt(dh.to_f64())).to_f32() } else { 1.0 }
+
+    b.push(name)
+    let q0 = b.linear("q_proj", q_in, dq_in, dim, bias)
+    let k0 = b.linear("k_proj", kv_in, dkv_in, dim, bias)
+    let v0 = b.linear("v_proj", kv_in, dkv_in, dim, bias)
+    let perm_bh: Vec<u32> = [0, 2, 1, 3]
+    let qr = b.g.reshape(q0, blood_metal_graph.Shape.d4(n, tq, heads, dh))
+    let kr = b.g.reshape(k0, blood_metal_graph.Shape.d4(n, tkv, heads, dh))
+    let vr = b.g.reshape(v0, blood_metal_graph.Shape.d4(n, tkv, heads, dh))
+    let q = b.g.transpose(qr, perm_bh)
+    let k = b.g.transpose(kr, perm_bh)
+    let v = b.g.transpose(vr, perm_bh)
+    let scores = b.g.bmm(q, k, false, true)
+    let scaled = b.g.scale_bias(scores, scale, 0.0)
+    let probs = b.g.softmax(scaled, -1)
+    let attn_out = b.g.bmm(probs, v, false, false)
+    let attn_t = b.g.transpose(attn_out, perm_bh)
+    let merged = b.g.reshape(attn_t, blood_metal_graph.Shape.d3(n, tq, dim))
+    let out = b.linear("out_proj", merged, dim, dim, bias)
+    b.pop()
+    out
+}
+
+/// Multi-Dconv head transposed channel attention (MDTA, NCHW `[N, C, H, W] -> [N, C, H, W]`).
+///
+/// Uses `qkv` 1x1 + `qkv_dwconv` 3x3 depthwise, spatial L2-normalized `Q`/`K`, learnable
+/// `temperature [num_heads, 1, 1]`, and `project_out` 1x1.
+pub fn ModelBuilder.transposed_channel_attention(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    num_heads: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let h_sp: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w_sp: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let hw = h_sp * w_sp
+    let heads: u64 = if num_heads == 0 { 1 } else { num_heads }
+    let dh = c / heads
+
+    b.push(name)
+    let temp = b.param("temperature", blood_metal_graph.Shape.d3(heads, 1, 1), .Ones)
+    let qkv0 = b.conv2d_k1("qkv", x, c, c * 3, bias)
+    let qkv = b.depthwise_conv2d("qkv_dwconv", qkv0, c * 3, 3, 3, 1, 1, 1, bias)
+    let q0 = nn_slice_axis(mut b.g, qkv, 1, 0, c)
+    let k0 = nn_slice_axis(mut b.g, qkv, 1, c, c * 2)
+    let v0 = nn_slice_axis(mut b.g, qkv, 1, c * 2, c * 3)
+    let qr = b.g.reshape(q0, blood_metal_graph.Shape.d4(n, heads, dh, hw))
+    let kr = b.g.reshape(k0, blood_metal_graph.Shape.d4(n, heads, dh, hw))
+    let vr = b.g.reshape(v0, blood_metal_graph.Shape.d4(n, heads, dh, hw))
+    let qn = b.g.l2norm(qr, 1.0e-6)
+    let kn = b.g.l2norm(kr, 1.0e-6)
+    let attn_raw = b.g.bmm(qn, kn, false, true)
+    let temp4 = b.g.reshape(temp, blood_metal_graph.Shape.d4(1, heads, 1, 1))
+    let attn_scaled = b.g.mul(attn_raw, temp4)
+    let attn = b.g.softmax(attn_scaled, -1)
+    let out_r = b.g.bmm(attn, vr, false, false)
+    let out_4d = b.g.reshape(out_r, blood_metal_graph.Shape.d4(n, c, h_sp, w_sp))
+    let out = b.conv2d_k1("project_out", out_4d, c, c, bias)
+    b.pop()
+    out
+}
+
+/// 2D spatial attention with adaptively pooled K/V tokens (`O(HW * pool_h * pool_w)`).
+pub fn ModelBuilder.pooled_kv_attention_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    num_heads: u64,
+    pool_h: u64,
+    pool_w: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let h_sp: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w_sp: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let kv_2d = b.adaptive_avg_pool2d(x, pool_h, pool_w)
+    let skv = b.g.shape_of(kv_2d)
+    let ph: u64 = if skv.rank() >= 3 { skv.dims[2] } else { 1 }
+    let pw: u64 = if skv.rank() >= 4 { skv.dims[3] } else { 1 }
+
+    let to_nhwc: Vec<u32> = [0, 2, 3, 1]
+    let to_nchw: Vec<u32> = [0, 3, 1, 2]
+    let q_nhwc = b.g.transpose(x, to_nhwc)
+    let q_tok = b.g.reshape(q_nhwc, blood_metal_graph.Shape.d3(n, h_sp * w_sp, c))
+    let kv_nhwc = b.g.transpose(kv_2d, to_nhwc)
+    let kv_tok = b.g.reshape(kv_nhwc, blood_metal_graph.Shape.d3(n, ph * pw, c))
+    let attn_tok = b.multi_head_cross_attention(name, q_tok, kv_tok, c, num_heads, true)
+    let out_nhwc = b.g.reshape(attn_tok, blood_metal_graph.Shape.d4(n, h_sp, w_sp, c))
+    b.g.transpose(out_nhwc, to_nchw)
+}
+
+/// Gated depthwise-convolution feed-forward network (GDFN, NCHW `[N, C, H, W]`).
+///
+/// Applies `project_in` 1x1 (`c -> 2 * hidden_c`), `dwconv` 3x3, channel split,
+/// `gelu(x1) * x2`, and `project_out` 1x1 (`hidden_c -> c`).
+pub fn ModelBuilder.gated_dconv_ffn(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    hidden_c: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    b.push(name)
+    let h0 = b.conv2d_k1("project_in", x, c, hidden_c * 2, bias)
+    let h1 = b.depthwise_conv2d("dwconv", h0, hidden_c * 2, 3, 3, 1, 1, 1, bias)
+    let x1 = nn_slice_axis(mut b.g, h1, 1, 0, hidden_c)
+    let x2 = nn_slice_axis(mut b.g, h1, 1, hidden_c, hidden_c * 2)
+    let act = b.g.gelu(x1)
+    let gated = b.g.mul(act, x2)
+    let out = b.conv2d_k1("project_out", gated, hidden_c, c, bias)
+    b.pop()
+    out
+}
+
+/// Pre-norm 2D residual block: `GroupNorm -> GELU -> Conv3x3 -> GroupNorm -> GELU -> Conv3x3 + x`.
+pub fn ModelBuilder.res_block_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    dilation: u32,
+    num_groups: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let dil: u32 = if dilation == 0 { 1 } else { dilation }
+    b.push(name)
+    let h1 = b.group_norm("norm1", x, num_groups, 1.0e-5, true)
+    let h2 = b.gelu(h1)
+    let h3 = b.conv2d_k3("conv1", h2, c, c, 1, dil, dil, bias)
+    let h4 = b.group_norm("norm2", h3, num_groups, 1.0e-5, true)
+    let h5 = b.gelu(h4)
+    let h6 = b.conv2d_k3("conv2", h5, c, c, 1, dil, dil, bias)
+    b.pop()
+    b.g.add(x, h6)
+}
+
+/// ConvNeXt 2D block: `7x7 dw -> LayerNorm2d -> 1x1 expand -> GELU -> 1x1 -> gamma + x`.
+pub fn ModelBuilder.conv_next_block_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    expand_ratio: u64,
+    bias: bool,
+) -> blood_metal_graph.NodeId {
+    let ratio: u64 = if expand_ratio == 0 { 1 } else { expand_ratio }
+    let hidden = c * ratio
+    b.push(name)
+    let h1 = b.depthwise_conv2d("dwconv", x, c, 7, 7, 1, 3, 1, bias)
+    let h2 = b.layer_norm_2d("norm", h1, 1.0e-6, true)
+    let h3 = b.conv2d_k1("pwconv1", h2, c, hidden, bias)
+    let h4 = b.gelu(h3)
+    let h5 = b.conv2d_k1("pwconv2", h4, hidden, c, bias)
+    let gamma = b.param("gamma", blood_metal_graph.Shape.d1(c), .Constant { value: 1.0e-6 })
+    let gamma4 = b.g.reshape(gamma, blood_metal_graph.Shape.d4(1, c, 1, 1))
+    let scaled = b.g.mul(h5, gamma4)
+    b.pop()
+    b.g.add(x, scaled)
+}
+
+/// Global pooled-token 2D block: adaptive pool to `grid_h x grid_w`, LayerNorm, MHSA, bilinear
+/// upsample, 1x1 `fuse`, and residual add.
+pub fn ModelBuilder.global_token_block_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    c: u64,
+    num_heads: u64,
+    grid_h: u64,
+    grid_w: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let h_sp: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w_sp: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let to_nhwc: Vec<u32> = [0, 2, 3, 1]
+    let to_nchw: Vec<u32> = [0, 3, 1, 2]
+
+    b.push(name)
+    let pooled = b.adaptive_avg_pool2d(x, grid_h, grid_w)
+    let sp = b.g.shape_of(pooled)
+    let gh: u64 = if sp.rank() >= 3 { sp.dims[2] } else { 1 }
+    let gw: u64 = if sp.rank() >= 4 { sp.dims[3] } else { 1 }
+    let tok_nhwc = b.g.transpose(pooled, to_nhwc)
+    let tok = b.g.reshape(tok_nhwc, blood_metal_graph.Shape.d3(n, gh * gw, c))
+    let tok_n = b.layer_norm("norm", tok, c, 1.0e-6, true)
+    let tok_a = b.multi_head_self_attention("attn", tok_n, c, num_heads, true)
+    let grid_nhwc = b.g.reshape(tok_a, blood_metal_graph.Shape.d4(n, gh, gw, c))
+    let grid_nchw = b.g.transpose(grid_nhwc, to_nchw)
+    let up = b.upsample_2d(grid_nchw, h_sp.to_u32(), w_sp.to_u32(), .Bilinear, false)
+    let fused = b.conv2d_k1("fuse", up, c, c, true)
+    b.pop()
+    b.g.add(x, fused)
+}
+
+/// 2x spatial downsampling via strided 3x3 convolution (`stride = 2, pad = 1`).
+pub fn ModelBuilder.downsample_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+) -> blood_metal_graph.NodeId {
+    b.conv2d_k3(name, x, in_c, out_c, 2, 1, 1, true)
+}
+
+/// 2x spatial upsampling via bilinear resize (`align_corners = false`) followed by 3x3 conv.
+pub fn ModelBuilder.upsample_conv_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = b.g.shape_of(x)
+    let h_sp: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w_sp: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let up = b.upsample_2d(x, (h_sp * 2).to_u32(), (w_sp * 2).to_u32(), .Bilinear, false)
+    b.conv2d_k3(name, up, in_c, out_c, 1, 1, 1, true)
+}
+
+/// 1x1 linear feature projection head with explicit `in_c` and `out_c` so channel mismatches
+/// are caught directly by `blood_metal_graph.verify_graph_ir`.
+pub fn ModelBuilder.feature_proj_head_2d(
+    mut b: ModelBuilder,
+    name: str,
+    x: blood_metal_graph.NodeId,
+    in_c: u64,
+    out_c: u64,
+) -> blood_metal_graph.NodeId {
+    b.conv2d_k1(name, x, in_c, out_c, true)
+}
+
+/// Injects LoRA adapters into `fwd` using `blood_metal_graph.inject_lora`.
+pub fn apply_lora_to_graph(
+    fwd: blood_metal_graph.Graph,
+    cfg: blood_metal_graph.LoraConfig,
+) -> (blood_metal_graph.Graph, u64) {
+    blood_metal_graph.inject_lora(fwd, cfg)
+}

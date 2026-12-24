@@ -1,0 +1,2683 @@
+namespace blood_metal
+
+/// Per-function optimizer configuration carried by value (all fields `Copy`).
+@derive(Copy, Eq, Show)
+priv struct OptCfg {
+    opt_level: u8
+    allow_const_prop: bool
+    allow_pure: bool
+    allow_fp_opt: bool
+    allow_fma: bool
+}
+
+/// Mutable scan results collected across one function body before optimization.
+priv struct OptScan {
+    mutated: Set<str>
+    volatile_vars: Set<str>
+    locals: Set<str>
+    truncated: bool
+}
+
+/// Per-call mutation and lvalue-slot policy shared by scan and rewrite passes.
+@derive(Copy, Eq, Show)
+priv enum CallPolicy {
+    Normal
+    AllMut
+    Atomic { is_cas: bool }
+    MutArg0
+    MutArg1
+    MutArg01
+    LvalueArg0
+}
+
+priv fn o_expr_ok(cm: CheckedModule, eid: ExprId) -> bool {
+    eid.idx < cm.ast.exprs.len() && eid.idx < cm.expr_tys.len() && eid.idx < cm.expr_notes.len()
+}
+
+priv fn o_add_expr(mut cm: CheckedModule, move kind: ExprKind, span: Span, ty: TyId, move note: ExprNote) -> ExprId {
+    let idx = cm.ast.exprs.len()
+    cm.ast.exprs.push(Expr { kind, span })
+    cm.expr_tys.push(ty)
+    cm.expr_notes.push(move note)
+    ExprId { idx }
+}
+
+priv fn o_add_stmt(mut cm: CheckedModule, move kind: StmtKind, span: Span, ty: TyId) -> StmtId {
+    let idx = cm.ast.stmts.len()
+    cm.ast.stmts.push(Stmt { kind, span })
+    cm.stmt_tys.push(ty)
+    StmtId { idx }
+}
+
+priv fn o_unwrap_ptr_uniform(ts: TypeStore, ty: TyId) -> Option<TyId> {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 64 {
+        if cur.idx >= ts.nodes.len() { return .None }
+        match ts.nodes[cur.idx] {
+            .Ptr { elem, .. } => {
+                cur = elem
+                steps += 1
+            }
+            .Uniform(elem) => {
+                cur = elem
+                steps += 1
+            }
+            _ => return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn o_ty_is_volatile_ptr(ts: TypeStore, ty: TyId, ref_only: bool) -> bool {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 64 {
+        if cur.idx >= ts.nodes.len() { return true }
+        match ts.nodes[cur.idx] {
+            .Uniform(elem) => {
+                cur = elem
+                steps += 1
+            }
+            .Ptr { kind, volatile_qual, .. } => {
+                return volatile_qual && (!ref_only || (kind is .Ref))
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn o_is_pure_builtin_operand(cm: CheckedModule, eid: ExprId) -> bool {
+    if eid.idx >= cm.expr_tys.len() { return false }
+    let cur = cm.expr_tys[eid.idx]
+    let steps: u64 = 0
+    while steps < 64 {
+        if cur.idx >= cm.ts.nodes.len() { return false }
+        match cm.ts.nodes[cur.idx] {
+            .Ptr { volatile_qual, elem, .. } => {
+                if volatile_qual { return false }
+                cur = elem
+                steps += 1
+            }
+            .Uniform(elem) => {
+                cur = elem
+                steps += 1
+            }
+            .Scalar { .. }
+            | .Vec { .. }
+            | .PackedVec { .. }
+            | .IntLiteral
+            | .FloatLiteral
+            | .SizeT
+            | .PtrDiffT => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn o_is_pure(cm: CheckedModule, eid: ExprId, volatile_vars: Set<str>, allow_pure: bool, depth: u64) -> bool {
+    if !allow_pure || depth > 64 || !o_expr_ok(cm, eid) { return false }
+    match cm.ast.exprs[eid.idx].kind {
+        .BoolLit { .. }
+        | .IntLit { .. }
+        | .FloatLit { .. }
+        | .StringLit { .. }
+        | .Unit
+        | .DotVariant { .. }
+        | .Path { .. }
+        | .TypeMember { .. }
+        | .VarTemplate { .. } => true
+        .Ident { name } => {
+            !volatile_vars.contains(name) && !o_ty_is_volatile_ptr(cm.ts, cm.expr_tys[eid.idx], true)
+        }
+        .Unary { op, expr } => {
+            if expr.idx >= cm.expr_tys.len() { return false }
+            if (op is .Deref) && o_ty_is_volatile_ptr(cm.ts, cm.expr_tys[expr.idx], false) {
+                return false
+            }
+            if !o_is_pure_builtin_operand(cm, expr) { return false }
+            o_is_pure(cm, expr, volatile_vars, allow_pure, depth + 1)
+        }
+        .Binary { lhs, rhs, .. } => {
+            if !o_is_pure_builtin_operand(cm, lhs) || !o_is_pure_builtin_operand(cm, rhs) {
+                return false
+            }
+            o_is_pure(cm, lhs, volatile_vars, allow_pure, depth + 1)
+                && o_is_pure(cm, rhs, volatile_vars, allow_pure, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            o_is_pure(cm, cond, volatile_vars, allow_pure, depth + 1)
+                && o_is_pure(cm, then_expr, volatile_vars, allow_pure, depth + 1)
+                && o_is_pure(cm, else_expr, volatile_vars, allow_pure, depth + 1)
+        }
+        .Field { receiver, .. } => {
+            if receiver.idx >= cm.expr_tys.len() || o_ty_is_volatile_ptr(cm.ts, cm.expr_tys[receiver.idx], false) {
+                return false
+            }
+            o_is_pure(cm, receiver, volatile_vars, allow_pure, depth + 1)
+        }
+        .Tuple { elems } | .ArrayLit { elems } => {
+            for el in elems {
+                if !o_is_pure(cm, el, volatile_vars, allow_pure, depth + 1) { return false }
+            }
+            true
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                if !o_is_pure(cm, f.expr, volatile_vars, allow_pure, depth + 1) { return false }
+            }
+            if rest is .Some(re) { o_is_pure(cm, re, volatile_vars, allow_pure, depth + 1) } else { true }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                if !o_is_pure(cm, f.expr, volatile_vars, allow_pure, depth + 1) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn o_note_is_plain_or_lit(cm: CheckedModule, eid: ExprId) -> bool {
+    eid.idx < cm.expr_notes.len() && (cm.expr_notes[eid.idx] is .None | .LiteralScalar(_))
+}
+
+priv fn o_scalar_has_exact_lit(sc: Scalar) -> bool {
+    sc is .Bool | .I32 | .U32 | .I64 | .U64 | .F16 | .Bf16 | .F32
+}
+
+priv fn o_int_fits_cpp_lit(val: u64, neg: bool, sc: Scalar) -> bool {
+    match sc {
+        .I32 => val <= 2147483647
+        .U32 => !neg && val <= 4294967295
+        .I64 => val <= 9223372036854775807
+        .U64 => !neg
+        _ => false
+    }
+}
+
+priv fn o_is_octal_int_lit(raw: str) -> bool {
+    let suf = c_extract_literal_suffix(raw)
+    if suf.len() >= raw.len() { return false }
+    let end = raw.len() - suf.len()
+    if end < 2 || raw.byte(0) != '0' { return false }
+    let b1 = raw.byte(1)
+    if b1 == 'o' || b1 == 'O' { return true }
+    if b1 == 'x' || b1 == 'X' || b1 == 'b' || b1 == 'B' { return false }
+    for i in 1..end {
+        let ch = raw.byte(i)
+        if ch == '_' { continue }
+        return ch >= '0' && ch <= '9'
+    }
+    false
+}
+
+priv fn o_lit_fits_ty(cm: CheckedModule, eid: ExprId, val: u64, neg: bool) -> bool {
+    if !o_expr_ok(cm, eid) { return false }
+    let ty = cm.expr_tys[eid.idx]
+    if ty.idx >= cm.ts.nodes.len() { return false }
+    let sc: Scalar = match cm.expr_notes[eid.idx] {
+        .LiteralScalar(nsc) => {
+            if cm.ts.nodes[ty.idx] is .Scalar(tsc) {
+                if tsc != nsc { return false }
+            }
+            nsc
+        }
+        .None => match cm.ts.nodes[ty.idx] {
+            .Scalar(.I32) | .IntLiteral | .SizeT => Scalar.I32
+            _ => return false
+        }
+        _ => return false
+    }
+    o_int_fits_cpp_lit(val, neg, sc)
+}
+
+priv fn o_read_bool(cm: CheckedModule, eid: ExprId) -> Option<bool> {
+    if !o_expr_ok(cm, eid) || !(cm.expr_notes[eid.idx] is .None) { return .None }
+    match cm.ast.exprs[eid.idx].kind {
+        .BoolLit { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn o_read_u64(cm: CheckedModule, eid: ExprId) -> Option<u64> {
+    if !o_expr_ok(cm, eid) || !o_note_is_plain_or_lit(cm, eid) { return .None }
+    match cm.ast.exprs[eid.idx].kind {
+        .IntLit { raw } => {
+            if o_is_octal_int_lit(raw) { return .None }
+            let v = cc_parse_u64_checked(raw)?
+            if o_lit_fits_ty(cm, eid, v, false) { .Some(v) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn o_read_i64(cm: CheckedModule, eid: ExprId) -> Option<i64> {
+    if !o_expr_ok(cm, eid) || !o_note_is_plain_or_lit(cm, eid) { return .None }
+    match cm.ast.exprs[eid.idx].kind {
+        .IntLit { raw } => {
+            if o_is_octal_int_lit(raw) { return .None }
+            let v = cc_parse_u64_checked(raw)?
+            if o_lit_fits_ty(cm, eid, v, false) && v <= 9223372036854775807 { .Some(v.to_i64()) } else { .None }
+        }
+        .Unary { op: .Neg, expr } => {
+            if !(cm.expr_notes[eid.idx] is .None) || !o_expr_ok(cm, expr) || !o_note_is_plain_or_lit(cm, expr) {
+                return .None
+            }
+            match cm.ast.exprs[expr.idx].kind {
+                .IntLit { raw } => {
+                    if o_is_octal_int_lit(raw) { return .None }
+                    let v = cc_parse_u64_checked(raw)?
+                    if o_lit_fits_ty(cm, expr, v, true) && v <= 9223372036854775807 {
+                        .Some(-(v.to_i64()))
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn o_read_f64(cm: CheckedModule, eid: ExprId) -> Option<f64> {
+    if !o_expr_ok(cm, eid) || !o_note_is_plain_or_lit(cm, eid) { return .None }
+    match cm.ast.exprs[eid.idx].kind {
+        .FloatLit { raw } => cc_parse_f64(raw)
+        .Unary { op: .Neg, expr } => {
+            if !(cm.expr_notes[eid.idx] is .None) || !o_expr_ok(cm, expr) || !o_note_is_plain_or_lit(cm, expr) {
+                return .None
+            }
+            match cm.ast.exprs[expr.idx].kind {
+                .FloatLit { raw } => {
+                    let f = cc_parse_f64(raw)?
+                    .Some(-f)
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn o_is_zero_int(cm: CheckedModule, eid: ExprId) -> bool {
+    if o_read_i64(cm, eid) is .Some(v) { return v == 0 }
+    if o_read_u64(cm, eid) is .Some(v) { return v == 0 }
+    false
+}
+
+priv fn o_is_one_int(cm: CheckedModule, eid: ExprId) -> bool {
+    if o_read_u64(cm, eid) is .Some(v) { return v == 1 }
+    false
+}
+
+priv fn o_is_zero_float(cm: CheckedModule, eid: ExprId) -> bool {
+    if o_read_f64(cm, eid) is .Some(f) { f == 0.0 } else { false }
+}
+
+priv fn o_is_one_float(cm: CheckedModule, eid: ExprId) -> bool {
+    if o_read_f64(cm, eid) is .Some(f) { f == 1.0 } else { false }
+}
+
+priv fn o_log2_pow2_u64(v: u64) -> Option<u64> {
+    if v < 2 || (v & (v - 1)) != 0 { return .None }
+    let k: u64 = 0
+    let cur = v
+    while cur > 1 {
+        cur >>= 1
+        k += 1
+    }
+    .Some(k)
+}
+
+priv fn o_is_fold_signed_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && (ts.nodes[ty.idx] is .Scalar(.I32) | .Scalar(.I64) | .IntLiteral)
+}
+
+priv fn o_is_fold_unsigned_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && (ts.nodes[ty.idx] is .Scalar(.U32) | .Scalar(.U64))
+}
+
+priv fn o_is_strength_unsigned_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && (ts.nodes[ty.idx] is .Scalar(.U32) | .Scalar(.U64) | .SizeT)
+}
+
+priv fn o_is_float_fold_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && (ts.nodes[ty.idx] is .Scalar(.F32) | .FloatLiteral)
+}
+
+priv fn o_is_float_id_ty(ts: TypeStore, ty: TyId) -> bool {
+    ty.idx < ts.nodes.len() && (ts.nodes[ty.idx] is .Scalar(.F32) | .Scalar(.F16) | .FloatLiteral)
+}
+
+priv fn o_is_fma_ty(ts: TypeStore, ty: TyId) -> bool {
+    if ty.idx >= ts.nodes.len() { return false }
+    match ts.nodes[ty.idx] {
+        .Scalar(.F32) | .Scalar(.F16) => true
+        .Vec { elem, len } => (elem is .F32 | .F16) && len >= 2 && len <= 4
+        _ => false
+    }
+}
+
+priv fn o_make_bool_lit(mut cm: CheckedModule, val: bool, span: Span) -> ExprId {
+    o_add_expr(mut cm, .BoolLit { value: val }, span, cm.ts.ty_bool, .None)
+}
+
+priv fn o_make_uint_lit(mut cm: CheckedModule, val: u64, ty: TyId, span: Span) -> Option<ExprId> {
+    if ty.idx >= cm.ts.nodes.len() { return .None }
+    let note = match cm.ts.nodes[ty.idx] {
+        .Scalar(.U32) => {
+            if val > 4294967295 { return .None }
+            ExprNote.LiteralScalar(.U32)
+        }
+        .Scalar(.U64) | .SizeT => ExprNote.LiteralScalar(.U64)
+        _ => return .None
+    }
+    .Some(o_add_expr(mut cm, .IntLit { raw: std.text.show(val) }, span, ty, move note))
+}
+
+priv fn o_make_int_lit(mut cm: CheckedModule, val: i64, ty: TyId, span: Span) -> Option<ExprId> {
+    if ty.idx >= cm.ts.nodes.len() { return .None }
+    // Keep strictly above MIN so the negated positive literal never promotes to a wider C++17 integer type.
+    let note = match cm.ts.nodes[ty.idx] {
+        .Scalar(.I32) => {
+            if val < -2147483647 || val > 2147483647 { return .None }
+            ExprNote.LiteralScalar(.I32)
+        }
+        .Scalar(.I64) => {
+            if val < -9223372036854775807 { return .None }
+            ExprNote.LiteralScalar(.I64)
+        }
+        .IntLiteral => {
+            if val < -2147483647 || val > 2147483647 { return .None }
+            ExprNote.None
+        }
+        _ => return .None
+    }
+    if val >= 0 {
+        .Some(o_add_expr(mut cm, .IntLit { raw: std.text.show(val.to_u64()) }, span, ty, move note))
+    } else {
+        let mag = (-val).to_u64()
+        let pos = o_add_expr(mut cm, .IntLit { raw: std.text.show(mag) }, span, ty, move note)
+        .Some(o_add_expr(mut cm, .Unary { op: .Neg, expr: pos }, span, ty, .None))
+    }
+}
+
+priv fn o_format_pos_f64(val: f64) -> Option<str> {
+    if !cc_is_finite_f64(val) || val < 0.0 { return .None }
+    if val == 0.0 { return .Some("0.0") }
+    let s = std.text.show(val)
+    if s.is_empty() || s.byte(0) < '0' || s.byte(0) > '9' { return .None }
+    if s.contains("n") || s.contains("N") || s.contains("i") || s.contains("I") || s.contains(" ") {
+        return .None
+    }
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        .Some("${s}.0")
+    } else {
+        .Some(s)
+    }
+}
+
+priv fn o_make_float_lit(mut cm: CheckedModule, val: f64, ty: TyId, span: Span) -> Option<ExprId> {
+    if !cc_is_finite_f64(val)
+        || val > 3.4028234e38
+        || val < -3.4028234e38
+        || (val != 0.0 && val > -1.1754944e-38 && val < 1.1754944e-38)
+    {
+        return .None
+    }
+    if ty.idx >= cm.ts.nodes.len() { return .None }
+    let note = match cm.ts.nodes[ty.idx] {
+        .Scalar(.F32) => ExprNote.LiteralScalar(.F32)
+        .FloatLiteral => ExprNote.None
+        _ => return .None
+    }
+    if val < 0.0 {
+        let raw = o_format_pos_f64(-val)?
+        let pos = o_add_expr(mut cm, .FloatLit { raw }, span, ty, move note)
+        .Some(o_add_expr(mut cm, .Unary { op: .Neg, expr: pos }, span, ty, .None))
+    } else {
+        let raw = o_format_pos_f64(val)?
+        .Some(o_add_expr(mut cm, .FloatLit { raw }, span, ty, move note))
+    }
+}
+
+// `e_expr_stmt` emits `ExprKind.Block` without enclosing braces, so only unwrap `if`/`do-while`
+// into a `Block` when no top-level `let` declaration would leak into the enclosing C++17 scope.
+priv fn o_expr_leaks_let(cm: CheckedModule, eid: ExprId, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= cm.ast.exprs.len() { return true }
+    match cm.ast.exprs[eid.idx].kind {
+        .Block(bid) => o_block_leaks_let(cm, bid, depth + 1)
+        _ => false
+    }
+}
+
+priv fn o_block_leaks_let(cm: CheckedModule, bid: BlockId, depth: u64) -> bool {
+    if depth > 64 || bid.idx >= cm.ast.blocks.len() { return true }
+    for sid in cm.ast.blocks[bid.idx].stmts {
+        if sid.idx >= cm.ast.stmts.len() { return true }
+        match cm.ast.stmts[sid.idx].kind {
+            .Let { name, .. } if name != "_" => return true
+            .LetElse { .. } => return true
+            .Expr { expr, .. } => if o_expr_leaks_let(cm, expr, depth + 1) { return true }
+            _ => ()
+        }
+    }
+    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+        o_expr_leaks_let(cm, te, depth + 1)
+    } else {
+        false
+    }
+}
+
+priv fn o_expr_has_static_assert(ast: Ast, eid: ExprId, depth: u64) -> bool {
+    if depth > 64 || eid.idx >= ast.exprs.len() { return true }
+    match ast.exprs[eid.idx].kind {
+        .Block(bid) => o_block_has_static_assert(ast, bid, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            o_expr_has_static_assert(ast, cond, depth + 1)
+                || o_block_has_static_assert(ast, then_block, depth + 1)
+                || (if else_expr is .Some(ee) { o_expr_has_static_assert(ast, ee, depth + 1) } else { false })
+        }
+        .Match { scrutinee, arms } => {
+            if o_expr_has_static_assert(ast, scrutinee, depth + 1) { return true }
+            for arm in arms {
+                if arm.guard is .Some(ge) {
+                    if o_expr_has_static_assert(ast, ge, depth + 1) { return true }
+                }
+                if o_expr_has_static_assert(ast, arm.body, depth + 1) { return true }
+            }
+            false
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                if o_expr_has_static_assert(ast, b.init, depth + 1) { return true }
+            }
+            o_block_has_static_assert(ast, body, depth + 1)
+        }
+        .Lambda { body, .. } => o_expr_has_static_assert(ast, body, depth + 1)
+        .Unary { expr, .. } => o_expr_has_static_assert(ast, expr, depth + 1)
+        .Binary { lhs, rhs, .. } => {
+            o_expr_has_static_assert(ast, lhs, depth + 1)
+                || o_expr_has_static_assert(ast, rhs, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            o_expr_has_static_assert(ast, cond, depth + 1)
+                || o_expr_has_static_assert(ast, then_expr, depth + 1)
+                || o_expr_has_static_assert(ast, else_expr, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            if o_expr_has_static_assert(ast, callee, depth + 1) { return true }
+            for a in args {
+                if o_expr_has_static_assert(ast, a.expr, depth + 1) { return true }
+            }
+            false
+        }
+        .MethodCall { receiver, args, .. } => {
+            if o_expr_has_static_assert(ast, receiver, depth + 1) { return true }
+            for a in args {
+                if o_expr_has_static_assert(ast, a.expr, depth + 1) { return true }
+            }
+            false
+        }
+        .Field { receiver, .. } => o_expr_has_static_assert(ast, receiver, depth + 1)
+        .Index { receiver, indices } => {
+            if o_expr_has_static_assert(ast, receiver, depth + 1) { return true }
+            for ix in indices {
+                if o_expr_has_static_assert(ast, ix, depth + 1) { return true }
+            }
+            false
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                if o_expr_has_static_assert(ast, f.expr, depth + 1) { return true }
+            }
+            if rest is .Some(re) { o_expr_has_static_assert(ast, re, depth + 1) } else { false }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                if o_expr_has_static_assert(ast, f.expr, depth + 1) { return true }
+            }
+            false
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems {
+                if o_expr_has_static_assert(ast, el, depth + 1) { return true }
+            }
+            false
+        }
+        .ArrayRepeat { value, .. } => o_expr_has_static_assert(ast, value, depth + 1)
+        _ => false
+    }
+}
+
+priv fn o_stmt_has_static_assert(ast: Ast, sid: StmtId, depth: u64) -> bool {
+    if depth > 64 || sid.idx >= ast.stmts.len() { return true }
+    match ast.stmts[sid.idx].kind {
+        .StaticAssert { .. } => true
+        .Let { init: .Some(ie), .. } => o_expr_has_static_assert(ast, ie, depth + 1)
+        .Assign { target, value, .. } => {
+            o_expr_has_static_assert(ast, target, depth + 1)
+                || o_expr_has_static_assert(ast, value, depth + 1)
+        }
+        .Expr { expr, .. } => o_expr_has_static_assert(ast, expr, depth + 1)
+        .Return { value: .Some(ve) } | .Break { value: .Some(ve) } => {
+            o_expr_has_static_assert(ast, ve, depth + 1)
+        }
+        .Continue { args } => {
+            for a in args {
+                if o_expr_has_static_assert(ast, a, depth + 1) { return true }
+            }
+            false
+        }
+        .While { cond, body } => {
+            o_expr_has_static_assert(ast, cond, depth + 1)
+                || o_block_has_static_assert(ast, body, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            o_block_has_static_assert(ast, body, depth + 1)
+                || o_expr_has_static_assert(ast, cond, depth + 1)
+        }
+        .For { start, end, body, .. } => {
+            o_expr_has_static_assert(ast, start, depth + 1)
+                || o_expr_has_static_assert(ast, end, depth + 1)
+                || o_block_has_static_assert(ast, body, depth + 1)
+        }
+        .ForEach { iter, body, .. } => {
+            o_expr_has_static_assert(ast, iter, depth + 1)
+                || o_block_has_static_assert(ast, body, depth + 1)
+        }
+        .LetElse { init, else_block, .. } => {
+            o_expr_has_static_assert(ast, init, depth + 1)
+                || o_block_has_static_assert(ast, else_block, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn o_block_has_static_assert(ast: Ast, bid: BlockId, depth: u64) -> bool {
+    if depth > 64 || bid.idx >= ast.blocks.len() { return true }
+    for sid in ast.blocks[bid.idx].stmts {
+        if o_stmt_has_static_assert(ast, sid, depth + 1) { return true }
+    }
+    if ast.blocks[bid.idx].tail is .Some(te) {
+        o_expr_has_static_assert(ast, te, depth + 1)
+    } else {
+        false
+    }
+}
+
+priv fn o_int_lit_is_exact(cm: CheckedModule, eid: ExprId, raw: str, neg: bool, sc: Scalar) -> bool {
+    if !o_expr_ok(cm, eid) { return false }
+    let note_ok = match cm.expr_notes[eid.idx] {
+        .LiteralScalar(nsc) => nsc == sc
+        .None => sc is .I32
+        _ => false
+    }
+    if !note_ok || o_is_octal_int_lit(raw) { return false }
+    if cc_parse_u64_checked(raw) is .Some(v) {
+        o_int_fits_cpp_lit(v, neg, sc)
+    } else {
+        false
+    }
+}
+
+priv fn o_float_lit_is_exact(cm: CheckedModule, eid: ExprId, sc: Scalar) -> bool {
+    if !o_expr_ok(cm, eid) || !(sc is .F16 | .Bf16 | .F32) { return false }
+    match cm.expr_notes[eid.idx] {
+        .LiteralScalar(nsc) => nsc == sc
+        .None => sc is .F32
+        _ => false
+    }
+}
+
+priv fn o_is_trivial_const(cm: CheckedModule, eid: ExprId) -> bool {
+    if !o_expr_ok(cm, eid) { return false }
+    let ty = cm.expr_tys[eid.idx]
+    if ty.idx >= cm.ts.nodes.len() { return false }
+    let .Scalar(sc) = cm.ts.nodes[ty.idx] else { return false }
+    if !o_scalar_has_exact_lit(sc) { return false }
+    match cm.ast.exprs[eid.idx].kind {
+        .BoolLit { .. } => (sc is .Bool) && (cm.expr_notes[eid.idx] is .None)
+        .IntLit { raw } => o_int_lit_is_exact(cm, eid, raw, false, sc)
+        .FloatLit { .. } => o_float_lit_is_exact(cm, eid, sc)
+        .Unary { op: .Neg, expr } => {
+            if !(cm.expr_notes[eid.idx] is .None) || !o_expr_ok(cm, expr) || cm.expr_tys[expr.idx] != ty {
+                return false
+            }
+            match cm.ast.exprs[expr.idx].kind {
+                .IntLit { raw } => o_int_lit_is_exact(cm, expr, raw, true, sc)
+                .FloatLit { .. } => o_float_lit_is_exact(cm, expr, sc)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn o_clone_trivial_const(mut cm: CheckedModule, eid: ExprId, span: Span) -> ExprId {
+    if !o_expr_ok(cm, eid) { return eid }
+    let ty = cm.expr_tys[eid.idx]
+    let note = cm.expr_notes[eid.idx].clone()
+    match cm.ast.exprs[eid.idx].kind.clone() {
+        .Unary { op: .Neg, expr } => {
+            let inner = o_clone_trivial_const(mut cm, expr, span)
+            o_add_expr(mut cm, .Unary { op: .Neg, expr: inner }, span, ty, move note)
+        }
+        kind => o_add_expr(mut cm, move kind, span, ty, move note)
+    }
+}
+
+priv fn o_policy_is_mut(pol: CallPolicy, i: u64) -> bool {
+    match pol {
+        .Normal | .LvalueArg0 => false
+        .AllMut => true
+        .Atomic { is_cas } => i == 0 || (is_cas && i == 1)
+        .MutArg0 => i == 0
+        .MutArg1 => i == 1
+        .MutArg01 => i == 0 || i == 1
+    }
+}
+
+priv fn o_policy_is_lvalue(pol: CallPolicy, i: u64) -> bool {
+    match pol {
+        .Normal => false
+        .LvalueArg0 => i == 0
+        _ => o_policy_is_mut(pol, i)
+    }
+}
+
+priv fn o_is_quant_helper_msl(callee_msl: str) -> bool {
+    let bare = if callee_msl.starts_with("_bm_") {
+        let sub: view str = callee_msl[4..]
+        sub.to_owned()
+    } else {
+        callee_msl.clone()
+    }
+    lookup_std_fn(bare) is .Some(.QuantHelper)
+}
+
+priv fn o_is_render_helper_msl(callee_msl: str) -> bool {
+    let bare = if callee_msl.starts_with("_bm_") {
+        let sub: view str = callee_msl[4..]
+        sub.to_owned()
+    } else {
+        callee_msl.clone()
+    }
+    lookup_std_fn(bare) is .Some(.RenderHelper)
+}
+
+priv fn o_is_simd_compact_helper_msl(callee_msl: str) -> bool {
+    callee_msl == "simd_compact_rank"
+        || callee_msl == "simd_compact_count"
+        || callee_msl == "_bm_simd_compact_rank"
+        || callee_msl == "_bm_simd_compact_count"
+}
+
+priv fn o_is_pure_math_static_msl(callee_msl: str) -> bool {
+    callee_msl == "::metal::fma"
+        || callee_msl == "::metal::saturate"
+        || callee_msl == "::metal::rsqrt"
+        || callee_msl == "::metal::sqrt"
+        || callee_msl == "::metal::exp2"
+        || callee_msl == "::metal::dot"
+}
+
+priv fn o_classify_call(cm: CheckedModule, eid: ExprId, callee: ExprId, free_fns: Set<str>, locals: Set<str>) -> CallPolicy {
+    if !o_expr_ok(cm, eid) || callee.idx >= cm.ast.exprs.len() { return .AllMut }
+    match cm.expr_notes[eid.idx] {
+        .AtomicCall { msl_name, .. } => {
+            .Atomic { is_cas: msl_name.starts_with("atomic_compare_exchange") }
+        }
+        .CastTo(_)
+        | .VecCtor { .. }
+        | .MatCtor { .. }
+        | .SamplerCtor(_)
+        | .AsType { .. }
+        | .StaticCast { .. }
+        | .SizeOf { .. }
+        | .AlignOf { .. }
+        | .TaggedCtor { .. }
+        | .OptionSome { .. }
+        | .OptionNone { .. } => .Normal
+        .StaticCall { callee_msl, .. } => {
+            if o_is_pure_math_static_msl(callee_msl) || o_is_quant_helper_msl(callee_msl) || o_is_render_helper_msl(callee_msl) {
+                .Normal
+            } else if callee_msl == "metal::move" {
+                .MutArg0
+            } else {
+                .AllMut
+            }
+        }
+        .None | .GenericCall { .. } => {
+            match cm.ast.exprs[callee.idx].kind {
+                .Ident { name } => {
+                    if locals.contains(name) {
+                        .AllMut
+                    } else if free_fns.contains(name) {
+                        .Normal
+                    } else if name == "as_const" {
+                        .LvalueArg0
+                    } else if name == "metal_move" || name == "move" || name == "forward" || name == "addressof" || name == "make_array_ref" {
+                        .MutArg0
+                    } else if name == "frexp" || name == "modf" || name == "sincos" {
+                        .MutArg1
+                    } else if name == "swap" || name == "exchange" {
+                        .MutArg01
+                    } else if lookup_std_fn(name) is .Some(sk) {
+                        match sk {
+                            .FloatOutRef => .MutArg1
+                            .AsConst => .LvalueArg0
+                            .MetalMove | .MakeArrayRef => .MutArg0
+                            .AtomicLoad
+                            | .AtomicStore
+                            | .AtomicFetchOp
+                            | .AtomicModify64
+                            | .AtomicCasWeak
+                            | .AtomicNotify
+                            | .AtomicWait
+                            | .AtomicWaitVal
+                            | .AtomicWaitPred => .Atomic { is_cas: name.starts_with("atomic_compare_exchange") }
+                            _ => .Normal
+                        }
+                    } else {
+                        .AllMut
+                    }
+                }
+                // `.Path`, `.TypeMember`, and indirect callees do not enforce call-site `mut`.
+                _ => .AllMut
+            }
+        }
+        // `.RawCtor`, `.StructResolved`, and other non-value call notes do not enforce call-site `mut`.
+        _ => .AllMut
+    }
+}
+
+priv fn o_method_is_unchecked(cm: CheckedModule, eid: ExprId, receiver: ExprId) -> bool {
+    if !o_expr_ok(cm, eid) || receiver.idx >= cm.expr_tys.len() { return true }
+    if cm.expr_notes[eid.idx] is .StaticCall { .. } | .SamplerCtor(_) | .CastTo(_) {
+        return false
+    }
+    let .Some(inner) = o_unwrap_ptr_uniform(cm.ts, cm.expr_tys[receiver.idx]) else {
+        return true
+    }
+    cm.ts.nodes[inner.idx] is .Auto | .TypeParam { .. } | .RawMsl { .. }
+}
+
+priv fn o_mark_root_mutated(ast: Ast, eid: ExprId, mut scan: OptScan, depth: u64) {
+    if depth > 64 || eid.idx >= ast.exprs.len() {
+        scan.truncated = true
+        return
+    }
+    match ast.exprs[eid.idx].kind {
+        .Ident { name } => {
+            let _ = scan.mutated.insert(name.clone())
+        }
+        .Field { receiver, .. } => o_mark_root_mutated(ast, receiver, mut scan, depth + 1)
+        .Index { receiver, .. } => o_mark_root_mutated(ast, receiver, mut scan, depth + 1)
+        .Unary { op: .Deref | .AddrOf, expr } => o_mark_root_mutated(ast, expr, mut scan, depth + 1)
+        .Ternary { then_expr, else_expr, .. } => {
+            o_mark_root_mutated(ast, then_expr, mut scan, depth + 1)
+            o_mark_root_mutated(ast, else_expr, mut scan, depth + 1)
+        }
+        .If { then_block, else_expr, .. } => {
+            if then_block.idx >= ast.blocks.len() {
+                scan.truncated = true
+            } else if ast.blocks[then_block.idx].tail is .Some(tt) {
+                o_mark_root_mutated(ast, tt, mut scan, depth + 1)
+            }
+            if else_expr is .Some(ee) {
+                o_mark_root_mutated(ast, ee, mut scan, depth + 1)
+            }
+        }
+        .Block(bid) => {
+            if bid.idx >= ast.blocks.len() {
+                scan.truncated = true
+            } else if ast.blocks[bid.idx].tail is .Some(te) {
+                o_mark_root_mutated(ast, te, mut scan, depth + 1)
+            }
+        }
+        .BoolLit { .. } | .IntLit { .. } | .FloatLit { .. } | .StringLit { .. } | .Unit => ()
+        _ => {
+            scan.truncated = true
+        }
+    }
+}
+
+priv fn o_scan_expr(cm: CheckedModule, eid: ExprId, free_fns: Set<str>, mut scan: OptScan, depth: u64) {
+    if depth > 64 || !o_expr_ok(cm, eid) {
+        scan.truncated = true
+        return
+    }
+    match cm.ast.exprs[eid.idx].kind {
+        .Block(bid) => o_scan_block(cm, bid, free_fns, mut scan, depth + 1)
+        .If { cond, then_block, else_expr } => {
+            o_scan_expr(cm, cond, free_fns, mut scan, depth + 1)
+            o_scan_block(cm, then_block, free_fns, mut scan, depth + 1)
+            if else_expr is .Some(ee) {
+                o_scan_expr(cm, ee, free_fns, mut scan, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            o_scan_expr(cm, scrutinee, free_fns, mut scan, depth + 1)
+            for arm in arms {
+                let bnames: Vec<str> = []
+                pat_collect_bindings(arm.pattern, mut bnames)
+                for bn in bnames {
+                    let _ = scan.mutated.insert(bn.clone())
+                    let _ = scan.locals.insert(bn.clone())
+                }
+                if arm.guard is .Some(ge) { o_scan_expr(cm, ge, free_fns, mut scan, depth + 1) }
+                o_scan_expr(cm, arm.body, free_fns, mut scan, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                o_scan_expr(cm, b.init, free_fns, mut scan, depth + 1)
+                let _ = scan.mutated.insert(b.name.clone())
+                let _ = scan.locals.insert(b.name.clone())
+            }
+            o_scan_block(cm, body, free_fns, mut scan, depth + 1)
+        }
+        .Lambda { params, body, .. } => {
+            for lp in params {
+                let _ = scan.locals.insert(lp.name.clone())
+            }
+            o_scan_expr(cm, body, free_fns, mut scan, depth + 1)
+        }
+        .Unary { op, expr } => {
+            if op is .AddrOf {
+                o_mark_root_mutated(cm.ast, expr, mut scan, 0)
+            }
+            o_scan_expr(cm, expr, free_fns, mut scan, depth + 1)
+        }
+        .Binary { lhs, rhs, .. } => {
+            o_scan_expr(cm, lhs, free_fns, mut scan, depth + 1)
+            o_scan_expr(cm, rhs, free_fns, mut scan, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            o_scan_expr(cm, cond, free_fns, mut scan, depth + 1)
+            o_scan_expr(cm, then_expr, free_fns, mut scan, depth + 1)
+            o_scan_expr(cm, else_expr, free_fns, mut scan, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            let pol = o_classify_call(cm, eid, callee, free_fns, scan.locals)
+            o_scan_expr(cm, callee, free_fns, mut scan, depth + 1)
+            for i in 0..args.len() {
+                if args[i].is_mut || o_policy_is_mut(pol, i) {
+                    o_mark_root_mutated(cm.ast, args[i].expr, mut scan, 0)
+                }
+                o_scan_expr(cm, args[i].expr, free_fns, mut scan, depth + 1)
+            }
+        }
+        .MethodCall { receiver, args, .. } => {
+            let unchecked_m = o_method_is_unchecked(cm, eid, receiver)
+            o_scan_expr(cm, receiver, free_fns, mut scan, depth + 1)
+            for a in args {
+                if a.is_mut || unchecked_m {
+                    o_mark_root_mutated(cm.ast, a.expr, mut scan, 0)
+                }
+                o_scan_expr(cm, a.expr, free_fns, mut scan, depth + 1)
+            }
+        }
+        .Field { receiver, .. } => o_scan_expr(cm, receiver, free_fns, mut scan, depth + 1)
+        .Index { receiver, indices } => {
+            o_scan_expr(cm, receiver, free_fns, mut scan, depth + 1)
+            for ix in indices { o_scan_expr(cm, ix, free_fns, mut scan, depth + 1) }
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields { o_scan_expr(cm, f.expr, free_fns, mut scan, depth + 1) }
+            if rest is .Some(re) { o_scan_expr(cm, re, free_fns, mut scan, depth + 1) }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields { o_scan_expr(cm, f.expr, free_fns, mut scan, depth + 1) }
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems { o_scan_expr(cm, el, free_fns, mut scan, depth + 1) }
+        }
+        .ArrayRepeat { value, .. } => o_scan_expr(cm, value, free_fns, mut scan, depth + 1)
+        _ => ()
+    }
+}
+
+priv fn o_scan_stmt(cm: CheckedModule, sid: StmtId, free_fns: Set<str>, mut scan: OptScan, depth: u64) {
+    if depth > 64 || sid.idx >= cm.ast.stmts.len() {
+        scan.truncated = true
+        return
+    }
+    match cm.ast.stmts[sid.idx].kind {
+        .Let { attrs, name, init, .. } => {
+            if name != "_" {
+                let _ = scan.locals.insert(name.clone())
+                if has_attr(attrs, "volatile") {
+                    let _ = scan.volatile_vars.insert(name.clone())
+                }
+            }
+            if init is .Some(ie) { o_scan_expr(cm, ie, free_fns, mut scan, depth + 1) }
+        }
+        .Assign { target, value, .. } => {
+            o_mark_root_mutated(cm.ast, target, mut scan, 0)
+            o_scan_expr(cm, target, free_fns, mut scan, depth + 1)
+            o_scan_expr(cm, value, free_fns, mut scan, depth + 1)
+        }
+        .Expr { expr, .. } => o_scan_expr(cm, expr, free_fns, mut scan, depth + 1)
+        .Return { value: .Some(ve) } | .Break { value: .Some(ve) } => {
+            o_scan_expr(cm, ve, free_fns, mut scan, depth + 1)
+        }
+        .Continue { args } => {
+            for a in args { o_scan_expr(cm, a, free_fns, mut scan, depth + 1) }
+        }
+        .While { cond, body } => {
+            o_scan_expr(cm, cond, free_fns, mut scan, depth + 1)
+            o_scan_block(cm, body, free_fns, mut scan, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            o_scan_block(cm, body, free_fns, mut scan, depth + 1)
+            o_scan_expr(cm, cond, free_fns, mut scan, depth + 1)
+        }
+        .For { var, start, end, body, .. } => {
+            let _ = scan.mutated.insert(var.clone())
+            let _ = scan.locals.insert(var.clone())
+            o_scan_expr(cm, start, free_fns, mut scan, depth + 1)
+            o_scan_expr(cm, end, free_fns, mut scan, depth + 1)
+            o_scan_block(cm, body, free_fns, mut scan, depth + 1)
+        }
+        .ForEach { var, iter, body } => {
+            if var != "_" {
+                let _ = scan.mutated.insert(var.clone())
+                let _ = scan.locals.insert(var.clone())
+            }
+            o_scan_expr(cm, iter, free_fns, mut scan, depth + 1)
+            o_scan_block(cm, body, free_fns, mut scan, depth + 1)
+        }
+        .LetElse { pattern, init, else_block } => {
+            o_scan_expr(cm, init, free_fns, mut scan, depth + 1)
+            o_scan_block(cm, else_block, free_fns, mut scan, depth + 1)
+            let bnames: Vec<str> = []
+            pat_collect_bindings(pattern, mut bnames)
+            for bn in bnames {
+                let _ = scan.mutated.insert(bn.clone())
+                let _ = scan.locals.insert(bn.clone())
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn o_scan_block(cm: CheckedModule, bid: BlockId, free_fns: Set<str>, mut scan: OptScan, depth: u64) {
+    if depth > 64 || bid.idx >= cm.ast.blocks.len() {
+        scan.truncated = true
+        return
+    }
+    for sid in cm.ast.blocks[bid.idx].stmts {
+        o_scan_stmt(cm, sid, free_fns, mut scan, depth + 1)
+    }
+    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+        o_scan_expr(cm, te, free_fns, mut scan, depth + 1)
+    }
+}
+
+priv fn o_try_fma(
+    mut cm: CheckedModule,
+    eid: ExprId,
+    lhs: ExprId,
+    rhs: ExprId,
+    ty: TyId,
+    sp: Span,
+    volatile_vars: Set<str>,
+    allow_pure: bool,
+) -> Option<ExprId> {
+    if !o_expr_ok(cm, eid) || !o_expr_ok(cm, lhs) || !o_expr_ok(cm, rhs) { return .None }
+    if !o_is_fma_ty(cm.ts, ty) { return .None }
+    if cm.expr_tys[lhs.idx] != ty || cm.expr_tys[rhs.idx] != ty { return .None }
+    let triple: Option<(ExprId, ExprId, ExprId)> = .None
+    if cm.expr_notes[lhs.idx] is .None {
+        if cm.ast.exprs[lhs.idx].kind is .Binary { op: .Mul, lhs: a, rhs: b } {
+            if o_expr_ok(cm, a) && o_expr_ok(cm, b) && cm.expr_tys[a.idx] == ty && cm.expr_tys[b.idx] == ty {
+                triple = .Some((a, b, rhs))
+            }
+        }
+    }
+    if triple.is_none() && (cm.expr_notes[rhs.idx] is .None) {
+        if cm.ast.exprs[rhs.idx].kind is .Binary { op: .Mul, lhs: a, rhs: b } {
+            if o_expr_ok(cm, a) && o_expr_ok(cm, b) && cm.expr_tys[a.idx] == ty && cm.expr_tys[b.idx] == ty {
+                if o_is_pure(cm, lhs, volatile_vars, allow_pure, 0)
+                    || (o_is_pure(cm, a, volatile_vars, allow_pure, 0) && o_is_pure(cm, b, volatile_vars, allow_pure, 0))
+                {
+                    triple = .Some((a, b, lhs))
+                }
+            }
+        }
+    }
+    let .Some(t) = triple else { return .None }
+    let callee = o_add_expr(mut cm, .Ident { name: "fma" }, sp, cm.ts.ty_auto, .None)
+    let args: Vec<CallArg> = []
+    args.push(CallArg { label: .None, is_mut: false, expr: t.0, span: sp })
+    args.push(CallArg { label: .None, is_mut: false, expr: t.1, span: sp })
+    args.push(CallArg { label: .None, is_mut: false, expr: t.2, span: sp })
+    cm.ast.exprs[eid.idx].kind = .Call { callee, type_args: [], args }
+    cm.expr_notes[eid.idx] = .StaticCall { callee_msl: "::metal::fma", type_arg_msl: [] }
+    .Some(eid)
+}
+
+priv fn o_simplify_binary(
+    mut cm: CheckedModule,
+    eid: ExprId,
+    op: BinOp,
+    lhs: ExprId,
+    rhs: ExprId,
+    sp: Span,
+    volatile_vars: Set<str>,
+    cfg: OptCfg,
+) -> ExprId {
+    if !o_expr_ok(cm, eid) || !o_expr_ok(cm, lhs) || !o_expr_ok(cm, rhs) { return eid }
+    if !(cm.expr_notes[eid.idx] is .None) { return eid }
+    let ty = cm.expr_tys[eid.idx]
+    let lty = cm.expr_tys[lhs.idx]
+    let rty = cm.expr_tys[rhs.idx]
+
+    // 1. Boolean constant folding.
+    if ty == cm.ts.ty_bool && lty == cm.ts.ty_bool && rty == cm.ts.ty_bool {
+        if o_read_bool(cm, lhs) is .Some(lb) && o_read_bool(cm, rhs) is .Some(rb) {
+            match op {
+                .And => return o_make_bool_lit(mut cm, lb && rb, sp)
+                .Or => return o_make_bool_lit(mut cm, lb || rb, sp)
+                .Eq => return o_make_bool_lit(mut cm, lb == rb, sp)
+                .Ne => return o_make_bool_lit(mut cm, lb != rb, sp)
+                _ => ()
+            }
+        }
+    }
+
+    // 2. Integer arithmetic & bitwise constant folding.
+    if o_is_fold_signed_ty(cm.ts, ty) && o_is_fold_signed_ty(cm.ts, lty) && o_is_fold_signed_ty(cm.ts, rty)
+        && (lty == ty || lty == cm.ts.ty_int_lit)
+    {
+        if o_read_i64(cm, lhs) is .Some(a) && o_read_i64(cm, rhs) is .Some(b) {
+            if cc_eval_int_bin(cm.ts, ty, op, a, b) is .Some(.Int(r)) {
+                if o_make_int_lit(mut cm, r, ty, sp) is .Some(lit) {
+                    return lit
+                }
+            }
+        }
+    }
+    if o_is_fold_unsigned_ty(cm.ts, ty) && o_is_fold_unsigned_ty(cm.ts, lty) && (lty == ty) {
+        let rhs_ok = (op is .Shl | .Shr) || o_is_fold_unsigned_ty(cm.ts, rty)
+        if rhs_ok {
+            if o_read_u64(cm, lhs) is .Some(a) && o_read_u64(cm, rhs) is .Some(b) {
+                if cc_eval_uint_bin(cm.ts, ty, op, a, b) is .Some(.Uint(r)) {
+                    if o_make_uint_lit(mut cm, r, ty, sp) is .Some(lit) {
+                        return lit
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Integer comparisons -> bool literal.
+    if ty == cm.ts.ty_bool && (op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) {
+        if o_is_fold_signed_ty(cm.ts, lty) && o_is_fold_signed_ty(cm.ts, rty) && lty == rty {
+            if o_read_i64(cm, lhs) is .Some(a) && o_read_i64(cm, rhs) is .Some(b) {
+                if cc_eval_int_bin(cm.ts, lty, op, a, b) is .Some(.Bool(rv)) {
+                    return o_make_bool_lit(mut cm, rv, sp)
+                }
+            }
+        }
+        if o_is_fold_unsigned_ty(cm.ts, lty) && o_is_fold_unsigned_ty(cm.ts, rty) {
+            if o_read_u64(cm, lhs) is .Some(a) && o_read_u64(cm, rhs) is .Some(b) {
+                if cc_eval_uint_bin(cm.ts, lty, op, a, b) is .Some(.Bool(rv)) {
+                    return o_make_bool_lit(mut cm, rv, sp)
+                }
+            }
+        }
+    }
+
+    // 4. Floating-point constant folding (only under Fast math mode without preserve_invariance).
+    if cfg.allow_fp_opt && o_is_float_fold_ty(cm.ts, ty) && o_is_float_fold_ty(cm.ts, lty) && o_is_float_fold_ty(cm.ts, rty) {
+        if o_read_f64(cm, lhs) is .Some(a) && o_read_f64(cm, rhs) is .Some(b) {
+            let af = a.to_f32()
+            let bf = b.to_f32()
+            let a_rt = af.to_f64()
+            let b_rt = bf.to_f64()
+            let operands_ok = cc_is_finite_f64(a_rt)
+                && cc_is_finite_f64(b_rt)
+                && (a == 0.0 || a_rt != 0.0)
+                && (b == 0.0 || b_rt != 0.0)
+            if operands_ok {
+                let rf_opt: Option<f32> = match op {
+                    .Add => .Some(af + bf)
+                    .Sub => .Some(af - bf)
+                    .Mul => .Some(af * bf)
+                    .Div => if b_rt == 0.0 { .None } else { .Some(af / bf) }
+                    _ => .None
+                }
+                if rf_opt is .Some(rf) {
+                    let r = rf.to_f64()
+                    if cc_is_finite_f64(r) {
+                        if o_make_float_lit(mut cm, r, ty, sp) is .Some(lit) {
+                            return lit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Integer algebraic identities.
+    let is_int_scalar = o_is_fold_signed_ty(cm.ts, ty) || o_is_fold_unsigned_ty(cm.ts, ty)
+    if is_int_scalar && lty == ty {
+        if op is .Shl | .Shr {
+            if o_is_zero_int(cm, rhs) { return lhs }
+        } else if rty == ty {
+            match op {
+                .Add => {
+                    if o_is_zero_int(cm, rhs) { return lhs }
+                    if o_is_zero_int(cm, lhs) { return rhs }
+                }
+                .Sub => {
+                    if o_is_zero_int(cm, rhs) { return lhs }
+                }
+                .Mul => {
+                    if o_is_one_int(cm, rhs) { return lhs }
+                    if o_is_one_int(cm, lhs) { return rhs }
+                    if o_is_zero_int(cm, rhs) && o_is_pure(cm, lhs, volatile_vars, cfg.allow_pure, 0) { return rhs }
+                    if o_is_zero_int(cm, lhs) && o_is_pure(cm, rhs, volatile_vars, cfg.allow_pure, 0) { return lhs }
+                }
+                .Div => {
+                    if o_is_one_int(cm, rhs) { return lhs }
+                }
+                .BitOr => {
+                    if o_is_zero_int(cm, rhs) { return lhs }
+                    if o_is_zero_int(cm, lhs) { return rhs }
+                }
+                .BitAnd => {
+                    if o_is_zero_int(cm, rhs) && o_is_pure(cm, lhs, volatile_vars, cfg.allow_pure, 0) { return rhs }
+                    if o_is_zero_int(cm, lhs) && o_is_pure(cm, rhs, volatile_vars, cfg.allow_pure, 0) { return lhs }
+                }
+                .BitXor => {
+                    if o_is_zero_int(cm, rhs) { return lhs }
+                    if o_is_zero_int(cm, lhs) { return rhs }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // 6. Floating-point algebraic identities (only under Fast math mode without preserve_invariance).
+    if cfg.allow_fp_opt && o_is_float_id_ty(cm.ts, ty) && lty == ty && rty == ty {
+        match op {
+            .Add => {
+                if o_is_zero_float(cm, rhs) { return lhs }
+                if o_is_zero_float(cm, lhs) { return rhs }
+            }
+            .Sub => {
+                if o_is_zero_float(cm, rhs) { return lhs }
+            }
+            .Mul => {
+                if o_is_one_float(cm, rhs) { return lhs }
+                if o_is_one_float(cm, lhs) { return rhs }
+            }
+            .Div => {
+                if o_is_one_float(cm, rhs) { return lhs }
+            }
+            _ => ()
+        }
+    }
+
+    // 7. Boolean algebraic identities.
+    if ty == cm.ts.ty_bool && lty == cm.ts.ty_bool && rty == cm.ts.ty_bool {
+        let lb = o_read_bool(cm, lhs)
+        let rb = o_read_bool(cm, rhs)
+        match op {
+            .And => {
+                if lb is .Some(true) { return rhs }
+                if rb is .Some(true) { return lhs }
+                if (lb is .Some(false)) && o_is_pure(cm, rhs, volatile_vars, cfg.allow_pure, 0) { return lhs }
+            }
+            .Or => {
+                if lb is .Some(false) { return rhs }
+                if rb is .Some(false) { return lhs }
+                if (lb is .Some(true)) && o_is_pure(cm, rhs, volatile_vars, cfg.allow_pure, 0) { return lhs }
+            }
+            _ => ()
+        }
+    }
+
+    // 8. -O2 unsigned power-of-2 strength reduction (never signed).
+    if cfg.opt_level >= 2 && o_is_strength_unsigned_ty(cm.ts, ty) && lty == ty && rty == ty {
+        let max_k: u64 = if cm.ts.nodes[ty.idx] is .Scalar(.U32) { 2147483648 } else { 9223372036854775808 }
+        if o_read_u64(cm, rhs) is .Some(k) {
+            if k <= max_k {
+                if o_log2_pow2_u64(k) is .Some(sh) {
+                    if op is .Mul | .Div {
+                        if o_make_uint_lit(mut cm, sh, ty, sp) is .Some(sh_eid) {
+                            let new_op = if op is .Mul { BinOp.Shl } else { BinOp.Shr }
+                            cm.ast.exprs[eid.idx].kind = .Binary { op: new_op, lhs, rhs: sh_eid }
+                            return eid
+                        }
+                    } else if op is .Rem {
+                        if o_make_uint_lit(mut cm, k - 1, ty, sp) is .Some(mask_eid) {
+                            cm.ast.exprs[eid.idx].kind = .Binary { op: .BitAnd, lhs, rhs: mask_eid }
+                            return eid
+                        }
+                    }
+                }
+            }
+        } else if (op is .Mul) && o_read_u64(cm, lhs) is .Some(k) {
+            if k <= max_k {
+                if o_log2_pow2_u64(k) is .Some(sh) {
+                    if o_make_uint_lit(mut cm, sh, ty, sp) is .Some(sh_eid) {
+                        cm.ast.exprs[eid.idx].kind = .Binary { op: .Shl, lhs: rhs, rhs: sh_eid }
+                        return eid
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. -O2 FMA fusion (`a * b + c` or `c + a * b` -> `::metal::fma(a, b, c)`).
+    if cfg.allow_fma && (op is .Add) {
+        if o_try_fma(mut cm, eid, lhs, rhs, ty, sp, volatile_vars, cfg.allow_pure) is .Some(fused) {
+            return fused
+        }
+    }
+
+    eid
+}
+
+priv fn o_opt_lvalue(
+    mut cm: CheckedModule,
+    eid: ExprId,
+    env: Map<str, ExprId>,
+    scan: OptScan,
+    free_fns: Set<str>,
+    cfg: OptCfg,
+    depth: u64,
+) -> ExprId {
+    if depth > 64 || !o_expr_ok(cm, eid) { return eid }
+    match cm.ast.exprs[eid.idx].kind.clone() {
+        .Index { receiver, indices } => {
+            let new_recv = o_opt_lvalue(mut cm, receiver, env, scan, free_fns, cfg, depth + 1)
+            let new_idx: Vec<ExprId> = []
+            for ix in indices {
+                new_idx.push(o_opt_expr(mut cm, ix, env, scan, free_fns, cfg, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .Index { receiver: new_recv, indices: new_idx }
+            eid
+        }
+        .Field { receiver, name } => {
+            let new_recv = o_opt_lvalue(mut cm, receiver, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Field { receiver: new_recv, name }
+            eid
+        }
+        .Unary { op: .Deref, expr } => {
+            let new_inner = o_opt_expr(mut cm, expr, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Unary { op: .Deref, expr: new_inner }
+            eid
+        }
+        .Unary { op: .AddrOf, expr } => {
+            let new_inner = o_opt_lvalue(mut cm, expr, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Unary { op: .AddrOf, expr: new_inner }
+            eid
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let new_cond = o_opt_expr(mut cm, cond, env, scan, free_fns, cfg, depth + 1)
+            let new_then = o_opt_lvalue(mut cm, then_expr, env, scan, free_fns, cfg, depth + 1)
+            let new_else = o_opt_lvalue(mut cm, else_expr, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Ternary { cond: new_cond, then_expr: new_then, else_expr: new_else }
+            eid
+        }
+        .If { cond, then_block, else_expr } => {
+            let new_cond = o_opt_expr(mut cm, cond, env, scan, free_fns, cfg, depth + 1)
+            let then_env = env.clone()
+            o_opt_block_inner(mut cm, then_block, mut then_env, scan, free_fns, cfg, true, depth + 1)
+            let new_else: Option<ExprId> = if else_expr is .Some(ee) {
+                .Some(o_opt_lvalue(mut cm, ee, env, scan, free_fns, cfg, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.exprs[eid.idx].kind = .If { cond: new_cond, then_block, else_expr: new_else }
+            eid
+        }
+        .Block(bid) => {
+            let inner_env = env.clone()
+            o_opt_block_inner(mut cm, bid, mut inner_env, scan, free_fns, cfg, true, depth + 1)
+            eid
+        }
+        _ => eid
+    }
+}
+
+priv fn o_opt_expr(
+    mut cm: CheckedModule,
+    eid: ExprId,
+    env: Map<str, ExprId>,
+    scan: OptScan,
+    free_fns: Set<str>,
+    cfg: OptCfg,
+    depth: u64,
+) -> ExprId {
+    if depth > 64 || !o_expr_ok(cm, eid) { return eid }
+    let expr = cm.ast.exprs[eid.idx].clone()
+    let sp = expr.span
+    let ty = cm.expr_tys[eid.idx]
+    match expr.kind {
+        .Ident { name } => {
+            if cfg.allow_const_prop && (cm.expr_notes[eid.idx] is .None) {
+                if env.lookup(name) is .Some(lit_eid) {
+                    if o_expr_ok(cm, lit_eid) && cm.expr_tys[lit_eid.idx] == ty {
+                        return o_clone_trivial_const(mut cm, lit_eid, sp)
+                    }
+                }
+            }
+            eid
+        }
+        .Unary { op, expr: inner } => {
+            if op is .AddrOf {
+                let new_inner = o_opt_lvalue(mut cm, inner, env, scan, free_fns, cfg, depth + 1)
+                cm.ast.exprs[eid.idx].kind = .Unary { op: .AddrOf, expr: new_inner }
+                return eid
+            }
+            let new_inner = o_opt_expr(mut cm, inner, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Unary { op, expr: new_inner }
+            if !o_note_is_plain_or_lit(cm, eid) { return eid }
+            match op {
+                .Not => {
+                    if ty == cm.ts.ty_bool {
+                        if o_read_bool(cm, new_inner) is .Some(b) {
+                            return o_make_bool_lit(mut cm, !b, sp)
+                        }
+                        if o_expr_ok(cm, new_inner) && (cm.expr_notes[new_inner.idx] is .None) {
+                            if cm.ast.exprs[new_inner.idx].kind is .Unary { op: .Not, expr: inner2 } {
+                                if o_expr_ok(cm, inner2) && cm.expr_tys[inner2.idx] == ty {
+                                    return inner2
+                                }
+                            }
+                        }
+                    }
+                }
+                .Neg => {
+                    if (o_is_fold_signed_ty(cm.ts, ty) || o_is_float_id_ty(cm.ts, ty))
+                        && o_expr_ok(cm, new_inner)
+                        && (cm.expr_notes[new_inner.idx] is .None)
+                    {
+                        if cm.ast.exprs[new_inner.idx].kind is .Unary { op: .Neg, expr: inner2 } {
+                            if o_expr_ok(cm, inner2) && cm.expr_tys[inner2.idx] == ty {
+                                return inner2
+                            }
+                        }
+                    }
+                }
+                .BitNot => {
+                    if o_is_fold_unsigned_ty(cm.ts, ty) {
+                        if o_read_u64(cm, new_inner) is .Some(v) {
+                            let mask = cc_uint_mask(cm.ts, ty)
+                            if o_make_uint_lit(mut cm, (v ^ std.u64.MAX) & mask, ty, sp) is .Some(lit) {
+                                return lit
+                            }
+                        }
+                    } else if o_is_fold_signed_ty(cm.ts, ty) {
+                        if o_read_i64(cm, new_inner) is .Some(v) {
+                            if o_make_int_lit(mut cm, v ^ -1, ty, sp) is .Some(lit) {
+                                return lit
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+            eid
+        }
+        .Binary { op, lhs, rhs } => {
+            let new_lhs = o_opt_expr(mut cm, lhs, env, scan, free_fns, cfg, depth + 1)
+            let new_rhs = o_opt_expr(mut cm, rhs, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Binary { op, lhs: new_lhs, rhs: new_rhs }
+            o_simplify_binary(mut cm, eid, op, new_lhs, new_rhs, sp, scan.volatile_vars, cfg)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let new_cond = o_opt_expr(mut cm, cond, env, scan, free_fns, cfg, depth + 1)
+            let new_then = o_opt_expr(mut cm, then_expr, env, scan, free_fns, cfg, depth + 1)
+            let new_else = o_opt_expr(mut cm, else_expr, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Ternary { cond: new_cond, then_expr: new_then, else_expr: new_else }
+            if cm.expr_notes[eid.idx] is .None {
+                if o_read_bool(cm, new_cond) is .Some(b) {
+                    let chosen = if b { new_then } else { new_else }
+                    let dropped = if b { new_else } else { new_then }
+                    if o_expr_ok(cm, chosen)
+                        && cm.expr_tys[chosen.idx] == ty
+                        && !o_expr_has_static_assert(cm.ast, dropped, 0)
+                    {
+                        return chosen
+                    }
+                }
+            }
+            eid
+        }
+        .If { cond, then_block, else_expr } => {
+            let new_cond = o_opt_expr(mut cm, cond, env, scan, free_fns, cfg, depth + 1)
+            let then_env = env.clone()
+            o_opt_block(mut cm, then_block, mut then_env, scan, free_fns, cfg, depth + 1)
+            let new_else: Option<ExprId> = if else_expr is .Some(ee) {
+                .Some(o_opt_expr(mut cm, ee, env, scan, free_fns, cfg, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.exprs[eid.idx].kind = .If { cond: new_cond, then_block, else_expr: new_else }
+            // Only fold non-void `if` expressions here; statement-position void `if` is handled in `o_opt_stmt`
+            // with `o_block_leaks_let` / `o_expr_leaks_let` checks so `Block` unwrapping never leaks `let`.
+            if ty != cm.ts.ty_void && (cm.expr_notes[eid.idx] is .None) {
+                if new_else is .Some(ee) {
+                    if o_read_bool(cm, new_cond) is .Some(true) {
+                        if then_block.idx < cm.ast.blocks.len()
+                            && cm.ast.blocks[then_block.idx].stmts.len() == 0
+                            && !o_expr_has_static_assert(cm.ast, ee, 0)
+                        {
+                            if cm.ast.blocks[then_block.idx].tail is .Some(tt) {
+                                if o_expr_ok(cm, tt) && cm.expr_tys[tt.idx] == ty && !o_expr_leaks_let(cm, tt, 0) {
+                                    return tt
+                                }
+                            }
+                        }
+                    } else if o_read_bool(cm, new_cond) is .Some(false) {
+                        if o_expr_ok(cm, ee)
+                            && cm.expr_tys[ee.idx] == ty
+                            && !o_expr_leaks_let(cm, ee, 0)
+                            && !o_block_has_static_assert(cm.ast, then_block, 0)
+                        {
+                            return ee
+                        }
+                    }
+                }
+            }
+            eid
+        }
+        .Block(bid) => {
+            let inner_env = env.clone()
+            o_opt_block(mut cm, bid, mut inner_env, scan, free_fns, cfg, depth + 1)
+            eid
+        }
+        .Match { scrutinee, arms } => {
+            let new_scrut = o_opt_expr(mut cm, scrutinee, env, scan, free_fns, cfg, depth + 1)
+            let new_arms: Vec<MatchArm> = []
+            for arm in arms {
+                let arm_env = env.clone()
+                let bnames: Vec<str> = []
+                pat_collect_bindings(arm.pattern, mut bnames)
+                for bn in bnames {
+                    let _ = arm_env.remove(bn)
+                }
+                let ng: Option<ExprId> = if arm.guard is .Some(ge) {
+                    .Some(o_opt_expr(mut cm, ge, arm_env, scan, free_fns, cfg, depth + 1))
+                } else {
+                    .None
+                }
+                let nb = o_opt_expr(mut cm, arm.body, arm_env, scan, free_fns, cfg, depth + 1)
+                new_arms.push(MatchArm { pattern: arm.pattern.clone(), guard: ng, body: nb, span: arm.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .Match { scrutinee: new_scrut, arms: new_arms }
+            eid
+        }
+        .Loop { bindings, body } => {
+            let inner_env = env.clone()
+            let new_bindings: Vec<LoopBinding> = []
+            for b in bindings {
+                let ni = o_opt_expr(mut cm, b.init, inner_env, scan, free_fns, cfg, depth + 1)
+                let _ = inner_env.remove(b.name)
+                new_bindings.push(LoopBinding { name: b.name.clone(), ty: b.ty, init: ni, span: b.span })
+            }
+            o_opt_block(mut cm, body, mut inner_env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Loop { bindings: new_bindings, body }
+            eid
+        }
+        .Lambda { params, ret_ty, body } => {
+            let inner_env = env.clone()
+            for lp in params {
+                let _ = inner_env.remove(lp.name)
+            }
+            let nb = o_opt_expr(mut cm, body, inner_env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Lambda { params, ret_ty, body: nb }
+            eid
+        }
+        .Call { callee, type_args, args } => {
+            let pol = o_classify_call(cm, eid, callee, free_fns, scan.locals)
+            let new_callee = if callee.idx < cm.ast.exprs.len() && (cm.ast.exprs[callee.idx].kind is .Ident { .. }) {
+                callee
+            } else {
+                o_opt_expr(mut cm, callee, env, scan, free_fns, cfg, depth + 1)
+            }
+            let new_args: Vec<CallArg> = []
+            for i in 0..args.len() {
+                let a = args[i].clone()
+                let is_lv = a.is_mut || o_policy_is_lvalue(pol, i)
+                let ne = if is_lv {
+                    o_opt_lvalue(mut cm, a.expr, env, scan, free_fns, cfg, depth + 1)
+                } else {
+                    o_opt_expr(mut cm, a.expr, env, scan, free_fns, cfg, depth + 1)
+                }
+                new_args.push(CallArg { label: a.label, is_mut: a.is_mut, expr: ne, span: a.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .Call { callee: new_callee, type_args, args: new_args }
+            eid
+        }
+        .MethodCall { receiver, method, type_args, args } => {
+            let unchecked_m = o_method_is_unchecked(cm, eid, receiver)
+            let new_recv = if cm.expr_notes[eid.idx] is .StaticCall { .. } {
+                receiver
+            } else {
+                o_opt_expr(mut cm, receiver, env, scan, free_fns, cfg, depth + 1)
+            }
+            let new_args: Vec<CallArg> = []
+            for a in args {
+                let ne = if a.is_mut || unchecked_m {
+                    o_opt_lvalue(mut cm, a.expr, env, scan, free_fns, cfg, depth + 1)
+                } else {
+                    o_opt_expr(mut cm, a.expr, env, scan, free_fns, cfg, depth + 1)
+                }
+                new_args.push(CallArg { label: a.label.clone(), is_mut: a.is_mut, expr: ne, span: a.span })
+            }
+            let empty_args = new_args.len() == 0 && type_args.len() == 0
+            cm.ast.exprs[eid.idx].kind = .MethodCall { receiver: new_recv, method, type_args, args: new_args }
+            // Redundant identity scalar/vector cast removal (e.g. `x.to_f32()` on `f32`).
+            if empty_args && (cm.expr_notes[eid.idx] is .CastTo(_)) && o_expr_ok(cm, new_recv) {
+                let rty = cm.expr_tys[new_recv.idx]
+                if rty == ty && rty.idx < cm.ts.nodes.len() {
+                    let target_ok = match cm.ts.nodes[rty.idx] {
+                        .Scalar(sc) => o_scalar_has_exact_lit(sc)
+                        .Vec { elem, .. } => o_scalar_has_exact_lit(elem)
+                        _ => false
+                    }
+                    if target_ok {
+                        let is_lit_form = match cm.ast.exprs[new_recv.idx].kind {
+                            .IntLit { .. } | .FloatLit { .. } | .BoolLit { .. } | .Unary { op: .BitNot, .. } => true
+                            .Unary { op: .Neg, expr: uin } => {
+                                uin.idx >= cm.ast.exprs.len()
+                                    || (cm.ast.exprs[uin.idx].kind is .IntLit { .. } | .FloatLit { .. } | .BoolLit { .. })
+                            }
+                            _ => false
+                        }
+                        if !is_lit_form || o_is_trivial_const(cm, new_recv) {
+                            return new_recv
+                        }
+                    }
+                }
+            }
+            eid
+        }
+        .Field { receiver, name } => {
+            let new_recv = o_opt_expr(mut cm, receiver, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .Field { receiver: new_recv, name }
+            eid
+        }
+        .Index { receiver, indices } => {
+            let new_recv = o_opt_expr(mut cm, receiver, env, scan, free_fns, cfg, depth + 1)
+            let new_idx: Vec<ExprId> = []
+            for ix in indices {
+                new_idx.push(o_opt_expr(mut cm, ix, env, scan, free_fns, cfg, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .Index { receiver: new_recv, indices: new_idx }
+            eid
+        }
+        .StructLit { name, fields, rest } => {
+            let new_fields: Vec<FieldInit> = []
+            for f in fields {
+                let nf = o_opt_expr(mut cm, f.expr, env, scan, free_fns, cfg, depth + 1)
+                new_fields.push(FieldInit { name: f.name.clone(), expr: nf, span: f.span })
+            }
+            let new_rest: Option<ExprId> = if rest is .Some(re) {
+                .Some(o_opt_expr(mut cm, re, env, scan, free_fns, cfg, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.exprs[eid.idx].kind = .StructLit { name, fields: new_fields, rest: new_rest }
+            eid
+        }
+        .VariantStructLit { enum_name, variant, fields } => {
+            let new_fields: Vec<FieldInit> = []
+            for f in fields {
+                let nf = o_opt_expr(mut cm, f.expr, env, scan, free_fns, cfg, depth + 1)
+                new_fields.push(FieldInit { name: f.name.clone(), expr: nf, span: f.span })
+            }
+            cm.ast.exprs[eid.idx].kind = .VariantStructLit { enum_name, variant, fields: new_fields }
+            eid
+        }
+        .ArrayLit { elems } => {
+            let new_elems: Vec<ExprId> = []
+            for el in elems {
+                new_elems.push(o_opt_expr(mut cm, el, env, scan, free_fns, cfg, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .ArrayLit { elems: new_elems }
+            eid
+        }
+        .Tuple { elems } => {
+            let new_elems: Vec<ExprId> = []
+            for el in elems {
+                new_elems.push(o_opt_expr(mut cm, el, env, scan, free_fns, cfg, depth + 1))
+            }
+            cm.ast.exprs[eid.idx].kind = .Tuple { elems: new_elems }
+            eid
+        }
+        .ArrayRepeat { value, count_expr, count_val } => {
+            let nv = o_opt_expr(mut cm, value, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.exprs[eid.idx].kind = .ArrayRepeat { value: nv, count_expr, count_val }
+            eid
+        }
+        _ => eid
+    }
+}
+
+priv fn o_opt_stmt(
+    mut cm: CheckedModule,
+    sid: StmtId,
+    mut env: Map<str, ExprId>,
+    scan: OptScan,
+    free_fns: Set<str>,
+    cfg: OptCfg,
+    depth: u64,
+) -> Option<StmtId> {
+    if depth > 64 || sid.idx >= cm.ast.stmts.len() || sid.idx >= cm.stmt_tys.len() { return .Some(sid) }
+    let st = cm.ast.stmts[sid.idx].clone()
+    let sp = st.span
+    match st.kind {
+        .Let { attrs, is_const, name, ty, init } => {
+            let init_cfg = if is_const {
+                OptCfg { allow_fma: false, ..cfg }
+            } else {
+                cfg
+            }
+            let new_init: Option<ExprId> = if init is .Some(ie) {
+                .Some(o_opt_expr(mut cm, ie, env, scan, free_fns, init_cfg, depth + 1))
+            } else {
+                .None
+            }
+            let can_prop = cfg.allow_const_prop
+                && name != "_"
+                && (is_const || !scan.mutated.contains(name))
+                && !has_attr(attrs, "threadgroup")
+                && !has_attr(attrs, "volatile")
+            let prop_name = name.clone()
+            cm.ast.stmts[sid.idx].kind = .Let { attrs, is_const, name, ty, init: new_init }
+            if cfg.allow_const_prop && prop_name != "_" {
+                let _ = env.remove(prop_name)
+                if can_prop {
+                    if new_init is .Some(ie) {
+                        let sty = cm.stmt_tys[sid.idx]
+                        if o_expr_ok(cm, ie) && o_is_trivial_const(cm, ie) && cm.expr_tys[ie.idx] == sty {
+                            env.insert(move prop_name, ie)
+                        }
+                    }
+                }
+            }
+            .Some(sid)
+        }
+        .Assign { attrs, op, target, value } => {
+            let nt = o_opt_lvalue(mut cm, target, env, scan, free_fns, cfg, depth + 1)
+            let nv = o_opt_expr(mut cm, value, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .Assign { attrs, op, target: nt, value: nv }
+            .Some(sid)
+        }
+        .Expr { attrs, expr } => {
+            let no_attrs = attrs.len() == 0
+            let ne = o_opt_expr(mut cm, expr, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .Expr { attrs, expr: ne }
+            if no_attrs && o_expr_ok(cm, ne) {
+                match cm.ast.exprs[ne.idx].kind.clone() {
+                    .If { cond, then_block, else_expr } => {
+                        if o_read_bool(cm, cond) is .Some(true) {
+                            let else_has_sa = if else_expr is .Some(ee) {
+                                o_expr_has_static_assert(cm.ast, ee, 0)
+                            } else {
+                                false
+                            }
+                            if !else_has_sa && then_block.idx < cm.ast.blocks.len() {
+                                if cm.ast.blocks[then_block.idx].stmts.len() == 0 && cm.ast.blocks[then_block.idx].tail.is_none() {
+                                    return .None
+                                }
+                                if !o_block_leaks_let(cm, then_block, 0) {
+                                    let blk_e = o_add_expr(mut cm, .Block(then_block), sp, cm.ts.ty_void, .None)
+                                    return .Some(o_add_stmt(mut cm, .Expr { attrs: [], expr: blk_e }, sp, cm.ts.ty_void))
+                                }
+                            }
+                        } else if o_read_bool(cm, cond) is .Some(false) {
+                            if !o_block_has_static_assert(cm.ast, then_block, 0) {
+                                if else_expr is .None {
+                                    return .None
+                                } else if else_expr is .Some(ee) {
+                                    if ee.idx < cm.ast.exprs.len() && !o_expr_leaks_let(cm, ee, 0) {
+                                        let else_sp = cm.ast.exprs[ee.idx].span
+                                        return .Some(o_add_stmt(mut cm, .Expr { attrs: [], expr: ee }, else_sp, cm.ts.ty_void))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            .Some(sid)
+        }
+        .Return { value } => {
+            let nv: Option<ExprId> = if value is .Some(ve) {
+                .Some(o_opt_expr(mut cm, ve, env, scan, free_fns, cfg, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.stmts[sid.idx].kind = .Return { value: nv }
+            .Some(sid)
+        }
+        .Break { value } => {
+            let nv: Option<ExprId> = if value is .Some(ve) {
+                .Some(o_opt_expr(mut cm, ve, env, scan, free_fns, cfg, depth + 1))
+            } else {
+                .None
+            }
+            cm.ast.stmts[sid.idx].kind = .Break { value: nv }
+            .Some(sid)
+        }
+        .Continue { args } => {
+            let new_args: Vec<ExprId> = []
+            for a in args {
+                new_args.push(o_opt_expr(mut cm, a, env, scan, free_fns, cfg, depth + 1))
+            }
+            cm.ast.stmts[sid.idx].kind = .Continue { args: new_args }
+            .Some(sid)
+        }
+        .While { cond, body } => {
+            let nc = o_opt_expr(mut cm, cond, env, scan, free_fns, cfg, depth + 1)
+            if (o_read_bool(cm, nc) is .Some(false)) && !o_block_has_static_assert(cm.ast, body, 0) {
+                return .None
+            }
+            let inner_env = env.clone()
+            o_opt_block(mut cm, body, mut inner_env, scan, free_fns, cfg, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .While { cond: nc, body }
+            .Some(sid)
+        }
+        .DoWhile { body, cond } => {
+            let inner_env = env.clone()
+            o_opt_block(mut cm, body, mut inner_env, scan, free_fns, cfg, depth + 1)
+            let nc = o_opt_expr(mut cm, cond, env, scan, free_fns, cfg, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .DoWhile { body, cond: nc }
+            if (o_read_bool(cm, nc) is .Some(false))
+                && body.idx < cm.ast.blocks.len()
+                && !o_block_leaks_let(cm, body, 0)
+                && !cfg_ast_block_has_jump(cm.ast, body, true, 0)
+            {
+                let blk_e = o_add_expr(mut cm, .Block(body), sp, cm.ts.ty_void, .None)
+                return .Some(o_add_stmt(mut cm, .Expr { attrs: [], expr: blk_e }, sp, cm.ts.ty_void))
+            }
+            .Some(sid)
+        }
+        .For { var, start, end, inclusive, body } => {
+            let ns = o_opt_expr(mut cm, start, env, scan, free_fns, cfg, depth + 1)
+            let ne = o_opt_expr(mut cm, end, env, scan, free_fns, cfg, depth + 1)
+            let inner_env = env.clone()
+            let _ = inner_env.remove(var)
+            o_opt_block(mut cm, body, mut inner_env, scan, free_fns, cfg, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .For { var, start: ns, end: ne, inclusive, body }
+            .Some(sid)
+        }
+        .ForEach { var, iter, body } => {
+            let ni = o_opt_expr(mut cm, iter, env, scan, free_fns, cfg, depth + 1)
+            let inner_env = env.clone()
+            let _ = inner_env.remove(var)
+            o_opt_block(mut cm, body, mut inner_env, scan, free_fns, cfg, depth + 1)
+            cm.ast.stmts[sid.idx].kind = .ForEach { var, iter: ni, body }
+            .Some(sid)
+        }
+        .LetElse { pattern, init, else_block } => {
+            let ni = o_opt_expr(mut cm, init, env, scan, free_fns, cfg, depth + 1)
+            let else_env = env.clone()
+            o_opt_block(mut cm, else_block, mut else_env, scan, free_fns, cfg, depth + 1)
+            let bnames: Vec<str> = []
+            pat_collect_bindings(pattern, mut bnames)
+            for bn in bnames {
+                let _ = env.remove(bn)
+            }
+            cm.ast.stmts[sid.idx].kind = .LetElse { pattern, init: ni, else_block }
+            .Some(sid)
+        }
+        .StaticAssert { .. } | .Pragma { .. } => .Some(sid)
+    }
+}
+
+priv fn o_opt_block(
+    mut cm: CheckedModule,
+    bid: BlockId,
+    mut env: Map<str, ExprId>,
+    scan: OptScan,
+    free_fns: Set<str>,
+    cfg: OptCfg,
+    depth: u64,
+) {
+    o_opt_block_inner(mut cm, bid, mut env, scan, free_fns, cfg, false, depth)
+}
+
+priv fn o_opt_block_inner(
+    mut cm: CheckedModule,
+    bid: BlockId,
+    mut env: Map<str, ExprId>,
+    scan: OptScan,
+    free_fns: Set<str>,
+    cfg: OptCfg,
+    tail_is_lvalue: bool,
+    depth: u64,
+) {
+    if depth > 64 || bid.idx >= cm.ast.blocks.len() { return }
+    let orig_stmts = cm.ast.blocks[bid.idx].stmts.clone()
+    let orig_tail = cm.ast.blocks[bid.idx].tail
+    let new_stmts: Vec<StmtId> = []
+    let dead = false
+    let keep_rest = false
+    for i in 0..orig_stmts.len() {
+        let sid = orig_stmts[i]
+        if keep_rest {
+            new_stmts.push(sid)
+            continue
+        }
+        if dead {
+            let tail_has_sa = if orig_tail is .Some(te) {
+                o_expr_has_static_assert(cm.ast, te, 0)
+            } else {
+                false
+            }
+            let stmt_has_keep = for j in i..orig_stmts.len() {
+                let rsid = orig_stmts[j]
+                if rsid.idx >= cm.ast.stmts.len()
+                    || (cm.ast.stmts[rsid.idx].kind is .StaticAssert { .. } | .Pragma { .. })
+                    || o_stmt_has_static_assert(cm.ast, rsid, 0)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if tail_has_sa || stmt_has_keep {
+                keep_rest = true
+                new_stmts.push(sid)
+                continue
+            }
+            break
+        }
+        if o_opt_stmt(mut cm, sid, mut env, scan, free_fns, cfg, depth + 1) is .Some(kept) {
+            new_stmts.push(kept)
+            if kept.idx < cm.ast.stmts.len() && (cm.ast.stmts[kept.idx].kind is .Return { .. } | .Break { .. } | .Continue { .. }) {
+                dead = true
+            }
+        }
+    }
+    let new_tail: Option<ExprId> = if keep_rest {
+        orig_tail
+    } else if dead {
+        if orig_tail is .Some(te) {
+            if o_expr_has_static_assert(cm.ast, te, 0) { .Some(te) } else { .None }
+        } else {
+            .None
+        }
+    } else if orig_tail is .Some(te) {
+        if tail_is_lvalue {
+            .Some(o_opt_lvalue(mut cm, te, env, scan, free_fns, cfg, depth + 1))
+        } else {
+            let nt = o_opt_expr(mut cm, te, env, scan, free_fns, cfg, depth + 1)
+            let drop_tail = if o_expr_ok(cm, nt) {
+                if cm.ast.exprs[nt.idx].kind is .If { cond, then_block, else_expr: .None } {
+                    (o_read_bool(cm, cond) is .Some(false)) && !o_block_has_static_assert(cm.ast, then_block, 0)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if drop_tail { .None } else { .Some(nt) }
+        }
+    } else {
+        .None
+    }
+    cm.ast.blocks[bid.idx].stmts = new_stmts
+    cm.ast.blocks[bid.idx].tail = new_tail
+}
+
+priv fn o_ty_is_prunable_local(cm: CheckedModule, ty: TyId) -> bool {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 64 {
+        if cur.idx >= cm.ts.nodes.len() { return false }
+        match cm.ts.nodes[cur.idx] {
+            .Uniform(inner) => {
+                cur = inner
+                steps += 1
+            }
+            .Scalar(_)
+            | .Vec { .. }
+            | .PackedVec { .. }
+            | .Mat { .. }
+            | .IntLiteral
+            | .FloatLiteral
+            | .SizeT
+            | .PtrDiffT => return true
+            .Enum { name, .. } => {
+                let is_untagged = for ei in cm.enum_infos {
+                    if ei.name == name {
+                        break !ei.is_tagged
+                    }
+                } else {
+                    false
+                }
+                return is_untagged
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn o_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn o_is_ident_cont(c: u8) -> bool {
+    o_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn o_collect_ident_tokens(text: str, mut used: Set<str>) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if o_is_ident_start(c) {
+            let tok = std.bytes.Bytes.new()
+            while i < n && o_is_ident_cont(text.byte(i)) {
+                tok.push_byte(text.byte(i))
+                i += 1
+            }
+            let _ = used.insert(bytes_into_text(move tok))
+        } else if c >= '0' && c <= '9' {
+            while i < n && o_is_ident_cont(text.byte(i)) {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn o_collect_used_names_attrs(attrs: [Attr], mut used: Set<str>) {
+    for a in attrs {
+        o_collect_ident_tokens(a.name, mut used)
+        for arg in a.args {
+            match arg {
+                .Ident { name, .. } => o_collect_ident_tokens(name, mut used)
+                .Named { key, value, .. } => {
+                    o_collect_ident_tokens(key, mut used)
+                    o_collect_ident_tokens(value, mut used)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn o_collect_used_names_pattern(
+    pat: Pattern,
+    mut used: Set<str>,
+    mut incomplete: bool,
+    depth: u64,
+) {
+    if depth > 64 {
+        incomplete = true
+        return
+    }
+    match pat {
+        .Wildcard { .. } | .Int { .. } | .Bool { .. } => ()
+        .Variant { enum_name, variant, .. } => {
+            if enum_name is .Some(en) {
+                if en.len() > 0 {
+                    let _ = used.insert(en.clone())
+                }
+            }
+            if variant != "_" && variant.len() > 0 {
+                let _ = used.insert(variant.clone())
+            }
+        }
+        .Or { alts, .. } => {
+            for a in alts {
+                o_collect_used_names_pattern(a, mut used, mut incomplete, depth + 1)
+            }
+        }
+    }
+}
+
+priv fn o_collect_used_names_type_args(
+    cm: CheckedModule,
+    targs: [TypeArg],
+    mut used: Set<str>,
+    mut incomplete: bool,
+    depth: u64,
+) {
+    if depth > 64 {
+        incomplete = true
+        return
+    }
+    for ta in targs {
+        if ta is .Type(tid) {
+            o_collect_used_names_type(cm, tid, mut used, mut incomplete, depth + 1)
+        }
+    }
+}
+
+priv fn o_collect_used_names_type(
+    cm: CheckedModule,
+    tid: TypeExprId,
+    mut used: Set<str>,
+    mut incomplete: bool,
+    depth: u64,
+) {
+    if depth > 64 || tid.idx >= cm.ast.types.len() {
+        incomplete = true
+        return
+    }
+    match cm.ast.types[tid.idx].kind {
+        .Unit => ()
+        .Named { name, args, .. } => {
+            if name.len() > 0 {
+                let _ = used.insert(name.clone())
+            }
+            o_collect_used_names_type_args(cm, args, mut used, mut incomplete, depth + 1)
+        }
+        .Array { elem, len_expr, .. } => {
+            o_collect_used_names_type(cm, elem, mut used, mut incomplete, depth + 1)
+            o_collect_ident_tokens(len_expr, mut used)
+        }
+        .FnType { params, ret } => {
+            for pt in params {
+                o_collect_used_names_type(cm, pt, mut used, mut incomplete, depth + 1)
+            }
+            if ret is .Some(rt) {
+                o_collect_used_names_type(cm, rt, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .DeclType(expr) => {
+            o_collect_used_names_expr(cm, expr, mut used, mut incomplete, depth + 1)
+        }
+    }
+}
+
+priv fn o_collect_used_names_expr(
+    cm: CheckedModule,
+    eid: ExprId,
+    mut used: Set<str>,
+    mut incomplete: bool,
+    depth: u64,
+) {
+    if depth > 64 || eid.idx >= cm.ast.exprs.len() {
+        incomplete = true
+        return
+    }
+    match cm.ast.exprs[eid.idx].kind {
+        .Ident { name } => {
+            let _ = used.insert(name.clone())
+        }
+        .Path { parts } => {
+            if parts.len() > 0 {
+                let _ = used.insert(parts[0].clone())
+            }
+        }
+        .TypeMember { base, .. } => {
+            o_collect_used_names_type(cm, base, mut used, mut incomplete, depth + 1)
+        }
+        .VarTemplate { name, type_args } => {
+            let _ = used.insert(name.clone())
+            o_collect_used_names_type_args(cm, type_args, mut used, mut incomplete, depth + 1)
+        }
+        .Tuple { elems } | .ArrayLit { elems } => {
+            for el in elems {
+                o_collect_used_names_expr(cm, el, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .Unary { expr, .. } => {
+            o_collect_used_names_expr(cm, expr, mut used, mut incomplete, depth + 1)
+        }
+        .Binary { lhs, rhs, .. } => {
+            o_collect_used_names_expr(cm, lhs, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, rhs, mut used, mut incomplete, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            o_collect_used_names_expr(cm, cond, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, then_expr, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, else_expr, mut used, mut incomplete, depth + 1)
+        }
+        .Call { callee, type_args, args } => {
+            o_collect_used_names_expr(cm, callee, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_type_args(cm, type_args, mut used, mut incomplete, depth + 1)
+            for a in args {
+                o_collect_used_names_expr(cm, a.expr, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .MethodCall { receiver, type_args, args, .. } => {
+            o_collect_used_names_expr(cm, receiver, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_type_args(cm, type_args, mut used, mut incomplete, depth + 1)
+            for a in args {
+                o_collect_used_names_expr(cm, a.expr, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .Field { receiver, .. } => {
+            o_collect_used_names_expr(cm, receiver, mut used, mut incomplete, depth + 1)
+        }
+        .Index { receiver, indices } => {
+            o_collect_used_names_expr(cm, receiver, mut used, mut incomplete, depth + 1)
+            for ix in indices {
+                o_collect_used_names_expr(cm, ix, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                o_collect_used_names_expr(cm, f.expr, mut used, mut incomplete, depth + 1)
+            }
+            if rest is .Some(re) {
+                o_collect_used_names_expr(cm, re, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                o_collect_used_names_expr(cm, f.expr, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .ArrayRepeat { value, count_expr, .. } => {
+            o_collect_used_names_expr(cm, value, mut used, mut incomplete, depth + 1)
+            o_collect_ident_tokens(count_expr, mut used)
+        }
+        .Block(bid) => {
+            o_collect_used_names_block(cm, bid, mut used, mut incomplete, depth + 1)
+        }
+        .If { cond, then_block, else_expr } => {
+            o_collect_used_names_expr(cm, cond, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_block(cm, then_block, mut used, mut incomplete, depth + 1)
+            if else_expr is .Some(ee) {
+                o_collect_used_names_expr(cm, ee, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            o_collect_used_names_expr(cm, scrutinee, mut used, mut incomplete, depth + 1)
+            for arm in arms {
+                o_collect_used_names_pattern(arm.pattern, mut used, mut incomplete, depth + 1)
+                if arm.guard is .Some(ge) {
+                    o_collect_used_names_expr(cm, ge, mut used, mut incomplete, depth + 1)
+                }
+                o_collect_used_names_expr(cm, arm.body, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                if b.ty is .Some(bt) {
+                    o_collect_used_names_type(cm, bt, mut used, mut incomplete, depth + 1)
+                }
+                o_collect_used_names_expr(cm, b.init, mut used, mut incomplete, depth + 1)
+            }
+            o_collect_used_names_block(cm, body, mut used, mut incomplete, depth + 1)
+        }
+        .Lambda { params, ret_ty, body } => {
+            for lp in params {
+                if lp.ty is .Some(lt) {
+                    o_collect_used_names_type(cm, lt, mut used, mut incomplete, depth + 1)
+                }
+            }
+            if ret_ty is .Some(rt) {
+                o_collect_used_names_type(cm, rt, mut used, mut incomplete, depth + 1)
+            }
+            o_collect_used_names_expr(cm, body, mut used, mut incomplete, depth + 1)
+        }
+        _ => ()
+    }
+}
+
+priv fn o_collect_used_names_stmt(
+    cm: CheckedModule,
+    sid: StmtId,
+    mut used: Set<str>,
+    mut incomplete: bool,
+    depth: u64,
+) {
+    if depth > 64 || sid.idx >= cm.ast.stmts.len() {
+        incomplete = true
+        return
+    }
+    match cm.ast.stmts[sid.idx].kind {
+        .Let { attrs, ty, init, .. } => {
+            o_collect_used_names_attrs(attrs, mut used)
+            if ty is .Some(lt) {
+                o_collect_used_names_type(cm, lt, mut used, mut incomplete, depth + 1)
+            }
+            if init is .Some(ie) {
+                o_collect_used_names_expr(cm, ie, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .Assign { attrs, target, value, .. } => {
+            o_collect_used_names_attrs(attrs, mut used)
+            o_collect_used_names_expr(cm, target, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, value, mut used, mut incomplete, depth + 1)
+        }
+        .Expr { attrs, expr } => {
+            o_collect_used_names_attrs(attrs, mut used)
+            o_collect_used_names_expr(cm, expr, mut used, mut incomplete, depth + 1)
+        }
+        .Return { value: .Some(ve) } | .Break { value: .Some(ve) } => {
+            o_collect_used_names_expr(cm, ve, mut used, mut incomplete, depth + 1)
+        }
+        .Continue { args } => {
+            for a in args {
+                o_collect_used_names_expr(cm, a, mut used, mut incomplete, depth + 1)
+            }
+        }
+        .While { cond, body } => {
+            o_collect_used_names_expr(cm, cond, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_block(cm, body, mut used, mut incomplete, depth + 1)
+        }
+        .DoWhile { body, cond } => {
+            o_collect_used_names_block(cm, body, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, cond, mut used, mut incomplete, depth + 1)
+        }
+        .For { start, end, body, .. } => {
+            o_collect_used_names_expr(cm, start, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, end, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_block(cm, body, mut used, mut incomplete, depth + 1)
+        }
+        .ForEach { iter, body, .. } => {
+            o_collect_used_names_expr(cm, iter, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_block(cm, body, mut used, mut incomplete, depth + 1)
+        }
+        .LetElse { pattern, init, else_block } => {
+            o_collect_used_names_pattern(pattern, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_expr(cm, init, mut used, mut incomplete, depth + 1)
+            o_collect_used_names_block(cm, else_block, mut used, mut incomplete, depth + 1)
+        }
+        .StaticAssert { cond, .. } => {
+            o_collect_used_names_expr(cm, cond, mut used, mut incomplete, depth + 1)
+        }
+        .Pragma { text } => {
+            o_collect_ident_tokens(text, mut used)
+        }
+        _ => ()
+    }
+}
+
+priv fn o_collect_used_names_block(
+    cm: CheckedModule,
+    bid: BlockId,
+    mut used: Set<str>,
+    mut incomplete: bool,
+    depth: u64,
+) {
+    if depth > 64 || bid.idx >= cm.ast.blocks.len() {
+        incomplete = true
+        return
+    }
+    for sid in cm.ast.blocks[bid.idx].stmts {
+        o_collect_used_names_stmt(cm, sid, mut used, mut incomplete, depth + 1)
+    }
+    if cm.ast.blocks[bid.idx].tail is .Some(te) {
+        o_collect_used_names_expr(cm, te, mut used, mut incomplete, depth + 1)
+    }
+}
+
+priv fn o_prune_dead_locals_expr(
+    mut cm: CheckedModule,
+    eid: ExprId,
+    used: Set<str>,
+    scan: OptScan,
+    fn_name: str,
+    mut pruned: Vec<str>,
+    mut removed: u64,
+    depth: u64,
+) {
+    if depth > 64 || eid.idx >= cm.ast.exprs.len() { return }
+    match cm.ast.exprs[eid.idx].kind.clone() {
+        .Block(bid) => {
+            o_prune_dead_locals_block(mut cm, bid, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .If { cond, then_block, else_expr } => {
+            o_prune_dead_locals_expr(mut cm, cond, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            o_prune_dead_locals_block(mut cm, then_block, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            if else_expr is .Some(ee) {
+                o_prune_dead_locals_expr(mut cm, ee, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            o_prune_dead_locals_expr(mut cm, scrutinee, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            for arm in arms {
+                if arm.guard is .Some(ge) {
+                    o_prune_dead_locals_expr(mut cm, ge, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                }
+                o_prune_dead_locals_expr(mut cm, arm.body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .Loop { bindings, body } => {
+            for b in bindings {
+                o_prune_dead_locals_expr(mut cm, b.init, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            o_prune_dead_locals_block(mut cm, body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .Lambda { body, .. } => {
+            o_prune_dead_locals_expr(mut cm, body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .Unary { expr, .. } => {
+            o_prune_dead_locals_expr(mut cm, expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .Binary { lhs, rhs, .. } => {
+            o_prune_dead_locals_expr(mut cm, lhs, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            o_prune_dead_locals_expr(mut cm, rhs, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            o_prune_dead_locals_expr(mut cm, cond, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            o_prune_dead_locals_expr(mut cm, then_expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            o_prune_dead_locals_expr(mut cm, else_expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .Call { callee, args, .. } => {
+            o_prune_dead_locals_expr(mut cm, callee, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            for a in args {
+                o_prune_dead_locals_expr(mut cm, a.expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .MethodCall { receiver, args, .. } => {
+            o_prune_dead_locals_expr(mut cm, receiver, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            for a in args {
+                o_prune_dead_locals_expr(mut cm, a.expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .Field { receiver, .. } => {
+            o_prune_dead_locals_expr(mut cm, receiver, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        .Index { receiver, indices } => {
+            o_prune_dead_locals_expr(mut cm, receiver, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            for ix in indices {
+                o_prune_dead_locals_expr(mut cm, ix, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                o_prune_dead_locals_expr(mut cm, f.expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            if rest is .Some(re) {
+                o_prune_dead_locals_expr(mut cm, re, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                o_prune_dead_locals_expr(mut cm, f.expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .ArrayLit { elems } | .Tuple { elems } => {
+            for el in elems {
+                o_prune_dead_locals_expr(mut cm, el, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+        }
+        .ArrayRepeat { value, .. } => {
+            o_prune_dead_locals_expr(mut cm, value, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+        }
+        _ => ()
+    }
+}
+
+priv fn o_unwrap_uniform(ts: TypeStore, ty: TyId) -> Option<TyId> {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 64 {
+        if cur.idx >= ts.nodes.len() { return .None }
+        if ts.nodes[cur.idx] is .Uniform(elem) {
+            cur = elem
+            steps += 1
+        } else {
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn o_is_dead_local_init_safe(cm: CheckedModule, eid: ExprId, volatile_vars: Set<str>, depth: u64) -> bool {
+    if depth > 64 || !o_expr_ok(cm, eid) { return false }
+    match cm.ast.exprs[eid.idx].kind {
+        .BoolLit { .. }
+        | .IntLit { .. }
+        | .FloatLit { .. }
+        | .StringLit { .. }
+        | .Unit
+        | .DotVariant { .. }
+        | .Path { .. }
+        | .TypeMember { .. }
+        | .VarTemplate { .. } => true
+        .Ident { name } => {
+            if volatile_vars.contains(name) { return false }
+            let .Some(uty) = o_unwrap_uniform(cm.ts, cm.expr_tys[eid.idx]) else { return false }
+            if cm.ts.nodes[uty.idx] is .Ptr { coherent, .. } {
+                if !(coherent is .Default) { return false }
+            }
+            true
+        }
+        .Unary { op, expr } => {
+            if op is .Deref { return false }
+            o_is_dead_local_init_safe(cm, expr, volatile_vars, depth + 1)
+        }
+        .Binary { op, lhs, rhs } => {
+            if op is .Div | .Rem | .Shl | .Shr { return false }
+            o_is_dead_local_init_safe(cm, lhs, volatile_vars, depth + 1)
+                && o_is_dead_local_init_safe(cm, rhs, volatile_vars, depth + 1)
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            o_is_dead_local_init_safe(cm, cond, volatile_vars, depth + 1)
+                && o_is_dead_local_init_safe(cm, then_expr, volatile_vars, depth + 1)
+                && o_is_dead_local_init_safe(cm, else_expr, volatile_vars, depth + 1)
+        }
+        .Field { receiver, .. } => {
+            if receiver.idx >= cm.expr_tys.len() { return false }
+            let .Some(rty) = o_unwrap_uniform(cm.ts, cm.expr_tys[receiver.idx]) else { return false }
+            if cm.ts.nodes[rty.idx] is .Ptr { .. } { return false }
+            o_is_dead_local_init_safe(cm, receiver, volatile_vars, depth + 1)
+        }
+        .Tuple { elems } | .ArrayLit { elems } => {
+            for el in elems {
+                if !o_is_dead_local_init_safe(cm, el, volatile_vars, depth + 1) { return false }
+            }
+            true
+        }
+        .StructLit { fields, rest, .. } => {
+            for f in fields {
+                if !o_is_dead_local_init_safe(cm, f.expr, volatile_vars, depth + 1) { return false }
+            }
+            if rest is .Some(re) {
+                o_is_dead_local_init_safe(cm, re, volatile_vars, depth + 1)
+            } else {
+                true
+            }
+        }
+        .VariantStructLit { fields, .. } => {
+            for f in fields {
+                if !o_is_dead_local_init_safe(cm, f.expr, volatile_vars, depth + 1) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn o_prune_dead_locals_block(
+    mut cm: CheckedModule,
+    bid: BlockId,
+    used: Set<str>,
+    scan: OptScan,
+    fn_name: str,
+    mut pruned: Vec<str>,
+    mut removed: u64,
+    depth: u64,
+) {
+    if depth > 64 || bid.idx >= cm.ast.blocks.len() { return }
+    let orig_stmts = cm.ast.blocks[bid.idx].stmts.clone()
+    let orig_tail = cm.ast.blocks[bid.idx].tail
+    let new_stmts: Vec<StmtId> = []
+    let changed = false
+    for sid in orig_stmts {
+        if sid.idx >= cm.ast.stmts.len() {
+            new_stmts.push(sid)
+            continue
+        }
+        let drop_name: Option<str> = match cm.ast.stmts[sid.idx].kind {
+            .Let { attrs, name, init, .. } => {
+                let init_ok = match init {
+                    .None => true
+                    .Some(ie) => o_is_pure(cm, ie, scan.volatile_vars, true, 0)
+                        && o_is_dead_local_init_safe(cm, ie, scan.volatile_vars, 0)
+                }
+                if name != "_"
+                    && !used.contains(name)
+                    && !scan.mutated.contains(name)
+                    && attrs.len() == 0
+                    && sid.idx < cm.stmt_tys.len()
+                    && o_ty_is_prunable_local(cm, cm.stmt_tys[sid.idx])
+                    && init_ok
+                {
+                    .Some(name.clone())
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if drop_name is .Some(dn) {
+            pruned.push("fn `$fn_name`: pruned dead local `$dn`")
+            removed += 1
+            changed = true
+            continue
+        }
+        match cm.ast.stmts[sid.idx].kind.clone() {
+            .Let { init: .Some(ie), .. } => {
+                o_prune_dead_locals_expr(mut cm, ie, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .Assign { target, value, .. } => {
+                o_prune_dead_locals_expr(mut cm, target, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_expr(mut cm, value, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .Expr { expr, .. } => {
+                o_prune_dead_locals_expr(mut cm, expr, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .Return { value: .Some(ve) } | .Break { value: .Some(ve) } => {
+                o_prune_dead_locals_expr(mut cm, ve, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .Continue { args } => {
+                for a in args {
+                    o_prune_dead_locals_expr(mut cm, a, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                }
+            }
+            .While { cond, body } => {
+                o_prune_dead_locals_expr(mut cm, cond, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_block(mut cm, body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .DoWhile { body, cond } => {
+                o_prune_dead_locals_block(mut cm, body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_expr(mut cm, cond, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .For { start, end, body, .. } => {
+                o_prune_dead_locals_expr(mut cm, start, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_expr(mut cm, end, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_block(mut cm, body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .ForEach { iter, body, .. } => {
+                o_prune_dead_locals_expr(mut cm, iter, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_block(mut cm, body, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            .LetElse { init, else_block, .. } => {
+                o_prune_dead_locals_expr(mut cm, init, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+                o_prune_dead_locals_block(mut cm, else_block, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+            }
+            _ => ()
+        }
+        new_stmts.push(sid)
+    }
+    if changed {
+        cm.ast.blocks[bid.idx].stmts = new_stmts
+    }
+    if orig_tail is .Some(te) {
+        o_prune_dead_locals_expr(mut cm, te, used, scan, fn_name, mut pruned, mut removed, depth + 1)
+    }
+}
+
+priv fn o_prune_dead_locals(mut cm: CheckedModule, bid: BlockId, scan: OptScan, fn_name: str) -> Vec<str> {
+    let pruned: Vec<str> = []
+    for _ in 0..4 {
+        let used: Set<str> = Set.new()
+        let incomplete = false
+        o_collect_used_names_block(cm, bid, mut used, mut incomplete, 0)
+        if incomplete { break }
+        let removed: u64 = 0
+        o_prune_dead_locals_block(mut cm, bid, used, scan, fn_name, mut pruned, mut removed, 0)
+        if removed == 0 { break }
+    }
+    pruned
+}
+
+/// Runs pure-Blood AST optimizations (`-O1`..`-O3`) in place on `cm` and returns a log of applied passes.
+pub fn optimize_checked_with_report(mut cm: CheckedModule) -> Vec<str> {
+    let report: Vec<str> = []
+    let opt_level = cm.options.opt_level
+    if opt_level == 0 { return report }
+    if cm.ast.exprs.len() != cm.expr_tys.len()
+        || cm.ast.exprs.len() != cm.expr_notes.len()
+        || cm.ast.stmts.len() != cm.stmt_tys.len()
+    {
+        return report
+    }
+    let allow_fp_opt = (cm.options.math_mode is .Fast) && !cm.options.preserve_invariance
+    let free_fns: Set<str> = Set.new()
+    for fd in cm.ast.fns {
+        if fd.owner_struct_idx.is_none() && fd.owner_type.is_none() && !fd.is_specialization {
+            let _ = free_fns.insert(fd.name.clone())
+        }
+    }
+    for fi in 0..cm.ast.fns.len() {
+        let fd = cm.ast.fns[fi].clone()
+        if fd.type_params.len() > 0 || fd.owner_type_params.len() > 0 { continue }
+        if fi < cm.fn_infos.len() {
+            if cm.fn_infos[fi].owner_struct is .Some(si) {
+                if si < cm.ast.structs.len() && cm.ast.structs[si].type_params.len() > 0 {
+                    continue
+                }
+            }
+        }
+        let .Some(bid) = fd.body else { continue }
+        let scan = OptScan {
+            mutated: Set.new()
+            volatile_vars: Set.new()
+            locals: Set.new()
+            truncated: false
+        }
+        for p in fd.params {
+            if p.name != "_" {
+                let _ = scan.locals.insert(p.name.clone())
+                if has_attr(p.attrs, "volatile") {
+                    let _ = scan.volatile_vars.insert(p.name.clone())
+                }
+            }
+        }
+        o_scan_block(cm, bid, free_fns, mut scan, 0)
+        let allow_const_prop = opt_level >= 2 && !scan.truncated
+        let allow_pure = !scan.truncated
+        let allow_fma = opt_level >= 2
+            && !(cm.options.math_mode is .Safe)
+            && !cm.options.no_opt_fma
+            && !cm.options.preserve_invariance
+            && !fd.is_const
+        let cfg = OptCfg { opt_level, allow_const_prop, allow_pure, allow_fp_opt, allow_fma }
+        let env: Map<str, ExprId> = Map.new()
+        o_opt_block(mut cm, bid, mut env, scan, free_fns, cfg, 0)
+        if opt_level >= 2 && !scan.truncated {
+            let pruned = o_prune_dead_locals(mut cm, bid, scan, fd.name)
+            for msg in pruned {
+                report.push(msg.clone())
+            }
+        }
+    }
+    report
+}
+
+/// Runs pure-Blood AST optimizations (`-O1`..`-O3`) in place on `cm` prior to MSL emission.
+pub fn optimize_checked(mut cm: CheckedModule) {
+    let _ = optimize_checked_with_report(mut cm)
+}

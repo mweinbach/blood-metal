@@ -1,0 +1,45 @@
+# Blood toolchain stores & caches
+.blood/
+**/.blood/
+
+# Compiled executables
+/blood-metal/blood-metal
+/blood-metal/blood_metal
+/blood-model/blood-model
+/blood-model/blood_model
+/blood-metal-train/blood-metal-train
+/blood-metal-train/blood_metal_train
+
+# Metal / native build artifacts
+*.air
+*.metallib
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.d
+
+# Model weights, compiled bundles & checkpoints
+*.safetensors
+*.gguf
+*.bmdl
+*.pt
+*.pt2
+*.pth
+*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# macOS / editors
+.DS_Store
+*.swp
+*.swo

@@ -1,0 +1,410 @@
+namespace blood_metal_train
+
+/// Configuration for Group Relative Policy Optimization (GRPO) rollouts and updates.
+@derive(Copy, Show)
+pub struct GrpoConfig {
+    pub group_size: u64 = 8
+    pub adv_eps: f64 = 1.0e-8
+    pub adv_clip: f64 = 5.0
+    pub best_of_g_weight: f64 = 0.0
+    pub inner_epochs: u32 = 3
+    pub clip_eps: f32 = 0.2
+    pub kl_coef: f32 = 0.01
+    pub use_antithetic: bool = true
+    pub use_orthogonal_noise: bool = false
+}
+
+/// Configuration for Direct Preference Optimization (DPO).
+@derive(Copy, Show)
+pub struct DpoConfig {
+    pub beta: f32 = 0.1
+    pub label_smoothing: f32 = 0.0
+}
+
+/// Normalized group-relative advantages together with raw reward summary statistics.
+@derive(Show)
+pub struct AdvantageStats {
+    pub advantages: Vec<f32>
+    pub raw_mean: f64
+    pub raw_std: f64
+    pub raw_min: f64
+    pub raw_max: f64
+    pub best_idx: u64
+}
+
+priv fn rl_validate_rewards(rewards: [f64], group_size: u64) fails { TrainError } {
+    if group_size == 0 {
+        fail train_err("rl", "group_size must be >= 1")
+    }
+    if rewards.is_empty() {
+        fail train_err("rl", "rewards must be non-empty")
+    }
+    if (rewards.len() % group_size) != 0 {
+        fail train_err("rl", "rewards length ${rewards.len()} is not divisible by group_size $group_size")
+    }
+    for i in 0..rewards.len() {
+        if !std.f64.is_finite(rewards[i]) {
+            fail train_err("rl", "reward at index $i is not finite")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RlScaleStats {
+    mean: f64
+    std_val: f64
+    anchor: f64
+    shift_u: f64
+    unit: f64
+    std_u: f64
+}
+
+priv fn rl_shift_scale_stats(
+    xs: [f64],
+    start: u64,
+    count: u64,
+) -> RlScaleStats {
+    let min_v = xs[start]
+    let max_v = xs[start]
+    for i in 1..count {
+        let r = xs[start + i]
+        if r < min_v {
+            min_v = r
+        }
+        if r > max_v {
+            max_v = r
+        }
+    }
+    if min_v == max_v {
+        return RlScaleStats { mean: min_v, std_val: 0.0, anchor: min_v, shift_u: 0.0, unit: 1.0, std_u: 0.0 }
+    }
+    let anchor = 0.5 * min_v + 0.5 * max_v
+    let n_f = count.to_f64()
+    let shift: f64 = 0.0
+    for i in 0..count {
+        shift += (xs[start + i] - anchor) / n_f
+    }
+    let mean = anchor + shift
+    let half_span = 0.5 * max_v - 0.5 * min_v
+    let unit = if half_span > 1.0e150 { half_span } else { 1.0 }
+    let shift_u = shift / unit
+    let max_u: f64 = 0.0
+    for i in 0..count {
+        let du = (xs[start + i] - anchor) / unit - shift_u
+        let adu = if du < 0.0 { -du } else { du }
+        if adu > max_u {
+            max_u = adu
+        }
+    }
+    if max_u == 0.0 || !std.f64.is_finite(max_u) {
+        return RlScaleStats { mean, std_val: 0.0, anchor, shift_u, unit, std_u: 0.0 }
+    }
+    let var_norm: f64 = 0.0
+    for i in 0..count {
+        let du = (xs[start + i] - anchor) / unit - shift_u
+        let q = du / max_u
+        var_norm += (q * q) / n_f
+    }
+    let std_u = max_u * std.f64.sqrt(var_norm)
+    let std_val = std_u * unit
+    RlScaleStats { mean, std_val, anchor, shift_u, unit, std_u }
+}
+
+/// Computes per-group standardized advantages over contiguous groups of length `group_size`.
+///
+/// Groups whose standard deviation is `< eps` receive `0.0` advantages. When `clip > 0.0`,
+/// each advantage is clamped to `[-clip, clip]`. Fails on empty input, non-finite rewards,
+/// invalid parameters, or lengths not divisible by `group_size`.
+pub fn compute_group_advantages(
+    rewards: [f64],
+    group_size: u64,
+    eps: f64,
+    clip: f64,
+) -> AdvantageStats fails { TrainError } {
+    rl_validate_rewards(rewards, group_size)?
+    if !std.f64.is_finite(eps) || eps < 0.0 {
+        fail train_err("rl", "adv_eps must be finite and >= 0")
+    }
+    if std.f64.is_nan(clip) || clip < 0.0 {
+        fail train_err("rl", "adv_clip must be >= 0 and not NaN")
+    }
+    let n = rewards.len()
+    let raw_min = rewards[0]
+    let raw_max = rewards[0]
+    let best_idx: u64 = 0
+    for i in 1..n {
+        let r = rewards[i]
+        if r < raw_min {
+            raw_min = r
+        }
+        if r > raw_max {
+            raw_max = r
+            best_idx = i
+        }
+    }
+    let raw_st = rl_shift_scale_stats(rewards, 0, n)
+    let raw_mean = raw_st.mean
+    let raw_std = raw_st.std_val
+
+    let advantages: Vec<f32> = Vec.with_capacity(n)
+    let num_groups = n / group_size
+    for gi in 0..num_groups {
+        let base = gi * group_size
+        let gst = rl_shift_scale_stats(rewards, base, group_size)
+        if gst.std_val == 0.0 || gst.std_val < eps || gst.std_u == 0.0 || !std.f64.is_finite(gst.std_u) {
+            for _ in 0..group_size {
+                advantages.push(0.0)
+            }
+        } else {
+            for j in 0..group_size {
+                let du = (rewards[base + j] - gst.anchor) / gst.unit - gst.shift_u
+                let adv = du / gst.std_u
+                let clipped = if clip > 0.0 {
+                    if adv > clip { clip } else if adv < -clip { -clip } else { adv }
+                } else {
+                    adv
+                }
+                advantages.push(clipped.to_f32())
+            }
+        }
+    }
+    AdvantageStats {
+        advantages
+        raw_mean
+        raw_std
+        raw_min
+        raw_max
+        best_idx
+    }
+}
+
+/// Computes normalized best-of-`G` weights per group via softmax at `temperature`, or one-hot
+/// argmax (first maximum on ties) when `temperature <= 0.0`.
+pub fn compute_best_of_g_weights(
+    rewards: [f64],
+    group_size: u64,
+    temperature: f64,
+) -> Vec<f32> fails { TrainError } {
+    rl_validate_rewards(rewards, group_size)?
+    if std.f64.is_nan(temperature) {
+        fail train_err("rl", "temperature must not be NaN")
+    }
+    let n = rewards.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let num_groups = n / group_size
+    for gi in 0..num_groups {
+        let base = gi * group_size
+        let max_r = rewards[base]
+        let best_j: u64 = 0
+        for j in 1u64..group_size {
+            let r = rewards[base + j]
+            if r > max_r {
+                max_r = r
+                best_j = j
+            }
+        }
+        if temperature <= 0.0 {
+            for j in 0..group_size {
+                out.push(if j == best_j { 1.0 } else { 0.0 })
+            }
+            continue
+        }
+        let exps: Vec<f64> = Vec.with_capacity(group_size)
+        let z: f64 = 0.0
+        for j in 0..group_size {
+            let ev = std.f64.exp((rewards[base + j] - max_r) / temperature)
+            exps.push(ev)
+            z += ev
+        }
+        if !std.f64.is_finite(z) || z <= 0.0 {
+            for j in 0..group_size {
+                out.push(if j == best_j { 1.0 } else { 0.0 })
+            }
+        } else {
+            let inv_z = 1.0 / z
+            for j in 0..group_size {
+                out.push((exps[j] * inv_z).to_f32())
+            }
+        }
+    }
+    out
+}
+
+/// Host-side rollout storage for on-policy / group-relative RL updates.
+@derive(Show)
+pub struct RolloutBuffer {
+    pub actions: Vec<Vec<f32>>
+    pub old_log_probs: Vec<f32>
+    pub ref_log_probs: Vec<f32>
+    pub rewards: Vec<f64>
+    pub advantages: Vec<f32>
+    pub group_size: u64
+}
+
+/// Creates an empty `RolloutBuffer` with the specified `group_size`.
+pub fn RolloutBuffer.new(group_size: u64) -> RolloutBuffer {
+    RolloutBuffer {
+        actions: []
+        old_log_probs: []
+        ref_log_probs: []
+        rewards: []
+        advantages: []
+        group_size
+    }
+}
+
+/// Appends one transition to `buf`.
+pub fn RolloutBuffer.push(
+    mut buf: RolloutBuffer,
+    move action: Vec<f32>,
+    old_log_prob: f32,
+    ref_log_prob: f32,
+    reward: f64,
+) {
+    buf.actions.push(move action)
+    buf.old_log_probs.push(old_log_prob)
+    buf.ref_log_probs.push(ref_log_prob)
+    buf.rewards.push(reward)
+}
+
+/// Removes all stored transitions and advantages from `buf`, preserving `group_size`.
+pub fn RolloutBuffer.clear(mut buf: RolloutBuffer) {
+    buf.actions.clear()
+    buf.old_log_probs.clear()
+    buf.ref_log_probs.clear()
+    buf.rewards.clear()
+    buf.advantages.clear()
+}
+
+/// Returns the number of transitions currently stored in `buf`.
+pub fn RolloutBuffer.len(buf: RolloutBuffer) -> u64 {
+    buf.rewards.len()
+}
+
+/// Computes and stores group-relative advantages in `buf.advantages` using `cfg`.
+pub fn RolloutBuffer.finalize_advantages(
+    mut buf: RolloutBuffer,
+    cfg: GrpoConfig,
+) -> AdvantageStats fails { TrainError } {
+    let g_sz = if buf.group_size > 0 { buf.group_size } else { cfg.group_size }
+    let stats = compute_group_advantages(buf.rewards, g_sz, cfg.adv_eps, cfg.adv_clip)?
+    buf.advantages = stats.advantages.clone()
+    stats
+}
+
+priv fn rl_append_moved_rows(mut dst: Vec<Vec<f32>>, mut src: Vec<Vec<f32>>) {
+    for i in 0..src.len() {
+        let empty: Vec<f32> = []
+        let row = std.mem.replace(mut src[i], move empty)
+        dst.push(move row)
+    }
+}
+
+/// Samples `batch * group_size` Gaussian exploration vectors of dimension `dim` and scale
+/// `std_dev`, dispatching per batch item to orthogonal, antithetic, or i.i.d. draws.
+///
+/// When both `use_orthogonal` and `use_antithetic` are `true`, draws `ceil(group_size / 2)`
+/// orthogonal Gaussian vectors per group and emits `(+v, -v)` pairs.
+pub fn sample_policy_noise(
+    mut rng: SeededRng,
+    batch: u64,
+    group_size: u64,
+    dim: u64,
+    std_dev: f64,
+    use_antithetic: bool,
+    use_orthogonal: bool,
+) -> Vec<Vec<f32>> fails { TrainError } {
+    if !std.f64.is_finite(std_dev) || std_dev < 0.0 {
+        fail train_err("rl", "std_dev must be finite and >= 0")
+    }
+    let total = try { std.u64.checked_mul(batch, group_size)? } catch {
+        std.Overflow { .. } => fail train_err("rl", "sample_policy_noise batch * group_size overflow")
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity(total)
+    if total == 0 {
+        return out
+    }
+    for _ in 0..batch {
+        if use_orthogonal && use_antithetic {
+            let half = (group_size + 1) / 2
+            let basis = orthogonal_gaussian(mut rng, half, dim, std_dev)?
+            let emitted: u64 = 0
+            for j in 0..basis.len() {
+                if emitted < group_size {
+                    let pos = basis[j].clone()
+                    out.push(move pos)
+                    emitted += 1
+                }
+                if emitted < group_size {
+                    let neg: Vec<f32> = Vec.with_capacity(dim)
+                    for d in 0..basis[j].len() {
+                        neg.push(-basis[j][d])
+                    }
+                    out.push(move neg)
+                    emitted += 1
+                }
+            }
+        } else if use_orthogonal {
+            let blk = orthogonal_gaussian(mut rng, group_size, dim, std_dev)?
+            rl_append_moved_rows(mut out, mut blk)
+        } else if use_antithetic {
+            let blk = antithetic_gaussian(mut rng, group_size, dim, std_dev)
+            rl_append_moved_rows(mut out, mut blk)
+        } else {
+            for _ in 0..group_size {
+                let row: Vec<f32> = Vec.with_capacity(dim)
+                for _ in 0..dim {
+                    row.push((rng.next_normal_f64() * std_dev).to_f32())
+                }
+                out.push(move row)
+            }
+        }
+    }
+    out
+}
+
+/// Schulman's non-negative low-variance KL approximation `exp(ref - new) - (ref - new) - 1`.
+pub fn kl_approx_schulman(new_logp: f32, ref_logp: f32) -> f32 {
+    let diff = ref_logp.to_f64() - new_logp.to_f64()
+    (std.f64.exp(diff) - diff - 1.0).to_f32()
+}
+
+/// Elementwise graph-level Schulman KL approximation `exp(d) - d - 1` (`F32`)
+/// with `d = clamp(ref - new, -40.0, 40.0)`.
+pub fn kl_approx_schulman_graph(
+    mut g: blood_metal_graph.Graph,
+    new_logp: blood_metal_graph.NodeId,
+    ref_logp: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let nf = if g.dtype_of(new_logp) is .F32 { new_logp } else { g.cast(new_logp, .F32) }
+    let rf = if g.dtype_of(ref_logp) is .F32 { ref_logp } else { g.cast(ref_logp, .F32) }
+    let diff = g.clamp(g.sub(rf, nf), -40.0, 40.0)
+    let e = g.exp(diff)
+    let sub1 = g.sub(e, diff)
+    let one = g.const_f32(1.0)
+    g.sub(sub1, one)
+}
+
+/// Pairing descriptor for intermediate feature distillation between student and teacher graphs.
+@derive(Show)
+pub struct DistillFeatureSpec {
+    pub student_name: str
+    pub teacher_name: str
+    pub weight: f32
+    pub normalize: bool
+}
+
+/// Verifies that `student_shape` and `teacher_shape` match exactly, failing with a descriptive
+/// `TrainError` (`kind == "shape_mismatch"`) rather than silently skipping distillation.
+pub fn validate_distill_feature_shapes(
+    student_shape: blood_metal_graph.Shape,
+    teacher_shape: blood_metal_graph.Shape,
+    label: str,
+) fails { TrainError } {
+    if student_shape != teacher_shape {
+        fail train_err(
+            "shape_mismatch",
+            "$label: student feature shape ${student_shape.format()} != teacher feature shape ${teacher_shape.format()}",
+        )
+    }
+}

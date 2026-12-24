@@ -1,0 +1,78 @@
+namespace shaders.templates_unions_lambdas
+
+// Generic templates + explicit instantiation (§5.1.11), overloading & default args (§1.5.1),
+// unions & bitfields (§2.12), extern/static (§5.3), static_assert, fast::/precise:: math,
+// lambdas (§1.5.4, Metal 3.2+), and os_log (§6.20, Metal 3.2+).
+
+union FloatBits {
+    f: f32
+    u: u32
+}
+
+struct PackedFlags {
+    @bits(4) tag: u32
+    @bits(4) layer: u32
+    @bits(24) payload: u32
+}
+
+static_assert(size_of<FloatBits>() == 4, "FloatBits must be 4 bytes")
+static_assert(align_of<FloatBits>() == 4, "FloatBits must be 4-byte aligned")
+
+static const BIAS: f32 = 0.25
+extern const EXT_SCALE: f32
+const LOG: OsLog = OsLog("com.example.bloodmetal", "compute")
+
+extern fn ext_helper(x: f32) -> f32
+
+fn scale_val(x: f32, factor: f32 = 2.0) -> f32 {
+    x * factor
+}
+
+fn scale_val(x: Vec2<f32>, factor: f32 = 2.0) -> Vec2<f32> {
+    x * factor
+}
+
+@kernel
+pub fn add_t<T>(
+    @buffer(0) a: Device<T>,
+    @buffer(1) b: Device<T>,
+    @buffer(2) mut out: Device<T>,
+    @thread_position_in_grid tid: u32,
+) {
+    out[tid] = a[tid] + b[tid]
+}
+
+@host_name("add_i")
+@kernel
+instantiate add_t<i32>
+
+@host_name("add_f")
+@kernel
+instantiate add_t<f32>
+
+@kernel
+pub fn misc_features(
+    @buffer(0) input: Device<f32>,
+    @buffer(1) mut out: Device<f32>,
+    @buffer(2) mut out_bits: Device<u32>,
+    @thread_position_in_grid tid: u32,
+) {
+    static_assert(size_of<PackedFlags>() == 4, "PackedFlags must be 4 bytes")
+    let x = input[tid]
+    let bump = { v: f32 => v + BIAS }
+    let s1 = scale_val(bump(x))
+    let s2 = scale_val(Vec2<f32>(s1, x), 3.0)
+    let trig = fast::sin(s2.x) + precise::cos(s2.y)
+
+    let fb: FloatBits
+    fb.f = trig
+    let lo = extract_bits(fb.u, 0u, 8u)
+    let packed = insert_bits(fb.u, lo, 8u, 8u)
+    out[tid] = trig
+    out_bits[tid] = packed
+
+    if tid == 0 {
+        os_log_default.log("tid=%u val=%f", tid, trig)
+        LOG.log("custom=%u", lo)
+    }
+}

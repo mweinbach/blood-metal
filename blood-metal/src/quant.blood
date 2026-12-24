@@ -1,0 +1,794 @@
+namespace blood_metal
+
+/// Canonical specification for a scalar, packed, OCP microscaling, or NVIDIA FP quantization format.
+@derive(Eq, Show)
+pub struct QuantFormatSpec {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub bits_per_elem: u64
+    pub block_size: u64
+    pub scale_format: str
+    pub has_global_scale: bool
+    pub data_elem_msl: str
+    pub mtl_tensor_dtype_name: str
+    pub mtl_tensor_dtype_raw: u64
+    pub scale_mtl_tensor_dtype_raw: u64
+    pub min_msl: LanguageVersion
+    pub min_macos_os: u32
+    pub min_inner_dim_align: u64
+    pub min_stride_align_bytes: u64
+    pub native_tensor_plane_scales: bool
+    pub native_pack_unpack: bool
+}
+
+/// Hardware execution backend and lowering summary for a quantization format on a given chip.
+@derive(Eq, Show)
+pub struct QuantHwMapping {
+    pub backend: str
+    pub is_native_tensor_op: bool
+    pub is_native_hw_precision: bool
+    pub lowering_summary: str
+    pub recommended_matmul_k: u64
+    pub preferred_accum: str
+}
+
+priv fn q_plain(
+    id: str,
+    name: str,
+    category: str,
+    bits_per_elem: u64,
+    data_elem_msl: str,
+    mtl_tensor_dtype_name: str,
+    mtl_tensor_dtype_raw: u64,
+    min_msl: LanguageVersion,
+    min_macos_os: u32,
+    min_inner_dim_align: u64,
+    min_stride_align_bytes: u64,
+    native_pack_unpack: bool,
+) -> QuantFormatSpec {
+    QuantFormatSpec {
+        id: id.clone()
+        name: name.clone()
+        category: category.clone()
+        bits_per_elem
+        block_size: 1
+        scale_format: "none"
+        has_global_scale: false
+        data_elem_msl: data_elem_msl.clone()
+        mtl_tensor_dtype_name: mtl_tensor_dtype_name.clone()
+        mtl_tensor_dtype_raw
+        scale_mtl_tensor_dtype_raw: 0
+        min_msl
+        min_macos_os
+        min_inner_dim_align
+        min_stride_align_bytes
+        native_tensor_plane_scales: false
+        native_pack_unpack
+    }
+}
+
+priv fn q_mx(
+    id: str,
+    name: str,
+    bits_per_elem: u64,
+    data_elem_msl: str,
+    mtl_tensor_dtype_name: str,
+    mtl_tensor_dtype_raw: u64,
+    min_macos_os: u32,
+    min_stride_align_bytes: u64,
+    native_pack_unpack: bool,
+) -> QuantFormatSpec {
+    QuantFormatSpec {
+        id: id.clone()
+        name: name.clone()
+        category: "ocp_mx"
+        bits_per_elem
+        block_size: 32
+        scale_format: "fp8_ue8m0"
+        has_global_scale: false
+        data_elem_msl: data_elem_msl.clone()
+        mtl_tensor_dtype_name: mtl_tensor_dtype_name.clone()
+        mtl_tensor_dtype_raw
+        scale_mtl_tensor_dtype_raw: 145
+        min_msl: .Metal4_1
+        min_macos_os
+        min_inner_dim_align: 32
+        min_stride_align_bytes
+        native_tensor_plane_scales: true
+        native_pack_unpack
+    }
+}
+
+priv fn q_nv(
+    id: str,
+    name: str,
+    bits_per_elem: u64,
+    block_size: u64,
+    scale_format: str,
+    scale_mtl_tensor_dtype_raw: u64,
+    data_elem_msl: str,
+    mtl_tensor_dtype_name: str,
+    mtl_tensor_dtype_raw: u64,
+) -> QuantFormatSpec {
+    QuantFormatSpec {
+        id: id.clone()
+        name: name.clone()
+        category: "nvidia_fp"
+        bits_per_elem
+        block_size
+        scale_format: scale_format.clone()
+        has_global_scale: true
+        data_elem_msl: data_elem_msl.clone()
+        mtl_tensor_dtype_name: mtl_tensor_dtype_name.clone()
+        mtl_tensor_dtype_raw
+        scale_mtl_tensor_dtype_raw
+        min_msl: .Metal4_1
+        min_macos_os: 270000
+        min_inner_dim_align: 32
+        min_stride_align_bytes: 128
+        native_tensor_plane_scales: false
+        native_pack_unpack: true
+    }
+}
+
+/// Returns all 25 quantization and tensor numeric formats grounded in `MTLTensor.h:16-73`.
+pub fn all_quant_formats() -> Vec<QuantFormatSpec> {
+    let out: Vec<QuantFormatSpec> = [
+        // Float (3)
+        q_plain("f32", "FP32 (float)", "float", 32, "float", "MTLTensorDataTypeFloat32", 3, .Metal2_3, 260000, 1, 4, false),
+        q_plain("f16", "FP16 (half)", "float", 16, "half", "MTLTensorDataTypeFloat16", 16, .Metal2_3, 260000, 1, 2, false),
+        q_plain("bf16", "BF16 (bfloat)", "float", 16, "bfloat", "MTLTensorDataTypeBFloat16", 121, .Metal3_1, 260000, 1, 2, false),
+        // Integer 8-bit (2)
+        q_plain("i8", "INT8 (signed)", "int", 8, "int8_t", "MTLTensorDataTypeInt8", 45, .Metal2_3, 260000, 1, 1, true),
+        q_plain("u8", "UINT8 (unsigned)", "int", 8, "uint8_t", "MTLTensorDataTypeUInt8", 49, .Metal2_3, 260000, 1, 1, true),
+        // Sub-byte integer (4)
+        q_plain("int4", "INT4 (4-bit signed)", "subbyte_int", 4, "int4b_format", "MTLTensorDataTypeInt4", 143, .Metal4_0, 260400, 32, 128, true),
+        q_plain("uint4", "UINT4 (4-bit unsigned)", "subbyte_int", 4, "uint4b_format", "MTLTensorDataTypeUInt4", 144, .Metal4_0, 260400, 32, 128, true),
+        q_plain("int2", "INT2 (2-bit signed)", "subbyte_int", 2, "int2b_format", "MTLTensorDataTypeInt2", 150, .Metal4_1, 270000, 32, 128, false),
+        q_plain("uint2", "UINT2 (2-bit unsigned)", "subbyte_int", 2, "uint2b_format", "MTLTensorDataTypeUInt2", 149, .Metal4_1, 270000, 32, 128, false),
+        // Packed FP (4)
+        q_plain("fp8_e4m3", "FP8 E4M3", "packed_fp", 8, "metal_fp8_e4m3_format", "MTLTensorDataTypeMetalFloat8E4M3", 142, .Metal4_1, 270000, 32, 128, true),
+        q_plain("fp8_e5m2", "FP8 E5M2", "packed_fp", 8, "metal_fp8_e5m2_format", "MTLTensorDataTypeMetalFloat8E5M2", 141, .Metal4_1, 270000, 32, 128, true),
+        q_plain("fp8_ue8m0", "FP8 UE8M0 (scale plane)", "packed_fp", 8, "metal_fp8_ue8m0_format", "MTLTensorDataTypeMetalFloat8UE8M0", 145, .Metal4_1, 270000, 32, 128, false),
+        q_plain("fp4_e2m1", "FP4 E2M1", "packed_fp", 4, "metal_fp4_e2m1_format", "MTLTensorDataTypeMetalFloat4E2M1", 148, .Metal4_1, 270000, 32, 128, true),
+        // OCP Microscaling (9)
+        q_mx("mxfp8_e4m3", "OCP MXFP8 E4M3", 8, "metal_fp8_e4m3_format", "MTLTensorDataTypeMetalFloat8E4M3", 142, 270000, 128, true),
+        q_mx("mxfp8_e5m2", "OCP MXFP8 E5M2", 8, "metal_fp8_e5m2_format", "MTLTensorDataTypeMetalFloat8E5M2", 141, 270000, 128, true),
+        q_mx("mxfp4", "OCP MXFP4 E2M1", 4, "metal_fp4_e2m1_format", "MTLTensorDataTypeMetalFloat4E2M1", 148, 270000, 128, true),
+        // Note: `min_stride_align_bytes: 1` applies to the `mxint8`/`mxuint8` data plane only; the attached `UE8M0` scale plane (145) still requires 128-byte outer stride alignment.
+        // `mxint8`/`mxint4`/`mxint2` stay at `270300` for scaled `int8 x int* -> float` matmul2d (mixed `float x mxint*` and tensor creation are `270000`);
+        // `mxuint8`/`mxuint4`/`mxuint2` use `270000` because they only pair with float peers (no `uint8 x uint* -> float` row even on 27.3+).
+        q_mx("mxint8", "OCP MXINT8", 8, "int8_t", "MTLTensorDataTypeInt8", 45, 270300, 1, true),
+        q_mx("mxuint8", "OCP MXUINT8", 8, "uint8_t", "MTLTensorDataTypeUInt8", 49, 270000, 1, true),
+        q_mx("mxint4", "OCP MXINT4", 4, "int4b_format", "MTLTensorDataTypeInt4", 143, 270300, 128, true),
+        q_mx("mxuint4", "OCP MXUINT4", 4, "uint4b_format", "MTLTensorDataTypeUInt4", 144, 270000, 128, true),
+        q_mx("mxint2", "OCP MXINT2", 2, "int2b_format", "MTLTensorDataTypeInt2", 150, 270300, 128, false),
+        q_mx("mxuint2", "OCP MXUINT2", 2, "uint2b_format", "MTLTensorDataTypeUInt2", 149, 270000, 128, false),
+        // NVIDIA FP (3)
+        q_nv("nvfp8_e4m3", "NVIDIA NVFP8 E4M3", 8, 128, "f32", 3, "metal_fp8_e4m3_format", "MTLTensorDataTypeMetalFloat8E4M3", 142),
+        q_nv("nvfp8_e5m2", "NVIDIA NVFP8 E5M2", 8, 128, "f32", 3, "metal_fp8_e5m2_format", "MTLTensorDataTypeMetalFloat8E5M2", 141),
+        q_nv("nvfp4", "NVIDIA NVFP4 E2M1", 4, 16, "fp8_e4m3", 142, "metal_fp4_e2m1_format", "MTLTensorDataTypeMetalFloat4E2M1", 148),
+    ]
+    out
+}
+
+/// Looks up a quantization format specification by canonical ID or alias (case-insensitive).
+pub fn lookup_quant_format(id: str) -> Option<QuantFormatSpec> {
+    let low = ascii_lower(id.trim())
+    let canon = if low == "mxfp8" {
+        "mxfp8_e4m3"
+    } else if low == "nvfp8" {
+        "nvfp8_e4m3"
+    } else if low == "fp8" {
+        "fp8_e4m3"
+    } else if low == "fp4" {
+        "fp4_e2m1"
+    } else if low == "fp16" {
+        "f16"
+    } else if low == "fp32" {
+        "f32"
+    } else if low == "int8" {
+        "i8"
+    } else if low == "uint8" {
+        "u8"
+    } else if low == "ue8m0" {
+        "fp8_ue8m0"
+    } else if low == "bfloat16" {
+        "bf16"
+    } else {
+        low
+    }
+    let fmts = all_quant_formats()
+    for i in 0..fmts.len() {
+        if fmts[i].id == canon {
+            return .Some(fmts[i].clone())
+        }
+    }
+    .None
+}
+
+/// Maps an OCP microscaling shorthand type name to `(data_elem_msl, canonical_quant_id)`.
+pub fn lookup_mx_shorthand(name: str) -> Option<(str, str)> {
+    if name == "Mxfp4" || name == "mxfp4" || name == "MxFp4"
+        || name == "Mxfp4E2m1" || name == "mxfp4_e2m1" || name == "MxFp4E2m1"
+    {
+        return .Some(("metal_fp4_e2m1_format", "mxfp4"))
+    }
+    if name == "Mxfp8" || name == "mxfp8" || name == "Mxfp8E4m3" || name == "mxfp8_e4m3"
+        || name == "MxFp8" || name == "MxFp8E4m3"
+    {
+        return .Some(("metal_fp8_e4m3_format", "mxfp8_e4m3"))
+    }
+    if name == "Mxfp8E5m2" || name == "mxfp8_e5m2" || name == "MxFp8E5m2" {
+        return .Some(("metal_fp8_e5m2_format", "mxfp8_e5m2"))
+    }
+    if name == "Mxint8" || name == "mxint8" || name == "MxInt8" {
+        return .Some(("int8_t", "mxint8"))
+    }
+    if name == "Mxuint8" || name == "MxUInt8" || name == "mxuint8" || name == "MxUint8" {
+        return .Some(("uint8_t", "mxuint8"))
+    }
+    if name == "Mxint4" || name == "mxint4" || name == "MxInt4" {
+        return .Some(("int4b_format", "mxint4"))
+    }
+    if name == "Mxuint4" || name == "MxUInt4" || name == "mxuint4" || name == "MxUint4" {
+        return .Some(("uint4b_format", "mxuint4"))
+    }
+    if name == "Mxint2" || name == "mxint2" || name == "MxInt2" {
+        return .Some(("int2b_format", "mxint2"))
+    }
+    if name == "Mxuint2" || name == "MxUInt2" || name == "mxuint2" || name == "MxUint2" {
+        return .Some(("uint2b_format", "mxuint2"))
+    }
+    .None
+}
+
+/// Returns true if `name` is an NVIDIA FP block-scaled shorthand type name.
+pub fn is_nv_shorthand(name: str) -> bool {
+    name == "Nvfp4" || name == "nvfp4" || name == "NvFp4"
+        || name == "Nvfp8" || name == "nvfp8" || name == "NvFp8"
+        || name == "Nvfp8E4m3" || name == "nvfp8_e4m3" || name == "NvFp8E4m3"
+        || name == "Nvfp8E5m2" || name == "nvfp8_e5m2" || name == "NvFp8E5m2"
+}
+
+/// Infers the canonical quantization format ID from an MSL/Blood tensor element type and scale flag.
+pub fn infer_tensor_quant_id(elem_msl: str, has_scales: bool) -> str {
+    let s = strip_msl_qualifiers(elem_msl)
+    if s == "metal_fp4_e2m1_format" || s == "Fp4E2m1" || s == "Fp4" {
+        return if has_scales { "mxfp4" } else { "fp4_e2m1" }
+    }
+    if s == "metal_fp8_e4m3_format" || s == "Fp8E4m3" || s == "Fp8" {
+        return if has_scales { "mxfp8_e4m3" } else { "fp8_e4m3" }
+    }
+    if s == "metal_fp8_e5m2_format" || s == "Fp8E5m2" {
+        return if has_scales { "mxfp8_e5m2" } else { "fp8_e5m2" }
+    }
+    if s == "metal_fp8_ue8m0_format" || s == "Fp8Ue8m0" || s == "Ue8m0" || s == "E8m0" {
+        return "fp8_ue8m0"
+    }
+    if s == "int8_t" || s == "char" || s == "signed char" || s == "i8" {
+        return if has_scales { "mxint8" } else { "i8" }
+    }
+    if s == "uint8_t" || s == "uchar" || s == "unsigned char" || s == "u8" {
+        return if has_scales { "mxuint8" } else { "u8" }
+    }
+    if s == "int4b_format" || s == "Int4b" {
+        return if has_scales { "mxint4" } else { "int4" }
+    }
+    if s == "uint4b_format" || s == "Uint4b" || s == "UInt4b" {
+        return if has_scales { "mxuint4" } else { "uint4" }
+    }
+    if s == "int2b_format" || s == "Int2b" {
+        return if has_scales { "mxint2" } else { "int2" }
+    }
+    if s == "uint2b_format" || s == "Uint2b" || s == "UInt2b" {
+        return if has_scales { "mxuint2" } else { "uint2" }
+    }
+    if s == "float" || s == "f32" { return "f32" }
+    if s == "half" || s == "f16" { return "f16" }
+    if s == "bfloat" || s == "bf16" { return "bf16" }
+    if s == "short" || s == "int16_t" || s == "i16" { return "i16" }
+    if s == "ushort" || s == "uint16_t" || s == "u16" { return "u16" }
+    if s == "int" || s == "int32_t" || s == "i32" { return "i32" }
+    if s == "uint" || s == "uint32_t" || s == "u32" { return "u32" }
+    "unknown"
+}
+
+/// Maps a quantization format ID (or alias) to its hardware acceleration backend on `chip`.
+pub fn quant_hw_mapping(fmt_id: str, chip: ChipSpec) -> QuantHwMapping {
+    let canon = if lookup_quant_format(fmt_id) is .Some(spec) {
+        spec.id.clone()
+    } else {
+        ascii_lower(fmt_id.trim())
+    }
+    let has_na = chip.has_neural_accelerators
+    let has_fp8 = chip.has_native_fp8
+
+    if canon == "fp8_ue8m0" {
+        return QuantHwMapping {
+            backend: "scale_plane_only"
+            is_native_tensor_op: false
+            is_native_hw_precision: false
+            lowering_summary: "Exponent-only scale plane for tensor_blockwise<tensor_plane_scales> (UE8M0 block-32); not a standalone matmul operand or pack/unpack format"
+            recommended_matmul_k: 32
+            preferred_accum: "f32"
+        }
+    }
+    if canon == "f32" {
+        return QuantHwMapping {
+            backend: if has_na { "neural_accelerator" } else { "simdgroup_matrix" }
+            is_native_tensor_op: true
+            is_native_hw_precision: true
+            lowering_summary: if has_na {
+                "Native FP32 matmul2d on per-core Neural Accelerators (Apple10+)"
+            } else {
+                "Native FP32 matmul2d lowered to SIMD-group matrix instructions (Apple7-9)"
+            }
+            recommended_matmul_k: 16
+            preferred_accum: "f32"
+        }
+    }
+    if canon == "f16" || canon == "bf16" {
+        return QuantHwMapping {
+            backend: if has_na { "neural_accelerator" } else { "simdgroup_matrix" }
+            is_native_tensor_op: true
+            is_native_hw_precision: true
+            lowering_summary: if has_na {
+                "Native 16-bit float matmul2d on per-core Neural Accelerators (Apple10+)"
+            } else {
+                "Native 16-bit float matmul2d lowered to SIMD-group matrix instructions (Apple7-9)"
+            }
+            recommended_matmul_k: if has_na { 64 } else { 32 }
+            preferred_accum: "f32"
+        }
+    }
+    if canon == "i8" || canon == "u8" {
+        return QuantHwMapping {
+            backend: if has_na { "neural_accelerator" } else { "simdgroup_matrix" }
+            is_native_tensor_op: true
+            is_native_hw_precision: true
+            lowering_summary: if has_na {
+                "Native 8-bit integer matmul2d on per-core Neural Accelerators (Apple10+)"
+            } else {
+                "Native 8-bit integer matmul2d lowered to SIMD-group matrix instructions (Apple7-9)"
+            }
+            recommended_matmul_k: 64
+            preferred_accum: "i32"
+        }
+    }
+    if canon == "int4" || canon == "uint4" || canon == "int2" || canon == "uint2" || canon == "fp4_e2m1" {
+        return QuantHwMapping {
+            backend: if has_na { "neural_accelerator" } else { "simdgroup_matrix" }
+            is_native_tensor_op: true
+            is_native_hw_precision: has_na
+            lowering_summary: if has_na {
+                "Sub-byte matmul2d executed natively on per-core Neural Accelerators (Apple10+; K multiple of 32)"
+            } else {
+                "Sub-byte matmul2d lowered to SIMD-group matrix instructions with in-register dequantization (Apple7-9; K multiple of 32)"
+            }
+            recommended_matmul_k: 64
+            preferred_accum: if canon == "fp4_e2m1" { "f32" } else { "i32" }
+        }
+    }
+    if canon == "fp8_e4m3" || canon == "fp8_e5m2" || canon == "mxfp8_e4m3" || canon == "mxfp8_e5m2" {
+        let is_mxfp8 = canon == "mxfp8_e4m3" || canon == "mxfp8_e5m2"
+        let backend = if has_fp8 {
+            "neural_accelerator_fp8"
+        } else if has_na {
+            "neural_accelerator"
+        } else {
+            "simdgroup_matrix"
+        }
+        let summary = if has_fp8 {
+            if is_mxfp8 {
+                "Apple11+ runs native hardware FP8 matmul2d with tensor_plane_scales UE8M0 block-32 scales on per-core Neural Accelerators"
+            } else {
+                "Apple11+ runs native hardware FP8 matmul2d on per-core Neural Accelerators"
+            }
+        } else if has_na {
+            if is_mxfp8 {
+                "Apple10 routes MXFP8 (UE8M0 block-32 tensor_plane_scales) through the MPP Neural Accelerator mixed path; Apple11+ runs native hardware FP8"
+            } else {
+                "Apple10 routes FP8 through the MPP Neural Accelerator mixed path; Apple11+ runs native hardware FP8"
+            }
+        } else {
+            if is_mxfp8 {
+                "Apple7-9 lowers MXFP8 (UE8M0 block-32 tensor_plane_scales) to SIMD groups; Apple10 routes through MPP Neural Accelerator mixed path and Apple11+ runs native hardware FP8"
+            } else {
+                "Apple7-9 lowers FP8 to SIMD groups; Apple10 routes through MPP Neural Accelerator mixed path and Apple11+ runs native hardware FP8"
+            }
+        }
+        return QuantHwMapping {
+            backend
+            is_native_tensor_op: true
+            is_native_hw_precision: has_fp8
+            lowering_summary: summary
+            recommended_matmul_k: if is_mxfp8 || has_na { 64 } else { 32 }
+            preferred_accum: "f32"
+        }
+    }
+    if canon == "mxfp4" || canon == "mxint8" || canon == "mxuint8"
+        || canon == "mxint4" || canon == "mxuint4"
+        || canon == "mxint2" || canon == "mxuint2"
+    {
+        let is_mxuint = canon == "mxuint8" || canon == "mxuint4" || canon == "mxuint2"
+        let summary = if is_mxuint {
+            if has_na {
+                "OCP MX unsigned matmul2d with native tensor_plane_scales UE8M0 block-32 scales on per-core Neural Accelerators (Apple10+; macOS 27.0+, float-peer-only on 27.3+: no uint8 x uint* -> float row and scaled int x int -> i32 is rejected)"
+            } else {
+                "OCP MX unsigned matmul2d with tensor_plane_scales UE8M0 block-32 scales lowered to SIMD-group matrix instructions (Apple7-9; macOS 27.0+, float-peer-only on 27.3+: no uint8 x uint* -> float row and scaled int x int -> i32 is rejected)"
+            }
+        } else if has_na {
+            "OCP MX matmul2d with native tensor_plane_scales UE8M0 block-32 scales on per-core Neural Accelerators (Apple10+)"
+        } else {
+            "OCP MX matmul2d with tensor_plane_scales UE8M0 block-32 scales lowered to SIMD-group matrix instructions (Apple7-9)"
+        }
+        return QuantHwMapping {
+            backend: if has_na { "neural_accelerator" } else { "simdgroup_matrix" }
+            is_native_tensor_op: true
+            is_native_hw_precision: has_na
+            lowering_summary: summary
+            recommended_matmul_k: 64
+            preferred_accum: "f32"
+        }
+    }
+    if canon == "nvfp8_e4m3" || canon == "nvfp8_e5m2" {
+        let backend = if has_fp8 {
+            "epilogue_scaled_neural_accelerator_fp8"
+        } else if has_na {
+            "epilogue_scaled_neural_accelerator"
+        } else {
+            "epilogue_scaled_simdgroup_matrix"
+        }
+        return QuantHwMapping {
+            backend
+            is_native_tensor_op: false
+            is_native_hw_precision: has_fp8
+            lowering_summary: "Native unscaled FP8 matmul2d + cooperative-tensor epilogue scale_a * scale_b (tensor_plane_scales only supports UE8M0 block-32)"
+            recommended_matmul_k: 128
+            preferred_accum: "f32"
+        }
+    }
+    if canon == "nvfp4" {
+        return QuantHwMapping {
+            backend: if has_na { "unpack_then_neural_accelerator" } else { "unpack_then_simdgroup_matrix" }
+            is_native_tensor_op: false
+            is_native_hw_precision: false
+            lowering_summary: "Hardware unpack<half> (nvfp4_unpack16_f16) + Fp8E4m3 block-16 scale -> half matmul2d (tensor_plane_scales only supports UE8M0 block-32; sub-byte static K requires multiple of 32)"
+            recommended_matmul_k: 16
+            preferred_accum: "f32"
+        }
+    }
+    QuantHwMapping {
+        backend: "simd_alu"
+        is_native_tensor_op: false
+        is_native_hw_precision: false
+        lowering_summary: "Unknown quantization format; falls back to generic SIMD ALU"
+        recommended_matmul_k: 16
+        preferred_accum: "f32"
+    }
+}
+
+priv fn q_push_left(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+}
+
+priv fn q_push_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_str(s)
+}
+
+priv fn q_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Formats all 25 quantization formats and their hardware mappings on `chip` as an aligned ASCII table.
+pub fn format_quant_table(chip: ChipSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    let fam_label = match chip.family {
+        .Apple(n) => "Apple$n"
+        _ => chip.family.canonical_name()
+    }
+    let na_flag = if chip.has_neural_accelerators { "Y" } else { "N" }
+    let fp8_flag = if chip.has_native_fp8 { "Y" } else { "N" }
+    out.push_str("Quantization formats for ")
+    out.push_str(chip.name)
+    out.push_str(" (")
+    out.push_str(chip.id)
+    out.push_str(", ")
+    out.push_str(fam_label)
+    out.push_str(", NA: ")
+    out.push_str(na_flag)
+    out.push_str(", FP8 HW: ")
+    out.push_str(fp8_flag)
+    out.push_str(")\n\n")
+
+    q_push_left(mut out, "ID", 12)
+    q_push_left(mut out, "Cat", 13)
+    q_push_right(mut out, "Bits", 4)
+    out.push_str("  ")
+    q_push_right(mut out, "Blk", 3)
+    out.push_str("  ")
+    q_push_left(mut out, "Scale", 11)
+    q_push_left(mut out, "MTLTensorDataType", 35)
+    q_push_left(mut out, "NativePlane", 13)
+    q_push_left(mut out, "MinOS", 8)
+    q_push_right(mut out, "RecK", 4)
+    out.push_str("  ")
+    out.push_str("Backend\n")
+    for _ in 0..147 {
+        out.push_byte('-')
+    }
+    out.push_byte('\n')
+
+    let fmts = all_quant_formats()
+    for i in 0..fmts.len() {
+        let f = fmts[i].clone()
+        let hw = quant_hw_mapping(f.id, chip)
+        q_push_left(mut out, f.id, 12)
+        q_push_left(mut out, f.category, 13)
+        q_push_right(mut out, std.text.show(f.bits_per_elem), 4)
+        out.push_str("  ")
+        q_push_right(mut out, std.text.show(f.block_size), 3)
+        out.push_str("  ")
+        q_push_left(mut out, f.scale_format, 11)
+        q_push_left(mut out, f.mtl_tensor_dtype_name, 35)
+        q_push_left(mut out, if f.native_tensor_plane_scales { "Y" } else { "N" }, 13)
+        q_push_left(mut out, format_deployment_os_version(f.min_macos_os), 8)
+        q_push_right(mut out, std.text.show(hw.recommended_matmul_k), 4)
+        out.push_str("  ")
+        out.push_str(hw.backend)
+        out.push_byte('\n')
+    }
+    out.push_str("\nNote: NA = Neural Accelerators; NativePlane = tensor_blockwise<tensor_plane_scales> (UE8M0 block-32); RecK = recommended matmul2d K.\n")
+    bytes_into_text(move out)
+}
+
+/// Formats all 25 quantization formats and their hardware mappings on `chip` as RFC 8259 JSON.
+pub fn format_quant_json(chip: ChipSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"chip\":{\"id\":")
+    diag_json_str(mut out, chip.id)
+    out.push_str(",\"name\":")
+    diag_json_str(mut out, chip.name)
+    out.push_str(",\"family\":")
+    diag_json_str(mut out, chip.family.canonical_name())
+    out.push_str(",\"family_mtl\":")
+    diag_json_str(mut out, chip.family.mtl_enum_name())
+    out.push_str(",\"gpu_gen\":")
+    out.push_u64(chip.gpu_gen.to_u64())
+    out.push_str(",\"gpu_arch\":")
+    diag_json_str(mut out, chip.gpu_arch)
+    out.push_str(",\"has_neural_accelerators\":")
+    q_push_bool(mut out, chip.has_neural_accelerators)
+    out.push_str(",\"has_native_fp8\":")
+    q_push_bool(mut out, chip.has_native_fp8)
+    out.push_str("},\"formats\":[")
+
+    let fmts = all_quant_formats()
+    for i in 0..fmts.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = fmts[i].clone()
+        let hw = quant_hw_mapping(f.id, chip)
+        out.push_str("{\"id\":")
+        diag_json_str(mut out, f.id)
+        out.push_str(",\"name\":")
+        diag_json_str(mut out, f.name)
+        out.push_str(",\"category\":")
+        diag_json_str(mut out, f.category)
+        out.push_str(",\"bits_per_elem\":")
+        out.push_u64(f.bits_per_elem)
+        out.push_str(",\"block_size\":")
+        out.push_u64(f.block_size)
+        out.push_str(",\"scale_format\":")
+        diag_json_str(mut out, f.scale_format)
+        out.push_str(",\"has_global_scale\":")
+        q_push_bool(mut out, f.has_global_scale)
+        out.push_str(",\"data_elem_msl\":")
+        diag_json_str(mut out, f.data_elem_msl)
+        out.push_str(",\"mtl_tensor_dtype_name\":")
+        diag_json_str(mut out, f.mtl_tensor_dtype_name)
+        out.push_str(",\"mtl_tensor_dtype_raw\":")
+        out.push_u64(f.mtl_tensor_dtype_raw)
+        out.push_str(",\"scale_mtl_tensor_dtype_raw\":")
+        out.push_u64(f.scale_mtl_tensor_dtype_raw)
+        out.push_str(",\"min_msl\":")
+        diag_json_str(mut out, f.min_msl.std_flag())
+        out.push_str(",\"min_msl_label\":")
+        diag_json_str(mut out, f.min_msl.label())
+        out.push_str(",\"min_macos_os\":")
+        out.push_u64(f.min_macos_os.to_u64())
+        out.push_str(",\"min_macos_os_str\":")
+        diag_json_str(mut out, format_deployment_os_version(f.min_macos_os))
+        out.push_str(",\"min_inner_dim_align\":")
+        out.push_u64(f.min_inner_dim_align)
+        out.push_str(",\"min_stride_align_bytes\":")
+        out.push_u64(f.min_stride_align_bytes)
+        out.push_str(",\"native_tensor_plane_scales\":")
+        q_push_bool(mut out, f.native_tensor_plane_scales)
+        out.push_str(",\"native_pack_unpack\":")
+        q_push_bool(mut out, f.native_pack_unpack)
+        out.push_str(",\"hw\":{\"backend\":")
+        diag_json_str(mut out, hw.backend)
+        out.push_str(",\"is_native_tensor_op\":")
+        q_push_bool(mut out, hw.is_native_tensor_op)
+        out.push_str(",\"is_native_hw_precision\":")
+        q_push_bool(mut out, hw.is_native_hw_precision)
+        out.push_str(",\"lowering_summary\":")
+        diag_json_str(mut out, hw.lowering_summary)
+        out.push_str(",\"recommended_matmul_k\":")
+        out.push_u64(hw.recommended_matmul_k)
+        out.push_str(",\"preferred_accum\":")
+        diag_json_str(mut out, hw.preferred_accum)
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    bytes_into_text(move out)
+}
+
+/// Emits on-demand `static inline` MSL quantization/microscaling helpers in dependency order.
+priv fn e_emit_quant_helpers(h: RequiredHeaders) -> str {
+    let need_ue8m0 = h.quant_ue8m0 || h.quant_mxfp
+    let need_int2 = h.quant_int2
+    let need_fp8 = h.quant_fp8_scale || h.quant_nvfp4
+    let need_nvfp4 = h.quant_nvfp4
+    let need_mxfp = h.quant_mxfp
+    if !need_ue8m0 && !need_int2 && !need_fp8 && !need_nvfp4 && !need_mxfp {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\n')
+
+    if need_ue8m0 {
+        out.push_str("[[maybe_unused]] static inline float _bm_ue8m0_to_f32(uchar e) {\n")
+        out.push_str("    if (e == 255u) return as_type<float>(0x7FC00000u);\n")
+        out.push_str("    if (e == 0u) return as_type<float>(0x00400000u);\n")
+        out.push_str("    return as_type<float>(uint(e) << 23u);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline half _bm_ue8m0_to_f16(uchar e) {\n")
+        out.push_str("    return half(_bm_ue8m0_to_f32(e));\n")
+        out.push_str("}\n")
+        // Rounds |x| up to the next UE8M0 power of two; +/-inf and NaN map to 255 (NaN),
+        // and finite values in (2^127, FLT_MAX] saturate to 254 (2^127).
+        out.push_str("[[maybe_unused]] static inline uchar _bm_f32_to_ue8m0(float x) {\n")
+        out.push_str("    uint bits = as_type<uint>(x) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (bits >= 0x7F800000u) return uchar(255u);\n")
+        out.push_str("    if (bits <= 0x00400000u) return uchar(0u);\n")
+        out.push_str("    if (bits < 0x00800000u) return uchar(1u);\n")
+        out.push_str("    uint exp_b = bits >> 23u;\n")
+        out.push_str("    uint mant = bits & 0x007FFFFFu;\n")
+        out.push_str("    if (exp_b >= 254u) return uchar(254u);\n")
+        out.push_str("    uint res = exp_b + (mant != 0u ? 1u : 0u);\n")
+        out.push_str("    return uchar(res > 254u ? 254u : res);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar _bm_mx_shared_exp_ue8m0(float max_abs, int elem_emax) {\n")
+        out.push_str("    uint bits = as_type<uint>(max_abs) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (bits >= 0x7F800000u) return uchar(255u);\n")
+        out.push_str("    if (bits == 0u) return uchar(0u);\n")
+        out.push_str("    int biased_exp = int(bits >> 23u);\n")
+        out.push_str("    if (biased_exp == 0) {\n")
+        out.push_str("        int lz = int(clz(bits)) - 8;\n")
+        out.push_str("        biased_exp = 1 - lz;\n")
+        out.push_str("    }\n")
+        out.push_str("    int emax = clamp(elem_emax, -512, 512);\n")
+        out.push_str("    int biased = biased_exp - emax;\n")
+        out.push_str("    return uchar(clamp(biased, 0, 254));\n")
+        out.push_str("}\n")
+    }
+
+    if need_int2 {
+        out.push_str("[[maybe_unused]] static inline char4 _bm_unpack_int2x4(uchar b) {\n")
+        out.push_str("    return char4(char(char(b << 6u) >> 6), char(char(b << 4u) >> 6), char(char(b << 2u) >> 6), char(char(b) >> 6));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar4 _bm_unpack_uint2x4(uchar b) {\n")
+        out.push_str("    return uchar4(uchar(b & 3u), uchar((b >> 2u) & 3u), uchar((b >> 4u) & 3u), uchar((b >> 6u) & 3u));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar _bm_pack_int2x4(char4 v) {\n")
+        out.push_str("    char4 c = clamp(v, char4(-2), char4(1));\n")
+        out.push_str("    return uchar((uint(uchar(c.x)) & 3u) | ((uint(uchar(c.y)) & 3u) << 2u) | ((uint(uchar(c.z)) & 3u) << 4u) | ((uint(uchar(c.w)) & 3u) << 6u));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar _bm_pack_uint2x4(uchar4 v) {\n")
+        out.push_str("    uchar4 c = min(v, uchar4(3u));\n")
+        out.push_str("    return uchar((uint(c.x) & 3u) | ((uint(c.y) & 3u) << 2u) | ((uint(c.z) & 3u) << 4u) | ((uint(c.w) & 3u) << 6u));\n")
+        out.push_str("}\n")
+    }
+
+    if need_fp8 {
+        out.push_str("[[maybe_unused]] static inline half _bm_fp8_e4m3_to_f16(uchar b) {\n")
+        out.push_str("    return unpack<half>(packed_metal_fp8_e4m3<4>(packed_vec<uchar, 4>(b, uchar(0u), uchar(0u), uchar(0u))))[0];\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float _bm_fp8_e4m3_to_f32(uchar b) {\n")
+        out.push_str("    return unpack<float>(packed_metal_fp8_e4m3<4>(packed_vec<uchar, 4>(b, uchar(0u), uchar(0u), uchar(0u))))[0];\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar _bm_f32_to_fp8_e4m3(float x) {\n")
+        out.push_str("    return pack<metal_fp8_e4m3_format, rounding_mode::to_nearest_even, saturation_mode::saturate>(vec<float, 4>(x, 0.0f, 0.0f, 0.0f)).as_storage_type()[0];\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline float _bm_fp8_e5m2_to_f32(uchar b) {\n")
+        out.push_str("    return unpack<float>(packed_metal_fp8_e5m2<4>(packed_vec<uchar, 4>(b, uchar(0u), uchar(0u), uchar(0u))))[0];\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar _bm_f32_to_fp8_e5m2(float x) {\n")
+        out.push_str("    return pack<metal_fp8_e5m2_format, rounding_mode::to_nearest_even, saturation_mode::saturate>(vec<float, 4>(x, 0.0f, 0.0f, 0.0f)).as_storage_type()[0];\n")
+        out.push_str("}\n")
+    }
+
+    if need_nvfp4 {
+        out.push_str("[[maybe_unused]] static inline vec<half, 16> _bm_nvfp4_unpack16_f16(packed_vec<uchar, 8> q, uchar scale_e4m3) {\n")
+        out.push_str("    return unpack<half>(packed_metal_fp4_e2m1<16>(q)) * _bm_fp8_e4m3_to_f16(scale_e4m3);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline vec<float, 16> _bm_nvfp4_unpack16_f32(packed_vec<uchar, 8> q, uchar scale_e4m3, float global_scale) {\n")
+        out.push_str("    return (unpack<float>(packed_metal_fp4_e2m1<16>(q)) * _bm_fp8_e4m3_to_f32(scale_e4m3)) * global_scale;\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline packed_vec<uchar, 8> _bm_nvfp4_pack16_f16(vec<half, 16> v, uchar scale_e4m3) {\n")
+        out.push_str("    uchar sm = uchar(scale_e4m3 & uchar(0x7Fu));\n")
+        out.push_str("    if (sm == uchar(0u) || sm == uchar(0x7Fu)) return packed_vec<uchar, 8>(uchar(0u));\n")
+        out.push_str("    float inv = 1.0f / _bm_fp8_e4m3_to_f32(scale_e4m3);\n")
+        out.push_str("    return pack<metal_fp4_e2m1_format, rounding_mode::to_nearest_even, saturation_mode::saturate>(vec<float, 16>(v) * inv).as_storage_type();\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline packed_vec<uchar, 8> _bm_nvfp4_pack16_f32(vec<float, 16> v, uchar scale_e4m3, float global_scale) {\n")
+        out.push_str("    uchar sm = uchar(scale_e4m3 & uchar(0x7Fu));\n")
+        out.push_str("    uint g_raw = as_type<uint>(global_scale);\n")
+        out.push_str("    uint gb = g_raw & 0x7FFFFFFFu;\n")
+        out.push_str("    if (sm == uchar(0u) || sm == uchar(0x7Fu) || gb == 0u || gb >= 0x7F800000u) return packed_vec<uchar, 8>(uchar(0u));\n")
+        out.push_str("    float inv_fp8 = 1.0f / _bm_fp8_e4m3_to_f32(scale_e4m3);\n")
+        out.push_str("    vec<float, 16> scaled;\n")
+        out.push_str("    if (gb < 0x00800000u) {\n")
+        out.push_str("        float gs_norm = as_type<float>((g_raw & 0x80000000u) | as_type<uint>(float(gb) * as_type<float>(0x01000000u)));\n")
+        out.push_str("        scaled = ((v * 16777216.0f) / gs_norm) * inv_fp8;\n")
+        out.push_str("    } else if (gb < 0x06000000u || gb > 0x79000000u) {\n")
+        out.push_str("        scaled = (v / global_scale) * inv_fp8;\n")
+        out.push_str("    } else {\n")
+        out.push_str("        scaled = v * (inv_fp8 / global_scale);\n")
+        out.push_str("    }\n")
+        out.push_str("    return pack<metal_fp4_e2m1_format, rounding_mode::to_nearest_even, saturation_mode::saturate>(scaled).as_storage_type();\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline uchar _bm_nvfp4_compute_scale_e4m3(float max_abs, float global_scale) {\n")
+        out.push_str("    uint mb = as_type<uint>(max_abs) & 0x7FFFFFFFu;\n")
+        out.push_str("    uint gb = as_type<uint>(global_scale) & 0x7FFFFFFFu;\n")
+        out.push_str("    if (mb > 0x7F800000u || gb >= 0x7F800000u || mb == 0u || gb == 0u) return uchar(0u);\n")
+        out.push_str("    if (mb == 0x7F800000u) return uchar(0x7Eu);\n")
+        out.push_str("    if (gb < 0x00800000u) {\n")
+        out.push_str("        float ma_s = (mb < 0x00800000u) ? (float(mb) * as_type<float>(0x01000000u)) : (as_type<float>(mb) * 16777216.0f);\n")
+        out.push_str("        float gs_s = float(gb) * as_type<float>(0x01000000u);\n")
+        out.push_str("        return _bm_f32_to_fp8_e4m3(ma_s / (6.0f * gs_s));\n")
+        out.push_str("    }\n")
+        out.push_str("    float ma = as_type<float>(mb);\n")
+        out.push_str("    float gs = as_type<float>(gb);\n")
+        out.push_str("    float ratio = (gs > 1.0e37f) ? ((ma / gs) * (1.0f / 6.0f)) : (ma / (6.0f * gs));\n")
+        out.push_str("    return _bm_f32_to_fp8_e4m3(ratio);\n")
+        out.push_str("}\n")
+    }
+
+    if need_mxfp {
+        out.push_str("[[maybe_unused]] static inline vec<half, 16> _bm_mxfp4_unpack16_f16(packed_vec<uchar, 8> q, uchar scale_ue8m0) {\n")
+        out.push_str("    return vec<half, 16>(unpack<float>(packed_metal_fp4_e2m1<16>(q)) * _bm_ue8m0_to_f32(scale_ue8m0));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline vec<float, 16> _bm_mxfp4_unpack16_f32(packed_vec<uchar, 8> q, uchar scale_ue8m0) {\n")
+        out.push_str("    vec<float, 16> u = unpack<float>(packed_metal_fp4_e2m1<16>(q));\n")
+        out.push_str("    if (scale_ue8m0 == uchar(0u)) return (u * 0.5f) * as_type<float>(0x00800000u);\n")
+        out.push_str("    return u * _bm_ue8m0_to_f32(scale_ue8m0);\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline packed_vec<uchar, 8> _bm_mxfp4_pack16_f16(vec<half, 16> v, uchar scale_ue8m0) {\n")
+        out.push_str("    if (scale_ue8m0 == uchar(255u)) return packed_vec<uchar, 8>(uchar(0u));\n")
+        out.push_str("    float inv = _bm_ue8m0_to_f32(uchar(254u - uint(scale_ue8m0)));\n")
+        out.push_str("    return pack<metal_fp4_e2m1_format, rounding_mode::to_nearest_even, saturation_mode::saturate>(vec<float, 16>(v) * inv).as_storage_type();\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline vec<half, 8> _bm_mxfp8_e4m3_unpack8_f16(packed_vec<uchar, 8> q, uchar scale_ue8m0) {\n")
+        out.push_str("    return vec<half, 8>(unpack<float>(packed_metal_fp8_e4m3<8>(q)) * _bm_ue8m0_to_f32(scale_ue8m0));\n")
+        out.push_str("}\n")
+        out.push_str("[[maybe_unused]] static inline vec<half, 8> _bm_mxfp8_e5m2_unpack8_f16(packed_vec<uchar, 8> q, uchar scale_ue8m0) {\n")
+        out.push_str("    return vec<half, 8>(unpack<float>(packed_metal_fp8_e5m2<8>(q)) * _bm_ue8m0_to_f32(scale_ue8m0));\n")
+        out.push_str("}\n")
+    }
+
+    bytes_into_text(move out)
+}

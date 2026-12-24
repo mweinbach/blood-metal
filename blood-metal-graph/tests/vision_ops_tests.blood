@@ -1,0 +1,1778 @@
+namespace blood_metal_graph
+
+// Comprehensive CPU FP64, PyTorch 2.8.0 golden-vector, central finite-difference
+// (`check_grad_fd`), IR verifier, error-path, and grouped training-step tests for
+// general-purpose vision, signal-processing, and order-statistic ops.
+
+priv fn v_pos_inf() -> f64 { f64_from_bits(0x7FF0_0000_0000_0000) }
+priv fn v_neg_inf() -> f64 { f64_from_bits(0xFFF0_0000_0000_0000) }
+priv fn v_nan() -> f64 { f64_from_bits(0x7FF8_0000_0000_0000) }
+priv fn v_neg_zero() -> f64 { f64_from_bits(0x8000_0000_0000_0000) }
+
+priv fn v_abs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+priv fn v_dyadic(n: u64, a: u64, b: u64, m: u64, offset: i64, scale: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r = ((i * a + b) % m).to_i64() - offset
+        out.push(r.to_f64() * scale)
+    }
+    out
+}
+
+priv fn v_assert_ir_ok(label: str, g: Graph) needs { std.r#test.Asserts } {
+    let errs = verify_graph_ir(g)
+    if !errs.is_empty() {
+        let msg = "$label IR error [${errs[0].kind}]: ${errs[0].message}"
+        assert msg == ""
+    }
+    assert errs.is_empty()
+}
+
+priv fn v_assert_vec_close(label: str, actual: [f64], expected: [f64], atol: f64, rtol: f64) needs { std.r#test.Asserts } {
+    if actual.len() != expected.len() {
+        let msg = "$label len mismatch: actual=${actual.len()} expected=${expected.len()}"
+        assert msg == ""
+    }
+    let bad_cnt: u64 = 0
+    let first_msg = ""
+    let max_diff: f64 = 0.0
+    for i in 0..actual.len() {
+        let a = actual[i]
+        let e = expected[i]
+        let e_nan = e != e
+        let a_nan = a != a
+        if e_nan {
+            if !a_nan {
+                if bad_cnt == 0 { first_msg = "$label[$i]: expected NaN, got $a" }
+                bad_cnt += 1
+            }
+            continue
+        }
+        if a_nan {
+            if bad_cnt == 0 { first_msg = "$label[$i]: unexpected NaN, expected $e" }
+            bad_cnt += 1
+            continue
+        }
+        if !std.f64.is_finite(e) {
+            let same = (!std.f64.is_finite(a)) && ((a > 0.0 && e > 0.0) || (a < 0.0 && e < 0.0))
+            if !same {
+                if bad_cnt == 0 { first_msg = "$label[$i]: expected $e, got $a" }
+                bad_cnt += 1
+            }
+            continue
+        }
+        if !std.f64.is_finite(a) {
+            if bad_cnt == 0 { first_msg = "$label[$i]: unexpected non-finite $a, expected $e" }
+            bad_cnt += 1
+            continue
+        }
+        let d = v_abs(a - e)
+        if d > max_diff { max_diff = d }
+        let tol = atol + rtol * v_abs(e)
+        if d > tol {
+            if bad_cnt == 0 { first_msg = "$label[$i]: actual=$a expected=$e diff=$d tol=$tol" }
+            bad_cnt += 1
+        }
+    }
+    if bad_cnt > 0 {
+        let msg = "$first_msg (bad=$bad_cnt/${actual.len()}, max_diff=$max_diff)"
+        assert msg == ""
+    }
+}
+
+priv fn v_assert_fd_ok(label: str, g: Graph, loss: NodeId, wrt: NodeId, env: EvalEnv, eps: f64) needs { std.r#test.Asserts } {
+    let res = try check_grad_fd(g, loss, wrt, env, eps)
+    match res {
+        .Ok((ok, metrics)) => {
+            if !ok {
+                let msg = "$label FD mismatch: ${format_diff_metrics(metrics)}"
+                assert msg == ""
+            }
+            assert ok
+        }
+        .Err(e) => {
+            let msg = "$label FD error [${e.kind}]: ${e.message}"
+            assert msg == ""
+        }
+    }
+}
+
+priv fn v_dot_loss(mut g: Graph, x: NodeId) -> (NodeId, NodeId) {
+    let w = g.input("_dy", .F32, g.shape_of(x))
+    let cur = g.mul(x, w)
+    while g.shape_of(cur).rank() > 0 {
+        cur = g.reduce(.Sum, cur, -1, false)
+    }
+    (cur, w)
+}
+
+priv fn v_mean_all(mut g: Graph, x: NodeId) -> NodeId {
+    let cur = x
+    while g.shape_of(cur).rank() > 0 {
+        cur = g.reduce(.Mean, cur, -1, false)
+    }
+    cur
+}
+
+priv fn v_zeros_like(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(0.0) }
+    out
+}
+
+priv fn v_get_grad_or_zeros(dg: DiffGraph, res: EvalResult, wrt: NodeId, n: u64) -> Vec<f64> fails { GraphError } {
+    if dg.grad_of(wrt) is .Some(gid) {
+        return res.get_cloned(gid)?
+    }
+    v_zeros_like(n)
+}
+
+// ---------------------------------------------------------------------------
+// 1. UnaryOp.Log2, Log10, IsFinite
+// ---------------------------------------------------------------------------
+
+test "vision: unary log2 log10 isfinite cpu and fd" {
+    let x_vals: Vec<f64> = [0.125, 0.5, 1.0, 2.0, 3.5, 10.0, 100.0, 0.0625]
+    let dy_vals: Vec<f64> = [0.5, -1.0, 0.25, 1.5, -0.75, 2.0, -0.5, 0.125]
+
+    let g2 = Graph.new("log2")
+    let x2 = g2.input("x", .F32, Shape.d1(8))
+    let y2 = g2.log2(x2)
+    let (l2, w2) = v_dot_loss(mut g2, y2)
+    g2.mark_outputs([y2, l2])
+    v_assert_ir_ok("log2", g2)
+    let e2 = EvalEnv.new()
+    e2.set_tensor(x2, x_vals)
+    e2.set_tensor(w2, dy_vals)
+    let r2 = eval_graph_cpu_f64(g2, e2)?
+    v_assert_vec_close("log2_y", r2.get_cloned(y2)?, [-3.0, -1.0, 0.0, 1.0, 1.8073549220576, 3.32192809488736, 6.64385618977472, -4.0], 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("log2_fd", g2, l2, x2, e2, 1.0e-5)
+
+    let g10 = Graph.new("log10")
+    let x10 = g10.input("x", .F32, Shape.d1(8))
+    let y10 = g10.log10(x10)
+    let (l10, w10) = v_dot_loss(mut g10, y10)
+    g10.mark_outputs([y10, l10])
+    v_assert_ir_ok("log10", g10)
+    let e10 = EvalEnv.new()
+    e10.set_tensor(x10, x_vals)
+    e10.set_tensor(w10, dy_vals)
+    let r10 = eval_graph_cpu_f64(g10, e10)?
+    v_assert_vec_close("log10_y", r10.get_cloned(y10)?, [-0.903089986991944, -0.301029995663981, 0.0, 0.301029995663981, 0.544068044350276, 1.0, 2.0, -1.20411998265592], 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("log10_fd", g10, l10, x10, e10, 1.0e-5)
+
+    // IsFinite: normal, 0.0, -0.0, +Inf, -Inf, NaN
+    let gf = Graph.new("isfinite")
+    let xf = gf.input("x", .F32, Shape.d1(9))
+    let yf = gf.is_finite(xf)
+    assert gf.dtype_of(yf) is .Bool
+    gf.mark_output(yf)
+    v_assert_ir_ok("isfinite", gf)
+    let ef = EvalEnv.new()
+    ef.set_tensor(xf, [1.0, -2.5, 1.0e20, 1.0e-20, 0.0, v_neg_zero(), v_pos_inf(), v_neg_inf(), v_nan()])
+    let rf = eval_graph_cpu_f64(gf, ef)?
+    v_assert_vec_close("isfinite_y", rf.get_cloned(yf)?, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 0.0, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// 2. BinaryOp.Atan2
+// ---------------------------------------------------------------------------
+
+test "vision: binary atan2 quadrants zero-grad broadcast and fd" {
+    let g = Graph.new("atan2")
+    let y = g.input("y", .F32, Shape.d1(11))
+    let x = g.input("x", .F32, Shape.d1(11))
+    let out = g.atan2(y, x)
+    let (loss, w) = v_dot_loss(mut g, out)
+    g.mark_outputs([out, loss])
+    v_assert_ir_ok("atan2", g)
+    let env = EvalEnv.new()
+    env.set_tensor(y, [1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.75, -1.25])
+    env.set_tensor(x, [1.0, -1.0, -1.0, 1.0, 1.0, 0.0, -1.0, 0.0, 0.0, -0.5, 0.25])
+    env.set_tensor(w, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0])
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("atan2_out", res.get_cloned(out)?, [0.785398163397448, 2.35619449019234, -2.35619449019234, -0.785398163397448, 0.0, 1.5707963267949, 3.14159265358979, -1.5707963267949, 0.0, 2.15879893034246, -1.37340076694502], 1.0e-12, 1.0e-12)
+
+    // Safe zero gradient at (0, 0) (index 8)
+    let dg = grad(g, loss, [y, x], DiffConfig.default())?
+    v_assert_ir_ok("atan2_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    let dy_g = dres.get_cloned(dg.grad_of(y) ?? y)?
+    let dx_g = dres.get_cloned(dg.grad_of(x) ?? x)?
+    assert dy_g[8] == 0.0
+    assert dx_g[8] == 0.0
+    // Also check finite everywhere
+    for i in 0..11 {
+        assert std.f64.is_finite(dy_g[i])
+        assert std.f64.is_finite(dx_g[i])
+    }
+
+    // Broadcast + FD (strictly away from (0, 0) and branch cut y=0, x<0)
+    let gb = Graph.new("atan2_bcast")
+    let by = gb.input("y", .F32, Shape.d2(2, 3))
+    let bx = gb.input("x", .F32, Shape.d1(3))
+    let bo = gb.atan2(by, bx)
+    let (bl, bw) = v_dot_loss(mut gb, bo)
+    gb.mark_output(bl)
+    v_assert_ir_ok("atan2_bcast", gb)
+    let eb = EvalEnv.new()
+    eb.set_tensor(by, [0.5, -0.75, 1.25, -0.5, 0.9, -1.1])
+    eb.set_tensor(bx, [0.8, -0.6, 0.3])
+    eb.set_tensor(bw, [1.0, -0.5, 0.75, 0.25, -1.25, 0.5])
+    v_assert_fd_ok("atan2_bcast_y", gb, bl, by, eb, 1.0e-5)
+    v_assert_fd_ok("atan2_bcast_x", gb, bl, bx, eb, 1.0e-5)
+
+    // Reverse broadcast [2, 1] x [2, 3]
+    let gb2 = Graph.new("atan2_bcast2")
+    let by2 = gb2.input("y", .F32, Shape.d2(2, 1))
+    let bx2 = gb2.input("x", .F32, Shape.d2(2, 3))
+    let bo2 = gb2.atan2(by2, bx2)
+    let (bl2, bw2) = v_dot_loss(mut gb2, bo2)
+    let eb2 = EvalEnv.new()
+    eb2.set_tensor(by2, [0.6, -0.8])
+    eb2.set_tensor(bx2, [1.1, -0.4, 0.7, -0.9, 0.5, 0.2])
+    eb2.set_tensor(bw2, v_dyadic(6, 5, 1, 13, 6, 0.25))
+    v_assert_fd_ok("atan2_bcast2_y", gb2, bl2, by2, eb2, 1.0e-5)
+    v_assert_fd_ok("atan2_bcast2_x", gb2, bl2, bx2, eb2, 1.0e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pad & PadBackward (Constant, Reflect, Replicate + invalid error paths)
+// ---------------------------------------------------------------------------
+
+test "vision: pad constant reflect replicate pytorch fd and errors" {
+    // 4D Reflect asymmetric matching PyTorch F.pad(x, (1, 2, 2, 1), mode="reflect")
+    let gr = Graph.new("pad_ref_4d")
+    let xr = gr.input("x", .F32, Shape.d4(1, 1, 3, 4))
+    let yr = gr.pad_with_mode(xr, .Reflect, [0, 0, 2, 1], [0, 0, 1, 2], 0)
+    assert gr.shape_of(yr) == Shape.d4(1, 1, 6, 7)
+    let (lr, wr) = v_dot_loss(mut gr, yr)
+    gr.mark_outputs([yr, lr])
+    v_assert_ir_ok("pad_ref_4d", gr)
+    let er = EvalEnv.new()
+    er.set_tensor(xr, v_dyadic(12, 5, 1, 19, 9, 0.25))
+    er.set_tensor(wr, v_dyadic(42, 7, 3, 17, 8, 0.25))
+    let rr = eval_graph_cpu_f64(gr, er)?
+    v_assert_vec_close("pad_ref_out", rr.get_cloned(yr)?, [-0.25, -1.5, -0.25, 1.0, 2.25, 1.0, -0.25, -0.5, -1.75, -0.5, 0.75, 2.0, 0.75, -0.5, -0.75, -2.0, -0.75, 0.5, 1.75, 0.5, -0.75, -0.5, -1.75, -0.5, 0.75, 2.0, 0.75, -0.5, -0.25, -1.5, -0.25, 1.0, 2.25, 1.0, -0.25, -0.5, -1.75, -0.5, 0.75, 2.0, 0.75, -0.5], 1.0e-12, 1.0e-12)
+    let dgr = grad(gr, lr, [xr], DiffConfig.default())?
+    v_assert_ir_ok("pad_ref_dg", dgr.graph)
+    let drr = eval_graph_cpu_f64(dgr.graph, er)?
+    v_assert_vec_close("pad_ref_dx", drr.get_cloned(dgr.grad_of(xr) ?? xr)?, [-0.5, 3.0, -3.25, 0.5, -3.0, 0.25, 0.0, 0.0, -1.0, -2.5, 2.0, 1.0], 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("pad_ref_fd", gr, lr, xr, er, 1.0e-5)
+
+    // 1D Reflect symmetric
+    let gr1 = Graph.new("pad_ref_1d")
+    let xr1 = gr1.input("x", .F32, Shape.d1(5))
+    let yr1 = gr1.pad_with_mode(xr1, .Reflect, [2], [2], 0)
+    let (lr1, wr1) = v_dot_loss(mut gr1, yr1)
+    let er1 = EvalEnv.new()
+    er1.set_tensor(xr1, [1.0, 2.0, 3.0, 4.0, 5.0])
+    er1.set_tensor(wr1, v_dyadic(9, 3, 1, 13, 6, 0.25))
+    let rr1 = eval_graph_cpu_f64(gr1, er1)?
+    v_assert_vec_close("pad_ref_1d", rr1.get_cloned(yr1)?, [3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0], 0.0, 0.0)
+    v_assert_fd_ok("pad_ref_1d_fd", gr1, lr1, xr1, er1, 1.0e-5)
+
+    // 2D Reflect symmetric
+    let gr2 = Graph.new("pad_ref_2d")
+    let xr2 = gr2.input("x", .F32, Shape.d2(3, 4))
+    let yr2 = gr2.pad_with_mode(xr2, .Reflect, [1, 2], [1, 2], 0)
+    let (lr2, wr2) = v_dot_loss(mut gr2, yr2)
+    let er2 = EvalEnv.new()
+    er2.set_tensor(xr2, v_dyadic(12, 3, 2, 17, 8, 0.25))
+    er2.set_tensor(wr2, v_dyadic(40, 5, 1, 19, 9, 0.25))
+    v_assert_fd_ok("pad_ref_2d_fd", gr2, lr2, xr2, er2, 1.0e-5)
+
+    // Replicate asymmetric incl. in_dim == 1 matching PyTorch
+    let gp = Graph.new("pad_rep_4d")
+    let xp = gp.input("x", .F32, Shape.d4(1, 1, 1, 3))
+    let yp = gp.pad_with_mode(xp, .Replicate, [0, 0, 1, 2], [0, 0, 2, 1], 0)
+    assert gp.shape_of(yp) == Shape.d4(1, 1, 4, 6)
+    let (lp, wp) = v_dot_loss(mut gp, yp)
+    v_assert_ir_ok("pad_rep_4d", gp)
+    let ep = EvalEnv.new()
+    ep.set_tensor(xp, v_dyadic(3, 3, 2, 17, 8, 0.25))
+    ep.set_tensor(wp, v_dyadic(24, 11, 5, 19, 9, 0.25))
+    let rp = eval_graph_cpu_f64(gp, ep)?
+    v_assert_vec_close("pad_rep_out", rp.get_cloned(yp)?, [-1.5, -1.5, -1.5, -0.75, 0.0, 0.0, -1.5, -1.5, -1.5, -0.75, 0.0, 0.0, -1.5, -1.5, -1.5, -0.75, 0.0, 0.0, -1.5, -1.5, -1.5, -0.75, 0.0, 0.0], 1.0e-12, 1.0e-12)
+    let dgp = grad(gp, lp, [xp], DiffConfig.default())?
+    let drp = eval_graph_cpu_f64(dgp.graph, ep)?
+    v_assert_vec_close("pad_rep_dx", drp.get_cloned(dgp.grad_of(xp) ?? xp)?, [4.5, -0.25, -5.5], 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("pad_rep_fd", gp, lp, xp, ep, 1.0e-5)
+
+    // Constant pad (non-zero fill)
+    let gc = Graph.new("pad_const")
+    let xc = gc.input("x", .F32, Shape.d2(2, 3))
+    let yc = gc.pad(xc, [1, 2], [0, 1], encode_scalar_bits(-1.5, .F32))
+    let (lc, wc) = v_dot_loss(mut gc, yc)
+    let ec = EvalEnv.new()
+    ec.set_tensor(xc, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    ec.set_tensor(wc, v_dyadic(18, 5, 1, 13, 6, 0.25))
+    let rc = eval_graph_cpu_f64(gc, ec)?
+    let ycv = rc.get_cloned(yc)?
+    assert ycv[0] == -1.5 && ycv[6] == -1.5 && ycv[7] == -1.5 && ycv[8] == 1.0 && ycv[11] == -1.5
+    v_assert_fd_ok("pad_const_fd", gc, lc, xc, ec, 1.0e-5)
+
+    // Invalid reflect pad: before >= in_dim and after >= in_dim rejected cleanly
+    let gbad1 = Graph.new("pad_ref_bad1")
+    let xb1 = gbad1.input("x", .F32, Shape.d1(3))
+    let yb1 = gbad1.pad_with_mode(xb1, .Reflect, [3], [0], 0)
+    gbad1.mark_output(yb1)
+    assert !verify_graph_ir(gbad1).is_empty()
+    let eb1 = EvalEnv.new()
+    eb1.set_tensor(xb1, [1.0, 2.0, 3.0])
+    let rb1 = try eval_graph_cpu_f64(gbad1, eb1)
+    assert rb1.is_err()
+
+    let gbad2 = Graph.new("pad_ref_bad2")
+    let xb2 = gbad2.input("x", .F32, Shape.d1(1))
+    let yb2 = gbad2.pad_with_mode(xb2, .Reflect, [0], [1], 0)
+    gbad2.mark_output(yb2)
+    assert !verify_graph_ir(gbad2).is_empty()
+    let eb2 = EvalEnv.new()
+    eb2.set_tensor(xb2, [1.0])
+    let rb2 = try eval_graph_cpu_f64(gbad2, eb2)
+    assert rb2.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Slice & SliceBackward
+// ---------------------------------------------------------------------------
+
+test "vision: slice and strided slice_backward cpu and fd" {
+    // step == 1 must emit Pad (not SliceBackward)
+    let g1 = Graph.new("slice_s1")
+    let x1 = g1.input("x", .F32, Shape.d2(4, 5))
+    let y1 = g1.slice(x1, [1, 2], [3, 5], [1, 1])
+    let (l1, w1) = v_dot_loss(mut g1, y1)
+    let dg1 = grad(g1, l1, [x1], DiffConfig.default())?
+    v_assert_ir_ok("slice_s1_dg", dg1.graph)
+    let saw_pad = false
+    let saw_sb = false
+    for i in 0..dg1.graph.nodes.len() {
+        if dg1.graph.nodes[i].op is .Pad { .. } { saw_pad = true }
+        if dg1.graph.nodes[i].op is .SliceBackward { .. } { saw_sb = true }
+    }
+    assert saw_pad
+    assert !saw_sb
+    let e1 = EvalEnv.new()
+    e1.set_tensor(x1, v_dyadic(20, 5, 1, 19, 9, 0.25))
+    e1.set_tensor(w1, [2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    v_assert_fd_ok("slice_s1_fd", g1, l1, x1, e1, 1.0e-5)
+
+    // step == 2: 0::2 and 1::2
+    for start in 0..2 {
+        let g2 = Graph.new("slice_s2")
+        let x2 = g2.input("x", .F32, Shape.d1(9))
+        let y2 = g2.slice(x2, [start], [9], [2])
+        let (l2, w2) = v_dot_loss(mut g2, y2)
+        let dg2 = grad(g2, l2, [x2], DiffConfig.default())?
+        v_assert_ir_ok("slice_s2_dg", dg2.graph)
+        let e2 = EvalEnv.new()
+        e2.set_tensor(x2, v_dyadic(9, 3, 2, 17, 8, 0.5))
+        let out_n = g2.shape_of(y2).numel()
+        let wv: Vec<f64> = []
+        for k in 0..out_n { wv.push((k + 1).to_f64() * 1.25) }
+        e2.set_tensor(w2, wv)
+        let dr2 = eval_graph_cpu_f64(dg2.graph, e2)?
+        let dx2 = dr2.get_cloned(dg2.grad_of(x2) ?? x2)?
+        for i in 0..9 {
+            if i >= start && ((i - start) % 2) == 0 {
+                let k = (i - start) / 2
+                assert dx2[i] == wv[k]
+            } else {
+                assert dx2[i] == 0.0
+            }
+        }
+        v_assert_fd_ok("slice_s2_${start}_fd", g2, l2, x2, e2, 1.0e-5)
+    }
+
+    // Multi-axis step == 3 and step == 4 with non-zero starts
+    let gm = Graph.new("slice_s34")
+    let xm = gm.input("x", .F32, Shape.d2(10, 11))
+    let ym = gm.slice(xm, [1, 2], [10, 11], [3, 4])
+    assert gm.shape_of(ym) == Shape.d2(3, 3)
+    let (lm, wm) = v_dot_loss(mut gm, ym)
+    let dgm = grad(gm, lm, [xm], DiffConfig.default())?
+    v_assert_ir_ok("slice_s34_dg", dgm.graph)
+    let saw_sb_m = false
+    for i in 0..dgm.graph.nodes.len() {
+        if dgm.graph.nodes[i].op is .SliceBackward { .. } { saw_sb_m = true }
+    }
+    assert saw_sb_m
+    let em = EvalEnv.new()
+    em.set_tensor(xm, v_dyadic(110, 7, 3, 23, 11, 0.25))
+    let wmv: Vec<f64> = [1.5, -2.5, 3.5, 4.5, -5.5, 6.5, 7.5, -8.5, 9.5]
+    em.set_tensor(wm, wmv)
+    let drm = eval_graph_cpu_f64(dgm.graph, em)?
+    let dxm = drm.get_cloned(dgm.grad_of(xm) ?? xm)?
+    for r in 0..10 {
+        for c in 0..11 {
+            let hit = r >= 1 && ((r - 1) % 3) == 0 && c >= 2 && ((c - 2) % 4) == 0
+            if hit {
+                let rr = (r - 1) / 3
+                let cc = (c - 2) / 4
+                assert dxm[r * 11 + c] == wmv[rr * 3 + cc]
+            } else {
+                assert dxm[r * 11 + c] == 0.0
+            }
+        }
+    }
+    v_assert_fd_ok("slice_s34_fd", gm, lm, xm, em, 1.0e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Conv2d & Conv2dBackward (PyTorch 2.8.0 golden + FD)
+// ---------------------------------------------------------------------------
+
+priv fn v_check_conv2d(
+    label: str,
+    x_sh: Shape,
+    w_sh: Shape,
+    sh: u32,
+    sw: u32,
+    ph: u32,
+    pw: u32,
+    dh: u32,
+    dw: u32,
+    groups: u32,
+    has_bias: bool,
+    seed: u64,
+    exp_y: [f64],
+    exp_dx: [f64],
+    exp_dw: [f64],
+    exp_db: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, x_sh)
+    let w = g.param("w", .F32, w_sh, true)
+    let attr = Conv2dAttr {
+        stride_h: sh
+        stride_w: sw
+        pad_h: ph
+        pad_w: pw
+        dilation_h: dh
+        dilation_w: dw
+        groups
+        has_bias
+    }
+    let env = EvalEnv.new()
+    env.set_tensor(x, v_dyadic(x_sh.numel(), 5 + seed, 1 + seed, 19, 9, 0.125))
+    env.set_tensor(w, v_dyadic(w_sh.numel(), 7 + seed, 3 + seed, 17, 8, 0.125))
+    let b_opt: Option<NodeId> = if has_bias {
+        let b = g.param("b", .F32, Shape.d1(w_sh.dims[0]), true)
+        env.set_tensor(b, v_dyadic(w_sh.dims[0], 3 + seed, 2 + seed, 13, 6, 0.125))
+        .Some(b)
+    } else {
+        .None
+    }
+    let y = g.conv2d(x, w, b_opt, attr)
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    g.mark_outputs([y, loss])
+    v_assert_ir_ok(label, g)
+    env.set_tensor(dy_in, v_dyadic(g.shape_of(y).numel(), 11 + seed, 4 + seed, 19, 9, 0.125))
+
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-12, 1.0e-12)
+
+    let wrt: Vec<NodeId> = [x, w]
+    if b_opt is .Some(b) { wrt.push(b) }
+    let dg = grad(g, loss, wrt, DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, x_sh.numel())?, exp_dx, 1.0e-12, 1.0e-12)
+    v_assert_vec_close("${label}_dw", v_get_grad_or_zeros(dg, dres, w, w_sh.numel())?, exp_dw, 1.0e-12, 1.0e-12)
+    if b_opt is .Some(b) {
+        v_assert_vec_close("${label}_db", v_get_grad_or_zeros(dg, dres, b, w_sh.dims[0])?, exp_db, 1.0e-12, 1.0e-12)
+        v_assert_fd_ok("${label}_fd_b", g, loss, b, env, 1.0e-5)
+    }
+    v_assert_fd_ok("${label}_fd_x", g, loss, x, env, 1.0e-5)
+    v_assert_fd_ok("${label}_fd_w", g, loss, w, env, 1.0e-5)
+}
+
+test "vision: conv2d pytorch golden and fd" {
+    v_check_conv2d("conv_std_s1", Shape.d4(1, 2, 4, 4), Shape.d4(3, 2, 3, 3), 1, 1, 1, 1, 1, 1, 1, true, 1,
+        [-0.484375, 1.796875, -2.921875, 2.640625, -0.875, -2.640625, 1.734375, -2.171875, -0.28125, -0.875, -2.140625, -0.515625, -1.8125, 1.40625, -1.625, -0.265625, 0.078125, -1.3125, 4.09375, -1.703125, -1.296875, 1.6875, -2.390625, 2.0, -0.875, -0.375, 0.0, -1.5625, 1.09375, -2.03125, 0.015625, 0.109375, 1.703125, 0.625, -2.4375, 4.046875, 2.53125, -2.484375, 3.578125, -0.734375, -0.9375, 0.390625, 0.8125, 0.578125, -1.046875, 2.234375, -0.734375, 0.484375],
+        [0.53125, 0.9375, -0.265625, 1.3125, 0.015625, 0.75, -0.828125, -0.46875, -0.859375, -0.21875, -0.90625, 0.796875, 0.15625, -0.484375, -1.1875, -0.15625, 0.15625, 0.0, -0.765625, 1.125, -0.859375, 0.0625, 0.40625, -1.796875, 0.015625, 1.734375, -0.890625, 2.421875, 0.53125, -0.5625, 1.03125, -1.1875],
+        [-0.203125, -0.234375, 0.046875, -0.75, 3.984375, -0.78125, 0.125, -0.0625, -0.171875, 1.859375, -0.09375, -1.953125, -1.3125, 1.4375, 0.265625, 2.5625, 0.28125, -1.796875, 0.328125, -1.765625, 2.5625, 0.5, 1.609375, -1.140625, -1.5, 0.578125, 2.265625, 1.78125, -2.140625, -0.046875, -0.875, 4.015625, -0.90625, 0.03125, 0.109375, -0.265625, 0.265625, -0.921875, 0.03125, 0.5625, -0.171875, -0.90625, -1.34375, 0.03125, -0.34375, 1.40625, -2.109375, 2.15625, -1.03125, 1.546875, -1.484375, -0.125, -0.953125, 2.15625],
+        [1.0, 0.25, -0.5])?
+    v_check_conv2d("conv_std_s2", Shape.d4(1, 2, 5, 5), Shape.d4(2, 2, 3, 3), 2, 2, 1, 1, 1, 1, 1, true, 2,
+        [1.046875, 0.0, -0.78125, -1.359375, 1.65625, 2.359375, 1.15625, 2.640625, 1.015625, -0.3125, 1.078125, 1.703125, 1.625, -1.46875, -2.1875, -0.6875, -1.03125, -1.0],
+        [0.046875, -1.265625, -0.609375, -0.796875, 0.8125, 0.15625, 0.78125, 0.4375, -0.140625, -0.171875, 0.15625, -1.046875, -0.5, -0.578125, 0.921875, 0.109375, 0.6875, 0.390625, -0.234375, -0.21875, 0.265625, -0.828125, -0.390625, -0.359375, 1.03125, 0.234375, -0.140625, 0.328125, -0.546875, 0.125, -0.390625, 1.1875, -0.203125, 0.375, -0.609375, 0.21875, -0.171875, 0.3125, -0.578125, 0.109375, -0.421875, 1.125, -0.234375, 0.3125, -0.640625, 0.203125, -0.203125, 0.296875, -0.609375, 0.09375],
+        [1.140625, -0.859375, 0.40625, 0.34375, -1.78125, -0.90625, 1.3125, -0.75, 0.578125, -0.890625, -1.296875, 1.359375, 0.375, 0.546875, -0.109375, -0.671875, -1.5625, 1.578125, 0.625, -1.1875, -0.109375, 0.90625, -1.828125, -0.34375, 0.796875, -1.078125, 0.0625, -1.546875, -0.5, 0.703125, 0.28125, 0.40625, -0.203125, -1.328125, -0.765625, 0.921875],
+        [-1.875, 1.5])?
+    v_check_conv2d("conv_dw3", Shape.d4(1, 3, 4, 4), Shape.d4(3, 1, 3, 3), 1, 1, 1, 1, 1, 1, 3, true, 3,
+        [-0.25, 1.234375, -0.578125, 1.171875, 0.921875, -0.5625, -2.09375, -0.828125, 0.9375, -1.046875, 1.28125, -1.265625, -0.453125, -0.375, -0.71875, 1.5, -0.078125, 0.0625, 0.125, 1.78125, -1.140625, 3.5, -0.859375, 0.84375, -0.453125, 0.90625, 2.484375, -0.890625, 2.375, 0.09375, 0.4375, 0.609375, -0.703125, -0.453125, 0.9375, -0.9375, 2.09375, -0.53125, -2.03125, -0.109375, -1.296875, 1.1875, -1.203125, 0.796875, -1.265625, -1.1875, -1.296875, 1.25],
+        [0.40625, -2.234375, 1.171875, 0.015625, -0.421875, -1.28125, 2.125, -0.90625, -1.1875, 1.0625, 2.390625, -0.953125, -2.140625, 1.40625, 0.90625, -0.796875, 1.390625, -2.234375, 0.296875, 0.71875, 0.453125, -1.625, 0.46875, 0.53125, 0.609375, -1.5625, 0.53125, 0.546875, -0.046875, -0.265625, 0.4375, 0.28125, 0.328125, -0.21875, -1.078125, 0.25, -0.8125, -0.40625, -0.953125, 0.875, -0.859375, -0.515625, -1.0625, 0.953125, -0.984375, 0.46875, 0.15625, 0.71875],
+        [-0.84375, -2.171875, 0.875, -1.765625, 0.8125, -0.25, -1.28125, 0.625, 0.90625, 1.03125, -1.75, 0.671875, -0.15625, -0.109375, 1.359375, -1.1875, 0.453125, 0.703125, -0.671875, -1.84375, -0.4375, -0.546875, -0.234375, -0.21875, -0.8125, 0.359375, 0.78125],
+        [-0.625, -1.5, 0.0])?
+    v_check_conv2d("conv_dw9", Shape.d4(1, 2, 5, 5), Shape.d4(2, 1, 9, 9), 1, 1, 4, 4, 1, 1, 2, true, 4,
+        [-0.703125, 1.40625, 0.328125, 0.3125, 1.359375, 1.015625, 0.734375, -3.53125, 3.359375, -1.703125, 1.40625, 0.328125, 0.3125, 1.359375, -1.84375, 0.734375, -3.53125, 3.359375, -1.703125, -0.65625, 0.328125, 0.3125, 1.359375, -1.84375, 1.0625, -1.0, 1.28125, -0.421875, -0.265625, 0.953125, -1.71875, -0.234375, -2.734375, -0.1875, -0.5625, 1.28125, -0.421875, -0.265625, 0.953125, -0.75, -0.234375, -2.734375, -0.1875, -0.5625, -3.0625, -0.421875, -0.265625, 0.953125, -0.75, -0.59375],
+        [2.375, -2.09375, 0.078125, -3.0625, -0.625, -2.25, -1.40625, 1.03125, -1.84375, 1.921875, -2.09375, 0.078125, -3.0625, -0.625, 3.40625, -1.40625, 1.03125, -1.84375, 1.921875, 2.234375, 0.078125, -3.0625, -0.625, 3.40625, -2.390625, -0.625, -2.921875, 1.6875, -0.609375, -2.90625, -1.109375, 0.578125, 0.671875, -1.09375, 0.59375, -2.921875, 1.6875, -0.609375, -2.90625, 0.109375, 0.578125, 0.671875, -1.09375, 0.59375, -1.171875, 1.6875, -0.609375, -2.90625, 0.109375, -0.328125],
+        [0.125, -0.28125, -0.0625, 0.75, -0.546875, 0.5, -0.734375, 0.53125, 0.46875, -0.03125, 0.046875, -0.125, -0.015625, 0.015625, 0.015625, 0.21875, 0.984375, 0.296875, 0.234375, -0.28125, -1.34375, 1.40625, 1.046875, -1.3125, 0.21875, -0.203125, -0.40625, 0.140625, -0.75, -1.3125, 1.890625, 0.125, -0.96875, -0.703125, -0.140625, -0.046875, -0.203125, -0.546875, 0.0, -0.5, 1.953125, -2.671875, 1.9375, -0.09375, -0.296875, -0.125, -0.453125, -1.703125, 2.234375, 0.84375, 0.609375, 1.203125, -0.515625, -0.265625, -0.3125, -0.578125, 2.078125, 1.625, -1.140625, 0.015625, -1.375, -0.46875, -0.140625, 0.015625, 0.34375, 1.21875, -1.875, 0.796875, -1.921875, 1.0, 0.125, -0.03125, 0.15625, 0.3125, -1.046875, 0.5, -0.71875, 0.890625, -0.015625, -0.140625, -0.046875, 0.765625, 0.109375, 0.671875, -0.25, -0.015625, 0.09375, -1.1875, -0.5625, -1.265625, 0.65625, -0.953125, 0.15625, -1.125, 2.265625, 0.6875, 1.390625, -0.015625, 0.984375, -0.21875, -0.890625, -0.328125, -0.40625, 2.640625, -2.234375, 2.125, -2.59375, 2.109375, 0.328125, -0.96875, 0.140625, -0.625, 0.765625, -0.8125, -0.4375, -1.546875, -0.453125, 0.03125, -0.078125, 0.40625, 0.4375, 2.234375, -3.21875, 0.5625, -3.78125, 1.421875, -0.234375, 0.21875, 0.640625, 1.5, 0.890625, 0.46875, -0.015625, 0.15625, 0.515625, -0.171875, 0.59375, 0.421875, 1.0, -0.734375, 0.578125, -1.25, 1.0, 0.296875, 0.109375, 0.234375, 0.015625, -0.3125, -0.21875, -0.65625, -0.796875, -0.28125, 0.65625, -0.09375, 0.40625, -0.015625, 0.09375, -1.375, 0.1875, -1.359375, 0.84375, 0.0],
+        [-1.125, -0.125])?
+    v_check_conv2d("conv_g2c_c", Shape.d4(1, 4, 4, 4), Shape.d4(2, 2, 3, 3), 1, 1, 1, 1, 1, 1, 2, true, 5,
+        [-0.53125, -0.921875, 1.5625, -0.515625, 2.203125, -1.515625, 2.046875, 2.6875, 2.6875, 2.046875, -1.515625, 2.203125, -0.515625, 1.5625, -0.921875, -0.53125, 2.53125, -1.90625, 1.25, -0.78125, 0.4375, -0.75, -0.9375, 0.203125, -1.5, 0.875, -2.578125, 1.578125, -1.921875, 2.265625, -2.21875, 2.171875],
+        [-0.640625, 0.40625, 0.734375, 1.4375, 0.0, -1.28125, -2.296875, 1.15625, -0.03125, 0.890625, 0.46875, -1.1875, -0.546875, 0.765625, 1.03125, 0.0, 0.109375, -1.171875, -1.734375, -0.328125, 0.328125, 1.453125, 1.28125, -1.25, -1.1875, 0.46875, 0.890625, -0.03125, 0.453125, -2.109375, -0.953125, 0.1875, -1.265625, -0.375, -1.71875, 0.671875, 0.078125, 1.609375, 0.90625, -1.765625, -1.671875, 0.875, 1.359375, -0.625, 0.234375, -1.421875, 0.140625, 0.34375, 0.09375, -1.171875, -0.828125, -1.890625, 0.046875, 0.03125, 0.96875, 0.59375, 0.078125, -2.453125, 1.453125, 1.578125, 0.703125, 0.390625, -1.40625, -0.453125],
+        [1.5, -1.125, -0.90625, -1.234375, 0.578125, -0.25, -1.734375, 1.328125, -0.671875, 0.40625, 1.84375, -1.0, -1.609375, -1.078125, 1.5, 0.28125, 0.03125, 0.265625, -0.21875, 2.0, -0.734375, -2.046875, -1.859375, 0.171875, -0.9375, 0.78125, -0.953125, 1.6875, -0.828125, 1.875, 1.578125, -1.25, 0.578125, 0.21875, -0.671875, -0.578125],
+        [-2.25, 1.5])?
+    v_check_conv2d("conv_gc_2c", Shape.d4(1, 2, 4, 4), Shape.d4(4, 1, 3, 3), 1, 1, 1, 1, 1, 1, 2, true, 6,
+        [0.15625, -0.171875, 2.4375, -0.640625, -1.28125, 0.5, 0.375, 2.328125, 0.203125, 0.296875, -1.3125, -0.875, 0.109375, 0.640625, 1.015625, -0.328125, -0.5625, -1.140625, 1.78125, -1.140625, 0.609375, 0.203125, -2.171875, 1.859375, -1.296875, 1.6875, -2.171875, -1.28125, 0.203125, -1.203125, 1.8125, -0.546875, 0.03125, 0.078125, -1.1875, -1.078125, -2.21875, 1.03125, -0.625, -1.6875, -1.984375, -2.328125, 1.0625, -0.203125, 0.84375, -1.640625, -1.875, 0.53125, 0.90625, 0.984375, 0.03125, 0.015625, -0.640625, 0.546875, 2.28125, -0.8125, 1.25, -1.125, 0.609375, 2.328125, 0.9375, 1.25, -0.796875, -0.484375],
+        [0.5625, 0.90625, 0.046875, -1.484375, -0.703125, -1.59375, 1.34375, 0.21875, 1.125, 0.0625, 1.21875, 0.484375, -2.140625, -0.921875, 0.90625, 0.84375, -2.453125, 1.390625, 2.453125, 1.078125, -0.015625, 1.25, -0.140625, -1.078125, -0.34375, 0.4375, -1.84375, 1.53125, -0.3125, -0.90625, -0.71875, -0.125],
+        [1.15625, 0.40625, -2.21875, -1.6875, -1.109375, 0.21875, 0.4375, 0.609375, 1.625, 0.15625, -0.578125, 1.609375, -1.921875, 1.78125, 0.484375, 1.53125, 1.328125, -1.953125, 0.171875, -0.359375, 0.140625, -0.21875, 2.46875, -0.484375, -2.015625, -1.125, 1.921875, 0.125, -1.65625, 1.953125, 1.609375, -1.6875, 0.0625, 0.328125, 0.765625, -2.1875],
+        [-1.875, 0.625, 0.75, -1.5])?
+    v_check_conv2d("conv_dil22", Shape.d4(1, 2, 5, 5), Shape.d4(2, 2, 2, 2), 1, 1, 1, 1, 2, 2, 1, true, 7,
+        [1.203125, -0.640625, 0.671875, 0.5, 0.3125, 1.34375, 0.234375, 0.234375, 2.015625, -0.6875, -0.125, 0.234375, -1.84375, 2.3125, -0.40625, -0.40625, 2.3125, -1.84375, 0.234375, -0.125, 0.171875, 1.71875, 0.109375, 0.875, 0.78125, -1.359375, 1.078125, -0.125, 1.046875, 0.375, -0.171875, 0.28125, 1.71875, -4.265625, 0.609375, 0.71875, 0.046875, 1.484375, -2.125, 0.375, 0.71875, -1.96875, 1.25, 1.796875, 0.140625, 0.015625, -0.296875, -0.921875, 0.828125, -0.46875],
+        [-0.828125, 0.390625, -1.796875, -1.609375, -0.78125, -1.125, -1.421875, -1.203125, -1.28125, -0.59375, 1.328125, 1.15625, 2.265625, 2.484375, 1.3125, 1.40625, 1.953125, 2.171875, 0.3125, 0.25, -0.40625, -1.09375, -1.0625, -1.03125, -0.46875, -0.4375, -0.3125, -1.328125, -1.453125, -0.703125, -0.5, 0.25, 0.109375, 1.15625, -0.4375, -0.359375, -1.046875, 1.1875, 1.046875, 1.390625, -0.515625, 0.921875, 0.78125, 0.046875, 0.25, 0.171875, 0.0625, 0.046875, 0.03125, -0.46875],
+        [0.359375, -2.65625, -1.03125, 3.09375, -0.890625, 0.4375, 0.734375, -1.1875, -1.609375, 2.3125, -0.671875, -0.890625, -2.5, -1.65625, 1.453125, 0.828125],
+        [-0.375, -4.875])?
+    v_check_conv2d("conv_dil23_dw", Shape.d4(1, 2, 5, 6), Shape.d4(2, 1, 2, 2), 1, 1, 1, 1, 2, 3, 2, false, 8,
+        [-0.421875, -0.171875, 0.203125, 0.28125, -0.046875, 0.484375, -0.28125, -0.28125, 0.90625, -0.03125, 0.421875, -0.28125, -0.28125, 0.609375, 0.03125, 0.0625, -0.28125, -0.28125, -0.28125, 0.09375, -0.09375, 0.390625, 0.015625, -0.359375, 0.328125, 0.0, -1.4375, 1.40625, 0.09375, -0.75, 0.40625, 0.578125, 0.984375, 0.796875, 0.125, 0.375, 0.640625, -3.109375, 0.859375, 0.21875, 0.34375, 0.703125, -3.046875, 0.921875, 0.3125, -0.4375, 0.453125, 1.578125, -0.859375, 0.15625],
+        [0.140625, 0.140625, 0.1875, 0.1875, 0.046875, 0.046875, 0.09375, 0.09375, 0.0, 0.0, -0.09375, -0.09375, 0.09375, 0.09375, 0.0, 0.0, -0.09375, -0.09375, 0.09375, 0.09375, 0.0, 0.0, -0.09375, -0.09375, -0.046875, -0.046875, -0.1875, -0.1875, -0.140625, -0.140625, -0.234375, -0.234375, -0.5625, -0.5625, -0.328125, -0.328125, 0.140625, 0.140625, 0.09375, 0.09375, -0.046875, -0.046875, 0.140625, 0.140625, 0.09375, 0.09375, -0.046875, -0.046875, 0.140625, 0.140625, 0.09375, 0.09375, -0.046875, -0.046875, 0.375, 0.375, 0.65625, 0.65625, 0.28125, 0.28125],
+        [0.84375, -0.140625, 1.453125, -0.421875, -1.453125, 0.234375, -0.84375, 0.84375],
+        [])?
+    v_check_conv2d("conv_dil23_dns", Shape.d4(1, 2, 5, 6), Shape.d4(2, 2, 2, 2), 1, 1, 1, 1, 2, 3, 1, true, 10,
+        [1.53125, -0.03125, 0.203125, 1.921875, 0.90625, 0.828125, 0.671875, 1.140625, 0.125, 1.0625, 0.75, 0.515625, 0.984375, 1.453125, 0.984375, 0.671875, 0.359375, 0.828125, -0.1875, 0.90625, -0.03125, 1.296875, 1.53125, 0.28125, 0.828125, 1.53125, -0.03125, 0.203125, 1.921875, 0.90625, 0.828125, 0.671875, 1.140625, 0.125, 1.0625, 0.75, 0.515625, 0.984375, 1.453125, 0.984375, 0.671875, 0.359375, 0.828125, -0.1875, 0.90625, -0.03125, 1.296875, 1.53125, 0.28125, 0.828125],
+        [-0.859375, -0.546875, 0.078125, -0.78125, -0.546875, -0.234375, 1.25, 0.390625, 0.15625, 1.40625, 0.390625, -0.46875, -1.5625, -0.9375, 0.46875, -1.25, -0.9375, -0.3125, 1.5625, -0.78125, 0.78125, 2.03125, -0.78125, -0.15625, -0.703125, -0.390625, 0.390625, -0.46875, -0.390625, -0.078125, -0.859375, -0.546875, 0.078125, -0.78125, -0.546875, -0.234375, 1.25, 0.390625, 0.15625, 1.40625, 0.390625, -0.46875, -1.5625, -0.9375, 0.46875, -1.25, -0.9375, -0.3125, 1.5625, -0.78125, 0.78125, 2.03125, -0.78125, -0.15625, -0.703125, -0.390625, 0.390625, -0.46875, -0.390625, -0.078125],
+        [1.1875, -1.46875, -1.015625, -1.359375, -1.4375, -0.5, 0.375, -2.3125, 0.234375, -0.59375, 0.546875, -0.34375, 0.390625, 1.078125, 0.859375, 1.1875],
+        [0.375, 2.25])?
+    v_check_conv2d("conv_nobias", Shape.d4(1, 2, 4, 4), Shape.d4(2, 2, 3, 3), 1, 1, 0, 0, 1, 1, 1, false, 9,
+        [0.0, 1.765625, 2.90625, 0.21875, -0.875, -0.8125, 1.453125, 2.109375],
+        [0.625, 1.171875, 0.765625, 0.296875, 0.015625, 0.015625, -0.328125, -0.265625, -0.40625, -1.015625, -1.359375, -0.875, 0.234375, 0.4375, 0.5, 0.1875, -1.0625, -2.484375, -2.890625, -1.671875, 0.875, 2.5, 3.484375, 1.625, -0.875, -0.125, 1.390625, 0.75, -0.140625, -0.0625, 0.0, 0.0625],
+        [-0.796875, -0.4375, 1.109375, -1.140625, 0.703125, 1.953125, -1.484375, 0.359375, 1.609375, -2.171875, -0.328125, 0.921875, -0.4375, 1.109375, 0.578125, 0.703125, 1.953125, 0.234375, 0.1875, -2.1875, -2.1875, 0.1875, 0.484375, 0.1875, 0.1875, 0.484375, 0.1875, 0.1875, 0.484375, 0.1875, -2.1875, -2.1875, 0.1875, 0.484375, 0.1875, 0.1875],
+        [])?
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pool2d & Pool2dBackward (Avg & Max, ceil_mode, count_include_pad, ties)
+// ---------------------------------------------------------------------------
+
+priv fn v_check_avgpool2d(
+    label: str,
+    ih: u64,
+    iw: u64,
+    k: u32,
+    s: u32,
+    p: u32,
+    cip: bool,
+    cm: bool,
+    exp_oh: u64,
+    exp_ow: u64,
+    exp_y: [f64],
+    exp_dx: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d4(1, 1, ih, iw))
+    let y = g.pool2d(x, Pool2dAttr {
+        kind: .Avg
+        kernel_h: k
+        kernel_w: k
+        stride_h: s
+        stride_w: s
+        pad_h: p
+        pad_w: p
+        ceil_mode: cm
+        count_include_pad: cip
+    })
+    assert g.shape_of(y) == Shape.d4(1, 1, exp_oh, exp_ow)
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(x, v_dyadic(ih * iw, 5, 2, 23, 11, 0.25))
+    env.set_tensor(dy_in, v_dyadic(exp_oh * exp_ow, 7, 1, 17, 8, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-12, 1.0e-12)
+    let dg = grad(g, loss, [x], DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, ih * iw)?, exp_dx, 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("${label}_fd", g, loss, x, env, 1.0e-5)
+}
+
+priv fn v_check_maxpool2d(
+    label: str,
+    ih: u64,
+    iw: u64,
+    k: u32,
+    s: u32,
+    p: u32,
+    cm: bool,
+    exp_oh: u64,
+    exp_ow: u64,
+    exp_y: [f64],
+    exp_idx: [f64],
+    exp_dx: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d4(1, 1, ih, iw))
+    let y = g.pool2d(x, Pool2dAttr {
+        kind: .Max
+        kernel_h: k
+        kernel_w: k
+        stride_h: s
+        stride_w: s
+        pad_h: p
+        pad_w: p
+        ceil_mode: cm
+        count_include_pad: false
+    })
+    let idx = g.tuple_get(y, 1)
+    assert g.shape_of(y) == Shape.d4(1, 1, exp_oh, exp_ow)
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    let xv: Vec<f64> = []
+    for i in 0..(ih * iw) {
+        let r = ((i * 5 + 1) % 29).to_i64() - 30
+        xv.push(r.to_f64() * 0.25 + i.to_f64() * 0.0078125)
+    }
+    env.set_tensor(x, xv)
+    env.set_tensor(dy_in, v_dyadic(exp_oh * exp_ow, 7, 3, 19, 9, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-12, 1.0e-12)
+    v_assert_vec_close("${label}_idx", res.get_cloned(idx)?, exp_idx, 0.0, 0.0)
+    let dg = grad(g, loss, [x], DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, ih * iw)?, exp_dx, 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("${label}_fd", g, loss, x, env, 1.0e-5)
+}
+
+test "vision: pool2d avg and max pytorch golden ties neginf and fd" {
+    v_check_avgpool2d("avg_4_k3s2p1_cip1_cm1", 4, 4, 3, 2, 1, true, true, 3, 3,
+        [-0.25, -0.0833333333333333, 0.375, 0.472222222222222, -0.611111111111111, 0.0, 0.625, -0.0416666666666667, -0.1875],
+        [-0.194444444444444, -0.194444444444444, 0.0, 0.291666666666667, -0.277777777777778, -0.166666666666667, 0.111111111111111, 0.152777777777778, -0.0833333333333333, 0.0277777777777778, 0.111111111111111, -0.138888888888889, -0.0416666666666667, 0.402777777777778, 0.444444444444444, 0.0694444444444444])?
+    v_check_avgpool2d("avg_4_k3s2p1_cip1_cm0", 4, 4, 3, 2, 1, true, false, 2, 2,
+        [-0.25, -0.0833333333333333, 0.472222222222222, -0.611111111111111],
+        [-0.194444444444444, -0.194444444444444, 0.0, 0.0, 0.0, -0.0833333333333333, -0.0833333333333333, -0.0833333333333333, 0.194444444444444, 0.111111111111111, -0.0833333333333333, -0.0833333333333333, 0.194444444444444, 0.111111111111111, -0.0833333333333333, -0.0833333333333333])?
+    v_check_avgpool2d("avg_4_k3s2p1_cip0_cm1", 4, 4, 3, 2, 1, false, true, 3, 3,
+        [-0.5625, -0.125, 1.125, 0.708333333333333, -0.611111111111111, 0.0, 1.875, -0.0833333333333333, -0.75],
+        [-0.4375, -0.4375, 0.0, 0.875, -0.5625, -0.451388888888889, 0.111111111111111, 0.486111111111111, -0.125, -0.0138888888888889, 0.111111111111111, -0.388888888888889, 0.0, 0.777777777777778, 0.777777777777778, -0.222222222222222])?
+    v_check_avgpool2d("avg_4_k3s2p1_cip0_cm0", 4, 4, 3, 2, 1, false, false, 2, 2,
+        [-0.5625, -0.125, 0.708333333333333, -0.611111111111111],
+        [-0.4375, -0.4375, 0.0, 0.0, -0.145833333333333, -0.229166666666667, -0.0833333333333333, -0.0833333333333333, 0.291666666666667, 0.208333333333333, -0.0833333333333333, -0.0833333333333333, 0.291666666666667, 0.208333333333333, -0.0833333333333333, -0.0833333333333333])?
+    v_check_avgpool2d("avg_5_k3s2p1_cip1_cm1", 5, 5, 3, 2, 1, true, true, 3, 3,
+        [-0.611111111111111, 0.333333333333333, 0.416666666666667, -0.416666666666667, 0.611111111111111, -0.472222222222222, 0.0555555555555556, 0.0555555555555556, -0.833333333333333],
+        [-0.194444444444444, -0.194444444444444, 0.0, 0.194444444444444, 0.194444444444444, -0.277777777777778, -0.166666666666667, 0.111111111111111, 0.138888888888889, 0.0277777777777778, -0.0833333333333333, 0.0277777777777778, 0.111111111111111, -0.0555555555555556, -0.166666666666667, -0.0555555555555556, 0.277777777777778, 0.333333333333333, 0.111111111111111, -0.222222222222222, 0.0277777777777778, 0.25, 0.222222222222222, 0.166666666666667, -0.0555555555555556])?
+    v_check_avgpool2d("avg_5_k3s2p1_cip1_cm0", 5, 5, 3, 2, 1, true, false, 3, 3,
+        [-0.611111111111111, 0.333333333333333, 0.416666666666667, -0.416666666666667, 0.611111111111111, -0.472222222222222, 0.0555555555555556, 0.0555555555555556, -0.833333333333333],
+        [-0.194444444444444, -0.194444444444444, 0.0, 0.194444444444444, 0.194444444444444, -0.277777777777778, -0.166666666666667, 0.111111111111111, 0.138888888888889, 0.0277777777777778, -0.0833333333333333, 0.0277777777777778, 0.111111111111111, -0.0555555555555556, -0.166666666666667, -0.0555555555555556, 0.277777777777778, 0.333333333333333, 0.111111111111111, -0.222222222222222, 0.0277777777777778, 0.25, 0.222222222222222, 0.166666666666667, -0.0555555555555556])?
+    v_check_avgpool2d("avg_5_k3s2p1_cip0_cm1", 5, 5, 3, 2, 1, false, true, 3, 3,
+        [-1.375, 0.5, 0.9375, -0.625, 0.611111111111111, -0.708333333333333, 0.125, 0.0833333333333333, -1.875],
+        [-0.4375, -0.4375, 0.0, 0.4375, 0.4375, -0.5625, -0.451388888888889, 0.111111111111111, 0.298611111111111, 0.1875, -0.125, -0.0138888888888889, 0.111111111111111, -0.138888888888889, -0.25, -0.0625, 0.381944444444444, 0.444444444444444, 0.0694444444444444, -0.375, 0.0625, 0.395833333333333, 0.333333333333333, 0.208333333333333, -0.125])?
+    v_check_avgpool2d("avg_5_k3s2p1_cip0_cm0", 5, 5, 3, 2, 1, false, false, 3, 3,
+        [-1.375, 0.5, 0.9375, -0.625, 0.611111111111111, -0.708333333333333, 0.125, 0.0833333333333333, -1.875],
+        [-0.4375, -0.4375, 0.0, 0.4375, 0.4375, -0.5625, -0.451388888888889, 0.111111111111111, 0.298611111111111, 0.1875, -0.125, -0.0138888888888889, 0.111111111111111, -0.138888888888889, -0.25, -0.0625, 0.381944444444444, 0.444444444444444, 0.0694444444444444, -0.375, 0.0625, 0.395833333333333, 0.333333333333333, 0.208333333333333, -0.125])?
+    v_check_avgpool2d("avg_5_k2s2p1_cip1_cm1", 5, 5, 2, 2, 1, true, true, 3, 3,
+        [-0.5625, -0.1875, 1.0625, -0.75, 0.375, 0.0, -0.25, 1.375, -1.875],
+        [-0.4375, 0.0, 0.0, 0.4375, 0.4375, -0.1875, 0.25, 0.25, -0.375, -0.375, -0.1875, 0.25, 0.25, -0.375, -0.375, 0.0625, 0.5, 0.5, -0.125, -0.125, 0.0625, 0.5, 0.5, -0.125, -0.125])?
+    v_check_avgpool2d("avg_5_k2s2p1_cip1_cm0", 5, 5, 2, 2, 1, true, false, 3, 3,
+        [-0.5625, -0.1875, 1.0625, -0.75, 0.375, 0.0, -0.25, 1.375, -1.875],
+        [-0.4375, 0.0, 0.0, 0.4375, 0.4375, -0.1875, 0.25, 0.25, -0.375, -0.375, -0.1875, 0.25, 0.25, -0.375, -0.375, 0.0625, 0.5, 0.5, -0.125, -0.125, 0.0625, 0.5, 0.5, -0.125, -0.125])?
+    v_check_avgpool2d("avg_5_k2s2p1_cip0_cm1", 5, 5, 2, 2, 1, false, true, 3, 3,
+        [-2.25, -0.375, 2.125, -1.5, 0.375, 0.0, -0.5, 1.375, -1.875],
+        [-1.75, 0.0, 0.0, 0.875, 0.875, -0.375, 0.25, 0.25, -0.375, -0.375, -0.375, 0.25, 0.25, -0.375, -0.375, 0.125, 0.5, 0.5, -0.125, -0.125, 0.125, 0.5, 0.5, -0.125, -0.125])?
+    v_check_avgpool2d("avg_5_k2s2p1_cip0_cm0", 5, 5, 2, 2, 1, false, false, 3, 3,
+        [-2.25, -0.375, 2.125, -1.5, 0.375, 0.0, -0.5, 1.375, -1.875],
+        [-1.75, 0.0, 0.0, 0.875, 0.875, -0.375, 0.25, 0.25, -0.375, -0.375, -0.375, 0.25, 0.25, -0.375, -0.375, 0.125, 0.5, 0.5, -0.125, -0.125, 0.125, 0.5, 0.5, -0.125, -0.125])?
+    v_check_avgpool2d("avg_4_k2s2p1_cip1_cm1", 4, 4, 2, 2, 1, true, true, 3, 3,
+        [-0.5625, -0.1875, 0.375, 1.1875, -1.5, 0.1875, 0.3125, 0.125, -0.1875],
+        [-0.4375, 0.0, 0.0, 0.4375, -0.1875, 0.25, 0.25, -0.375, -0.1875, 0.25, 0.25, -0.375, 0.0625, 0.5, 0.5, -0.125])?
+    v_check_avgpool2d("avg_4_k2s2p1_cip1_cm0", 4, 4, 2, 2, 1, true, false, 3, 3,
+        [-0.5625, -0.1875, 0.375, 1.1875, -1.5, 0.1875, 0.3125, 0.125, -0.1875],
+        [-0.4375, 0.0, 0.0, 0.4375, -0.1875, 0.25, 0.25, -0.375, -0.1875, 0.25, 0.25, -0.375, 0.0625, 0.5, 0.5, -0.125])?
+    v_check_avgpool2d("avg_4_k2s2p1_cip0_cm1", 4, 4, 2, 2, 1, false, true, 3, 3,
+        [-2.25, -0.375, 1.5, 2.375, -1.5, 0.375, 1.25, 0.25, -0.75],
+        [-1.75, 0.0, 0.0, 1.75, -0.375, 0.25, 0.25, -0.75, -0.375, 0.25, 0.25, -0.75, 0.25, 1.0, 1.0, -0.5])?
+    v_check_avgpool2d("avg_4_k2s2p1_cip0_cm0", 4, 4, 2, 2, 1, false, false, 3, 3,
+        [-2.25, -0.375, 1.5, 2.375, -1.5, 0.375, 1.25, 0.25, -0.75],
+        [-1.75, 0.0, 0.0, 1.75, -0.375, 0.25, 0.25, -0.75, -0.375, 0.25, 0.25, -0.75, 0.25, 1.0, 1.0, -0.5])?
+    v_check_maxpool2d("max_4_k2s2p1_cm0", 4, 4, 2, 2, 1, false, 3, 3,
+        [-7.25, -4.734375, -3.4765625, -2.21875, -0.9609375, -0.6640625, -6.65625, -4.140625, -2.8828125],
+        [0.0, 2.0, 3.0, 4.0, 5.0, 11.0, 12.0, 14.0, 15.0],
+        [-1.5, 0.0, 0.25, 2.0, -1.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, -2.25, -0.5, 0.0, 1.25, -1.75])?
+    v_check_maxpool2d("max_4_k2s2p1_cm1", 4, 4, 2, 2, 1, true, 3, 3,
+        [-7.25, -4.734375, -3.4765625, -2.21875, -0.9609375, -0.6640625, -6.65625, -4.140625, -2.8828125],
+        [0.0, 2.0, 3.0, 4.0, 5.0, 11.0, 12.0, 14.0, 15.0],
+        [-1.5, 0.0, 0.25, 2.0, -1.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, -2.25, -0.5, 0.0, 1.25, -1.75])?
+    v_check_maxpool2d("max_5_k2s2p1_cm1", 5, 5, 2, 2, 1, true, 3, 3,
+        [-7.25, -4.734375, -2.21875, -0.9609375, -0.6640625, -3.1796875, -2.8828125, -0.3671875, -5.1015625],
+        [0.0, 2.0, 4.0, 5.0, 11.0, 9.0, 15.0, 17.0, 19.0],
+        [-1.5, 0.0, 0.25, 0.0, 2.0, -1.0, 0.0, 0.0, 0.0, -2.25, 0.0, 0.75, 0.0, 0.0, 0.0, -0.5, 0.0, 1.25, 0.0, -1.75, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_maxpool2d("max_5_k3s2p1_cm0", 5, 5, 3, 2, 1, false, 3, 3,
+        [-0.9609375, -3.4765625, -2.21875, -0.6640625, -0.3671875, -3.1796875, -1.625, -0.3671875, -5.1015625],
+        [5.0, 3.0, 4.0, 11.0, 17.0, 9.0, 16.0, 17.0, 19.0],
+        [0.0, 0.0, 0.0, 0.25, 2.0, -1.5, 0.0, 0.0, 0.0, -2.25, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -0.5, 2.0, 0.0, -1.75, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_maxpool2d("max_5_k3s2p1_cm1", 5, 5, 3, 2, 1, true, 3, 3,
+        [-0.9609375, -3.4765625, -2.21875, -0.6640625, -0.3671875, -3.1796875, -1.625, -0.3671875, -5.1015625],
+        [5.0, 3.0, 4.0, 11.0, 17.0, 9.0, 16.0, 17.0, 19.0],
+        [0.0, 0.0, 0.0, 0.25, 2.0, -1.5, 0.0, 0.0, 0.0, -2.25, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -0.5, 2.0, 0.0, -1.75, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_maxpool2d("max_4_k3s2p1_cm1", 4, 4, 3, 2, 1, true, 3, 3,
+        [-0.9609375, -0.9609375, -3.4765625, -0.9609375, -0.6640625, -0.6640625, -5.3984375, -2.8828125, -2.8828125],
+        [5.0, 5.0, 3.0, 5.0, 11.0, 11.0, 13.0, 15.0, 15.0],
+        [0.0, 0.0, 0.0, 2.0, 0.0, -2.25, 0.0, 0.0, 0.0, 0.0, 0.0, -1.5, 0.0, -0.5, 0.0, -0.5])?
+    v_check_maxpool2d("max_5_k3s3p1_cm1", 5, 5, 3, 3, 1, true, 2, 2,
+        [-0.9609375, -2.21875, -0.6640625, -0.3671875],
+        [5.0, 4.0, 11.0, 17.0],
+        [0.0, 0.0, 0.0, 0.0, 0.25, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_maxpool2d("max_6_k3s2p1_cm1", 6, 6, 3, 2, 1, true, 4, 4,
+        [-5.6953125, -3.1796875, -0.6640625, -0.6640625, -5.1015625, -2.5859375, -0.3671875, -0.3671875, -4.5078125, -1.9921875, -0.734375, -6.7265625, -4.5078125, -1.9921875, -0.734375, -6.7265625],
+        [7.0, 9.0, 11.0, 11.0, 19.0, 21.0, 17.0, 17.0, 31.0, 33.0, 34.0, 35.0, 31.0, 33.0, 34.0, 35.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.5, 0.0, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75, 0.0, 0.75, 0.0, -2.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.25, 0.0, 2.25, 1.0, -0.25])?
+
+    // Tie-breaking + negative + -Inf (including an all-(-Inf) bottom-right tile!)
+    let gt = Graph.new("maxp_tie")
+    let xt = gt.input("x", .F32, Shape.d4(1, 1, 4, 4))
+    let yt = gt.max_pool2d(xt, 2, 2, 2, 2, 0, 0)
+    let it = gt.tuple_get(yt, 1)
+    let (lt, wt) = v_dot_loss(mut gt, yt)
+    v_assert_ir_ok("maxp_tie", gt)
+    let ni = v_neg_inf()
+    let et = EvalEnv.new()
+    et.set_tensor(xt, [-5.0, -2.0, -2.0, -3.0, -2.0, -4.0, -2.0, -1.0, ni, ni, ni, ni, ni, -9.0, ni, ni])
+    et.set_tensor(wt, [1.5, -2.0, 3.0, 4.0])
+    let rt = eval_graph_cpu_f64(gt, et)?
+    v_assert_vec_close("maxp_tie_y", rt.get_cloned(yt)?, [-2.0, -1.0, -9.0, f64_from_bits(0xFFF0_0000_0000_0000)], 0.0, 0.0)
+    v_assert_vec_close("maxp_tie_idx", rt.get_cloned(it)?, [1.0, 7.0, 13.0, 10.0], 0.0, 0.0)
+    let dgt = grad(gt, lt, [xt], DiffConfig.default())?
+    let drt = eval_graph_cpu_f64(dgt.graph, et)?
+    v_assert_vec_close("maxp_tie_dx", v_get_grad_or_zeros(dgt, drt, xt, 16)?, [0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 4.0, 0.0, 0.0, 3.0, 0.0, 0.0], 0.0, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Resize2d & Resize2dBackward
+// ---------------------------------------------------------------------------
+
+priv fn v_check_resize2d(
+    label: str,
+    mode: InterpMode,
+    ac: bool,
+    ih: u64,
+    iw: u64,
+    oh: u64,
+    ow: u64,
+    exp_y: [f64],
+    exp_dx: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d4(1, 1, ih, iw))
+    let y = g.resize2d(x, Resize2dAttr { mode, out_h: oh.to_u32(), out_w: ow.to_u32(), align_corners: ac })
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(x, v_dyadic(ih * iw, 5, 3, 23, 11, 0.25))
+    env.set_tensor(dy_in, v_dyadic(oh * ow, 7, 1, 19, 9, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-12, 1.0e-12)
+    let dg = grad(g, loss, [x], DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, ih * iw)?, exp_dx, 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("${label}_fd", g, loss, x, env, 1.0e-5)
+}
+
+test "vision: resize2d all modes pytorch golden and fd" {
+    v_check_resize2d("rsz_up_nearest_ac0", .Nearest, false, 3, 4, 7, 9,
+        [-2.0, -2.0, -2.0, -0.75, -0.75, 0.5, 0.5, 1.75, 1.75, -2.0, -2.0, -2.0, -0.75, -0.75, 0.5, 0.5, 1.75, 1.75, -2.0, -2.0, -2.0, -0.75, -0.75, 0.5, 0.5, 1.75, 1.75, -2.75, -2.75, -2.75, -1.5, -1.5, -0.25, -0.25, 1.0, 1.0, -2.75, -2.75, -2.75, -1.5, -1.5, -0.25, -0.25, 1.0, 1.0, 2.25, 2.25, 2.25, -2.25, -2.25, -1.0, -1.0, 0.25, 0.25, 2.25, 2.25, 2.25, -2.25, -2.25, -1.0, -1.0, 0.25, 0.25],
+        [-3.0, 0.5, 2.5, -0.25, -3.25, -0.5, -0.75, 3.75, 0.5, -2.75, 1.75, 1.5])?
+    v_check_resize2d("rsz_up_nearest_ac1", .Nearest, true, 3, 4, 7, 9,
+        [-2.0, -2.0, -2.0, -0.75, -0.75, 0.5, 0.5, 1.75, 1.75, -2.0, -2.0, -2.0, -0.75, -0.75, 0.5, 0.5, 1.75, 1.75, -2.0, -2.0, -2.0, -0.75, -0.75, 0.5, 0.5, 1.75, 1.75, -2.75, -2.75, -2.75, -1.5, -1.5, -0.25, -0.25, 1.0, 1.0, -2.75, -2.75, -2.75, -1.5, -1.5, -0.25, -0.25, 1.0, 1.0, 2.25, 2.25, 2.25, -2.25, -2.25, -1.0, -1.0, 0.25, 0.25, 2.25, 2.25, 2.25, -2.25, -2.25, -1.0, -1.0, 0.25, 0.25],
+        [-3.0, 0.5, 2.5, -0.25, -3.25, -0.5, -0.75, 3.75, 0.5, -2.75, 1.75, 1.5])?
+    v_check_resize2d("rsz_up_bilinear_ac0", .Bilinear, false, 3, 4, 7, 9,
+        [-2.0, -1.79166666666667, -1.23611111111111, -0.680555555555556, -0.125, 0.430555555555555, 0.986111111111111, 1.54166666666667, 1.75, -2.10714285714286, -1.89880952380952, -1.34325396825397, -0.787698412698413, -0.232142857142857, 0.323412698412698, 0.878968253968254, 1.43452380952381, 1.64285714285714, -2.42857142857143, -2.2202380952381, -1.66468253968254, -1.10912698412698, -0.553571428571428, 0.0019841269841267, 0.557539682539682, 1.11309523809524, 1.32142857142857, -2.75, -2.54166666666667, -1.98611111111111, -1.43055555555556, -0.875, -0.319444444444445, 0.236111111111111, 0.791666666666666, 1.0, -0.607142857142858, -0.80952380952381, -1.34920634920635, -1.75198412698413, -1.19642857142857, -0.640873015873016, -0.0853174603174602, 0.470238095238095, 0.678571428571429, 1.53571428571428, 0.922619047619047, -0.712301587301587, -2.0734126984127, -1.51785714285714, -0.962301587301588, -0.406746031746032, 0.148809523809524, 0.357142857142857, 2.25, 1.5, -0.5, -2.18055555555556, -1.625, -1.06944444444444, -0.513888888888889, 0.0416666666666663, 0.25],
+        [-2.07142857142857, -0.26984126984127, 2.03373015873016, -0.585317460317461, -3.22222222222222, -1.18253968253968, 1.18253968253968, 3.22222222222222, 0.58531746031746, -2.03373015873016, 0.26984126984127, 2.07142857142857])?
+    v_check_resize2d("rsz_up_bilinear_ac1", .Bilinear, true, 3, 4, 7, 9,
+        [-2.0, -1.53125, -1.0625, -0.59375, -0.125, 0.34375, 0.8125, 1.28125, 1.75, -2.25, -1.78125, -1.3125, -0.84375, -0.375, 0.09375, 0.5625, 1.03125, 1.5, -2.5, -2.03125, -1.5625, -1.09375, -0.625, -0.15625, 0.3125, 0.78125, 1.25, -2.75, -2.28125, -1.8125, -1.34375, -0.875, -0.40625, 0.0625, 0.53125, 1.0, -1.08333333333333, -1.33333333333333, -1.58333333333333, -1.59375, -1.125, -0.65625, -0.1875, 0.28125, 0.75, 0.583333333333333, -0.385416666666667, -1.35416666666667, -1.84375, -1.375, -0.90625, -0.4375, 0.0312500000000001, 0.5, 2.25, 0.5625, -1.125, -2.09375, -1.625, -1.15625, -0.6875, -0.21875, 0.25],
+        [-1.98958333333333, -0.104166666666667, 2.14583333333333, -1.30208333333333, -3.1875, -1.6875, 1.6875, 3.1875, 1.30208333333333, -2.14583333333333, 0.104166666666667, 1.98958333333333])?
+    v_check_resize2d("rsz_up_bicubic_ac0", .Bicubic, false, 3, 4, 7, 9,
+        [-2.05383753479346, -1.76030615619264, -1.27376637567137, -0.569408951117191, -0.043002915451895, 0.483403120213398, 1.18776054476758, 1.67430032528885, 1.96783170388967, -2.30037332668958, -1.98781769652305, -1.46500798474887, -0.729506149718854, -0.198831541545191, 0.32066716769747, 1.02485967013201, 1.51139945065328, 1.8049308292541, -3.1613279515951, -2.71560256046863, -1.93890332992397, -0.985390621563146, -0.424836005830903, 0.0463114184533289, 0.749349466050382, 1.23588924657165, 1.52942062517247, -2.88583461934156, -2.59230324074074, -2.10576346021948, -1.4014060356653, -0.875, -0.348593964334707, 0.355763460219478, 0.842303240740741, 1.13583461934156, -0.603103272834711, -0.918347944336467, -1.59244596390879, -1.88470967458118, -1.49489795918367, -0.747457477994138, -0.0378225456114247, 0.448717234909838, 0.74224861351066, 2.04860862720309, 1.06751515090163, -0.876030462523046, -2.25834853984951, -2.0179368622449, -1.02873995626322, -0.313332749693058, 0.173207030828205, 0.466738409429026, 3.35396518891948, 2.03889040735342, -0.541393999178155, -2.47046950485809, -2.30499498906706, -1.1945361303325, -0.476233624328627, 0.0103061561926367, 0.303837534793458],
+        [-2.45981467984019, 0.0138038423776314, 2.6655962585284, -1.26113061057021, -3.6475736467794, -1.04543837945966, 1.04543837945966, 3.6475736467794, 1.26113061057021, -2.6655962585284, -0.0138038423776323, 2.45981467984019])?
+    v_check_resize2d("rsz_up_bicubic_ac1", .Bicubic, true, 3, 4, 7, 9,
+        [-2.0, -1.6319580078125, -1.1650390625, -0.54248046875, -0.125, 0.29248046875, 0.9150390625, 1.3819580078125, 1.75, -2.51388888888889, -2.03073459201389, -1.43185763888889, -0.713996039496529, -0.289496527777778, 0.101311577690972, 0.720594618055555, 1.18751356336806, 1.55555555555556, -3.06944444444444, -2.47117784288194, -1.74034288194444, -0.927178276909722, -0.495659722222222, -0.131523980034722, 0.484483506944444, 0.951402452256944, 1.31944444444444, -2.75, -2.3819580078125, -1.9150390625, -1.29248046875, -0.875, -0.45751953125, 0.1650390625, 0.6319580078125, 1.0, -1.25925925925926, -1.54352032696759, -1.82436342592593, -1.74185519748264, -1.36414930555556, -0.795525444878473, -0.154405381944445, 0.312513563368056, 0.680555555555556, 0.634259259259259, -0.417417173032407, -1.57798032407407, -2.13082546657986, -1.79991319444444, -1.05347357855903, -0.390516493055556, 0.0764024522569441, 0.444444444444444, 2.25, 0.5460205078125, -1.3623046875, -2.4552001953125, -2.1640625, -1.2664794921875, -0.5849609375, -0.1180419921875, 0.25],
+        [-1.90759503399884, -0.029348867910879, 2.35358570240162, -1.48608624493634, -3.3179931640625, -2.4224853515625, 2.4224853515625, 3.3179931640625, 1.48608624493634, -2.35358570240162, 0.0293488679108802, 1.90759503399884])?
+    v_check_resize2d("rsz_dn_nearest_ac0", .Nearest, false, 7, 9, 3, 4,
+        [-2.0, 0.5, -2.75, -0.25, -2.5, 0.0, 2.5, -0.75, 2.75, -0.5, 2.0, -1.25],
+        [-2.0, 0.0, -0.25, 0.0, 1.5, 0.0, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 2.0, 0.0, -1.0, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.25, 0.0, -0.5, 0.0, 1.25, 0.0, -1.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_resize2d("rsz_dn_nearest_ac1", .Nearest, true, 7, 9, 3, 4,
+        [-2.0, 0.5, -2.75, -0.25, -2.5, 0.0, 2.5, -0.75, 2.75, -0.5, 2.0, -1.25],
+        [-2.0, 0.0, -0.25, 0.0, 1.5, 0.0, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 2.0, 0.0, -1.0, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.25, 0.0, -0.5, 0.0, 1.25, 0.0, -1.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_resize2d("rsz_dn_bilinear_ac0", .Bilinear, false, 7, 9, 3, 4,
+        [-1.38541666666667, 1.42708333333333, -1.51041666666667, 1.30208333333333, -1.96875, 0.84375, -2.09375, 0.71875, -0.395833333333333, 0.260416666666667, -0.999999999999997, 0.135416666666667],
+        [-0.25, -0.416666666666667, -0.0104166666666667, -0.0729166666666667, 0.0, 0.4375, 0.0625, -0.3125, -0.1875, -0.5, -0.833333333333333, -0.0208333333333333, -0.145833333333333, 0.0, 0.875, 0.125, -0.625, -0.375, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.09375, 0.15625, 0.25, 1.75, 0.0, -0.875, -0.125, 0.46875, 0.28125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5625, -0.937499999999999, -0.0416666666666666, -0.291666666666666, 0.0, 0.729166666666666, 0.104166666666667, -0.729166666666666, -0.4375, -0.28125, -0.468750000000001, -0.0208333333333334, -0.145833333333334, 0.0, 0.364583333333334, 0.0520833333333334, -0.364583333333334, -0.21875])?
+    v_check_resize2d("rsz_dn_bilinear_ac1", .Bilinear, true, 7, 9, 3, 4,
+        [-2.0, 1.33333333333333, -1.08333333333333, 2.25, -2.75, 0.583333333333333, -1.83333333333333, 1.5, 2.25, -0.166666666666667, 1.25, 0.75],
+        [-2.0, 0.0, -0.0833333333333334, -0.166666666666667, 0.0, 1.0, 0.5, 0.0, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.666666666666667, 1.33333333333333, 0.0, -0.666666666666667, -0.333333333333333, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.25, 0.0, -0.166666666666667, -0.333333333333333, 0.0, 0.833333333333334, 0.416666666666666, 0.0, -1.75])?
+    v_check_resize2d("rsz_dn_bicubic_ac0", .Bicubic, false, 7, 9, 3, 4,
+        [-1.48128707320602, 1.52889223451968, -1.71878842954282, 1.44425003616898, -2.0877685546875, 0.79248046875, -2.4552001953125, 0.8377685546875, -0.622228551793982, 0.185998987268518, -1.31071641710069, 0.231287073206018],
+        [-0.226888020833334, -0.471107765480324, 0.060142234519676, -0.0761289243344908, -0.0282457139756945, 0.456773546006945, 0.106065538194445, -0.358778211805556, -0.170166015625, -0.573893229166667, -1.19162552445023, 0.152124475549769, -0.192561396846065, -0.0714450412326389, 1.15536838107639, 0.268283420138889, -0.907497829861111, -0.430419921875, 0.080078125, 0.166273328993056, -0.0212266710069444, 0.0268690321180556, 0.00996907552083334, -0.161214192708333, -0.0374348958333333, 0.126627604166667, 0.06005859375, 0.090087890625, 0.1668701171875, 0.2020263671875, 1.9345703125, -0.07177734375, -0.96728515625, -0.1971435546875, 0.5723876953125, 0.270263671875, 0.0900878906249998, 0.186808268229166, -0.0210910373263889, 0.053738064236111, 0.00598144531249999, -0.134345160590278, -0.0372992621527777, 0.147162543402778, 0.0700683593749999, -0.645629882812499, -1.33879258897569, 0.151152434172454, -0.385122793692129, -0.0428670247395833, 0.962806984230323, 0.267311378761574, -1.05466489438657, -0.502156575520833, -0.2552490234375, -0.529290093315973, 0.0597579390914353, -0.152257848668982, -0.0169474283854167, 0.380644621672454, 0.105681242766204, -0.416960539641204, -0.198527018229167])?
+    v_check_resize2d("rsz_dn_bicubic_ac1", .Bicubic, true, 7, 9, 3, 4,
+        [-2.0, 1.92592592592593, -1.03703703703704, 2.25, -2.75, 0.537037037037038, -2.42592592592593, 1.5, 2.25, -0.212962962962962, 1.40277777777778, 0.75],
+        [-2.0, 0.013888888888889, -0.0925925925925926, -0.199074074074074, -0.138888888888889, 1.19444444444444, 0.555555555555555, -0.0833333333333323, -1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, -0.111111111111112, 0.740740740740741, 1.59259259259259, -0.111111111111111, -0.796296296296297, -0.37037037037037, 0.0555555555555549, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.25, 0.0277777777777779, -0.185185185185185, -0.398148148148148, -0.0833333333333335, 0.995370370370371, 0.462962962962962, -0.0694444444444436, -1.75])?
+    v_check_resize2d("rsz_1x1_nearest_ac0", .Nearest, false, 1, 1, 4, 4,
+        [-2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+        [-2.5])?
+    v_check_resize2d("rsz_1x1_nearest_ac1", .Nearest, true, 1, 1, 4, 4,
+        [-2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+        [-2.5])?
+    v_check_resize2d("rsz_1x1_bilinear_ac0", .Bilinear, false, 1, 1, 4, 4,
+        [-2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+        [-2.5])?
+    v_check_resize2d("rsz_1x1_bilinear_ac1", .Bilinear, true, 1, 1, 4, 4,
+        [-2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+        [-2.5])?
+    v_check_resize2d("rsz_1x1_bicubic_ac0", .Bicubic, false, 1, 1, 4, 4,
+        [-2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+        [-2.5])?
+    v_check_resize2d("rsz_1x1_bicubic_ac1", .Bicubic, true, 1, 1, 4, 4,
+        [-2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+        [-2.5])?
+}
+
+// ---------------------------------------------------------------------------
+// 8. GridSample2d & GridSample2dBackward
+// ---------------------------------------------------------------------------
+
+priv fn v_check_grid_sample2d(
+    label: str,
+    mode: InterpMode,
+    padding: GridPaddingMode,
+    ac: bool,
+    exp_y: [f64],
+    exp_dx: [f64],
+    exp_dg: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d4(1, 1, 3, 4))
+    let grid = g.input("grid", .F32, Shape.d4(1, 2, 3, 2))
+    let y = g.grid_sample2d(x, grid, GridSample2dAttr { mode, padding, align_corners: ac })
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(x, v_dyadic(12, 5, 2, 23, 11, 0.25))
+    env.set_tensor(grid, [-1.70000004768372, 1.39999997615814, -1.0, -1.0, 1.0, 1.0, -0.375, 0.625, 0.125, -0.875, 1.25, -1.25])
+    env.set_tensor(dy_in, v_dyadic(6, 7, 3, 19, 9, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-12, 1.0e-12)
+    let dg = grad(g, loss, [x, grid], DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg_ir", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, 12)?, exp_dx, 1.0e-12, 1.0e-12)
+    v_assert_vec_close("${label}_dgrid", v_get_grad_or_zeros(dg, dres, grid, 12)?, exp_dg, 1.0e-12, 1.0e-12)
+}
+
+priv fn v_check_grid_sample_1x1(
+    label: str,
+    mode: InterpMode,
+    padding: GridPaddingMode,
+    ac: bool,
+    exp_y: [f64],
+    exp_dx: [f64],
+    exp_dg: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d4(1, 1, 1, 1))
+    let grid = g.input("grid", .F32, Shape.d4(1, 1, 3, 2))
+    let y = g.grid_sample2d(x, grid, GridSample2dAttr { mode, padding, align_corners: ac })
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(x, [1.75])
+    env.set_tensor(grid, [0.0, 0.0, -1.5, 1.5, 1.0, -1.0])
+    env.set_tensor(dy_in, [0.5, -1.0, 2.0])
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-12, 1.0e-12)
+    let dg = grad(g, loss, [x, grid], DiffConfig.default())?
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, 1)?, exp_dx, 1.0e-12, 1.0e-12)
+    v_assert_vec_close("${label}_dgrid", v_get_grad_or_zeros(dg, dres, grid, 6)?, exp_dg, 1.0e-12, 1.0e-12)
+}
+
+test "vision: grid_sample2d 3x3x2 pytorch golden 1x1 and fd" {
+    v_check_grid_sample2d("gs_nearest_zeros_ac0", .Nearest, .Zeros, false,
+        [0.0, -2.25, 0.0, -2.5, 0.25, 0.0],
+        [0.25, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_nearest_zeros_ac1", .Nearest, .Zeros, true,
+        [0.0, -2.25, 0.0, -2.5, 0.25, 1.5],
+        [0.25, 0.0, 0.75, -2.25, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_nearest_border_ac0", .Nearest, .Border, false,
+        [2.0, -2.25, 0.0, -2.5, 0.25, 1.5],
+        [0.25, 0.0, 0.75, -2.25, 0.0, 0.0, 0.0, 0.0, -1.5, -1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_nearest_border_ac1", .Nearest, .Border, true,
+        [2.0, -2.25, 0.0, -2.5, 0.25, 1.5],
+        [0.25, 0.0, 0.75, -2.25, 0.0, 0.0, 0.0, 0.0, -1.5, -1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_nearest_reflection_ac0", .Nearest, .Reflection, false,
+        [-2.5, -2.25, 0.0, -2.5, 0.25, 1.5],
+        [0.25, 0.0, 0.75, -2.25, 0.0, 0.0, 0.0, 0.0, 0.0, -2.5, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_nearest_reflection_ac1", .Nearest, .Reflection, true,
+        [-2.5, -2.25, 0.0, -2.5, 0.25, 1.5],
+        [0.25, 0.0, 0.75, -2.25, 0.0, 0.0, 0.0, 0.0, 0.0, -2.5, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_bilinear_zeros_ac0", .Bilinear, .Zeros, false,
+        [0.0, -0.5625, 0.0, -1.328125, -0.04296875, 0.0],
+        [0.0625, 0.12890625, 0.38671875, 0.0, -0.015625, -0.046875, 0.0, 0.0, -0.234375, -0.703125, 0.0, 0.5],
+        [0.0, 0.0, -0.5625, -0.421875, 0.0, 0.0, 9.0, 1.125, 1.2890625, -0.0703125, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_bilinear_zeros_ac1", .Bilinear, .Zeros, true,
+        [0.0, -2.25, 0.0, -1.9375, -0.234375, 0.703125],
+        [0.25, 0.205078125, 0.451171875, -1.0546875, -0.0234375, -0.322265625, 0.064453125, 0.0, -0.0390625, -0.5859375, 0.0, 2.0],
+        [0.0, 0.0, 0.46875, 1.25, 0.0, 0.0, 6.75, 0.75, 1.40625, -0.5625, 3.796875, -2.109375])?
+    v_check_grid_sample2d("gs_bilinear_border_ac0", .Bilinear, .Border, false,
+        [2.0, -2.25, 0.0, -1.328125, -0.0625, 1.5],
+        [0.25, 0.1875, 0.5625, -2.25, -0.015625, -0.046875, 0.0, 0.0, -1.734375, -0.703125, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 1.125, 1.875, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_bilinear_border_ac1", .Bilinear, .Border, true,
+        [2.0, -2.25, 0.0, -1.9375, -0.234375, 1.5],
+        [0.25, 0.205078125, 0.451171875, -2.25, -0.0234375, -0.322265625, 0.064453125, 0.0, -1.5390625, -0.5859375, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.75, 0.75, 1.40625, -0.5625, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_bilinear_reflection_ac0", .Bilinear, .Reflection, false,
+        [-1.97500045597553, -2.25, 0.0, -1.328125, -0.0625, 1.5],
+        [0.25, 0.1875, 0.5625, -2.25, -0.0306249803304723, -0.181874966025347, 0.0, 0.0, -0.36937487661838, -1.9181251770258, 0.0, 2.0],
+        [-13.5, -1.6875, 0.0, 0.0, 0.0, 0.0, 9.0, 1.125, 1.875, 0.0, 0.0, 0.0])?
+    v_check_grid_sample2d("gs_bilinear_reflection_ac1", .Bilinear, .Reflection, true,
+        [-2.13749992847443, -2.25, 0.0, -1.9375, -0.234375, 0.84375],
+        [0.25, 0.205078125, -0.181640625, -1.0546875, -0.0234375, -0.892265548110011, -0.176484416127202, -0.3515625, -0.0390625, -1.44093746960163, -0.0450000661611583, 2.0],
+        [2.8125, -1.125, 0.0, 0.0, 0.0, 0.0, 6.75, 0.75, 1.40625, -0.5625, 4.21875, -1.6875])?
+    v_check_grid_sample2d("gs_bicubic_zeros_ac0", .Bicubic, .Zeros, false,
+        [0.000820123294518383, -0.906005859375, 0.0234375, -1.56494742631912, 0.0197868943214417, 0.0],
+        [0.0672741532325745, 0.149144947528839, 0.53919643163681, -0.0647383332252502, -0.0247167944908142, -0.0656277537345886, -0.0499153733253479, -0.102565348148346, -0.260113450243716, -0.871449708938599, -0.00675415992736816, 0.705078125],
+        [-0.0464737005735947, -0.0143521644162442, -1.005615234375, -0.73773193359375, -0.15234375, -0.1845703125, 10.3301796913147, -0.2527756690979, 1.0199636220932, -0.180595278739929, 0.554946899414062, 0.0])?
+    v_check_grid_sample2d("gs_bicubic_zeros_ac1", .Bicubic, .Zeros, true,
+        [-0.038683457498945, -2.25, 0.0, -2.33627977222204, -0.30561988055706, 0.898904800415039],
+        [0.216926015913486, 0.31398419290781, 0.808277629315853, -1.56255472451448, -0.0321651087408689, -0.393159426748753, 0.0619236007332802, 0.168329067528248, -0.00235775705710634, -0.745788551867008, 0.0245849266648293, 2.00085193663836],
+        [-1.55751565323112, -0.109273148037527, -0.28125, 0.515625, 2.8125, -1.125, 5.92398101091385, 0.853633224964142, 1.45767465233803, -0.68570539355278, 4.7984676361084, -2.39313125610352])?
+    v_check_grid_sample2d("gs_bicubic_border_ac0", .Bicubic, .Border, false,
+        [2.0, -2.886474609375, 0.046875, -1.57352459430695, -0.0156158804893494, 1.5076904296875],
+        [0.270406424999237, 0.194812953472137, 0.731913149356842, -2.36093562841415, -0.03459233045578, -0.0656277537345886, -0.0499153733253479, -0.173244059085846, -1.71530628204346, -0.835239887237549, -0.104849338531494, 2.392578125],
+        [5.55978874050567e-16, 1.76291273246143e-16, -0.167724609375, -0.38946533203125, -0.9375, 0.421875, 8.96226024627686, 1.01306819915771, 1.53387486934662, -0.0345200300216675, 0.0, -0.3856201171875])?
+    v_check_grid_sample2d("gs_bicubic_border_ac1", .Bicubic, .Border, true,
+        [1.91899999839067, -2.25, 0.0, -2.08827032148838, -0.291911914944649, 1.7164306640625],
+        [0.219455674290657, 0.295534953474998, 0.820224121212959, -2.83497060835361, 0.136488373339176, -0.393159426748753, 0.0619236007332802, 0.253842182457447, -1.69339216774702, -0.636857338249683, 0.020058698952198, 2.00085193663836],
+        [-1.2490009027033e-16, -0.10124996781349, 0.3515625, 0.9375, 2.8125, -1.125, 5.06097114086151, 0.711904406547546, 1.37132629752159, -0.626956969499588, 0.2471923828125, 0.2373046875])?
+    v_check_grid_sample2d("gs_bicubic_reflection_ac0", .Bicubic, .Reflection, false,
+        [-2.1473177242178, -3.6240234375, 0.09375, -1.57352459430695, 0.0323286056518555, 1.5615234375],
+        [0.323375776996464, 0.184577434271035, 0.764490393037889, -2.52641773223877, -0.074210168178832, -0.199215942905934, -0.022286000433023, -0.24799633026123, -0.328220169717375, -2.18297873787367, -0.261431022696551, 2.8203125],
+        [-10.2786696476607, -1.41354262439002, 0.0, 0.0, 0.0, 0.0, 8.96226024627686, 1.01306819915771, 1.43208503723145, -0.301265716552734, 4.21875, -1.423828125])?
+    v_check_grid_sample2d("gs_bicubic_reflection_ac1", .Bicubic, .Reflection, true,
+        [-2.46339428669278, -2.25, 0.0, -2.15726713091135, -0.217296816408634, 1.204833984375],
+        [0.213270886525662, 0.551567866721301, -0.0302488883574306, -1.5627471000351, -0.000342141640490276, -0.803746571594771, -0.0935236914727094, -0.266129731293617, -0.00235775705710634, -1.82303794679715, 0.0052318348623713, 2.06206324013904],
+        [-4.58144212054646, -1.00994329746481, 0.0, 0.0, 0.0, 0.0, 5.68276137113571, 0.759736239910126, 1.25570230185986, -0.307177975773811, 3.856201171875, -1.107421875])?
+    v_check_grid_sample_1x1("gs1_nearest_zeros_ac0", .Nearest, .Zeros, false,
+        [1.75, 0.0, 1.75],
+        [2.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_nearest_zeros_ac1", .Nearest, .Zeros, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_nearest_border_ac0", .Nearest, .Border, false,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_nearest_border_ac1", .Nearest, .Border, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_nearest_reflection_ac0", .Nearest, .Reflection, false,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_nearest_reflection_ac1", .Nearest, .Reflection, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bilinear_zeros_ac0", .Bilinear, .Zeros, false,
+        [1.75, 0.109375, 0.4375],
+        [0.9375],
+        [-0.4375, -0.4375, -0.21875, 0.21875, -0.875, 0.875])?
+    v_check_grid_sample_1x1("gs1_bilinear_zeros_ac1", .Bilinear, .Zeros, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bilinear_border_ac0", .Bilinear, .Border, false,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bilinear_border_ac1", .Bilinear, .Border, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bilinear_reflection_ac0", .Bilinear, .Reflection, false,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bilinear_reflection_ac1", .Bilinear, .Reflection, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bicubic_zeros_ac0", .Bicubic, .Zeros, false,
+        [1.75, 0.119869232177734, 0.616943359375],
+        [1.13658142089844],
+        [0.0, 0.0, -0.289833068847656, 0.289833068847656, -1.36376953125, 1.36376953125])?
+    v_check_grid_sample_1x1("gs1_bicubic_zeros_ac1", .Bicubic, .Zeros, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bicubic_border_ac0", .Bicubic, .Border, false,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bicubic_border_ac1", .Bicubic, .Border, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bicubic_reflection_ac0", .Bicubic, .Reflection, false,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    v_check_grid_sample_1x1("gs1_bicubic_reflection_ac1", .Bicubic, .Reflection, true,
+        [1.75, 1.75, 1.75],
+        [1.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+
+    // Central FD for Bilinear and Bicubic across all padding modes & align_corners (away from kinks)
+    let modes: Vec<InterpMode> = [.Bilinear, .Bicubic]
+    let pads: Vec<GridPaddingMode> = [.Zeros, .Border, .Reflection]
+    // Irrational-like non-boundary coords strictly inside/outside with no integer/half-integer pixel hits on 4x5
+    let safe_grid: Vec<f64> = [-0.23, 0.37, 0.61, -0.41, -0.73, 0.19, 0.13, 0.57]
+    for mi in 0..modes.len() {
+        for pi in 0..pads.len() {
+            for aci in 0..2 {
+                let ac = aci == 1
+                let g = Graph.new("gs_fd")
+                let x = g.input("x", .F32, Shape.d4(1, 2, 4, 5))
+                let grid = g.input("grid", .F32, Shape.d4(1, 2, 2, 2))
+                let y = g.grid_sample2d(x, grid, GridSample2dAttr { mode: modes[mi], padding: pads[pi], align_corners: ac })
+                let (loss, dy_in) = v_dot_loss(mut g, y)
+                let env = EvalEnv.new()
+                env.set_tensor(x, v_dyadic(40, 7, 3, 23, 11, 0.25))
+                env.set_tensor(grid, safe_grid)
+                env.set_tensor(dy_in, v_dyadic(8, 5, 1, 17, 8, 0.25))
+                v_assert_fd_ok("gs_fd_${mi}_${pi}_${aci}_x", g, loss, x, env, 1.0e-5)
+                v_assert_fd_ok("gs_fd_${mi}_${pi}_${aci}_g", g, loss, grid, env, 1.0e-5)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Rfft2 & Irfft2 (PyTorch 2.8.0 golden, non-Hermitian bwd, round-trip, FD)
+// ---------------------------------------------------------------------------
+
+priv fn v_check_rfft2(
+    label: str,
+    h: u64,
+    w: u64,
+    norm: FftNorm,
+    exp_z: [f64],
+    exp_dx: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d3(1, h, w))
+    let z = g.rfft2(x, norm)
+    let mag2 = g.reduce(.Sum, g.square(z), -1, false)
+    let mag = g.sqrt(g.add(mag2, g.const_f32(1.0e-6)))
+    let loss = v_mean_all(mut g, mag)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(x, v_dyadic(h * w, 5, 1, 23, 11, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_z", res.get_cloned(z)?, exp_z, 1.0e-11, 1.0e-11)
+    let dg = grad(g, loss, [x], DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dx", v_get_grad_or_zeros(dg, dres, x, h * w)?, exp_dx, 1.0e-8, 1.0e-8)
+    v_assert_fd_ok("${label}_fd", g, loss, x, env, 1.0e-5)
+}
+
+priv fn v_make_non_hermitian_z(h: u64, w: u64) -> Vec<f64> {
+    let ws = w / 2 + 1
+    let re = v_dyadic(h * ws, 5, 1, 23, 11, 0.25)
+    let im = v_dyadic(h * ws, 7, 4, 19, 9, 0.25)
+    let out: Vec<f64> = Vec.with_capacity(h * ws * 2)
+    for u in 0..h {
+        for v in 0..ws {
+            let idx = u * ws + v
+            let iv = im[idx]
+            if v == 0 { iv += 0.375 }
+            if (w % 2) == 0 && v == w / 2 { iv -= 0.625 }
+            out.push(re[idx])
+            out.push(iv)
+        }
+    }
+    out
+}
+
+priv fn v_check_irfft2(
+    label: str,
+    h: u64,
+    w: u64,
+    norm: FftNorm,
+    exp_y: [f64],
+    exp_dz: [f64],
+) needs { std.r#test.Asserts } fails { GraphError } {
+    let ws = w / 2 + 1
+    let g = Graph.new(label)
+    let z = g.input("z", .F32, Shape.d4(1, h, ws, 2))
+    let y = g.irfft2(z, norm, w.to_u32())
+    let (loss, dy_in) = v_dot_loss(mut g, y)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(z, v_make_non_hermitian_z(h, w))
+    env.set_tensor(dy_in, v_dyadic(h * w, 11, 2, 17, 8, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("${label}_y", res.get_cloned(y)?, exp_y, 1.0e-11, 1.0e-11)
+    let dg = grad(g, loss, [z], DiffConfig.default())?
+    v_assert_ir_ok("${label}_dg", dg.graph)
+    let dres = eval_graph_cpu_f64(dg.graph, env)?
+    v_assert_vec_close("${label}_dz", v_get_grad_or_zeros(dg, dres, z, h * ws * 2)?, exp_dz, 1.0e-11, 1.0e-11)
+    v_assert_fd_ok("${label}_fd", g, loss, z, env, 1.0e-5)
+}
+
+test "vision: rfft2 irfft2 pytorch golden roundtrip smooth prime and fd" {
+    v_check_rfft2("rfft_4x6_backward", 4, 6, .Backward,
+        [-2.5, 0.0, -0.625, 1.08253175473055, -0.625, -6.27868417743718, 8.0, 0.0, -3.75, 3.75, -16.4796460717605, -2.875, 4.97964607176052, 8.625, 5.75, 5.75, 2.0, 0.0, -2.875, 4.97964607176052, -2.875, -4.97964607176052, -11.5, 0.0, -3.75, -3.75, -6.52035392823948, 2.875, -4.97964607176052, -8.625, 5.75, -5.75],
+        [-0.218698537091159, -0.254234726496304, -0.0976711422287952, -0.0329598603956983, 0.316369672835515, -0.243135499960373, -0.224013760226568, -0.233770373108337, -0.102221637158764, -0.369150957755365, -0.20409464552174, -0.147078625816059, 0.0188168521994391, 0.243146407383767, -0.191358787365235, 0.0830781346215837, 0.172541923263323, 0.204105529483948, 0.274132101858944, -0.277317913809026, 0.0631917340888291, -0.0807307358235758, 0.193006279486829, -0.391951312465192])?
+    v_check_rfft2("rfft_4x6_forward", 4, 6, .Forward,
+        [-0.104166666666667, 0.0, -0.0260416666666666, 0.0451054897804395, -0.0260416666666667, -0.261611840726549, 0.333333333333333, 0.0, -0.15625, 0.15625, -0.686651919656688, -0.119791666666667, 0.207485252990022, 0.359375, 0.239583333333333, 0.239583333333333, 0.0833333333333333, 0.0, -0.119791666666667, 0.207485252990022, -0.119791666666667, -0.207485252990022, -0.479166666666667, 0.0, -0.15625, -0.15625, -0.271681413676645, 0.119791666666667, -0.207485252990022, -0.359375, 0.239583333333333, -0.239583333333333],
+        [-0.00911221066897232, -0.0105926465661851, -0.00406940857386435, -0.00137358897196292, 0.0131814636508356, -0.0101308744395132, -0.0093333380384562, -0.00973961818836686, -0.00425865996746414, -0.0153811621474469, -0.00850405740525173, -0.00612818006564732, 0.000784188364618941, 0.0101314343958758, -0.00797309710293138, 0.00346125242203591, 0.00718862311636482, 0.00850405451714389, 0.0114226188994888, -0.0115541547120301, 0.00263345745605437, -0.0033637351325678, 0.00804171954600164, -0.0163312005868097])?
+    v_check_rfft2("rfft_4x6_ortho", 4, 6, .Ortho,
+        [-0.510310363079829, 0.0, -0.127577590769957, 0.220970869120796, -0.127577590769957, -1.28163104090062, 1.63299316185545, 0.0, -0.765465544619743, 0.765465544619743, -3.36389366812287, -0.586856917541803, 1.01646599795566, 1.76057075262541, 1.17371383508361, 1.17371383508361, 0.408248290463863, 0.0, -0.586856917541803, 1.01646599795566, -0.586856917541803, -1.01646599795566, -2.34742767016721, 0.0, -0.765465544619743, -0.765465544619743, -1.33096167221155, 0.586856917541803, -1.01646599795566, -1.76057075262541, 1.17371383508361, -1.17371383508361],
+        [-0.0446416071843828, -0.0518953546912285, -0.0199369948389423, -0.00672795457939152, 0.0645785702564686, -0.0496298709172551, -0.0457265058788263, -0.0477180180454127, -0.0208657916316523, -0.0753525986847623, -0.0416606673912415, -0.0300222799695252, 0.00384100383489426, 0.0496321180635387, -0.0390609125029693, 0.01695818725804, 0.03521985035841, 0.0416627996034805, 0.0559570687776743, -0.0566071334754081, 0.0128990505380774, -0.0164790835297202, 0.0393972008954626, -0.0800067062373804])?
+    v_check_rfft2("rfft_5x7_ortho", 5, 7, .Ortho,
+        [-0.845154254728516, 0.0, -0.835182999664287, 0.614243312671769, 0.483621263704253, 0.235895809676356, -2.4797050173805, 0.067515330223199, -0.91307891639449, -0.591970448349712, 0.0320703082350957, -0.486057732532679, -0.894996421158453, -0.00849192126170872, 0.778690100868255, 0.355824017015997, 0.173568943507038, -1.19896514413559, 0.0137642367597297, -2.6457710142713, -0.437180932731669, -0.242588630058844, -0.700629356240712, 1.54055025633364, 0.173568943507038, 1.19896514413559, -3.39826512736432, 2.38054245253961, 1.75398551280303, -0.565225103005971, 0.524128799182045, 0.752516079463424, -0.91307891639449, 0.591970448349712, -1.45849941455156, -0.72212850231534, 0.85677328350937, 0.899829202651941, -0.471586864593085, -0.181564339880215],
+        [-0.042607199831802, -0.0289842865905181, -0.00141610825268165, -0.00430925189112448, 0.011464127854605, -0.0490591836537842, -0.0265786081672772, 0.00942235877166663, 0.0206030083929486, -0.041924762505631, -0.00700140665089208, 0.0221047348259117, 0.00177504091768844, 0.0215124954109724, -0.0187600726700919, -0.029290225265207, -0.0151223504440704, -0.00856651866914355, 0.0388240646167394, -0.0280715501538406, 0.0138494929673999, 0.0238802596416008, 0.0235948114368363, -0.0263879002722443, 0.0123262599710799, 0.0159879538350386, 0.0321731611244768, 0.0183596712093461, -0.0524969897982117, -0.0579333478294711, -0.025859847720864, 0.0315439989574732, -0.0693870704071186, -0.036584855465139, -0.0228836857870769])?
+    v_check_rfft2("rfft_1x6_backward", 1, 6, .Backward,
+        [-2.0, 0.0, -6.625, 1.51554445662277, -0.875, -2.81458256229942, 2.0, 0.0],
+        [-0.31792108891995, -0.426279007614877, -0.0960665876913387, -0.330511902731147, 0.413987676611289, -0.743208902154011])?
+    v_check_rfft2("rfft_4x1_backward", 4, 1, .Backward,
+        [-2.5, 0.0, -2.5, 2.5, -2.5, 0.0, -2.5, -2.5],
+        [-0.853553336451144, -0.353553376451139, -0.146446583548866, 0.353553376451139])?
+    v_check_rfft2("rfft_4x2_backward", 4, 2, .Backward,
+        [-2.25, 0.0, 0.75, 0.0, -4.25, -1.5, -5.75, 0.0, -4.25, 0.0, 5.75, 0.0, -4.25, 1.5, -5.75, 0.0],
+        [-0.485747671007424, -0.485747452566217, 0.0832049270505265, 0.0832051454917342, 0.485747476616549, -0.51425228981937, -0.0832051277207948, -0.083204909279587])?
+    v_check_irfft2("irfft_4x6_backward", 4, 6, .Backward,
+        [-0.552083333333333, 0.125, 0.984348152207589, 0.03125, -0.0260148188742559, 0.125, 0.0729166666666667, -0.0772035701237511, 0.17538717264671, -0.239583333333333, -0.654553839313377, -0.401963096542916, -0.34375, -1.2008545031537, 0.0, 0.239583333333333, 0.0, 0.242521169820365, 0.197916666666667, -0.474131880191619, -0.654553839313377, -0.239583333333333, 0.17538717264671, -0.00503478647504788],
+        [-0.15625, 0.0, -0.270833333333333, -0.144337567297406, 0.4375, -0.866025403784439, -0.135416666666667, 0.0, -0.104166666666667, -0.0729166666666667, 0.0, 0.354166666666667, -0.708333333333333, 0.354166666666667, 0.0, 0.177083333333333, 0.0729166666666667, 0.0, 0.354166666666667, -4.16333634234434e-17, -0.354166666666667, 0.0, 0.177083333333333, 0.0, -0.104166666666667, 0.0729166666666667, 0.0, -0.354166666666667, -0.708333333333333, -0.354166666666667, 0.0, -0.177083333333333])?
+    v_check_irfft2("irfft_4x6_forward", 4, 6, .Forward,
+        [-13.25, 3.0, 23.6243556529821, 0.75, -0.624355652982141, 3.0, 1.75, -1.85288568297003, 4.20929214352104, -5.75, -15.709292143521, -9.64711431702997, -8.25, -28.8205080756888, 0.0, 5.75, 0.0, 5.82050807568877, 4.75, -11.3791651245989, -15.709292143521, -5.75, 4.20929214352104, -0.120834875401149],
+        [-3.75, 0.0, -6.5, -3.46410161513776, 10.5, -20.7846096908265, -3.25, 0.0, -2.5, -1.75, 0.0, 8.5, -17.0, 8.5, 0.0, 4.25, 1.75, 0.0, 8.5, -8.88178419700125e-16, -8.5, 0.0, 4.25, 0.0, -2.5, 1.75, 0.0, -8.5, -17.0, -8.5, 0.0, -4.25])?
+    v_check_irfft2("irfft_4x6_ortho", 4, 6, .Ortho,
+        [-2.70464492432309, 0.612372435695795, 4.82230140432013, 0.153093108923949, -0.127446063985704, 0.612372435695795, 0.35721725415588, -0.37821870624874, 0.859218160827718, -1.17371383508361, -3.20664583099493, -1.96920896391847, -1.68402419816344, -5.88296157609995, 0.0, 1.17371383508361, 0.0, 1.18810623576553, 0.969589689851675, -2.32276235451175, -3.20664583099493, -1.17371383508361, 0.859218160827718, -0.0246653156554665],
+        [-0.765465544619743, 0.0, -1.32680694400755, -0.707106781186548, 2.14330352493528, -4.24264068711929, -0.663403472003777, 0.0, -0.510310363079829, -0.35721725415588, 0.0, 1.73505523447142, -3.47011046894284, 1.73505523447142, 0.0, 0.867527617235709, 0.35721725415588, 0.0, 1.73505523447142, -1.66533453693773e-16, -1.73505523447142, 0.0, 0.867527617235709, 0.0, -0.510310363079829, 0.35721725415588, 0.0, -1.73505523447142, -3.47011046894284, -1.73505523447142, 0.0, -0.867527617235709])?
+    v_check_irfft2("irfft_3x5_backward", 3, 5, .Backward,
+        [0.0666666666666667, -0.316720532635997, -0.726028052132834, 0.0612189884661955, 0.248196262969302, -0.388995766035927, -0.493621611488325, 0.136902440535859, 0.100010588484934, -0.126624750865801, -0.67767090063074, -0.563384383385409, 1.23202792299159, -0.995114893970799, -0.0568619789687177],
+        [-0.1, 0.0, -0.2, 0.0911552228955878, -0.2, 0.844933694180246, -0.075, 0.0433012701892219, 0.729393270561627, -0.421115401103857, -0.399210167627467, 0.230484097742953, -0.075, -0.0433012701892219, -0.204064380124216, -0.11781662479673, -0.976118722809944, -0.563562407375355])?
+    v_check_irfft2("irfft_1x6_ortho", 1, 6, .Ortho,
+        [-1.53093108923949, -3.98578510058232, 1.23743686707646, -0.510310363079828, -1.23743686707646, -0.0966978040563095],
+        [-0.71443450831176, 0.0, 0.204124145231932, -0.353553390593274, -3.2659863237109, -2.12132034355964, 0.102062072615966, 0.0])?
+    v_check_irfft2("irfft_4x1_backward", 4, 1, .Backward,
+        [-0.625, -0.9375, -0.625, -0.3125],
+        [-0.5625, 0.0, -0.3125, -0.75, -0.3125, 0.0, -0.3125, 0.75])?
+    v_check_irfft2("irfft_4x2_backward", 4, 2, .Backward,
+        [-0.28125, 0.09375, -0.5625, -1.3125, -0.53125, 0.71875, -0.5, -0.125],
+        [-0.375, 0.0, -0.3125, 0.0, -0.09375, 0.09375, -0.53125, -0.53125, 0.4375, 0.0, 0.0, 0.0, -0.09375, -0.09375, -0.53125, 0.53125])?
+
+    // Round-trip irfft2(rfft2(x)) == x across smooth, prime, odd/even, and 1D/W=1/W=2 sizes
+    let sizes: Vec<(u64, u64)> = [(15, 12), (16, 20), (5, 7), (7, 11), (4, 8), (1, 9), (6, 1), (6, 2)]
+    let norms: Vec<FftNorm> = [.Backward, .Forward, .Ortho]
+    for si in 0..sizes.len() {
+        let (h, w) = sizes[si]
+        for ni in 0..norms.len() {
+            let g = Graph.new("fft_rt")
+            let x = g.input("x", .F32, Shape.d3(2, h, w))
+            let z = g.rfft2(x, norms[ni])
+            let xr = g.irfft2(z, norms[ni], w.to_u32())
+            v_assert_ir_ok("fft_rt_${h}x${w}_${ni}", g)
+            let xv = v_dyadic(2 * h * w, 5 + si, 1 + ni, 23, 11, 0.25)
+            let env = EvalEnv.new()
+            env.set_tensor(x, xv)
+            let res = eval_graph_cpu_f64(g, env)?
+            v_assert_vec_close("fft_rt_${h}x${w}_${ni}", res.get_cloned(xr)?, xv, 1.0e-10, 1.0e-10)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. OrderStat, Graph.median, Graph.quantile
+// ---------------------------------------------------------------------------
+
+priv fn v_check_quantile(label: str, q: f64, exp: [f64]) needs { std.r#test.Asserts } fails { GraphError } {
+    let g = Graph.new(label)
+    let x = g.input("x", .F32, Shape.d2(2, 6))
+    let y = g.quantile(x, q, -1, false)
+    v_assert_ir_ok(label, g)
+    let env = EvalEnv.new()
+    env.set_tensor(x, [3.5, -1.0, 2.0, 0.0, 7.25, -4.5, 10.0, 1.0, 4.0, 4.0, 2.0, 9.0])
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close(label, res.get_cloned(y)?, exp, 1.0e-7, 1.0e-7)
+}
+
+test "vision: order_stat median quantile ties nan fd and errors" {
+    v_check_quantile("q_0.0", 0.0, [-4.5, 1.0])?
+    v_check_quantile("q_0.25", 0.25, [-0.75, 2.5])?
+    v_check_quantile("q_0.5", 0.5, [1.0, 4.0])?
+    v_check_quantile("q_0.75", 0.75, [3.125, 7.75])?
+    v_check_quantile("q_0.95", 0.95, [6.3125, 9.75])?
+    v_check_quantile("q_1.0", 1.0, [7.25, 10.0])?
+
+    // Odd & even length medians, negative, -0.0/+0.0 tie, duplicates (first index wins), NaN last
+    let g = Graph.new("os_edge")
+    let x = g.input("x", .F32, Shape.d1(6))
+    let m = g.median(x, 0, false)
+    let mi = g.tuple_get(m, 1)
+    let k0 = g.order_stat(x, 0, 0, false)
+    let k0i = g.tuple_get(k0, 1)
+    let k5 = g.order_stat(x, 0, 5, false)
+    let k5i = g.tuple_get(k5, 1)
+    v_assert_ir_ok("os_edge", g)
+    let env = EvalEnv.new()
+    // Sorted: -2.0 (idx 4), -0.0 (idx 1), +0.0 (idx 3), 5.0 (idx 0), 5.0 (idx 5), NaN (idx 2)
+    env.set_tensor(x, [5.0, v_neg_zero(), v_nan(), 0.0, -2.0, 5.0])
+    let res = eval_graph_cpu_f64(g, env)?
+    assert res.get_cloned(k0)?[0] == -2.0
+    assert res.get_cloned(k0i)?[0] == 4.0
+    // Lower median for len 6 is k = 2 -> 0.0; first matching index (op.blood contract) is idx 1 (-0.0 == +0.0)
+    assert res.get_cloned(m)?[0] == 0.0
+    assert res.get_cloned(mi)?[0] == 1.0
+    // NaN ordered last at k = 5
+    let last_v = res.get_cloned(k5)?[0]
+    assert last_v != last_v
+    assert res.get_cloned(k5i)?[0] == 2.0
+
+    // Duplicate tie-break: first matching index wins for all tied ranks (k=2, 3, 4)
+    let gd = Graph.new("os_dup")
+    let xd = gd.input("x", .F32, Shape.d1(5))
+    let o1 = gd.order_stat(xd, 0, 1, false)
+    let o1i = gd.tuple_get(o1, 1)
+    let o2 = gd.order_stat(xd, 0, 2, false)
+    let o2i = gd.tuple_get(o2, 1)
+    let o3 = gd.order_stat(xd, 0, 3, false)
+    let o3i = gd.tuple_get(o3, 1)
+    let o4 = gd.order_stat(xd, 0, 4, false)
+    let o4i = gd.tuple_get(o4, 1)
+    let ed = EvalEnv.new()
+    ed.set_tensor(xd, [3.0, -1.0, 3.0, 3.0, -5.0])
+    let rd = eval_graph_cpu_f64(gd, ed)?
+    assert rd.get_cloned(o1)?[0] == -1.0 && rd.get_cloned(o1i)?[0] == 1.0
+    assert rd.get_cloned(o2)?[0] == 3.0 && rd.get_cloned(o2i)?[0] == 0.0
+    assert rd.get_cloned(o3)?[0] == 3.0 && rd.get_cloned(o3i)?[0] == 0.0
+    assert rd.get_cloned(o4)?[0] == 3.0 && rd.get_cloned(o4i)?[0] == 0.0
+
+    // keep_dim=true and non-last axis (axis=1) on [2, 5, 3] + FD (distinct values)
+    let ga = Graph.new("os_axis1")
+    let xa = ga.input("x", .F32, Shape.d3(2, 5, 3))
+    let ya = ga.order_stat(xa, 1, 2, true)
+    assert ga.shape_of(ya) == Shape.d3(2, 1, 3)
+    let (la, wa) = v_dot_loss(mut ga, ya)
+    v_assert_ir_ok("os_axis1", ga)
+    let xav: Vec<f64> = []
+    for i in 0..30 {
+        xav.push(((i * 11 + 3) % 30).to_f64() * 0.5 - 7.0 + i.to_f64() * 0.01)
+    }
+    let ea = EvalEnv.new()
+    ea.set_tensor(xa, xav)
+    ea.set_tensor(wa, [1.0, -2.0, 0.5, 3.0, -1.5, 2.5])
+    v_assert_fd_ok("os_axis1_fd", ga, la, xa, ea, 1.0e-5)
+
+    // Odd length 17 median
+    let g17 = Graph.new("os_17")
+    let x17 = g17.input("x", .F32, Shape.d1(17))
+    let m17 = g17.median(x17, 0, false)
+    let e17 = EvalEnv.new()
+    let v17: Vec<f64> = []
+    for i in 0..17 { v17.push(((i * 7 + 3) % 17).to_i64().to_f64() - 8.0) }
+    e17.set_tensor(x17, v17)
+    assert eval_graph_cpu_f64(g17, e17)?.get_cloned(m17)?[0] == 0.0
+
+    // Invalid k >= axis_len rejected
+    let gbad = Graph.new("os_bad")
+    let xbad = gbad.input("x", .F32, Shape.d1(4))
+    let _ = gbad.order_stat(xbad, 0, 4, false)
+    assert !verify_graph_ir(gbad).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 11. Flip
+// ---------------------------------------------------------------------------
+
+test "vision: flip 1d 2d 4d fwd bwd fd and duplicate axis error" {
+    let g = Graph.new("flip_4d")
+    let x = g.input("x", .F32, Shape.d4(1, 2, 3, 4))
+    let y = g.flip(x, [1, 3])
+    let y2 = g.flip(y, [3, 1])
+    let (loss, w) = v_dot_loss(mut g, y)
+    v_assert_ir_ok("flip_4d", g)
+    let xv = v_dyadic(24, 5, 1, 23, 11, 0.5)
+    let env = EvalEnv.new()
+    env.set_tensor(x, xv)
+    env.set_tensor(w, v_dyadic(24, 7, 2, 19, 9, 0.25))
+    let res = eval_graph_cpu_f64(g, env)?
+    v_assert_vec_close("flip_involution", res.get_cloned(y2)?, xv, 0.0, 0.0)
+    let yv = res.get_cloned(y)?
+    assert yv[0] == xv[1 * 12 + 3]
+    v_assert_fd_ok("flip_4d_fd", g, loss, x, env, 1.0e-5)
+
+    // 1D & 2D
+    let g1 = Graph.new("flip_1d")
+    let x1 = g1.input("x", .F32, Shape.d1(4))
+    let y1 = g1.flip(x1, [0])
+    let e1 = EvalEnv.new()
+    e1.set_tensor(x1, [1.0, 2.0, 3.0, 4.0])
+    v_assert_vec_close("flip_1d", eval_graph_cpu_f64(g1, e1)?.get_cloned(y1)?, [4.0, 3.0, 2.0, 1.0], 0.0, 0.0)
+
+    let g2 = Graph.new("flip_2d")
+    let x2 = g2.input("x", .F32, Shape.d2(2, 3))
+    let y2f = g2.flip(x2, [0])
+    let e2 = EvalEnv.new()
+    e2.set_tensor(x2, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    v_assert_vec_close("flip_2d", eval_graph_cpu_f64(g2, e2)?.get_cloned(y2f)?, [4.0, 5.0, 6.0, 1.0, 2.0, 3.0], 0.0, 0.0)
+
+    // Duplicate axis rejected cleanly
+    let gbad = Graph.new("flip_bad")
+    let xb = gbad.input("x", .F32, Shape.d2(2, 3))
+    let _ = gbad.flip(xb, [1, 1])
+    assert !verify_graph_ir(gbad).is_empty()
+    let eb = EvalEnv.new()
+    eb.set_tensor(xb, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    assert (try eval_graph_cpu_f64(gbad, eb)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 12. CumSum
+// ---------------------------------------------------------------------------
+
+test "vision: cumsum all 4 modes non-last axis and fd" {
+    let base: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    let exps: Vec<Vec<f64>> = [
+        [1.0, 3.0, 6.0, 10.0],
+        [10.0, 9.0, 7.0, 4.0],
+        [0.0, 1.0, 3.0, 6.0],
+        [9.0, 7.0, 4.0, 0.0],
+    ]
+    for ei in 0..2 {
+        for ri in 0..2 {
+            let excl = ei == 1
+            let rev = ri == 1
+            let g = Graph.new("cs_1d")
+            let x = g.input("x", .F32, Shape.d1(4))
+            let y = g.cumsum(x, 0, excl, rev)
+            let (loss, w) = v_dot_loss(mut g, y)
+            v_assert_ir_ok("cs_1d_${ei}_${ri}", g)
+            let env = EvalEnv.new()
+            env.set_tensor(x, base)
+            env.set_tensor(w, [2.0, -1.0, 3.0, 0.5])
+            let res = eval_graph_cpu_f64(g, env)?
+            v_assert_vec_close("cs_1d_${ei}_${ri}", res.get_cloned(y)?, exps[ei * 2 + ri], 0.0, 0.0)
+            v_assert_fd_ok("cs_1d_${ei}_${ri}_fd", g, loss, x, env, 1.0e-5)
+
+            // Non-last axis=1 on [2, 5, 3]
+            let g3 = Graph.new("cs_3d")
+            let x3 = g3.input("x", .F32, Shape.d3(2, 5, 3))
+            let y3 = g3.cumsum(x3, 1, excl, rev)
+            let (l3, w3) = v_dot_loss(mut g3, y3)
+            let e3 = EvalEnv.new()
+            e3.set_tensor(x3, v_dyadic(30, 5, 1, 19, 9, 0.25))
+            e3.set_tensor(w3, v_dyadic(30, 7, 3, 17, 8, 0.25))
+            v_assert_fd_ok("cs_3d_${ei}_${ri}_fd", g3, l3, x3, e3, 1.0e-5)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Unfold2d & Fold2d
+// ---------------------------------------------------------------------------
+
+test "vision: unfold2d and fold2d pytorch golden and fd" {
+    let attr = Patch2dAttr {
+        kernel_h: 2
+        kernel_w: 3
+        stride_h: 1
+        stride_w: 2
+        pad_h: 1
+        pad_w: 1
+        dilation_h: 2
+        dilation_w: 1
+    }
+
+    let gu = Graph.new("unfold")
+    let xu = gu.input("x", .F32, Shape.d4(1, 2, 5, 6))
+    let yu = gu.unfold2d(xu, attr)
+    assert gu.shape_of(yu) == Shape.d3(1, 12, 15)
+    let (lu, wu) = v_dot_loss(mut gu, yu)
+    v_assert_ir_ok("unfold", gu)
+    let eu = EvalEnv.new()
+    eu.set_tensor(xu, v_dyadic(60, 5, 1, 19, 9, 0.25))
+    eu.set_tensor(wu, v_dyadic(180, 7, 2, 17, 8, 0.25))
+    let ru = eval_graph_cpu_f64(gu, eu)?
+    v_assert_vec_close("unfold_y", ru.get_cloned(yu)?, [0.0, 0.0, 0.0, 0.0, -0.75, 1.75, 0.0, 2.0, -0.25, 0.0, 0.0, -2.25, 0.0, -2.0, 0.5, 0.0, 0.0, 0.0, -2.0, 0.5, -1.75, 0.75, -1.5, 1.0, -1.25, 1.25, -1.0, 1.5, -0.75, 1.75, 0.0, 0.0, 0.0, -0.75, 1.75, -0.5, 2.0, -0.25, 2.25, 0.0, -2.25, 0.25, -2.0, 0.5, -1.75, 0.0, 2.0, -0.25, 0.0, 0.0, -2.25, 0.0, -2.0, 0.5, 0.0, 0.75, -1.5, 0.0, 0.0, 0.0, 0.75, -1.5, 1.0, -1.25, 1.25, -1.0, 1.5, -0.75, 1.75, -0.5, 2.0, -0.25, 0.0, 0.0, 0.0, 2.0, -0.25, 2.25, 0.0, -2.25, 0.25, -2.0, 0.5, -1.75, 0.75, -1.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.25, 1.25, 0.0, 1.5, -0.75, 0.0, -0.5, 2.0, 0.0, 2.25, 0.0, 0.0, 0.0, 0.0, 2.25, 0.0, -2.25, 0.25, -2.0, 0.5, -1.75, 0.75, -1.5, 1.0, -1.25, 1.25, 0.0, 0.0, 0.0, -1.25, 1.25, -1.0, 1.5, -0.75, 1.75, -0.5, 2.0, -0.25, 2.25, 0.0, -2.25, 0.0, 1.5, -0.75, 0.0, -0.5, 2.0, 0.0, 2.25, 0.0, 0.0, 0.25, -2.0, 0.0, 0.0, 0.0, 0.25, -2.0, 0.5, -1.75, 0.75, -1.5, 1.0, -1.25, 1.25, -1.0, 1.5, -0.75, 0.0, 0.0, 0.0, 1.5, -0.75, 1.75, -0.5, 2.0, -0.25, 2.25, 0.0, -2.25, 0.25, -2.0, 0.5, 0.0, 0.0, 0.0], 1.0e-12, 1.0e-12)
+    let dgu = grad(gu, lu, [xu], DiffConfig.default())?
+    v_assert_ir_ok("unfold_dg", dgu.graph)
+    let dru = eval_graph_cpu_f64(dgu.graph, eu)?
+    v_assert_vec_close("unfold_dx", v_get_grad_or_zeros(dgu, dru, xu, 60)?, [0.25, 2.25, 2.0, -2.75, -0.5, 0.25, 2.75, -3.75, -2.25, -1.0, 1.25, 2.75, -3.75, -4.0, -0.25, 3.0, 3.25, -3.75, -1.75, 0.0, 1.75, 7.0, -3.25, -1.75, 0.25, 2.25, 2.0, -2.75, -0.5, 0.25, 0.5, 2.75, -2.0, -2.25, -0.25, 0.5, 3.25, -7.0, -1.75, 0.0, 1.75, 3.25, -3.25, -3.0, 0.25, 4.0, 3.75, -3.25, -1.25, 1.0, 2.25, 3.75, -2.75, -1.25, 0.5, 2.75, -2.0, -2.25, -0.25, 0.5], 1.0e-12, 1.0e-12)
+    v_assert_fd_ok("unfold_fd", gu, lu, xu, eu, 1.0e-5)
+
+    let gf = Graph.new("fold")
+    let xf = gf.input("x", .F32, Shape.d3(1, 12, 15))
+    let yf = gf.fold2d(xf, 5, 6, attr)
+    assert gf.shape_of(yf) == Shape.d4(1, 2, 5, 6)
+    let (lf, wf) = v_dot_loss(mut gf, yf)
+    v_assert_ir_ok("fold", gf)
+    let ef = EvalEnv.new()
+    ef.set_tensor(xf, v_dyadic(180, 3, 5, 19, 9, 0.25))
+    ef.set_tensor(wf, v_dyadic(60, 11, 1, 17, 8, 0.25))
+    let rf = eval_graph_cpu_f64(gf, ef)?
+    v_assert_vec_close("fold_y", rf.get_cloned(yf)?, [-1.75, 2.0, -1.0, -1.25, -0.25, 1.5, 1.75, 0.25, 3.25, -1.5, 0.0, -1.25, -3.25, -0.25, -1.75, -2.0, -0.25, 3.25, 1.25, -0.75, 2.75, -2.5, -0.5, -1.75, -1.5, 2.5, -0.75, -0.75, 0.0, 1.75, -0.75, -0.75, 0.0, 0.75, 0.75, -2.25, 3.75, -0.5, 0.5, 2.5, -2.75, 0.75, -1.25, -1.0, 0.25, 2.0, 1.75, 0.5, 3.25, -1.5, 0.0, 1.5, -3.25, 0.25, -0.5, -0.25, 0.25, 1.25, 1.0, -2.0], 1.0e-12, 1.0e-12)
+    let dgf = grad(gf, lf, [xf], DiffConfig.default())?
+    v_assert_ir_ok("fold_dg", dgf.graph)
+    let drf = eval_graph_cpu_f64(dgf.graph, ef)?
+    v_assert_vec_close("fold_dx", v_get_grad_or_zeros(dgf, drf, xf, 180)?, [0.0, 0.0, 0.0, 0.0, 1.0, -2.0, 0.0, 0.5, 1.75, 0.0, 0.0, 1.25, 0.0, -0.5, 0.75, 0.0, 0.0, 0.0, -1.75, -0.5, 0.75, 2.0, -1.0, 0.25, 1.5, -1.5, -0.25, 1.0, -2.0, -0.75, 0.0, 0.0, 0.0, 1.0, -2.0, -0.75, 0.5, 1.75, -1.25, 0.0, 1.25, -1.75, -0.5, 0.75, 2.0, 0.0, 0.5, 1.75, 0.0, 0.0, 1.25, 0.0, -0.5, 0.75, 0.0, -1.0, 0.25, 0.0, 0.0, 0.0, 2.0, -1.0, 0.25, 1.5, -1.5, -0.25, 1.0, -2.0, -0.75, 0.5, 1.75, -1.25, 0.0, 0.0, 0.0, 0.5, 1.75, -1.25, 0.0, 1.25, -1.75, -0.5, 0.75, 2.0, -1.0, 0.25, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.5, -0.25, 0.0, -2.0, -0.75, 0.0, 1.75, -1.25, 0.0, 1.25, -1.75, 0.0, 0.0, 0.0, 0.0, 1.25, -1.75, -0.5, 0.75, 2.0, -1.0, 0.25, 1.5, -1.5, -0.25, 1.0, 0.0, 0.0, 0.0, -1.5, -0.25, 1.0, -2.0, -0.75, 0.5, 1.75, -1.25, 0.0, 1.25, -1.75, -0.5, 0.0, -2.0, -0.75, 0.0, 1.75, -1.25, 0.0, 1.25, -1.75, 0.0, 0.75, 2.0, 0.0, 0.0, 0.0, -0.5, 0.75, 2.0, -1.0, 0.25, 1.5, -1.5, -0.25, 1.0, -2.0, -0.75, 0.5, 0.0, 0.0, 0.0, -2.0, -0.75, 0.5, 1.75, -1.25, 0.0, 1.25, -1.75, -0.5, 0.75, 2.0, -1.0, 0.0, 0.0, 0.0], 1.0e-12, 1.0e-12)
+    // Sample FD on a smaller Fold2d so test finishes instantaneously
+    let gfs = Graph.new("fold_sm")
+    let attrs = Patch2dAttr { kernel_h: 2, kernel_w: 2, stride_h: 1, stride_w: 2, pad_h: 1, pad_w: 0, dilation_h: 2, dilation_w: 1 }
+    let xfs = gfs.input("x", .F32, Shape.d3(1, 4, 8))
+    let yfs = gfs.fold2d(xfs, 4, 4, attrs)
+    let (lfs, wfs) = v_dot_loss(mut gfs, yfs)
+    let efs = EvalEnv.new()
+    efs.set_tensor(xfs, v_dyadic(32, 3, 1, 13, 6, 0.25))
+    efs.set_tensor(wfs, v_dyadic(16, 5, 2, 17, 8, 0.25))
+    v_assert_fd_ok("fold_sm_fd", gfs, lfs, xfs, efs, 1.0e-5)
+}
+
+// ---------------------------------------------------------------------------
+// 14. build_train_step_grouped + propagate_requires_grad + freeze + aux_outputs
+// ---------------------------------------------------------------------------
+
+test "vision: build_train_step_grouped freeze overrides and aux_outputs" {
+    let g = Graph.new("grouped_train")
+    let x = g.input("x", .F32, Shape.d1(4))
+    let w_frozen = g.param("w_frozen", .F32, Shape.d1(4), true)
+    let w_fast = g.param("w_fast", .F32, Shape.d1(4), true)
+    let w_slow = g.param("w_slow", .F32, Shape.d1(4), true)
+    let h_f = g.mul(x, w_frozen)
+    let h_1 = g.add(h_f, w_fast)
+    let h_2 = g.add(h_1, w_slow)
+    let loss = g.reduce(.Sum, g.square(h_2), 0, false)
+
+    // Freeze all, verify propagation, then selectively unfreeze w_fast & w_slow
+    g.freeze_all_params()
+    assert !g.requires_grad_of(w_frozen)
+    assert !g.requires_grad_of(w_fast)
+    assert !g.requires_grad_of(h_f)
+    assert !g.requires_grad_of(h_2)
+    assert !g.requires_grad_of(loss)
+
+    assert g.set_param_requires_grad("w_fast", true)
+    assert g.set_param_requires_grad("w_slow", true)
+    assert !g.set_param_requires_grad("nonexistent", true)
+    assert !g.requires_grad_of(w_frozen)
+    assert !g.requires_grad_of(h_f)
+    assert g.requires_grad_of(w_fast)
+    assert g.requires_grad_of(h_1)
+    assert g.requires_grad_of(h_2)
+    assert g.requires_grad_of(loss)
+
+    // Test SgdW with per-param (lr, wd) override and two aux_outputs
+    let cfg = TrainConfig {
+        optimizer: .SgdW { lr: 0.1, momentum: 0.0, weight_decay: 0.0, nesterov: false }
+        step: 1
+        grad_clip_norm: 0.0
+        grad_scale: 1.0
+        enable_remat: false
+        write_back_outputs: true
+    }
+    let ov: Map<str, (f32, f32)> = Map.new()
+    ov.insert("w_fast", (0.5, 0.2))
+    let tp = build_train_step_grouped(g, loss, [h_f, h_2], cfg, ov)?
+    v_assert_ir_ok("grouped_tp", tp.graph)
+
+    // Only 2 trainable params (w_frozen excluded)
+    assert tp.param_nodes.len() == 2
+    assert tp.param_nodes[0] == w_fast
+    assert tp.param_nodes[1] == w_slow
+    assert tp.aux_outputs.len() == 2
+    // Outputs layout: [loss, upd_fast, upd_slow, aux_0, aux_1]
+    assert tp.graph.outputs.len() == 5
+    assert tp.graph.outputs[0] == tp.loss
+    assert tp.graph.outputs[1] == tp.updated_param_nodes[0]
+    assert tp.graph.outputs[2] == tp.updated_param_nodes[1]
+    assert tp.graph.outputs[3] == h_f
+    assert tp.graph.outputs[4] == h_2
+
+    let env = EvalEnv.new()
+    env.set_tensor(x, [1.0, 2.0, -1.0, 0.5])
+    env.set_tensor(w_frozen, [2.0, 0.5, 3.0, 4.0])
+    env.set_tensor(w_fast, [1.0, 1.0, 1.0, 1.0])
+    env.set_tensor(w_slow, [1.0, 1.0, 1.0, 1.0])
+    let res = eval_graph_cpu_f64(tp.graph, env)?
+    // h_f = [2, 1, -3, 2], h_2 = [4, 3, -1, 4], loss = 16 + 9 + 1 + 16 = 42
+    v_assert_vec_close("grp_aux_hf", res.outputs[3], [2.0, 1.0, -3.0, 2.0], 1.0e-12, 1.0e-12)
+    v_assert_vec_close("grp_aux_h2", res.outputs[4], [4.0, 3.0, -1.0, 4.0], 1.0e-12, 1.0e-12)
+    v_assert_vec_close("grp_loss", res.outputs[0], [42.0], 1.0e-12, 1.0e-12)
+    // grad = 2 * h_2 = [8, 6, -2, 8]
+    // w_slow (lr=0.1, wd=0): p - 0.1 * g = [0.2, 0.4, 1.2, 0.2]
+    v_assert_vec_close("grp_wslow", res.outputs[2], [0.2, 0.4, 1.2, 0.2], 1.0e-6, 1.0e-6)
+    // w_fast (lr=0.5, wd=0.2): decoupled SgdW p * (1 - 0.5*0.2) - 0.5 * g = 0.9 - 0.5*g = [-3.1, -2.1, 1.9, -3.1]
+    // (or coupled p - 0.5*(g + 0.2*p) = 0.9 - 0.5*g — identical!)
+    v_assert_vec_close("grp_wfast", res.outputs[1], [-3.1, -2.1, 1.9, -3.1], 1.0e-6, 1.0e-6)
+
+    // Also verify AdamW override produces distinct step sizes and appends aux after m/v
+    let acfg = TrainConfig {
+        optimizer: .AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+        step: 1
+        grad_clip_norm: 0.0
+        grad_scale: 1.0
+        enable_remat: false
+        write_back_outputs: true
+    }
+    let aov: Map<str, (f32, f32)> = Map.new()
+    aov.insert("w_fast", (0.1, 0.05))
+    let atp = build_train_step_grouped(g, loss, [h_2], acfg, aov)?
+    v_assert_ir_ok("grouped_adamw_tp", atp.graph)
+    // [loss, upd_p0, upd_p1, upd_m0, upd_m1, upd_v0, upd_v1, aux_0]
+    assert atp.graph.outputs.len() == 8
+    assert atp.graph.outputs[7] == h_2
+    let aenv = EvalEnv.new()
+    aenv.set_tensor(x, [1.0, 2.0, -1.0, 0.5])
+    aenv.set_tensor(w_frozen, [2.0, 0.5, 3.0, 4.0])
+    aenv.set_tensor(w_fast, [1.0, 1.0, 1.0, 1.0])
+    aenv.set_tensor(w_slow, [1.0, 1.0, 1.0, 1.0])
+    for i in 0..atp.opt_m_nodes.len() {
+        aenv.set_tensor(atp.opt_m_nodes[i], [0.0, 0.0, 0.0, 0.0])
+        aenv.set_tensor(atp.opt_v_nodes[i], [0.0, 0.0, 0.0, 0.0])
+    }
+    let ares = eval_graph_cpu_f64(atp.graph, aenv)?
+    let uf = ares.outputs[1]
+    let us = ares.outputs[2]
+    // w_fast moved ~10x further than w_slow (plus weight decay)
+    assert v_abs(uf[0] - 1.0) > 5.0 * v_abs(us[0] - 1.0)
+    v_assert_vec_close("grp_adamw_aux", ares.outputs[7], [4.0, 3.0, -1.0, 4.0], 1.0e-12, 1.0e-12)
+}
+
+priv fn v_assert_codegen_fails(label: str, g: Graph) needs { std.r#test.Asserts } fails { GraphError } {
+    let chip = blood_metal.ChipModel.M3Ultra.spec()
+    let fp = partition_and_fuse(g, chip, .InferencePrefill, OptConfig.o0())?
+    let ar = plan_arena(g, fp, 256)
+    let r = try generate_code(g, fp, ar, chip, 0, false)
+    if r.is_ok() {
+        let msg = "$label expected generate_code to fail, but it succeeded"
+        assert msg == ""
+    }
+    assert r.is_err()
+}
+
+test "vision: review regressions ir codegen pool quantile and grouped step" {
+    // 1. GridSample2d & GridSample2dBackward zero input spatial dim rejection (when oh, ow > 0)
+    let gs_bad = Graph.new("gs_zero_in")
+    let gsx = gs_bad.input("x", .F32, Shape.d4(1, 2, 0, 4))
+    let gsg = gs_bad.input("g", .F32, Shape.d4(1, 2, 2, 2))
+    let gsy = gs_bad.add_node(.GridSample2d(GridSample2dAttr { mode: .Bilinear, padding: .Zeros, align_corners: true }), [gsx, gsg], TensorMeta.contiguous(.F32, Shape.d4(1, 2, 2, 2), .Intermediate), "")
+    gs_bad.mark_output(gsy)
+    assert !verify_graph_ir(gs_bad).is_empty()
+    v_assert_codegen_fails("gs_zero_in", gs_bad)?
+
+    let gsb_bad = Graph.new("gsb_zero_in")
+    let gsb_dy = gsb_bad.input("dy", .F32, Shape.d4(1, 1, 2, 2))
+    let gsb_x = gsb_bad.input("x", .F32, Shape.d4(1, 1, 3, 0))
+    let gsb_g = gsb_bad.input("g", .F32, Shape.d4(1, 2, 2, 2))
+    let gsb_o = gsb_bad.add_node_aux(
+        .GridSample2dBackward(GridSample2dAttr { mode: .Bilinear, padding: .Zeros, align_corners: false }),
+        [gsb_dy, gsb_x, gsb_g],
+        TensorMeta.contiguous(.F32, Shape.d4(1, 1, 3, 0), .Intermediate),
+        [TensorMeta.contiguous(.F32, Shape.d4(1, 2, 2, 2), .Intermediate)],
+        "",
+    )
+    gsb_bad.mark_output(gsb_o)
+    assert !verify_graph_ir(gsb_bad).is_empty()
+    v_assert_codegen_fails("gsb_zero_in", gsb_bad)?
+
+    // Empty output with empty input remains valid
+    let gs_empty = Graph.new("gs_empty_ok")
+    let gex = gs_empty.input("x", .F32, Shape.d4(1, 1, 0, 0))
+    let geg = gs_empty.input("g", .F32, Shape.d4(1, 0, 2, 2))
+    let gey = gs_empty.add_node(.GridSample2d(GridSample2dAttr { mode: .Nearest, padding: .Zeros, align_corners: true }), [gex, geg], TensorMeta.contiguous(.F32, Shape.d4(1, 1, 0, 2), .Intermediate), "")
+    gs_empty.mark_output(gey)
+    v_assert_ir_ok("gs_empty_ok", gs_empty)
+
+    // 2. GridSample2d NaN returns 0.0 even when size=1 align_corners=true; Bicubic+Border ±Inf clamps to border; Reflection ±Inf -> x[0]
+    let gsc = Graph.new("gs_inf_cpu")
+    let gx1 = gsc.input("x1", .F32, Shape.d4(1, 1, 1, 1))
+    let gg1 = gsc.input("g1", .F32, Shape.d4(1, 1, 3, 2))
+    let gy1 = gsc.grid_sample2d(gx1, gg1, GridSample2dAttr { mode: .Bilinear, padding: .Zeros, align_corners: true })
+    let gx4 = gsc.input("x4", .F32, Shape.d4(1, 1, 1, 4))
+    let gg4 = gsc.input("g4", .F32, Shape.d4(1, 1, 3, 2))
+    let gy_bc_b = gsc.grid_sample2d(gx4, gg4, GridSample2dAttr { mode: .Bicubic, padding: .Border, align_corners: true })
+    let gy_bc_r = gsc.grid_sample2d(gx4, gg4, GridSample2dAttr { mode: .Bicubic, padding: .Reflection, align_corners: false })
+    let gy_bl_r = gsc.grid_sample2d(gx4, gg4, GridSample2dAttr { mode: .Bilinear, padding: .Reflection, align_corners: false })
+    let egc = EvalEnv.new()
+    egc.set_tensor(gx1, [3.5])
+    egc.set_tensor(gg1, [v_pos_inf(), v_neg_inf(), v_neg_inf(), 0.0, v_nan(), 0.0])
+    egc.set_tensor(gx4, [1.0, 2.0, 3.0, 4.0])
+    egc.set_tensor(gg4, [v_pos_inf(), 0.0, v_neg_inf(), 0.0, v_nan(), 0.0])
+    let rgc = eval_graph_cpu_f64(gsc, egc)?
+    v_assert_vec_close("gs1_ac_inf_nan", rgc.get_cloned(gy1)?, [3.5, 3.5, 0.0], 1.0e-12, 1.0e-12)
+    v_assert_vec_close("gs4_bc_border_inf", rgc.get_cloned(gy_bc_b)?, [4.0, 1.0, 0.0], 1.0e-12, 1.0e-12)
+    v_assert_vec_close("gs4_bc_reflect_inf", rgc.get_cloned(gy_bc_r)?, [1.0, 1.0, 0.0], 1.0e-12, 1.0e-12)
+    v_assert_vec_close("gs4_bl_reflect_inf", rgc.get_cloned(gy_bl_r)?, [1.0, 1.0, 0.0], 1.0e-12, 1.0e-12)
+
+    // 3. MaxPool2d all-pad window sentinel (indices == -1, dx == 0)
+    let gp = Graph.new("maxp_allpad")
+    let px = gp.input("x", .F32, Shape.d4(1, 1, 1, 1))
+    let py = gp.pool2d(px, Pool2dAttr { kind: .Max, kernel_h: 1, kernel_w: 1, stride_h: 1, stride_w: 1, pad_h: 1, pad_w: 1, ceil_mode: false })
+    let pi = gp.tuple_get(py, 1)
+    let (pl, pw) = v_dot_loss(mut gp, py)
+    let dgp = grad(gp, pl, [px], DiffConfig.default())?
+    let ep = EvalEnv.new()
+    ep.set_tensor(px, [7.0])
+    ep.set_tensor(pw, [2.0, 3.0, 5.0, 7.0, 0.0, 11.0, 13.0, 17.0, 19.0])
+    let rp = eval_graph_cpu_f64(gp, ep)?
+    let rpi = rp.get_cloned(pi)?
+    assert rpi.len() == 9
+    for k in 0..9 {
+        if k == 4 { assert rpi[k] == 0.0 } else { assert rpi[k] == -1.0 }
+    }
+    let drp = eval_graph_cpu_f64(dgp.graph, ep)?
+    v_assert_vec_close("maxp_allpad_dx", v_get_grad_or_zeros(dgp, drp, px, 1)?, [0.0], 1.0e-12, 1.0e-12)
+
+    // 4. MaxPool2d NaN propagation (first NaN in window wins with deterministic index)
+    let gpn = Graph.new("maxp_nan")
+    let pnx = gpn.input("x", .F32, Shape.d4(1, 1, 2, 2))
+    let pny = gpn.max_pool2d(pnx, 2, 2, 2, 2, 0, 0)
+    let pni = gpn.tuple_get(pny, 1)
+    let epn = EvalEnv.new()
+    epn.set_tensor(pnx, [10.0, v_nan(), 99.0, v_nan()])
+    let rpn = eval_graph_cpu_f64(gpn, epn)?
+    let nv = rpn.get_cloned(pny)?[0]
+    assert nv != nv
+    assert rpn.get_cloned(pni)?[0] == 1.0
+
+    // 5. build_train_step_grouped duplicate aux_outputs & repeated loss & unnamed param non-collision
+    let gg = Graph.new("grp_dup_unnamed")
+    let gx = gg.input("x", .F32, Shape.d1(2))
+    let pu = gg.param("", .F32, Shape.d1(2), true)
+    let pn = gg.param("param_${pu.idx}", .F32, Shape.d1(2), true)
+    let h = gg.add(gg.mul(gx, pu), pn)
+    let gl = gg.reduce(.Sum, gg.square(h), 0, false)
+    let tcfg = TrainConfig {
+        optimizer: .AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0, decoupled: true }
+        step: 1
+        grad_clip_norm: 0.0
+        grad_scale: 1.0
+        enable_remat: false
+        write_back_outputs: true
+    }
+    let ov: Map<str, (f32, f32)> = Map.new()
+    ov.insert("param_${pu.idx}", (0.5, 0.0))
+    let tp = build_train_step_grouped(gg, gl, [h, h, gl], tcfg, ov)?
+    v_assert_ir_ok("grp_dup_unnamed", tp.graph)
+    // Distinct optimizer state nodes for unnamed `pu` and named `param_${pu.idx}`
+    assert tp.opt_m_nodes[0] != tp.opt_m_nodes[1]
+    assert tp.opt_v_nodes[0] != tp.opt_v_nodes[1]
+    assert tp.graph.nodes[tp.opt_m_nodes[0].to_u64()].name != tp.graph.nodes[tp.opt_m_nodes[1].to_u64()].name
+    // Outputs: [loss, upd_p0, upd_p1, upd_m0, upd_m1, upd_v0, upd_v1, h, h, loss]
+    assert tp.graph.outputs.len() == 10
+    assert tp.graph.outputs[0] == gl
+    assert tp.graph.outputs[7] == h
+    assert tp.graph.outputs[8] == h
+    assert tp.graph.outputs[9] == gl
+    // Also verify SgdW unnamed param does not pick up "param_${idx}" override
+    let scfg = TrainConfig {
+        optimizer: .SgdW { lr: 0.1, momentum: 0.9, weight_decay: 0.0, nesterov: false }
+        step: 1
+        grad_clip_norm: 0.0
+        grad_scale: 1.0
+        enable_remat: false
+        write_back_outputs: true
+    }
+    let stp = build_train_step_grouped(gg, gl, [gl, h], scfg, ov)?
+    assert stp.opt_m_nodes[0] != stp.opt_m_nodes[1]
+    assert stp.graph.outputs.len() == 7
+    let se = EvalEnv.new()
+    se.set_tensor(gx, [1.0, 1.0])
+    se.set_tensor(pu, [1.0, 1.0])
+    se.set_tensor(pn, [1.0, 1.0])
+    se.set_tensor(stp.opt_m_nodes[0], [0.0, 0.0])
+    se.set_tensor(stp.opt_m_nodes[1], [0.0, 0.0])
+    let sr = eval_graph_cpu_f64(stp.graph, se)?
+    // h = [2, 2], grad = [4, 4]; pu uses default lr=0.1 -> 0.6, pn uses override lr=0.5 -> -1.0
+    v_assert_vec_close("unnamed_pu_sgd", sr.outputs[1], [0.6, 0.6], 1.0e-6, 1.0e-6)
+    v_assert_vec_close("named_pn_sgd", sr.outputs[2], [-1.0, -1.0], 1.0e-6, 1.0e-6)
+    v_assert_vec_close("dup_loss_aux", sr.outputs[5], sr.outputs[0], 1.0e-12, 1.0e-12)
+
+    // 6. Conv2dBackward undersized aux_metas rejection (dw and db)
+    let cb1 = Graph.new("c2db_bad_dw")
+    let cb_dy = cb1.input("dy", .F32, Shape.d4(1, 2, 2, 2))
+    let cb_x = cb1.input("x", .F32, Shape.d4(1, 1, 2, 2))
+    let cb_w = cb1.input("w", .F32, Shape.d4(2, 1, 1, 1))
+    let cb_o = cb1.add_node_aux(
+        .Conv2dBackward(Conv2dAttr { has_bias: false }),
+        [cb_dy, cb_x, cb_w],
+        TensorMeta.contiguous(.F32, Shape.d4(1, 1, 2, 2), .Intermediate),
+        [TensorMeta.contiguous(.F32, Shape.d4(1, 1, 1, 1), .Intermediate)],
+        "",
+    )
+    cb1.mark_output(cb_o)
+    assert !verify_graph_ir(cb1).is_empty()
+    v_assert_codegen_fails("c2db_bad_dw", cb1)?
+
+    let cb2 = Graph.new("c2db_bad_db")
+    let cb2_dy = cb2.input("dy", .F32, Shape.d4(1, 2, 2, 2))
+    let cb2_x = cb2.input("x", .F32, Shape.d4(1, 1, 2, 2))
+    let cb2_w = cb2.input("w", .F32, Shape.d4(2, 1, 1, 1))
+    let cb2_o = cb2.add_node_aux(
+        .Conv2dBackward(Conv2dAttr { has_bias: true }),
+        [cb2_dy, cb2_x, cb2_w],
+        TensorMeta.contiguous(.F32, Shape.d4(1, 1, 2, 2), .Intermediate),
+        [
+            TensorMeta.contiguous(.F32, Shape.d4(2, 1, 1, 1), .Intermediate),
+            TensorMeta.contiguous(.F32, Shape.d1(1), .Intermediate),
+        ],
+        "",
+    )
+    cb2.mark_output(cb2_o)
+    assert !verify_graph_ir(cb2).is_empty()
+    v_assert_codegen_fails("c2db_bad_db", cb2)?
+
+    // 7. SliceBackward OOB range rejection in generate_code
+    let sb1 = Graph.new("slcb_oob")
+    let sb1_dy = sb1.input("dy", .F32, Shape.d1(3))
+    let sb1_o = sb1.add_node(.SliceBackward { starts: [2], steps: [2] }, [sb1_dy], TensorMeta.contiguous(.F32, Shape.d1(5), .Intermediate), "")
+    sb1.mark_output(sb1_o)
+    v_assert_codegen_fails("slcb_oob", sb1)?
+
+    let sb2 = Graph.new("slcb_oob_empty")
+    let sb2_dy = sb2.input("dy", .F32, Shape.d1(0))
+    let sb2_o = sb2.add_node(.SliceBackward { starts: [6], steps: [1] }, [sb2_dy], TensorMeta.contiguous(.F32, Shape.d1(5), .Intermediate), "")
+    sb2.mark_output(sb2_o)
+    v_assert_codegen_fails("slcb_oob_empty", sb2)?
+
+    // 8. Conv2d i32 overflow guard in generate_code (large pad)
+    let cp = Graph.new("c2d_pad_i32")
+    let cp_x = cp.input("x", .F32, Shape.d4(0, 1, 4, 4))
+    let cp_w = cp.input("w", .F32, Shape.d4(1, 1, 1, 1))
+    let cp_o = cp.conv2d(cp_x, cp_w, .None, Conv2dAttr { pad_h: 2_147_483_647, pad_w: 0 })
+    cp.mark_output(cp_o)
+    v_assert_codegen_fails("c2d_pad_i32", cp)?
+
+    // 9. Graph.quantile q = NaN returns NaN-filled tensor of reduced shape
+    let gq = Graph.new("quantile_nan")
+    let qx = gq.input("x", .F32, Shape.d2(2, 4))
+    let qy = gq.quantile(qx, v_nan(), -1, false)
+    let qyk = gq.quantile(qx, v_nan(), -1, true)
+    let qx1 = gq.input("x1", .F32, Shape.d2(2, 1))
+    let qy1 = gq.quantile(qx1, v_nan(), -1, false)
+    assert gq.shape_of(qy) == Shape.d1(2)
+    assert gq.shape_of(qyk) == Shape.d2(2, 1)
+    assert gq.shape_of(qy1) == Shape.d1(2)
+    v_assert_ir_ok("quantile_nan", gq)
+    let eq = EvalEnv.new()
+    eq.set_tensor(qx, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    eq.set_tensor(qx1, [3.0, 9.0])
+    let rq = eval_graph_cpu_f64(gq, eq)?
+    v_assert_vec_close("q_nan", rq.get_cloned(qy)?, [v_nan(), v_nan()], 0.0, 0.0)
+    v_assert_vec_close("q_nan_kd", rq.get_cloned(qyk)?, [v_nan(), v_nan()], 0.0, 0.0)
+    v_assert_vec_close("q_nan_len1", rq.get_cloned(qy1)?, [v_nan(), v_nan()], 0.0, 0.0)
+}

@@ -1,0 +1,559 @@
+namespace blood_metal
+
+priv fn c_default_lit_ty(ts: TypeStore, ty: TyId) -> TyId {
+    match ts.nodes[ty.idx] {
+        .IntLiteral => ts.ty_i32
+        .FloatLiteral => ts.ty_f32
+        _ => ty
+    }
+}
+
+pub fn c_extract_literal_suffix(raw: str) -> str {
+    let n = raw.len()
+    let is_hex = n >= 2 && raw.byte(0) == '0' && (raw.byte(1) == 'x' || raw.byte(1) == 'X')
+    if is_hex {
+        for suf in ["u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "ul", "UL", "u", "U", "l", "L"] {
+            if raw.ends_with(suf) && raw.len() > 2 + suf.len() {
+                return suf.clone()
+            }
+        }
+        return ""
+    }
+    for suf in ["bf16", "f64", "f32", "f16", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "bf", "BF", "ul", "UL", "f", "F", "h", "H", "u", "U", "l", "L"] {
+        if raw.ends_with(suf) && raw.len() > suf.len() {
+            let prev = raw.byte(raw.len() - suf.len() - 1)
+            if (prev >= '0' && prev <= '9') || prev == '_' {
+                return suf.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn c_suffix_to_scalar(mut c: Checker, suf: str, span: Span) -> Option<Scalar> {
+    if suf.len() == 0 { return .None }
+    if suf == "f64" {
+        c_err(mut c, "unsupported_type", "§2.1", span, "Metal does not support `f64` floating-point literals")
+        return .Some(.F32)
+    }
+    if suf == "f32" || suf == "f" || suf == "F" { return .Some(.F32) }
+    if suf == "f16" || suf == "h" || suf == "H" { return .Some(.F16) }
+    if suf == "bf16" || suf == "bf" || suf == "BF" {
+        c_require_version(mut c, .Metal3_1, "§2.1", span, "`bf16` literal")
+        return .Some(.Bf16)
+    }
+    if suf == "i8" { return .Some(.I8) }
+    if suf == "u8" { return .Some(.U8) }
+    if suf == "i16" { return .Some(.I16) }
+    if suf == "u16" { return .Some(.U16) }
+    if suf == "i32" { return .Some(.I32) }
+    if suf == "u32" || suf == "u" || suf == "U" { return .Some(.U32) }
+    if suf == "i64" || suf == "l" || suf == "L" { return .Some(.I64) }
+    if suf == "u64" || suf == "ul" || suf == "UL" { return .Some(.U64) }
+    c_err(mut c, "invalid_suffix", "§2.1", span, "unknown numeric literal suffix `$suf`")
+    .None
+}
+
+priv fn c_types_compat(ts: TypeStore, expected: TyId, actual: TyId) -> bool {
+    if is_type_error(expected) || is_type_error(actual) || is_type_auto(expected) || is_type_auto(actual) {
+        return true
+    }
+    if expected == actual { return true }
+    if ts.nodes[expected.idx] is .TypeParam(_) | .RawMsl(_) || ts.nodes[actual.idx] is .TypeParam(_) | .RawMsl(_) {
+        return true
+    }
+    // `Uniform<T>` rules (§2.14.2): uniform widens to T; nonuniform cannot assign to uniform.
+    if ts.nodes[expected.idx] is .Uniform(ee) {
+        if ts.nodes[actual.idx] is .IntLiteral | .FloatLiteral {
+            return c_types_compat(ts, ee, actual)
+        }
+        return match ts.nodes[actual.idx] {
+            .Uniform(ea) => c_types_compat(ts, ee, ea)
+            _ => false
+        }
+    }
+    if ts.nodes[actual.idx] is .Uniform(ea) {
+        return c_types_compat(ts, expected, ea)
+    }
+    // `Pixel` types (§2.7) convert freely with their ALU type.
+    if ts.nodes[expected.idx] is .Pixel { alu, .. } {
+        return c_types_compat(ts, alu, actual)
+    }
+    if ts.nodes[actual.idx] is .Pixel { alu, .. } {
+        return c_types_compat(ts, expected, alu)
+    }
+    // `MetalArray<T, N>` converts to `ArrayRef<T>` (§2.12.1).
+    if ts.nodes[expected.idx] is .ArrayRef(ee) {
+        return match ts.nodes[actual.idx] {
+            .MetalArray { elem, .. } => c_types_compat(ts, ee, elem)
+            _ => false
+        }
+    }
+    match ts.nodes[actual.idx] {
+        .IntLiteral => match ts.nodes[expected.idx] {
+            .Scalar(s) => scalar_is_int(s)
+            .SizeT | .PtrDiffT | .IntLiteral => true
+            _ => false
+        }
+        .FloatLiteral => match ts.nodes[expected.idx] {
+            .Scalar(s) => scalar_is_float(s)
+            .FloatLiteral => true
+            _ => false
+        }
+        .Vec { elem: ea, len: la } => match ts.nodes[expected.idx] {
+            .PackedVec { elem: ee, len: le } => ea == ee && la == le
+            _ => false
+        }
+        .PackedVec { elem: ea, len: la } => match ts.nodes[expected.idx] {
+            .Vec { elem: ee, len: le } => ea == ee && la == le
+            _ => false
+        }
+        .Ptr { space: sa, kind: ka, mutable: ma, elem: ea, .. } => match ts.nodes[expected.idx] {
+            .Ptr { space: se, kind: ke, mutable: me, elem: ee, .. } => {
+                let space_ok = sa == se || ((se is .Generic) && !(sa is .ThreadgroupImageblock | .RayData | .ObjectData) && (!(sa is .Constant) || !me))
+                space_ok && ka == ke && (ma || !me) && (c_types_compat(ts, ee, ea) || ts.nodes[ee.idx] is .Void)
+            }
+            _ => (ka is .Ref) && c_types_compat(ts, expected, ea)
+        }
+        .SizeT => ts.nodes[expected.idx] is .Scalar(.U64)
+        .PtrDiffT => ts.nodes[expected.idx] is .Scalar(.I64)
+        .Scalar(.U64) => ts.nodes[expected.idx] is .SizeT
+        .Scalar(.I64) => ts.nodes[expected.idx] is .PtrDiffT
+        .Tensor { .. } => ts.nodes[expected.idx] is .Tensor { .. }
+        .CooperativeTensor { .. } => ts.nodes[expected.idx] is .CooperativeTensor { .. }
+        .Option(ea) => match ts.nodes[expected.idx] {
+            .Option(ee) => c_types_compat(ts, ee, ea)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn c_unify_lit(mut c: Checker, eid: ExprId, target: TyId) {
+    let eff = match c.ts.nodes[target.idx] {
+        .Uniform(inner) => inner
+        _ => target
+    }
+    if c.expr_notes[eid.idx] is .None {
+        match c.ast.exprs[eid.idx].kind {
+            .IntLit(_) | .FloatLit(_) => {
+                if c.ts.nodes[eff.idx] is .Scalar(sc) {
+                    c.expr_notes[eid.idx] = .LiteralScalar(sc)
+                    c.expr_tys[eid.idx] = eff
+                }
+            }
+            .Unary { op: .Neg, expr } => c_unify_lit(mut c, expr, eff)
+            _ => ()
+        }
+    }
+}
+
+priv fn c_check_assignable(mut c: Checker, expected: TyId, actual: TyId, expr: ExprId, context: str) {
+    if c_types_compat(c.ts, expected, actual) {
+        c_unify_lit(mut c, expr, expected)
+        return
+    }
+    let sp = c.ast.exprs[expr.idx].span
+    if c.ts.nodes[expected.idx] is .Uniform(_) && !(c.ts.nodes[actual.idx] is .Uniform(_)) {
+        c_err(mut c, "nonuniform_to_uniform", "§2.14.2", sp, "cannot assign nonuniform value `${format_msl_type(c.ts, actual)}` to `${format_msl_type(c.ts, expected)}` in $context")
+        return
+    }
+    c_err(mut c, "type_mismatch", "§2.24", sp, "type mismatch in $context: expected `${format_msl_type(c.ts, expected)}`, found `${format_msl_type(c.ts, actual)}`")
+}
+
+priv fn c_check_block(mut c: Checker, bid: BlockId, expected: Option<TyId>) -> TyId {
+    c_push_scope(mut c)
+    let blk = c.ast.blocks[bid.idx].clone()
+    for sid in blk.stmts {
+        c_check_stmt(mut c, sid)
+    }
+    let result = if blk.tail is .Some(te) {
+        c_check_expr(mut c, te, expected)
+    } else {
+        c.ts.ty_void
+    }
+    c_pop_scope(mut c)
+    result
+}
+
+priv fn c_check_stmt_attrs(mut c: Checker, attrs: [Attr]) {
+    for a in attrs {
+        if a.name == "function_groups" {
+            c_require_version(mut c, .Metal2_3, "§2.16", a.span, "`@function_groups`")
+            if a.args.len() == 0 {
+                c_err(mut c, "invalid_attr", "§2.16", a.span, "`@function_groups` requires at least one string literal group name")
+            }
+            for ga in a.args {
+                if !(ga is .Str { .. }) {
+                    c_err(mut c, "invalid_attr", "§2.16", a.span, "`@function_groups` arguments must be string literals")
+                }
+            }
+        }
+    }
+}
+
+priv fn c_check_lvalue_mutable(mut c: Checker, target: ExprId) -> bool {
+    let sp = c.ast.exprs[target.idx].span
+    let tty = c.expr_tys[target.idx]
+    if c.ts.nodes[tty.idx] is .IntersectionQuery(_) {
+        c_err(mut c, "non_copyable_assign", "§2.17.8", sp, "`intersection_query` cannot be assigned to")
+        return false
+    }
+    match c.ast.exprs[target.idx].kind.clone() {
+        .Ident(name) => {
+            if c_lookup_local(c, name) is .Some(lv) {
+                if !lv.is_mut {
+                    c_err(mut c, "assign_immutable", "§4.2", sp, "cannot assign to immutable binding `$name`")
+                    return false
+                }
+                if lv.ty.idx < c.ts.nodes.len() {
+                    if c.ts.nodes[lv.ty.idx] is .Ptr { space, .. } {
+                        if space is .Device | .Generic {
+                            c.cur_writes_mem = true
+                        }
+                    }
+                }
+                true
+            } else if c.const_map.contains(name) {
+                c_err(mut c, "assign_constant", "§4.2", sp, "cannot write to `constant` variable `$name`")
+                false
+            } else {
+                false
+            }
+        }
+        .Unary { op: .Deref, expr } => {
+            let rty = c.expr_tys[expr.idx]
+            match c.ts.nodes[rty.idx] {
+                .Ptr { space, mutable, .. } => {
+                    if space is .Constant {
+                        c_err(mut c, "write_constant", "§4.2", sp, "cannot write through a `constant` pointer")
+                        return false
+                    }
+                    if !mutable {
+                        c_err(mut c, "write_readonly", "§4.1", sp, "cannot write through read-only pointer; declare it `mut`")
+                        return false
+                    }
+                    if space is .Device | .Generic { c.cur_writes_mem = true }
+                    true
+                }
+                _ => true
+            }
+        }
+        .Index { receiver, .. } => {
+            let rty = c.expr_tys[receiver.idx]
+            match c.ts.nodes[rty.idx] {
+                .Ptr { space, mutable, .. } => {
+                    if space is .Constant {
+                        c_err(mut c, "write_constant", "§4.2", sp, "cannot write through a `constant` buffer pointer")
+                        return false
+                    }
+                    if !mutable {
+                        c_err(mut c, "write_readonly", "§4.1", sp, "cannot write through read-only buffer; declare the parameter with `mut`")
+                        return false
+                    }
+                    if space is .Device | .Generic { c.cur_writes_mem = true }
+                    true
+                }
+                .Tensor { space, .. } => {
+                    if space is .Constant {
+                        c_err(mut c, "write_constant", "§4.2", sp, "cannot write to a `constant` tensor")
+                        return false
+                    }
+                    if space is .Device | .Generic { c.cur_writes_mem = true }
+                    true
+                }
+                .CooperativeTensor { .. } => true
+                _ => c_check_lvalue_mutable(mut c, receiver)
+            }
+        }
+        .Field { receiver, name } => {
+            let rty = c.expr_tys[receiver.idx]
+            match c.ts.nodes[rty.idx] {
+                .Vec { len, .. } | .PackedVec { len, .. } => {
+                    if check_swizzle(name, len) is .Valid { has_dup: true, .. } {
+                        c_err(mut c, "dup_swizzle_lhs", "§2.2.1", sp, "swizzle `.$name` has duplicate components and cannot appear on the left-hand side of an assignment")
+                        return false
+                    }
+                    c_check_lvalue_mutable(mut c, receiver)
+                }
+                .Ptr { space, mutable, elem, .. } => {
+                    if space is .Constant {
+                        c_err(mut c, "write_constant", "§4.2", sp, "cannot write to a `constant` buffer")
+                        return false
+                    }
+                    let field_is_mutable = if c.ts.nodes[elem.idx] is .Struct { decl_idx, .. } {
+                        for fd in c.ast.structs[decl_idx].fields {
+                            if fd.name == name && fd.is_mut { break true }
+                        } else { false }
+                    } else { false }
+                    if !mutable && !field_is_mutable {
+                        c_err(mut c, "write_readonly", "§4.1", sp, "cannot write to a read-only buffer; declare it `mut`")
+                        return false
+                    }
+                    if space is .Device | .Generic { c.cur_writes_mem = true }
+                    true
+                }
+                _ => c_check_lvalue_mutable(mut c, receiver)
+            }
+        }
+        _ => {
+            c_err(mut c, "invalid_lvalue", "§3", sp, "expression is not assignable")
+            false
+        }
+    }
+}
+
+priv fn c_check_stmt(mut c: Checker, sid: StmtId) {
+    let st = c.ast.stmts[sid.idx].clone()
+    match st.kind {
+        .StaticAssert { cond, .. } => {
+            let _ = c_check_expr(mut c, cond, .Some(c.ts.ty_bool))
+        }
+        .Pragma { .. } => ()
+        .Let { attrs, is_const, name, ty, init } => {
+            c_check_stmt_attrs(mut c, attrs)
+            let is_tg = has_attr(attrs, "threadgroup")
+            if is_tg && !(c.cur_stage is .Kernel | .Object | .Mesh) {
+                c_err(mut c, "threadgroup_local_stage", "§4.4", st.span, "`@threadgroup` local variables are only allowed in `@kernel`, `@mesh`, or `@object` functions")
+            }
+            if is_tg && init.is_some() {
+                c_err(mut c, "threadgroup_local_init", "§4.4", st.span, "`@threadgroup` variables cannot have an initializer in Metal")
+            }
+            let var_ty = if ty is .Some(tid) {
+                let rt = c_resolve_type(mut c, tid, true)
+                if init is .Some(ie) {
+                    let it = c_check_expr(mut c, ie, .Some(rt))
+                    c_check_assignable(mut c, rt, it, ie, "`let` binding")
+                }
+                rt
+            } else if init is .Some(ie) {
+                let it = c_check_expr(mut c, ie, .None)
+                let resolved = c_default_lit_ty(c.ts, it)
+                c_unify_lit(mut c, ie, resolved)
+                // Emit `auto` for lambdas stored in locals (C++17 closure type is unnameable).
+                if c.ast.exprs[ie.idx].kind is .Lambda { .. } {
+                    c.ts.ty_auto
+                } else {
+                    resolved
+                }
+            } else {
+                c_err(mut c, "missing_type", "§2", st.span, "uninitialized `let $name` requires a type annotation")
+                c.ts.ty_error
+            }
+            if c.ts.nodes[var_ty.idx] is .ArrayRef(_) {
+                c_err(mut c, "array_ref_local", "§2.12.1", st.span, "`array_ref<T>` cannot be declared as a local variable")
+            }
+            if is_tg && (c.ts.nodes[var_ty.idx] is .Atomic(.F32)) {
+                c_require_version(mut c, .Metal4_1, "§6.16.4.5", st.span, "`threadgroup atomic_float`")
+                c_require_gpu_cap(mut c, .AtomicThreadgroupFloat, "§6.16.4.5", st.span, "`threadgroup atomic_float`")
+            }
+            if c.ts.nodes[var_ty.idx] is .Texture { access, .. } {
+                if !(access is .Sample | .Read) {
+                    c_err(mut c, "local_tex_access", "§2.9", st.span, "local texture variables must use `Sample` or `Read` access")
+                }
+            }
+            c.stmt_tys[sid.idx] = var_ty
+            if is_const {
+                let l_cint: Option<u64> = if init is .Some(ie) { c_try_static_u64(c, ie) } else { .None }
+                if init is .Some(ie) {
+                    if c_try_parse_matmul_desc(c, ie) is .Some(md) {
+                        c.matmul_descs.insert(escape_msl_ident(name), md)
+                    }
+                }
+                c_define_local_const(mut c, name, var_ty, l_cint)
+            } else {
+                c_define_local(mut c, name, var_ty, true)
+            }
+        }
+        .Assign { attrs, op, target, value } => {
+            c_check_stmt_attrs(mut c, attrs)
+            let tty = c_check_expr(mut c, target, .None)
+            let _ = c_check_lvalue_mutable(mut c, target)
+            if op is .Assign {
+                let lhs_ty = match c.ts.nodes[tty.idx] {
+                    .Ptr { kind: .Ref, elem, .. } => elem
+                    _ => tty
+                }
+                let vty = c_check_expr(mut c, value, .Some(lhs_ty))
+                c_check_assignable(mut c, lhs_ty, vty, value, "assignment")
+            } else {
+                let vty = c_check_expr(mut c, value, .Some(tty))
+                let asym = c_assignop_sym(op)
+                if c_lookup_struct_op(c, tty, asym, 1) is .Some(hit) {
+                    c.cur_calls.push(hit.0)
+                } else {
+                    let bin = match op {
+                        .Add => BinOp.Add
+                        .Sub => BinOp.Sub
+                        .Mul => BinOp.Mul
+                        .Div => BinOp.Div
+                        .Rem => BinOp.Rem
+                        .BitAnd => BinOp.BitAnd
+                        .BitOr => BinOp.BitOr
+                        .BitXor => BinOp.BitXor
+                        .Shl => BinOp.Shl
+                        .Shr => BinOp.Shr
+                        .Assign => BinOp.Add
+                    }
+                    let _ = c_check_bin_types(mut c, bin, tty, vty, target, value, st.span)
+                }
+            }
+        }
+        .Expr { attrs, expr } => {
+            c_check_stmt_attrs(mut c, attrs)
+            let _ = c_check_expr(mut c, expr, .Some(c.ts.ty_void))
+        }
+        .Return { value } => {
+            if value is .Some(ve) {
+                if c.cur_ret == c.ts.ty_void {
+                    c_err(mut c, "return_value_in_void", "§5.1", st.span, "cannot return a value from a `void` function")
+                } else {
+                    let vt = c_check_expr(mut c, ve, .Some(c.cur_ret))
+                    if !c_expr_diverges(c, ve, 0) {
+                        c_check_assignable(mut c, c.cur_ret, vt, ve, "return statement")
+                    }
+                }
+            } else if c.cur_ret != c.ts.ty_void && !is_type_error(c.cur_ret) && !is_type_auto(c.cur_ret) {
+                c_err(mut c, "missing_return_value", "§5.1", st.span, "expected return value of type `${format_msl_type(c.ts, c.cur_ret)}`")
+            }
+        }
+        .Break { value } => {
+            if c.loops.len() == 0 {
+                c_err(mut c, "break_outside_loop", "", st.span, "`break` outside of a loop")
+                return
+            }
+            let top = c.loops.len() - 1
+            let bty = if value is .Some(ve) {
+                let exp = c.loops[top].break_ty
+                let vt = c_check_expr(mut c, ve, exp)
+                let res = c_default_lit_ty(c.ts, vt)
+                c_unify_lit(mut c, ve, res)
+                res
+            } else {
+                c.ts.ty_void
+            }
+            if c.loops[top].break_ty is .Some(prev) {
+                if value is .Some(ve) {
+                    c_check_assignable(mut c, prev, bty, ve, "`break` value")
+                } else if prev != c.ts.ty_void {
+                    c_err(mut c, "type_mismatch", "", st.span, "bare `break` in a loop yielding `${format_msl_type(c.ts, prev)}`")
+                }
+            } else {
+                c.loops[top].break_ty = .Some(bty)
+            }
+        }
+        .Continue { args } => {
+            if c.loops.len() == 0 {
+                c_err(mut c, "continue_outside_loop", "", st.span, "`continue` outside of a loop")
+                return
+            }
+            let top = c.loops.len() - 1
+            let btys = c.loops[top].binding_tys.clone()
+            let stateful = c.loops[top].is_stateful
+            if stateful {
+                if args.len() != btys.len() {
+                    c_err(mut c, "loop_arity_mismatch", "", st.span, "stateful `continue` expected ${btys.len()} arguments, found ${args.len()}")
+                }
+                let n = if args.len() < btys.len() { args.len() } else { btys.len() }
+                for i in 0..n {
+                    let at = c_check_expr(mut c, args[i], .Some(btys[i]))
+                    c_check_assignable(mut c, btys[i], at, args[i], "`continue` argument")
+                }
+            } else if args.len() > 0 {
+                c_err(mut c, "loop_arity_mismatch", "", st.span, "plain loop `continue` takes no arguments")
+            }
+        }
+        .While { cond, body } => {
+            let ct = c_check_expr(mut c, cond, .Some(c.ts.ty_bool))
+            c_check_assignable(mut c, c.ts.ty_bool, ct, cond, "`while` condition")
+            c.loops.push(LoopCtx { binding_tys: [], break_ty: .Some(c.ts.ty_void), is_stateful: false })
+            let _ = c_check_block(mut c, body, .Some(c.ts.ty_void))
+            c.loops.truncate(c.loops.len() - 1)
+        }
+        .DoWhile { body, cond } => {
+            c.loops.push(LoopCtx { binding_tys: [], break_ty: .Some(c.ts.ty_void), is_stateful: false })
+            let _ = c_check_block(mut c, body, .Some(c.ts.ty_void))
+            c.loops.truncate(c.loops.len() - 1)
+            let ct = c_check_expr(mut c, cond, .Some(c.ts.ty_bool))
+            c_check_assignable(mut c, c.ts.ty_bool, ct, cond, "`do ... while` condition")
+        }
+        .For { var, start, end, body, .. } => {
+            let st_ty = c_check_expr(mut c, start, .None)
+            let en_hint: Option<TyId> = if st_ty == c.ts.ty_int_lit { .None } else { .Some(st_ty) }
+            let en_ty = c_check_expr(mut c, end, en_hint)
+            let idx_ty = if st_ty != c.ts.ty_int_lit && !is_type_error(st_ty) {
+                st_ty
+            } else if en_ty != c.ts.ty_int_lit && !is_type_error(en_ty) {
+                en_ty
+            } else {
+                c.ts.ty_u32
+            }
+            c_check_assignable(mut c, idx_ty, st_ty, start, "`for` range start")
+            c_check_assignable(mut c, idx_ty, en_ty, end, "`for` range end")
+            c.stmt_tys[sid.idx] = idx_ty
+            c_push_scope(mut c)
+            c_define_local(mut c, var, idx_ty, false)
+            c.loops.push(LoopCtx { binding_tys: [], break_ty: .Some(c.ts.ty_void), is_stateful: false })
+            let _ = c_check_block(mut c, body, .Some(c.ts.ty_void))
+            c.loops.truncate(c.loops.len() - 1)
+            c_pop_scope(mut c)
+        }
+        .ForEach { var, iter, body } => {
+            let is_empty_arr = match c.ast.exprs[iter.idx].kind {
+                .ArrayLit { elems } => elems.len() == 0
+                _ => false
+            }
+            if is_empty_arr {
+                c_err(mut c, "empty_array_lit", "", st.span, "cannot iterate over empty array literal without known element type")
+            }
+            let iter_ty = c_check_expr(mut c, iter, .None)
+            let unw = iter_ty
+            let steps: u64 = 0
+            while steps < 16 {
+                match c.ts.nodes[unw.idx] {
+                    .Ptr { kind: .Ref, elem, .. } => { unw = elem; steps += 1 }
+                    .Uniform(elem) => { unw = elem; steps += 1 }
+                    _ => break
+                }
+            }
+            let elem_ty = match c.ts.nodes[unw.idx] {
+                .Array { elem, .. } | .MetalArray { elem, .. } | .ArrayRef { elem } | .PatchControlPoint { elem } => elem
+                .Vec { elem, .. } | .PackedVec { elem, .. } => c.ts.scalar(elem)
+                .Auto | .TypeParam(_) | .RawMsl(_) | .Error => {
+                    if is_type_error(unw) { c.ts.ty_error } else { c.ts.ty_auto }
+                }
+                _ => {
+                    c_err(mut c, "not_iterable", "", st.span, "cannot iterate over type `${format_msl_type(c.ts, iter_ty)}` with `for ... in` (expected range `a..b` or fixed-size array/vector)")
+                    c.ts.ty_error
+                }
+            }
+            c.stmt_tys[sid.idx] = elem_ty
+            c_push_scope(mut c)
+            c_define_local(mut c, var, elem_ty, true)
+            c.loops.push(LoopCtx { binding_tys: [], break_ty: .Some(c.ts.ty_void), is_stateful: false })
+            let _ = c_check_block(mut c, body, .Some(c.ts.ty_void))
+            c.loops.truncate(c.loops.len() - 1)
+            c_pop_scope(mut c)
+        }
+        .LetElse { pattern, init, else_block } => {
+            let ity = c_default_lit_ty(c.ts, c_check_expr(mut c, init, .None))
+            c_unify_lit(mut c, init, ity)
+            let _ = c_check_block(mut c, else_block, .Some(c.ts.ty_void))
+            if c.scopes.len() > 0 {
+                let bnames: Vec<str> = []
+                pat_collect_bindings(pattern, mut bnames)
+                let top = c.scopes.len() - 1
+                for bn in bnames {
+                    let exists = for lv in c.scopes[top] {
+                        if lv.name == bn { break true }
+                    } else { false }
+                    if exists {
+                        c_err(mut c, "let_else_shadow", "", st.span, "`let ... else` binding `$bn` shadows a variable in the same scope; choose a distinct name")
+                    }
+                }
+            }
+            c_bind_pattern(mut c, ity, pattern)
+        }
+    }
+}
+

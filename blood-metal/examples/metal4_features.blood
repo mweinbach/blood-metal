@@ -1,0 +1,20 @@
+namespace shaders.metal4
+
+// Compile with: blood-metal compile examples/metal4_features.blood --std metal4.1
+
+@thread_position_in_grid const GID: u32
+
+@kernel
+@required_threads_per_threadgroup(64, 1, 1)
+@user_annotation("blood-metal-4.1-demo")
+pub fn bf16_accumulate(
+    @buffer(0) @coherent mut dst: Device<bf16>,
+    @buffer(1) src: Device<bf16>,
+    @buffer(2) mut total: Device<Atomic<f32>>,
+) {
+    let val = src[GID] + 0.5bf16
+    dst[GID] = val
+    threadgroup_barrier(.Threadgroup, .SeqCst, .Threadgroup)
+    let _ = atomic_fetch_add(mut total[0], val.to_f32())
+    atomic_thread_fence(.Device, .Release, .Device)
+}

@@ -1,0 +1,14 @@
+#pragma once
+
+#define DEFAULT_SCALE 2.0
+#define SQR(x) ((x) * (x))
+
+#if defined(__METAL__) && __METAL_VERSION__ >= 300
+#define HAS_UNIFIED_METAL 1
+#else
+#define HAS_UNIFIED_METAL 0
+#endif
+
+const fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}

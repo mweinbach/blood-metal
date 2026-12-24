@@ -1,0 +1,1680 @@
+namespace blood_metal_train
+
+/// Converts a `blood_model.ModelError` into a `TrainError` with surrounding context `ctx`.
+pub fn wrap_model_err(ctx: str, e: blood_model.ModelError) -> TrainError {
+    train_err("model", "$ctx: ${e.message}")
+}
+
+/// Converts a `blood_metal_rt.MetalError` into a `TrainError` with surrounding context `ctx`.
+priv fn tr_wrap_metal_err(ctx: str, e: blood_metal_rt.MetalError) -> TrainError {
+    train_err("metal", "$ctx: ${e.message}")
+}
+
+/// Records the compiled optimizer dispatch index and resolved per-parameter group
+/// hyperparameters patched in-place in `DispatchStep.param_words` before every GPU step.
+///
+/// Verified `param_words` layouts from `blood-metal-graph` (`codegen.blood` / `kernels.blood`):
+/// - `AdamWStep` (`"adamw_n<nid>"`, 9 words):
+///   `[0]=count, [1]=lr, [2]=beta1, [3]=beta2, [4]=eps, [5]=wd, [6]=bc1, [7]=bc2, [8]=grad_scale`.
+///   Word `[8]` is left at its compiled `1.0` because `build_train_step_grouped` already scales
+///   gradients by `TrainConfig.grad_scale` prior to global norm clipping.
+/// - `SgdWStep` (`"sgdw_n<nid>"`, 4 words):
+///   `[0]=count, [1]=lr, [2]=momentum, [3]=wd`.
+@derive(Show)
+pub struct ParamDispatchPatch {
+    pub param_name: str
+    pub dispatch_idx: u64
+    pub is_adamw: bool
+    pub lr_scale: f32
+    pub weight_decay: f32
+}
+
+/// Configuration for a compiled Metal GPU `Trainer`.
+pub struct TrainerConfig {
+    pub train_cfg: blood_metal_graph.TrainConfig
+    pub opt_cfg: blood_metal_graph.OptConfig
+    pub schedule: LrSchedule
+    pub total_steps: u32 = 1000
+    pub param_rules: Vec<ParamGroupRule> = []
+    pub no_decay_1d: bool = false
+    pub skip_nonfinite: bool = true
+    pub ema_decay: f32 = 0.0
+    pub seed: u64 = 0x7A14_5EED
+}
+
+/// Per-step scalar summary returned by `Trainer.step_named` and `Trainer.step_positional`.
+pub struct StepReport {
+    pub step: u32
+    pub loss: f32
+    pub grad_norm: Option<f32>
+    pub lr: f32
+    pub skipped_nonfinite: bool
+    pub gpu_ns: u64
+    pub aux: Map<str, f32>
+}
+
+/// Converts `r` into a JSONL-ready `MetricRecord` for `phase` and elapsed `wall_ms`.
+///
+/// Auxiliary scalars are stored under `"aux.<name>"` so they cannot collide with core keys.
+pub fn StepReport.to_metric_record(r: StepReport, phase: str, wall_ms: u64) -> MetricRecord {
+    let metrics: Map<str, f64> = Map.new()
+    metrics.insert("loss", r.loss.to_f64())
+    metrics.insert("lr", r.lr.to_f64())
+    metrics.insert("gpu_ns", r.gpu_ns.to_f64())
+    metrics.insert("skipped_nonfinite", if r.skipped_nonfinite { 1.0 } else { 0.0 })
+    if r.grad_norm is .Some(gn) {
+        metrics.insert("grad_norm", gn.to_f64())
+    }
+    let keys = tr_sorted_keys(r.aux.keys_view())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if r.aux.lookup(k) is .Some(v) {
+            metrics.insert("aux.$k", v.to_f64())
+        }
+    }
+    MetricRecord {
+        phase: phase.clone()
+        step: r.step
+        wall_ms
+        metrics
+    }
+}
+
+/// High-level owned Metal GPU training session supporting zero-recompile per-parameter-group
+/// LR/weight-decay/bias-correction patching, freeze/unfreeze rules, named auxiliary scalar
+/// outputs, non-finite loss/grad-norm step skipping, optional host-side EMA shadow weights,
+/// and `.safetensors` checkpoint save/resume/prefix-strip export.
+///
+/// Must be explicitly disposed via `Trainer.release(move tr)`.
+pub linear struct Trainer {
+    pub train_plan: blood_metal_graph.TrainPlan
+    pub cfg: TrainerConfig
+    pub session: blood_model.GpuSession
+    pub step_count: u32
+    pub skipped_steps: u32
+    pub base_step: u32
+    pub patches: Vec<ParamDispatchPatch>
+    pub aux_names: Vec<str>
+    pub aux_out_start: u64
+    pub aux_out_indices: Vec<u64>
+    pub grad_norm_out_idx: Option<u64>
+    pub ema_weights: Map<str, Vec<f32>>
+    priv copy_pairs: Vec<(blood_metal_graph.NodeId, blood_metal_graph.NodeId)>
+}
+
+/// Frozen Metal GPU inference runner compiled under `CompileMode.Eval` for teacher forward
+/// passes in distillation, rollout generation in RL, and validation/benchmark loops.
+///
+/// Must be explicitly disposed via `EvalRunner.release(move ev)`.
+pub linear struct EvalRunner {
+    pub session: blood_model.GpuSession
+    pub output_names: Vec<str>
+}
+
+// ============================================================================
+// Private helpers
+// ============================================================================
+
+priv const TR_MAX_ST_HEADER_BYTES: u64 = 100_000_000
+
+priv fn tr_sorted_keys(raw_keys: [str]) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(raw_keys.len())
+    for i in 0..raw_keys.len() {
+        keys.push(raw_keys[i].clone())
+    }
+    if keys.len() >= 2 {
+        keys.sort_by { a, b => a.cmp(b) }
+    }
+    keys
+}
+
+priv fn tr_f64_pow_u32(base: f64, exp: u32) -> f64 {
+    let res: f64 = 1.0
+    let b: f64 = base
+    let e: u32 = exp
+    while e > 0 {
+        if (e & 1) != 0 {
+            res *= b
+        }
+        b *= b
+        e >>= 1
+    }
+    res
+}
+
+priv fn tr_parse_u64_suffix(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        let d = (b - 48).to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn tr_has_any_prefix(name: str, prefixes: [str]) -> bool {
+    for i in 0..prefixes.len() {
+        if !prefixes[i].is_empty() && name.starts_with(prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tr_ema_enabled(decay: f32) -> bool {
+    std.f32.is_finite(decay) && decay > 0.0 && decay < 1.0
+}
+
+priv fn tr_optimizer_base_hparams(opt: blood_metal_graph.OptimizerKind) -> (f32, f32) {
+    match opt {
+        .AdamW { lr, weight_decay, .. } => (lr, weight_decay)
+        .SgdW { lr, weight_decay, .. } => (lr, weight_decay)
+    }
+}
+
+priv fn tr_clone_cfg_with_train(
+    cfg: TrainerConfig,
+    train_cfg: blood_metal_graph.TrainConfig,
+) -> TrainerConfig {
+    let rules: Vec<ParamGroupRule> = Vec.with_capacity(cfg.param_rules.len())
+    for i in 0..cfg.param_rules.len() {
+        rules.push(ParamGroupRule {
+            pattern: cfg.param_rules[i].pattern.clone()
+            kind: cfg.param_rules[i].kind
+            lr_scale: cfg.param_rules[i].lr_scale
+            weight_decay: cfg.param_rules[i].weight_decay
+            trainable: cfg.param_rules[i].trainable
+        })
+    }
+    TrainerConfig {
+        train_cfg
+        opt_cfg: cfg.opt_cfg.clone()
+        schedule: cfg.schedule
+        total_steps: cfg.total_steps
+        param_rules: rules
+        no_decay_1d: cfg.no_decay_1d
+        skip_nonfinite: cfg.skip_nonfinite
+        ema_decay: cfg.ema_decay
+        seed: cfg.seed
+    }
+}
+
+priv fn tr_clone_f32_slice(vals: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        out.push(vals[i])
+    }
+    out
+}
+
+priv fn tr_clone_f32_map(src: Map<str, Vec<f32>>) -> Map<str, Vec<f32>> {
+    let dst: Map<str, Vec<f32>> = Map.new()
+    let keys = tr_sorted_keys(src.keys_view())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.get_view(k) is .Some(vv) {
+            let owned = tr_clone_f32_slice(vv.view_of())
+            dst.insert(k.clone(), move owned)
+        }
+    }
+    dst
+}
+
+priv fn tr_lookup_compiled_param(
+    tp_graph: blood_metal_graph.Graph,
+    compiled_graph: blood_metal_graph.Graph,
+    orig_id: blood_metal_graph.NodeId,
+) -> Option<blood_metal_graph.NodeId> {
+    if orig_id.is_none() || orig_id.to_u64() >= tp_graph.nodes.len() {
+        return .None
+    }
+    let name = tp_graph.nodes[orig_id.to_u64()].name
+    if !name.is_empty() {
+        if compiled_graph.lookup_param(name) is .Some(cid) {
+            return .Some(cid)
+        }
+        return .None
+    }
+    if orig_id.to_u64() < compiled_graph.nodes.len() {
+        let nd = compiled_graph.nodes[orig_id.to_u64()]
+        if (nd.op is .Param)
+            && nd.name.is_empty()
+            && nd.meta.shape == tp_graph.nodes[orig_id.to_u64()].meta.shape
+            && nd.meta.dtype == tp_graph.nodes[orig_id.to_u64()].meta.dtype
+            && tp_graph.nodes.len() == compiled_graph.nodes.len()
+        {
+            return .Some(nd.id)
+        }
+    }
+    .None
+}
+
+priv fn tr_write_node_f32_any(
+    mut s: blood_model.GpuSession,
+    id: blood_metal_graph.NodeId,
+    dt: blood_metal_graph.DType,
+    expected_numel: u64,
+    vals: [f32],
+    label: str,
+) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    if vals.len() != expected_numel {
+        fail train_err("shape_mismatch", "$label expected $expected_numel elements, got ${vals.len()}")
+    }
+    if expected_numel == 0 {
+        return
+    }
+    if dt is .F32 {
+        try { s.write_node_f32(id, vals)? } catch {
+            e => fail wrap_model_err("write $label", e)
+        }
+    } else if dt.is_float() {
+        let bytes = try { blood_metal_graph.encode_f32_to_bytes(vals, dt)? } catch {
+            e => fail wrap_graph_err("encode $label", e)
+        }
+        try { s.write_node_bytes(id, bytes)? } catch {
+            e => fail wrap_model_err("write $label", e)
+        }
+    } else {
+        fail train_err("dtype", "$label has non-float dtype ${dt.short_name()}")
+    }
+}
+
+priv fn tr_read_node_f32_any(
+    s: blood_model.GpuSession,
+    id: blood_metal_graph.NodeId,
+    label: str,
+) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let (pid, aux) = blood_metal_graph.resolve_node_slot(s.plan.graph, id)
+    let nd = s.plan.graph.nodes[pid.to_u64()]
+    let meta = if aux == 0 || (aux - 1).to_u64() >= nd.aux_metas.len() {
+        nd.meta.clone()
+    } else {
+        nd.aux_metas[(aux - 1).to_u64()].clone()
+    }
+    if meta.dtype is .F32 {
+        return try { s.read_node_f32(id)? } catch {
+            e => fail wrap_model_err("read $label", e)
+        }
+    }
+    let raw = try { s.read_node_bytes(id)? } catch {
+        e => fail wrap_model_err("read $label", e)
+    }
+    try { blood_metal_graph.decode_tensor_to_f32(raw, meta.dtype, meta.shape.numel())? } catch {
+        e => fail wrap_graph_err("decode $label", e)
+    }
+}
+
+priv fn tr_read_scalar_output_f32(
+    s: blood_model.GpuSession,
+    out_idx: u64,
+    label: str,
+) -> f32 needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    if out_idx >= s.plan.graph.outputs.len() {
+        fail train_err("output", "$label output index $out_idx out of bounds")
+    }
+    let oid = s.plan.graph.outputs[out_idx]
+    let (pid, aux) = blood_metal_graph.resolve_node_slot(s.plan.graph, oid)
+    let nd = s.plan.graph.nodes[pid.to_u64()]
+    let dt = if aux == 0 || (aux - 1).to_u64() >= nd.aux_metas.len() {
+        nd.meta.dtype
+    } else {
+        nd.aux_metas[(aux - 1).to_u64()].dtype
+    }
+    if dt is .F32 {
+        let lv = try { s.read_output_f32(out_idx)? } catch {
+            e => fail wrap_model_err("read $label", e)
+        }
+        return if lv.is_empty() { 0.0 } else { lv[0] }
+    }
+    let lv = try { blood_model.ex_read_node_f64(s, oid)? } catch {
+        e => fail wrap_model_err("read $label", e)
+    }
+    if lv.is_empty() { 0.0 } else { lv[0].to_f32() }
+}
+
+priv fn tr_write_named_inputs(
+    mut s: blood_model.GpuSession,
+    f32_inputs: Map<str, Vec<f32>>,
+    i32_inputs: Map<str, Vec<i32>>,
+) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let n_in = s.plan.graph.inputs.len()
+    for i in 0..n_in {
+        let iid = s.plan.graph.inputs[i]
+        let iname = s.plan.graph.nodes[iid.to_u64()].name.clone()
+        let dt = s.plan.graph.dtype_of(iid)
+        let expected = s.plan.graph.shape_of(iid).numel()
+        if iname.is_empty() {
+            fail train_err("input", "graph input $i has an empty name; name inputs or use step_positional")
+        }
+        if dt.is_int() {
+            if dt.bits_per_elem() != 32 {
+                fail train_err("dtype", "integer input '$iname' has dtype ${dt.short_name()} (expected 32-bit integer)")
+            }
+            if i32_inputs.get_view(iname) is .Some(iv) {
+                if iv.len() != expected {
+                    fail train_err("shape_mismatch", "input '$iname' expected $expected i32 elements, got ${iv.len()}")
+                }
+                if expected > 0 {
+                    try { s.write_node_i32(iid, iv.view_of())? } catch {
+                        e => fail wrap_model_err("write input '$iname'", e)
+                    }
+                }
+            } else {
+                fail train_err("input", "missing required integer input '$iname' (index $i)")
+            }
+        } else if dt.is_float() {
+            if f32_inputs.get_view(iname) is .Some(fv) {
+                tr_write_node_f32_any(mut s, iid, dt, expected, fv.view_of(), "input '$iname'")?
+            } else {
+                fail train_err("input", "missing required float input '$iname' (index $i)")
+            }
+        } else if dt is .Bool {
+            if i32_inputs.get_view(iname) is .Some(iv) {
+                if iv.len() != expected {
+                    fail train_err("shape_mismatch", "bool input '$iname' expected $expected elements, got ${iv.len()}")
+                }
+                let raw: Vec<u8> = Vec.with_capacity(expected)
+                for j in 0..expected {
+                    raw.push(if iv[j] != 0 { 1 } else { 0 })
+                }
+                if expected > 0 {
+                    try { s.write_node_bytes(iid, raw)? } catch {
+                        e => fail wrap_model_err("write bool input '$iname'", e)
+                    }
+                }
+            } else if f32_inputs.get_view(iname) is .Some(fv) {
+                if fv.len() != expected {
+                    fail train_err("shape_mismatch", "bool input '$iname' expected $expected elements, got ${fv.len()}")
+                }
+                let raw: Vec<u8> = Vec.with_capacity(expected)
+                for j in 0..expected {
+                    raw.push(if fv[j] != 0.0 { 1 } else { 0 })
+                }
+                if expected > 0 {
+                    try { s.write_node_bytes(iid, raw)? } catch {
+                        e => fail wrap_model_err("write bool input '$iname'", e)
+                    }
+                }
+            } else {
+                fail train_err("input", "missing required bool input '$iname' (index $i)")
+            }
+        } else {
+            fail train_err("dtype", "unsupported input dtype ${dt.short_name()} for '$iname'")
+        }
+    }
+}
+
+priv fn tr_patch_dispatches(
+    mut s: blood_model.GpuSession,
+    patches: [ParamDispatchPatch],
+    opt: blood_metal_graph.OptimizerKind,
+    base_lr: f32,
+    cur_step: u32,
+) {
+    let bc1_bits: u32 = blood_metal_graph.f32_to_bits(1.0)
+    let bc2_bits: u32 = blood_metal_graph.f32_to_bits(1.0)
+    if opt is .AdamW { beta1, beta2, .. } {
+        let bc1 = (1.0 - tr_f64_pow_u32(beta1.to_f64(), cur_step)).to_f32()
+        let bc2 = (1.0 - tr_f64_pow_u32(beta2.to_f64(), cur_step)).to_f32()
+        bc1_bits = blood_metal_graph.f32_to_bits(bc1)
+        bc2_bits = blood_metal_graph.f32_to_bits(bc2)
+    }
+    for pi in 0..patches.len() {
+        let d_idx = patches[pi].dispatch_idx
+        let is_adamw = patches[pi].is_adamw
+        let lr_bits = blood_metal_graph.f32_to_bits(base_lr * patches[pi].lr_scale)
+        let wd_bits = blood_metal_graph.f32_to_bits(patches[pi].weight_decay)
+        if is_adamw {
+            if s.plan.codegen.dispatches[d_idx].param_words.len() >= 9 {
+                s.plan.codegen.dispatches[d_idx].param_words[1] = lr_bits
+                s.plan.codegen.dispatches[d_idx].param_words[5] = wd_bits
+                s.plan.codegen.dispatches[d_idx].param_words[6] = bc1_bits
+                s.plan.codegen.dispatches[d_idx].param_words[7] = bc2_bits
+            }
+        } else {
+            if s.plan.codegen.dispatches[d_idx].param_words.len() >= 4 {
+                s.plan.codegen.dispatches[d_idx].param_words[1] = lr_bits
+                s.plan.codegen.dispatches[d_idx].param_words[3] = wd_bits
+            }
+        }
+    }
+}
+
+priv fn tr_discover_patches(
+    plan: blood_metal_graph.CompiledPlan,
+    group_by_name: Map<str, (f32, f32)>,
+    no_decay_1d: bool,
+    base_wd: f32,
+) -> Vec<ParamDispatchPatch> fails { TrainError } {
+    let patches: Vec<ParamDispatchPatch> = []
+    let n_disp = plan.codegen.dispatches.len()
+    let n_nodes = plan.graph.nodes.len()
+    for di in 0..n_disp {
+        let dname = plan.codegen.dispatches[di].name
+        let pw_len = plan.codegen.dispatches[di].param_words.len()
+        let is_adamw = false
+        let prefix_len: u64 = 0
+        let min_words: u64 = 0
+        if dname.starts_with("adamw_n") {
+            is_adamw = true
+            prefix_len = 7
+            min_words = 9
+        } else if dname.starts_with("sgdw_n") {
+            is_adamw = false
+            prefix_len = 6
+            min_words = 4
+        } else {
+            continue
+        }
+        let .Some(nid_u64) = tr_parse_u64_suffix(dname, prefix_len) else {
+            continue
+        }
+        if pw_len < min_words {
+            fail train_err("compile", "optimizer dispatch '$dname' has $pw_len param words (expected >= $min_words)")
+        }
+        if nid_u64 >= n_nodes {
+            fail train_err("compile", "optimizer dispatch '$dname' references out-of-range node %$nid_u64")
+        }
+        let nd_ok = if is_adamw {
+            plan.graph.nodes[nid_u64].op is .AdamWStep(_)
+        } else {
+            plan.graph.nodes[nid_u64].op is .SgdWStep(_)
+        }
+        if !nd_ok || plan.graph.nodes[nid_u64].inputs.is_empty() {
+            fail train_err("compile", "optimizer dispatch '$dname' does not match expected optimizer op node")
+        }
+        let (pp, _) = blood_metal_graph.resolve_node_slot(plan.graph, plan.graph.nodes[nid_u64].inputs[0])
+        if pp.is_none() || pp.to_u64() >= n_nodes {
+            fail train_err("compile", "optimizer dispatch '$dname' parameter input out of range")
+        }
+        let pname = plan.graph.nodes[pp.to_u64()].name.clone()
+        let lr_scale: f32 = 1.0
+        let wd: f32 = base_wd
+        if !pname.is_empty() {
+            if group_by_name.get_view(pname) is .Some(gv) {
+                lr_scale = gv.0
+                wd = gv.1
+            } else if no_decay_1d {
+                wd = no_decay_for_1d(pname, plan.graph.nodes[pp.to_u64()].meta.shape.rank(), base_wd)
+            }
+        } else if no_decay_1d {
+            wd = no_decay_for_1d("", plan.graph.nodes[pp.to_u64()].meta.shape.rank(), base_wd)
+        }
+        patches.push(ParamDispatchPatch {
+            param_name: pname
+            dispatch_idx: di
+            is_adamw
+            lr_scale
+            weight_decay: wd
+        })
+    }
+    patches
+}
+
+priv fn tr_snapshot_ema(
+    s: blood_model.GpuSession,
+) -> Map<str, Vec<f32>> needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let ema: Map<str, Vec<f32>> = Map.new()
+    for pi in 0..s.plan.graph.params.len() {
+        let pid = s.plan.graph.params[pi]
+        let nd = s.plan.graph.nodes[pid.to_u64()]
+        if nd.name.is_empty() || (nd.meta.role is .OptState) || !nd.meta.requires_grad || !nd.meta.dtype.is_float() {
+            continue
+        }
+        let pname = nd.name.clone()
+        let vals = tr_read_node_f32_any(s, pid, "EMA param '$pname'")?
+        ema.insert(move pname, move vals)
+    }
+    ema
+}
+
+priv fn tr_update_ema(mut tr: Trainer) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let decay = tr.cfg.ema_decay
+    if !tr_ema_enabled(decay) {
+        return
+    }
+    let d64: f64 = decay.to_f64()
+    let one_minus: f64 = 1.0 - d64
+    let keys = tr_sorted_keys(tr.ema_weights.keys_view())
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let live = tr.read_param(name)?
+        let .Some(shadow) = tr.ema_weights.remove(name) else {
+            continue
+        }
+        if shadow.len() == live.len() {
+            for j in 0..live.len() {
+                shadow[j] = (d64 * shadow[j].to_f64() + one_minus * live[j].to_f64()).to_f32()
+            }
+            tr.ema_weights.insert(name.clone(), move shadow)
+        } else {
+            tr.ema_weights.insert(name.clone(), move live)
+        }
+    }
+}
+
+priv fn tr_execute_step(
+    mut tr: Trainer,
+    lr_override: Option<f32>,
+) -> StepReport needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let sched_step: u32 = tr.base_step + tr.step_count
+    let cur_step: u32 = sched_step + 1
+    let base_lr: f32 = lr_override ?? tr.cfg.schedule.eval(sched_step, tr.cfg.total_steps)
+    let opt = tr.cfg.train_cfg.optimizer
+    tr_patch_dispatches(mut tr.session, tr.patches.view_of(), opt, base_lr, cur_step)
+
+    let gpu_ns = try { tr.session.run()? } catch {
+        e => fail wrap_model_err("run training step $cur_step", e)
+    }
+
+    let loss = tr_read_scalar_output_f32(tr.session, 0, "loss")?
+    let grad_norm: Option<f32> = if tr.grad_norm_out_idx is .Some(gi) {
+        .Some(tr_read_scalar_output_f32(tr.session, gi, "grad_norm")?)
+    } else {
+        .None
+    }
+
+    let aux: Map<str, f32> = Map.new()
+    let cached_aux: Map<u64, f32> = Map.new()
+    cached_aux.insert(0, loss)
+    for ai in 0..tr.aux_names.len() {
+        let aname = tr.aux_names[ai].clone()
+        let out_idx = tr.aux_out_indices[ai]
+        let aval = if cached_aux.lookup(out_idx) is .Some(cv) {
+            cv
+        } else {
+            let v = tr_read_scalar_output_f32(tr.session, out_idx, "aux '$aname'")?
+            cached_aux.insert(out_idx, v)
+            v
+        }
+        aux.insert(move aname, aval)
+    }
+
+    let loss_bad = !std.f32.is_finite(loss)
+    let gn_bad = if grad_norm is .Some(gn) { !std.f32.is_finite(gn) } else { false }
+    if tr.cfg.skip_nonfinite && (loss_bad || gn_bad) {
+        tr.skipped_steps += 1
+        return StepReport {
+            step: cur_step
+            loss
+            grad_norm
+            lr: base_lr
+            skipped_nonfinite: true
+            gpu_ns
+            aux
+        }
+    }
+
+    try { tr.session.copy_node_pairs(tr.copy_pairs)? } catch {
+        e => fail wrap_model_err("write back step $cur_step parameters", e)
+    }
+    tr.step_count += 1
+    tr_update_ema(mut tr)?
+
+    StepReport {
+        step: cur_step
+        loss
+        grad_norm
+        lr: base_lr
+        skipped_nonfinite: false
+        gpu_ns
+        aux
+    }
+}
+
+priv fn tr_init_session_params_from_map(
+    mut s: blood_model.GpuSession,
+    init_params: Map<str, Vec<f32>>,
+) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    for pi in 0..s.plan.graph.params.len() {
+        let pid = s.plan.graph.params[pi]
+        let nd = s.plan.graph.nodes[pid.to_u64()].clone()
+        let numel = nd.meta.shape.numel()
+        if numel == 0 || nd.name.is_empty() {
+            continue
+        }
+        if init_params.get_view(nd.name) is .Some(vals) {
+            if !nd.meta.requires_grad && nd.meta.dtype.is_quant() {
+                continue
+            }
+            tr_write_node_f32_any(mut s, pid, nd.meta.dtype, numel, vals.view_of(), "init param '${nd.name}'")?
+        }
+    }
+}
+
+priv fn tr_write_param_in_session(
+    mut s: blood_model.GpuSession,
+    name: str,
+    vals: [f32],
+    ctx: str,
+) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let .Some(pid) = s.plan.graph.lookup_param(name) else {
+        fail train_err("param", "parameter '$name' not found in $ctx")
+    }
+    let dt = s.plan.graph.dtype_of(pid)
+    let numel = s.plan.graph.shape_of(pid).numel()
+    tr_write_node_f32_any(mut s, pid, dt, numel, vals, "$ctx param '$name'")?
+}
+
+// ============================================================================
+// Trainer public API
+// ============================================================================
+
+/// Compiles a forward + backward + optimizer training step from `fwd`, `loss`, and trailing
+/// `aux_outputs` (paired 1-to-1 with `aux_names`) for `chip`, initializes parameter buffers
+/// from `init_params` (falling back to deterministic `SeededRng.new(cfg.seed)` initialization),
+/// resolves per-parameter optimizer dispatch patches, and returns an owned `Trainer`.
+pub fn Trainer.new(
+    fwd: blood_metal_graph.Graph,
+    loss: blood_metal_graph.NodeId,
+    aux_outputs: [blood_metal_graph.NodeId],
+    aux_names: [str],
+    cfg: TrainerConfig,
+    chip: blood_metal.ChipSpec,
+    init_params: Map<str, Vec<f32>>,
+) -> Trainer needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    if aux_outputs.len() != aux_names.len() {
+        fail train_err(
+            "config",
+            "aux_outputs length (${aux_outputs.len()}) != aux_names length (${aux_names.len()})",
+        )
+    }
+    if !std.f32.is_finite(cfg.ema_decay) || cfg.ema_decay < 0.0 || cfg.ema_decay >= 1.0 {
+        fail train_err("config", "ema_decay must be finite and in [0.0, 1.0), got ${cfg.ema_decay}")
+    }
+
+    let (base_lr, base_wd) = tr_optimizer_base_hparams(cfg.train_cfg.optimizer)
+    let g_work = fwd.clone()
+    let group_by_name: Map<str, (f32, f32)> = Map.new()
+    let param_overrides: Map<str, (f32, f32)> = Map.new()
+
+    for i in 0..fwd.params.len() {
+        let pid = fwd.params[i]
+        let nd = fwd.nodes[pid.to_u64()]
+        if nd.name.is_empty() {
+            continue
+        }
+        let pname = nd.name.clone()
+        let start_wd = if cfg.no_decay_1d {
+            no_decay_for_1d(pname, nd.meta.shape.rank(), base_wd)
+        } else {
+            base_wd
+        }
+        let (lr_scale, eff_wd, tr_ov) = resolve_param_group(pname, cfg.param_rules.view_of(), 1.0, start_wd)
+        if tr_ov is .Some(req) {
+            if pid.is_some() && pid.to_u64() < g_work.nodes.len() {
+                g_work.nodes[pid.to_u64()].meta.requires_grad = req
+            }
+        }
+        group_by_name.insert(pname.clone(), (lr_scale, eff_wd))
+        param_overrides.insert(move pname, (base_lr * lr_scale, eff_wd))
+    }
+    g_work.propagate_requires_grad()
+
+    let unique_aux: Vec<blood_metal_graph.NodeId> = []
+    let unique_aux_slot: Map<u32, u64> = Map.new()
+    let aux_unique_idx: Vec<Option<u64>> = Vec.with_capacity(aux_outputs.len())
+    for i in 0..aux_outputs.len() {
+        let aid = aux_outputs[i]
+        if aid.idx == loss.idx {
+            aux_unique_idx.push(.None)
+        } else if unique_aux_slot.lookup(aid.idx) is .Some(ui) {
+            aux_unique_idx.push(.Some(ui))
+        } else {
+            let ui = unique_aux.len()
+            unique_aux.push(aid)
+            unique_aux_slot.insert(aid.idx, ui)
+            aux_unique_idx.push(.Some(ui))
+        }
+    }
+
+    let forced_cfg = cfg.train_cfg
+    forced_cfg.write_back_outputs = true
+    if cfg.skip_nonfinite {
+        forced_cfg.compute_grad_norm = true
+    }
+    let opts = blood_metal_graph.CompileOptions {
+        mode: .TrainStep
+        opt: cfg.opt_cfg.clone()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+    let (tp, compiled) = try {
+        blood_metal_graph.compile_train_step_grouped(
+            g_work,
+            loss,
+            unique_aux.view_of(),
+            chip,
+            forced_cfg,
+            param_overrides,
+            opts,
+        )?
+    } catch {
+        e => fail wrap_graph_err("compile train step", e)
+    }
+
+    let n_p = tp.param_nodes.len()
+    let n_m = tp.opt_m_nodes.len()
+    let n_v = tp.opt_v_nodes.len()
+    let grad_norm_out_idx: Option<u64> = if tp.grad_norm_node.is_some() { .Some(1) } else { .None }
+    let out_base: u64 = if tp.grad_norm_node.is_some() { 2 } else { 1 }
+    let aux_out_start: u64 = out_base + n_p + n_m + n_v
+    if compiled.graph.outputs.is_empty() || aux_out_start + unique_aux.len() > compiled.graph.outputs.len() {
+        fail train_err(
+            "compile",
+            "compiled training graph has ${compiled.graph.outputs.len()} outputs, expected at least ${aux_out_start + unique_aux.len()}",
+        )
+    }
+    let aux_out_indices: Vec<u64> = Vec.with_capacity(aux_unique_idx.len())
+    for i in 0..aux_unique_idx.len() {
+        match aux_unique_idx[i] {
+            .None => aux_out_indices.push(0)
+            .Some(ui) => aux_out_indices.push(aux_out_start + ui)
+        }
+    }
+
+    let copy_pairs: Vec<(blood_metal_graph.NodeId, blood_metal_graph.NodeId)> = Vec.with_capacity(n_p + n_m + n_v)
+    for i in 0..n_p {
+        let orig = tp.param_nodes[i]
+        let .Some(pid) = tr_lookup_compiled_param(tp.graph, compiled.graph, orig) else {
+            let nm = if orig.to_u64() < tp.graph.nodes.len() { tp.graph.nodes[orig.to_u64()].name } else { "" }
+            fail train_err("compile", "failed to match trainable param %${orig.idx} ('$nm') after optimization; ensure trainable params are uniquely named")
+        }
+        copy_pairs.push((compiled.graph.outputs[out_base + i], pid))
+    }
+    for i in 0..n_m {
+        let orig = tp.opt_m_nodes[i]
+        let .Some(mid) = tr_lookup_compiled_param(tp.graph, compiled.graph, orig) else {
+            let nm = if orig.to_u64() < tp.graph.nodes.len() { tp.graph.nodes[orig.to_u64()].name } else { "" }
+            fail train_err("compile", "failed to match optimizer m state %${orig.idx} ('$nm') after optimization")
+        }
+        copy_pairs.push((compiled.graph.outputs[out_base + n_p + i], mid))
+    }
+    for i in 0..n_v {
+        let orig = tp.opt_v_nodes[i]
+        let .Some(vid) = tr_lookup_compiled_param(tp.graph, compiled.graph, orig) else {
+            let nm = if orig.to_u64() < tp.graph.nodes.len() { tp.graph.nodes[orig.to_u64()].name } else { "" }
+            fail train_err("compile", "failed to match optimizer v state %${orig.idx} ('$nm') after optimization")
+        }
+        copy_pairs.push((compiled.graph.outputs[out_base + n_p + n_m + i], vid))
+    }
+
+    let patches = tr_discover_patches(compiled, group_by_name, cfg.no_decay_1d, base_wd)?
+    if patches.len() != n_p {
+        fail train_err(
+            "compile",
+            "discovered ${patches.len()} optimizer dispatches for $n_p trainable parameters",
+        )
+    }
+
+    let sess_res = try { blood_model.GpuSession.new(compiled, true)? }
+    let session = match move sess_res {
+        .Ok(sv) => move sv
+        .Err(e) => fail wrap_model_err("create GPU session", e)
+    }
+    errdefer { blood_model.GpuSession.release(move session) }
+
+    // Keep weights consumed by `RmsOnePlusW` norms zero-initialized rather than 1.0.
+    let one_plus_w_ids: Set<u32> = Set.new()
+    for ni in 0..session.plan.graph.nodes.len() {
+        let n_op = session.plan.graph.nodes[ni].op
+        let n_ins = session.plan.graph.nodes[ni].inputs
+        match n_op {
+            .RMSNorm(a) => {
+                if (a.kind is .RmsOnePlusW) && n_ins.len() >= 2 {
+                    let (wp, _) = blood_metal_graph.resolve_node_slot(session.plan.graph, n_ins[1])
+                    let _ = one_plus_w_ids.insert(wp.idx)
+                }
+            }
+            .RMSNormGated(a) | .ResidualRmsNorm(a) => {
+                if (a.kind is .RmsOnePlusW) && n_ins.len() >= 3 {
+                    let (wp, _) = blood_metal_graph.resolve_node_slot(session.plan.graph, n_ins[2])
+                    let _ = one_plus_w_ids.insert(wp.idx)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Initialize parameters on GPU (GpuSession.new already zero-fills all buffers).
+    let rng = SeededRng.new(cfg.seed)
+    for pi in 0..session.plan.graph.params.len() {
+        let pid = session.plan.graph.params[pi]
+        let nd = session.plan.graph.nodes[pid.to_u64()].clone()
+        let numel = nd.meta.shape.numel()
+        if numel == 0 {
+            continue
+        }
+        if !nd.name.is_empty() {
+            if init_params.get_view(nd.name) is .Some(vals) {
+                if !nd.meta.requires_grad && nd.meta.dtype.is_quant() {
+                    continue
+                }
+                tr_write_node_f32_any(mut session, pid, nd.meta.dtype, numel, vals.view_of(), "init param '${nd.name}'")?
+                continue
+            }
+        }
+        if (nd.meta.role is .OptState)
+            || nd.name.ends_with(".lora_B")
+            || (!nd.meta.requires_grad && nd.meta.dtype.is_quant())
+        {
+            continue
+        }
+        if nd.meta.dtype is .F32 | .F16 | .BF16 {
+            let rank = nd.meta.shape.rank()
+            if rank == 1 {
+                let is_zero_1d = nd.name.ends_with(".bias")
+                    || nd.name == "bias"
+                    || nd.name == "b1"
+                    || nd.name == "b2"
+                    || nd.name.ends_with(".b1")
+                    || nd.name.ends_with(".b2")
+                    || nd.name.ends_with(".b")
+                    || nd.name.contains("dt_bias")
+                    || nd.name.contains("A_log")
+                    || one_plus_w_ids.contains(pid.idx)
+                if !is_zero_1d {
+                    let vals: Vec<f32> = Vec.with_capacity(numel)
+                    for _ in 0..numel {
+                        vals.push(1.0)
+                    }
+                    tr_write_node_f32_any(mut session, pid, nd.meta.dtype, numel, vals.view_of(), "default 1D param '${nd.name}'")?
+                }
+            } else if rank >= 2 {
+                let fan_in: f64 = if rank == 4 {
+                    (nd.meta.shape.dims[1] * nd.meta.shape.dims[2] * nd.meta.shape.dims[3]).to_f64()
+                } else {
+                    nd.meta.shape.last().to_f64()
+                }
+                let std_dev: f64 = 0.5 / std.f64.sqrt(if fan_in > 0.0 { fan_in } else { 1.0 })
+                let vals: Vec<f32> = Vec.with_capacity(numel)
+                for _ in 0..numel {
+                    vals.push((rng.next_normal_f64() * std_dev).to_f32())
+                }
+                tr_write_node_f32_any(mut session, pid, nd.meta.dtype, numel, vals.view_of(), "default param '${nd.name}'")?
+            }
+        }
+    }
+
+    let ema_weights: Map<str, Vec<f32>> = if tr_ema_enabled(cfg.ema_decay) {
+        tr_snapshot_ema(session)?
+    } else {
+        Map.new()
+    }
+
+    let owned_aux_names: Vec<str> = Vec.with_capacity(aux_names.len())
+    for i in 0..aux_names.len() {
+        owned_aux_names.push(aux_names[i].clone())
+    }
+    let base_step: u32 = if forced_cfg.step > 0 { forced_cfg.step - 1 } else { 0 }
+    let cfg_owned = tr_clone_cfg_with_train(cfg, forced_cfg)
+
+    Trainer {
+        train_plan: tp
+        cfg: cfg_owned
+        session: move session
+        step_count: 0
+        skipped_steps: 0
+        base_step
+        patches
+        aux_names: owned_aux_names
+        aux_out_start
+        aux_out_indices
+        grad_norm_out_idx
+        ema_weights
+        copy_pairs
+    }
+}
+
+/// Executes one forward + backward + optimizer step using named float/integer batch inputs.
+///
+/// Every input retained in the compiled graph must be present (extra keys are ignored).
+/// Float inputs are automatically encoded to `F16`/`BF16`/`F8E4M3` when the graph node expects it.
+pub fn Trainer.step_named(
+    mut tr: Trainer,
+    f32_inputs: Map<str, Vec<f32>>,
+    i32_inputs: Map<str, Vec<i32>>,
+    lr_override: Option<f32>,
+) -> StepReport needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    tr_write_named_inputs(mut tr.session, f32_inputs, i32_inputs)?
+    tr_execute_step(mut tr, lr_override)?
+}
+
+/// Convenience wrapper matching `blood_model.GpuTrainer.step` positional input conventions.
+///
+/// `i32_inputs` maps graph input index to `i32` values; `f32_inputs` supplies float inputs either
+/// indexed directly by graph input index (when `len == input_count`) or densely packed in order.
+pub fn Trainer.step_positional(
+    mut tr: Trainer,
+    f32_inputs: [Vec<f32>],
+    i32_inputs: Map<u64, Vec<i32>>,
+) -> StepReport needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let n_in = tr.session.plan.graph.inputs.len()
+    let direct = f32_inputs.len() == n_in
+    let f32_cursor: u64 = 0
+    for i in 0..n_in {
+        let iid = tr.session.plan.graph.inputs[i]
+        let dt = tr.session.plan.graph.dtype_of(iid)
+        let expected = tr.session.plan.graph.shape_of(iid).numel()
+        if i32_inputs.get_view(i) is .Some(iv) {
+            if iv.len() != expected {
+                fail train_err("shape_mismatch", "input $i expected $expected i32 elements, got ${iv.len()}")
+            }
+            if expected > 0 {
+                try { tr.session.write_node_i32(iid, iv.view_of())? } catch {
+                    e => fail wrap_model_err("write input $i", e)
+                }
+            }
+            continue
+        }
+        let chosen_idx: Option<u64> = if direct {
+            if !f32_inputs[i].is_empty() || expected == 0 { .Some(i) } else { .None }
+        } else if f32_cursor < f32_inputs.len() {
+            let ci = f32_cursor
+            f32_cursor += 1
+            if !f32_inputs[ci].is_empty() || expected == 0 { .Some(ci) } else { .None }
+        } else {
+            .None
+        }
+        if chosen_idx is .Some(ci) {
+            if dt.is_float() {
+                tr_write_node_f32_any(mut tr.session, iid, dt, expected, f32_inputs[ci].view_of(), "input $i")?
+            } else {
+                fail train_err("dtype", "positional float slice passed for non-float input $i (${dt.short_name()})")
+            }
+        } else if expected > 0 {
+            fail train_err("input", "missing required positional input $i")
+        }
+    }
+    tr_execute_step(mut tr, .None)?
+}
+
+/// Runs a frozen `teacher` `EvalRunner` on `(f32_inputs, i32_inputs)`, merges the teacher's
+/// named outputs into a copy of `f32_inputs`, and runs one `student.step_named` update.
+/// Returns `(step_report, teacher_gpu_ns)`.
+pub fn Trainer.distill_step(
+    mut student: Trainer,
+    mut teacher: EvalRunner,
+    f32_inputs: Map<str, Vec<f32>>,
+    i32_inputs: Map<str, Vec<i32>>,
+    lr_override: Option<f32>,
+) -> (StepReport, u64) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let (teacher_outs, teacher_gpu_ns) = teacher.run_named(f32_inputs, i32_inputs)?
+    let merged = tr_clone_f32_map(f32_inputs)
+    let tkeys = tr_sorted_keys(teacher_outs.keys_view())
+    for i in 0..tkeys.len() {
+        let k = tkeys[i]
+        let .Some(tv) = teacher_outs.remove(k) else {
+            continue
+        }
+        merged.insert(k.clone(), move tv)
+    }
+    let rep = student.step_named(merged, i32_inputs, lr_override)?
+    (rep, teacher_gpu_ns)
+}
+
+/// Runs one GRPO/PPO-style training step by injecting `"actions"`, `"old_log_probs"`,
+/// `"advantages"`, and (when non-empty) `"ref_log_probs"` into a copy of `obs_f32`.
+pub fn Trainer.step_grpo(
+    mut tr: Trainer,
+    obs_f32: Map<str, Vec<f32>>,
+    obs_i32: Map<str, Vec<i32>>,
+    actions: [f32],
+    old_log_probs: [f32],
+    ref_log_probs: [f32],
+    advantages: [f32],
+    lr_override: Option<f32>,
+) -> StepReport needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let merged = tr_clone_f32_map(obs_f32)
+    merged.insert("actions", tr_clone_f32_slice(actions))
+    merged.insert("old_log_probs", tr_clone_f32_slice(old_log_probs))
+    if !ref_log_probs.is_empty() {
+        merged.insert("ref_log_probs", tr_clone_f32_slice(ref_log_probs))
+    }
+    merged.insert("advantages", tr_clone_f32_slice(advantages))
+    tr.step_named(merged, obs_i32, lr_override)?
+}
+
+priv fn tr_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64()
+        | (bytes[at + 1].to_u64() << 8)
+        | (bytes[at + 2].to_u64() << 16)
+        | (bytes[at + 3].to_u64() << 24)
+        | (bytes[at + 4].to_u64() << 32)
+        | (bytes[at + 5].to_u64() << 40)
+        | (bytes[at + 6].to_u64() << 48)
+        | (bytes[at + 7].to_u64() << 56)
+}
+
+priv fn tr_push_unique_str(mut out: Vec<str>, s: str) {
+    for i in 0..out.len() {
+        if out[i] == s {
+            return
+        }
+    }
+    out.push(s.clone())
+}
+
+// Mirrors `blood_model`'s `ld_param_aliases` so strict pre-validation matches loader resolution.
+priv fn tr_param_aliases(name: str) -> Vec<str> {
+    let bases: Vec<str> = [name.clone()]
+    if name.starts_with("model.") {
+        let rest: view str = name[6..]
+        bases.push("model.language_model.$rest")
+        bases.push("language_model.$name")
+        bases.push(rest.to_owned())
+    } else {
+        bases.push("language_model.$name")
+        bases.push("model.$name")
+    }
+    let out: Vec<str> = []
+    for i in 0..bases.len() {
+        tr_push_unique_str(mut out, bases[i])
+    }
+    for i in 0..bases.len() {
+        let b = bases[i]
+        if b.ends_with(".weight_scale") {
+            let stem: view str = b[0..(b.len() - 13)]
+            tr_push_unique_str(mut out, "$stem.scales")
+            tr_push_unique_str(mut out, "$stem.weight_scale_inv")
+        } else if b.ends_with(".weight_bias") {
+            let stem: view str = b[0..(b.len() - 12)]
+            tr_push_unique_str(mut out, "$stem.biases")
+        } else if b.ends_with(".weight") {
+            let stem: view str = b[0..(b.len() - 7)]
+            tr_push_unique_str(mut out, "$stem.weight_packed")
+        }
+    }
+    if name == "lm_head.weight" {
+        tr_push_unique_str(mut out, "model.embed_tokens.weight")
+        tr_push_unique_str(mut out, "model.language_model.embed_tokens.weight")
+        tr_push_unique_str(mut out, "language_model.model.embed_tokens.weight")
+        tr_push_unique_str(mut out, "embed_tokens.weight")
+    }
+    out
+}
+
+priv fn tr_is_valid_shard_filename(fname: str) -> bool {
+    if fname.is_empty() || fname == "." || fname == ".." {
+        return false
+    }
+    if fname.contains("/") || fname.contains("\\") || fname.contains("..") {
+        return false
+    }
+    for i in 0..fname.len() {
+        if fname.byte(i) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tr_read_bounded_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { TrainError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat '$path'", e)
+    }
+    if !(st.kind is .File) {
+        fail train_err("io", "'$path' is not a regular file")
+    }
+    if st.len > max_bytes {
+        fail train_err("checkpoint", "'$path' size ${st.len} exceeds limit $max_bytes")
+    }
+    if st.len == 0 {
+        return []
+    }
+    let fd_res = try { std.sys.Fs.open(path, .Read)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => fail wrap_io_err("open '$path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let raw = try { std.sys.Fs.read_exact_at(fd, 0, st.len)? } catch {
+        e => fail wrap_io_err("read '$path'", e)
+    }
+    raw
+}
+
+priv fn tr_read_safetensors_header(
+    path: str,
+) -> blood_metal_graph.SafeTensorsHeader needs { std.sys.Fs } fails { TrainError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat safetensors '$path'", e)
+    }
+    if !(st.kind is .File) {
+        fail train_err("io", "'$path' is not a regular file")
+    }
+    if st.len < 8 {
+        fail train_err("checkpoint", "safetensors '$path' is truncated (${st.len} B < 8 B)")
+    }
+    let fd_res = try { std.sys.Fs.open(path, .Read)? }
+    let fd = match move fd_res {
+        .Ok(f) => move f
+        .Err(e) => fail wrap_io_err("open safetensors '$path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let len_bytes = try { std.sys.Fs.read_exact_at(fd, 0, 8)? } catch {
+        e => fail wrap_io_err("read safetensors header length '$path'", e)
+    }
+    let hdr_len = tr_read_u64_le(len_bytes, 0)
+    if hdr_len == 0 || hdr_len > TR_MAX_ST_HEADER_BYTES {
+        fail train_err("checkpoint", "safetensors '$path' header length $hdr_len out of range (1..=$TR_MAX_ST_HEADER_BYTES)")
+    }
+    if hdr_len > st.len - 8 {
+        fail train_err("checkpoint", "safetensors '$path' header length $hdr_len exceeds file size ${st.len}")
+    }
+    let hdr_bytes = try { std.sys.Fs.read_exact_at(fd, 0, 8 + hdr_len)? } catch {
+        e => fail wrap_io_err("read safetensors header '$path'", e)
+    }
+    let hdr = try { blood_metal_graph.parse_safetensors_header(hdr_bytes, st.len)? } catch {
+        e => fail wrap_graph_err("parse safetensors header '$path'", e)
+    }
+    hdr
+}
+
+priv fn tr_parse_metadata_step(meta: Map<str, str>) -> Option<u32> {
+    if meta.get_view("step") is .Some(sv) {
+        let s = sv.to_owned()
+        if tr_parse_u64_suffix(s, 0) is .Some(v) {
+            if v <= std.u32.MAX.to_u64() {
+                return .Some(v.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn tr_inspect_checkpoint_keys_and_step(
+    path: str,
+) -> (Set<str>, Option<u32>) needs { std.sys.Fs } fails { TrainError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat weights '$path'", e)
+    }
+    if st.kind is .Dir {
+        let idx_path = std.path.join(path, "model.safetensors.index.json")
+        let has_idx = try { std.sys.Fs.exists(idx_path)? } catch { std.sys.IoError { .. } => false }
+        if has_idx {
+            let raw = tr_read_bounded_file(idx_path, TR_MAX_ST_HEADER_BYTES)?
+            let txt = try { std.bytes.to_str(raw.view_of())? } catch {
+                std.Malformed { .. } => fail train_err("checkpoint", "index '$idx_path' is not valid UTF-8")
+            }
+            let wm = try { blood_metal_graph.parse_safetensors_index(txt)? } catch {
+                e => fail wrap_graph_err("parse index '$idx_path'", e)
+            }
+            let keys: Set<str> = Set.new()
+            let shard_seen: Set<str> = Set.new()
+            let shard_list: Vec<str> = []
+            let wkeys = wm.keys_view()
+            for i in 0..wkeys.len() {
+                let k = wkeys[i]
+                let _ = keys.insert(k.clone())
+                if wm.get_view(k) is .Some(sf) {
+                    let sfo = sf.to_owned()
+                    if shard_seen.insert(sfo.clone()) {
+                        shard_list.push(move sfo)
+                    }
+                }
+            }
+            let parsed_step: Option<u32> = .None
+            if !shard_list.is_empty() {
+                let sorted_shards = tr_sorted_keys(shard_list.view_of())
+                let first_shard = sorted_shards[0]
+                if tr_is_valid_shard_filename(first_shard) {
+                    let first_path = std.path.join(path, first_shard)
+                    parsed_step = try {
+                        let shdr = tr_read_safetensors_header(first_path)?
+                        tr_parse_metadata_step(shdr.metadata)
+                    } catch {
+                        TrainError { .. } => .None
+                    }
+                }
+            }
+            return (keys, parsed_step)
+        }
+        let single_path = std.path.join(path, "model.safetensors")
+        let has_single = try { std.sys.Fs.exists(single_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_single {
+            fail train_err("checkpoint", "directory '$path' contains neither model.safetensors.index.json nor model.safetensors")
+        }
+        let hdr = tr_read_safetensors_header(single_path)?
+        let keys: Set<str> = Set.new()
+        for i in 0..hdr.tensors.len() {
+            let _ = keys.insert(hdr.tensors[i].name.clone())
+        }
+        return (keys, tr_parse_metadata_step(hdr.metadata))
+    }
+    let hdr = tr_read_safetensors_header(path)?
+    let keys: Set<str> = Set.new()
+    for i in 0..hdr.tensors.len() {
+        let _ = keys.insert(hdr.tensors[i].name.clone())
+    }
+    (keys, tr_parse_metadata_step(hdr.metadata))
+}
+
+priv fn tr_fail_missing_model_params(missing_model: [str], path: str) fails { TrainError } {
+    let b = std.text.Builder.new()
+    b.push_str("missing ")
+    b.push_u64(missing_model.len())
+    b.push_str(" non-optimizer parameter(s) in '")
+    b.push_str(path)
+    b.push_str("': ")
+    let show_n: u64 = if missing_model.len() < 8 { missing_model.len() } else { 8 }
+    for i in 0..show_n {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(missing_model[i])
+    }
+    if missing_model.len() > show_n {
+        b.push_str(" (+")
+        b.push_u64(missing_model.len() - show_n)
+        b.push_str(" more)")
+    }
+    fail train_err("checkpoint", std.text.Builder.finish(move b))
+}
+
+/// Loads `.safetensors` weights (single file or sharded directory) into `tr` via
+/// `blood_model.load_safetensors_weights_into_session`, then re-snapshots EMA weights if enabled.
+///
+/// When `strict` is `true`, pre-validates the checkpoint header/index before mutating GPU memory
+/// and fails if any non-`.OptState` named model parameter is missing (allowing model-only
+/// checkpoints to load cleanly into a trainer whose optimizer moments are fresh).
+///
+/// When the trainer has `.OptState` parameters and all of them were restored from the checkpoint,
+/// restores `tr.base_step` from `__metadata__["step"]` and resets `tr.step_count` to `0`.
+pub fn Trainer.load_safetensors(
+    mut tr: Trainer,
+    path: str,
+    strict: bool,
+) -> blood_model.WeightLoadReport needs { blood_metal_rt.MetalSys, std.sys.Fs } fails { TrainError } {
+    let (avail_keys, parsed_step) = tr_inspect_checkpoint_keys_and_step(path)?
+    if strict {
+        let missing_pre: Vec<str> = []
+        for pi in 0..tr.session.plan.graph.params.len() {
+            let pid = tr.session.plan.graph.params[pi]
+            let nd = tr.session.plan.graph.nodes[pid.to_u64()]
+            if nd.name.is_empty() || (nd.meta.role is .OptState) {
+                continue
+            }
+            let aliases = tr_param_aliases(nd.name)
+            let found = false
+            for ai in 0..aliases.len() {
+                if !aliases[ai].is_empty() && avail_keys.contains(aliases[ai]) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                missing_pre.push(nd.name.clone())
+            }
+        }
+        if !missing_pre.is_empty() {
+            tr_fail_missing_model_params(missing_pre.view_of(), path)?
+        }
+    }
+    let report = try {
+        blood_model.load_safetensors_weights_into_session(mut tr.session, path, false)?
+    } catch {
+        e => fail wrap_model_err("load safetensors '$path'", e)
+    }
+    if strict {
+        let missing_model: Vec<str> = []
+        for i in 0..report.missing.len() {
+            let nm = report.missing[i]
+            let is_opt = if tr.session.plan.graph.lookup_param(nm) is .Some(pid) {
+                tr.session.plan.graph.nodes[pid.to_u64()].meta.role is .OptState
+            } else {
+                false
+            }
+            if !is_opt {
+                missing_model.push(nm.clone())
+            }
+        }
+        if !missing_model.is_empty() {
+            tr_fail_missing_model_params(missing_model.view_of(), path)?
+        }
+    }
+    let has_opt_param = false
+    for pi in 0..tr.session.plan.graph.params.len() {
+        let pid = tr.session.plan.graph.params[pi]
+        if tr.session.plan.graph.nodes[pid.to_u64()].meta.role is .OptState {
+            has_opt_param = true
+            break
+        }
+    }
+    if has_opt_param {
+        let any_opt_missing = false
+        for i in 0..report.missing.len() {
+            let nm = report.missing[i]
+            if tr.session.plan.graph.lookup_param(nm) is .Some(pid) {
+                if tr.session.plan.graph.nodes[pid.to_u64()].meta.role is .OptState {
+                    any_opt_missing = true
+                    break
+                }
+            }
+        }
+        if !any_opt_missing {
+            if parsed_step is .Some(st_step) {
+                tr.base_step = st_step
+                tr.step_count = 0
+            }
+        }
+    }
+    if tr_ema_enabled(tr.cfg.ema_decay) {
+        tr.ema_weights = tr_snapshot_ema(tr.session)?
+    }
+    report
+}
+
+/// Saves named parameters of `tr` to a `.safetensors` file at `path`.
+///
+/// Always records `format="blood-metal-train"` and `step="<global_step>"` in `__metadata__`
+/// alongside `extra_meta`. Omits `.OptState` buffers unless `include_opt_state` is `true`, drops
+/// tensors starting with any prefix in `exclude_prefixes`, and substitutes EMA shadow weights for
+/// tracked trainable parameters when `use_ema` is `true`.
+pub fn Trainer.save_checkpoint(
+    tr: Trainer,
+    path: str,
+    include_opt_state: bool,
+    exclude_prefixes: [str],
+    use_ema: bool,
+    extra_meta: Map<str, str>,
+) needs { blood_metal_rt.MetalSys, std.sys.Fs } fails { TrainError } {
+    let tensors: Vec<blood_metal_graph.SafeTensorWrite> = []
+    for i in 0..tr.session.plan.graph.params.len() {
+        let pid = tr.session.plan.graph.params[i]
+        let nd = tr.session.plan.graph.nodes[pid.to_u64()]
+        if nd.name.is_empty() {
+            continue
+        }
+        let is_opt = nd.meta.role is .OptState
+        if !include_opt_state && is_opt {
+            continue
+        }
+        if tr_has_any_prefix(nd.name, exclude_prefixes) {
+            continue
+        }
+        let raw: Vec<u8> = if use_ema && !is_opt {
+            if tr.ema_weights.get_view(nd.name) is .Some(ev) {
+                try { blood_metal_graph.encode_f32_to_bytes(ev.view_of(), nd.meta.dtype)? } catch {
+                    e => fail wrap_graph_err("encode EMA param '${nd.name}'", e)
+                }
+            } else {
+                try { tr.session.read_node_bytes(pid)? } catch {
+                    e => fail wrap_model_err("read param '${nd.name}'", e)
+                }
+            }
+        } else {
+            try { tr.session.read_node_bytes(pid)? } catch {
+                e => fail wrap_model_err("read param '${nd.name}'", e)
+            }
+        }
+        tensors.push(blood_metal_graph.SafeTensorWrite {
+            name: nd.name.clone()
+            dtype: nd.meta.dtype
+            shape: nd.meta.shape.dims.clone()
+            data: raw
+        })
+    }
+    let meta: Map<str, str> = Map.new()
+    let mkeys = tr_sorted_keys(extra_meta.keys_view())
+    for i in 0..mkeys.len() {
+        let k = mkeys[i]
+        if extra_meta.get_view(k) is .Some(v) {
+            meta.insert(k.clone(), v.to_owned())
+        }
+    }
+    meta.insert("format", "blood-metal-train")
+    meta.insert("step", "${tr.base_step + tr.step_count}")
+    if use_ema && !tr.ema_weights.is_empty() {
+        meta.insert("ema", "true")
+    }
+    try { blood_model.save_safetensors_file(path, tensors, meta)? } catch {
+        e => fail wrap_model_err("save checkpoint '$path'", e)
+    }
+}
+
+/// Reads a named parameter tensor from GPU memory as `Vec<f32>`.
+pub fn Trainer.read_param(
+    tr: Trainer,
+    name: str,
+) -> Vec<f32> needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let .Some(pid) = tr.session.plan.graph.lookup_param(name) else {
+        fail train_err("param", "parameter '$name' not found in trainer")
+    }
+    tr_read_node_f32_any(tr.session, pid, "param '$name'")?
+}
+
+/// Writes `vals` into the named parameter tensor on GPU (and updates its EMA shadow copy if
+/// tracked).
+pub fn Trainer.write_param(
+    mut tr: Trainer,
+    name: str,
+    vals: [f32],
+) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    tr_write_param_in_session(mut tr.session, name, vals, "trainer")?
+    if tr.ema_weights.contains(name) {
+        tr.ema_weights.insert(name.clone(), tr_clone_f32_slice(vals))
+    }
+}
+
+/// Re-initializes host-side EMA shadow weights from the current GPU parameters (no-op when EMA
+/// is disabled).
+pub fn Trainer.sync_ema(mut tr: Trainer) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    if tr_ema_enabled(tr.cfg.ema_decay) {
+        tr.ema_weights = tr_snapshot_ema(tr.session)?
+    }
+}
+
+/// Returns the total number of trainable scalar elements (excluding `.OptState` moments).
+pub fn Trainer.trainable_param_count(tr: Trainer) -> u64 {
+    let total: u64 = 0
+    for i in 0..tr.session.plan.graph.params.len() {
+        let pid = tr.session.plan.graph.params[i]
+        let nd = tr.session.plan.graph.nodes[pid.to_u64()]
+        if !(nd.meta.role is .OptState) && nd.meta.requires_grad {
+            total += nd.meta.shape.numel()
+        }
+    }
+    total
+}
+
+/// Returns the total number of model parameter elements (excluding `.OptState` moments).
+pub fn Trainer.total_param_count(tr: Trainer) -> u64 {
+    let total: u64 = 0
+    for i in 0..tr.session.plan.graph.params.len() {
+        let pid = tr.session.plan.graph.params[i]
+        let nd = tr.session.plan.graph.nodes[pid.to_u64()]
+        if !(nd.meta.role is .OptState) {
+            total += nd.meta.shape.numel()
+        }
+    }
+    total
+}
+
+/// Releases all owned GPU resources held by `tr`.
+pub fn Trainer.release(move tr: Trainer) needs { blood_metal_rt.MetalSys } {
+    let Trainer {
+        train_plan: _
+        cfg: _
+        session
+        step_count: _
+        skipped_steps: _
+        base_step: _
+        patches: _
+        aux_names: _
+        aux_out_start: _
+        aux_out_indices: _
+        grad_norm_out_idx: _
+        ema_weights: _
+        copy_pairs: _
+    } = tr
+    blood_model.GpuSession.release(move session)
+}
+
+// ============================================================================
+// EvalRunner public API
+// ============================================================================
+
+/// Compiles `g` under `CompileMode.Eval` for `chip`, uploads any matching entries from
+/// `init_params` (leaving unspecified parameters zero-initialized), and returns an `EvalRunner`.
+///
+/// If `output_names` is non-empty, its length must match `g.outputs.len()`. When empty, outputs
+/// are named `"out_0"`, `"out_1"`, ...
+pub fn EvalRunner.new(
+    g: blood_metal_graph.Graph,
+    output_names: [str],
+    chip: blood_metal.ChipSpec,
+    opt_cfg: blood_metal_graph.OptConfig,
+    init_params: Map<str, Vec<f32>>,
+) -> EvalRunner needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    if !output_names.is_empty() && output_names.len() != g.outputs.len() {
+        fail train_err(
+            "config",
+            "EvalRunner output_names length (${output_names.len()}) != graph outputs length (${g.outputs.len()})",
+        )
+    }
+    let opts = blood_metal_graph.CompileOptions {
+        mode: .Eval
+        opt: opt_cfg.clone()
+        compile_msl: true
+        arena_alignment: 256
+        run_layer3_verify: true
+    }
+    let compiled = try { blood_metal_graph.compile_graph(g, chip, opts)? } catch {
+        e => fail wrap_graph_err("compile eval graph", e)
+    }
+    let n_out = compiled.graph.outputs.len()
+    let names: Vec<str> = Vec.with_capacity(n_out)
+    if output_names.is_empty() {
+        for i in 0..n_out {
+            names.push("out_$i")
+        }
+    } else {
+        if output_names.len() != n_out {
+            fail train_err("compile", "compiled eval graph has $n_out outputs, expected ${output_names.len()}")
+        }
+        for i in 0..n_out {
+            names.push(output_names[i].clone())
+        }
+    }
+
+    let sess_res = try { blood_model.GpuSession.new(compiled, true)? }
+    let session = match move sess_res {
+        .Ok(sv) => move sv
+        .Err(e) => fail wrap_model_err("create eval GPU session", e)
+    }
+    errdefer { blood_model.GpuSession.release(move session) }
+    tr_init_session_params_from_map(mut session, init_params)?
+
+    EvalRunner {
+        session: move session
+        output_names: names
+    }
+}
+
+/// Loads `.safetensors` weights strictly (every parameter in `ev` must be present; extra keys
+/// such as `.opt_m`/`.opt_v` moments are ignored).
+pub fn EvalRunner.load_safetensors(
+    mut ev: EvalRunner,
+    path: str,
+) -> blood_model.WeightLoadReport needs { blood_metal_rt.MetalSys, std.sys.Fs } fails { TrainError } {
+    try { blood_model.load_safetensors_weights_into_session(mut ev.session, path, true)? } catch {
+        e => fail wrap_model_err("load eval safetensors '$path'", e)
+    }
+}
+
+/// Writes `vals` into a named parameter of `ev` (for syncing updated policy weights into a
+/// rollout runner).
+pub fn EvalRunner.write_param(
+    mut ev: EvalRunner,
+    name: str,
+    vals: [f32],
+) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    tr_write_param_in_session(mut ev.session, name, vals, "eval runner")?
+}
+
+/// Executes `ev` on named inputs and returns `(named_outputs_f32, gpu_ns)`.
+pub fn EvalRunner.run_named(
+    mut ev: EvalRunner,
+    f32_inputs: Map<str, Vec<f32>>,
+    i32_inputs: Map<str, Vec<i32>>,
+) -> (Map<str, Vec<f32>>, u64) needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    tr_write_named_inputs(mut ev.session, f32_inputs, i32_inputs)?
+    let gpu_ns = try { ev.session.run()? } catch {
+        e => fail wrap_model_err("run eval graph", e)
+    }
+    let outs: Map<str, Vec<f32>> = Map.new()
+    for oi in 0..ev.output_names.len() {
+        let oname = ev.output_names[oi].clone()
+        let oid = ev.session.plan.graph.outputs[oi]
+        let vals = tr_read_node_f32_any(ev.session, oid, "eval output '$oname'")?
+        outs.insert(move oname, move vals)
+    }
+    (outs, gpu_ns)
+}
+
+/// Releases all owned GPU resources held by `ev`.
+pub fn EvalRunner.release(move ev: EvalRunner) needs { blood_metal_rt.MetalSys } {
+    let EvalRunner {
+        session
+        output_names: _
+    } = ev
+    blood_model.GpuSession.release(move session)
+}
+
+// ============================================================================
+// Device / chip detection
+// ============================================================================
+
+/// Maps an already-open Metal `Device` to the closest `blood_metal.ChipSpec`.
+pub fn detect_chip_for_device(dev: blood_metal_rt.Device) -> blood_metal.ChipSpec needs { blood_metal_rt.MetalSys } {
+    if blood_metal.detect_chip_model(dev.name(), 0) is .Some(cm) {
+        return cm.spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE11) {
+        return blood_metal.default_chip_for_family(.Apple(11)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE10) {
+        return blood_metal.default_chip_for_family(.Apple(10)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE9) {
+        return blood_metal.default_chip_for_family(.Apple(9)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE8) {
+        return blood_metal.default_chip_for_family(.Apple(8)).spec()
+    }
+    if dev.supports_family(blood_metal_rt.APPLE7) {
+        return blood_metal.default_chip_for_family(.Apple(7)).spec()
+    }
+    blood_metal.ChipModel.M3Ultra.spec()
+}
+
+/// Detects the default Metal GPU's `blood_metal.ChipSpec`.
+pub fn detect_chip() -> blood_metal.ChipSpec needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    let dev_res = try { blood_metal_rt.Device.default()? }
+    let dev = match move dev_res {
+        .Ok(d) => move d
+        .Err(e) => fail tr_wrap_metal_err("default Metal device", e)
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+    detect_chip_for_device(dev)
+}
+
+/// Resolves an optional `--chip` override string, falling back to `detect_chip()`.
+pub fn resolve_chip(flag: Option<str>) -> blood_metal.ChipSpec needs { blood_metal_rt.MetalSys } fails { TrainError } {
+    if flag is .Some(name) {
+        if blood_metal.parse_chip_model(name) is .Some(cm) {
+            return cm.spec()
+        }
+        fail train_err("device", "unknown chip '$name'")
+    }
+    detect_chip()?
+}

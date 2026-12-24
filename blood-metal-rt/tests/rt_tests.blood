@@ -1,0 +1,3514 @@
+namespace blood_metal_rt
+
+priv fn blood_metal_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("BLOOD_METAL_DIR") {
+        .Some(dir) if !dir.is_empty() => dir
+        _ => {
+            let sib = try { std.sys.Fs.exists("../blood-metal/examples")? } catch { std.sys.IoError { .. } => false }
+            if sib {
+                "../blood-metal"
+            } else {
+                let child = try { std.sys.Fs.exists("blood-metal/examples")? } catch { std.sys.IoError { .. } => false }
+                if child { "blood-metal" } else { "../blood-metal" }
+            }
+        }
+    }
+}
+
+priv fn compile_metallib(example_rel: str, output_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let base = blood_metal_dir()
+    let program = std.path.join(base, "blood-metal")
+    let input_path = std.path.join(base, example_rel)
+    let args: Vec<str> = [
+        "compile",
+        move input_path,
+        "-O2",
+        "--emit",
+        "metallib",
+        "-o",
+        output_path.clone(),
+    ]
+    let cmd = std.sys.Command {
+        program: move program
+        args: move args
+        cwd: ""
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns: 30_000_000_000
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code: 0 } => {}
+        _ => {
+            if out.timed_out {
+                std.r#test.fail_msg("blood-metal timed out compiling $example_rel after ${out.elapsed_ms}ms; stderr:\n${out.stderr}")
+            } else {
+                std.r#test.fail_msg("blood-metal failed compiling $example_rel; stderr:\n${out.stderr}")
+            }
+        }
+    }
+}
+
+priv fn expect_metal_err<T>(res: Result<T, MetalError>, label: str) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(_) => std.r#test.fail_msg("expected MetalError for $label")
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn read_last_err() -> str needs { MetalSys } {
+    let raw: [u8; 512] = [0; 512]
+    let total = MetalSys.last_error(mut raw)
+    let n = if total < raw.len() { total } else { raw.len() }
+    std.text.from_utf8_lossy(raw[0..n])
+}
+
+test "device_info_and_limits" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+
+        let name = dev.name()
+        std.sys.Stdio.eprintln("metal_device=$name")
+        assert !name.is_empty()
+        assert dev.supports_family(APPLE7)
+        assert dev.max_threadgroup_memory() >= 32768
+    }
+}
+
+test "vec_add_metallib_from_blood_metal" {
+    provide { MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm_rt_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let lib_path = tmp.join("vec_add.metallib")?
+        compile_metallib("examples/vec_add.blood", lib_path)?
+
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+        let lib = Library.from_file(dev, lib_path)?
+        defer { Library.release(move lib) }
+        let func = lib.function("vec_add")?
+        defer { Function.release(move func) }
+        let pso = ComputePipeline.new(dev, func)?
+        defer { ComputePipeline.release(move pso) }
+
+        assert pso.max_threads_per_threadgroup() >= 256
+
+        let count_f32: u64 = 1024
+        let count_vec4: u32 = 256
+        let a_data: Vec<f32> = Vec.with_capacity(count_f32)
+        let b_data: Vec<f32> = Vec.with_capacity(count_f32)
+        for i in 0..count_f32 {
+            a_data.push(i.to_f32())
+            b_data.push((i * 2 + 1).to_f32())
+        }
+
+        let buf_a = dev.new_buffer(count_f32 * 4)?
+        defer { Buffer.release(move buf_a) }
+        let buf_b = dev.new_buffer(count_f32 * 4)?
+        defer { Buffer.release(move buf_b) }
+        let buf_out = dev.new_buffer(count_f32 * 4)?
+        defer { Buffer.release(move buf_out) }
+
+        buf_a.write_f32s(0, a_data)?
+        buf_b.write_f32s(0, b_data)?
+
+        let scale: f32 = 1.0
+        let params_bytes = std.bytes.Bytes.with_capacity(8)
+        params_bytes.push_u32_le(count_vec4)
+        params_bytes.push_u32_le(scale.to_bits())
+        let buf_params = dev.new_buffer_bytes(params_bytes)?
+        defer { Buffer.release(move buf_params) }
+        assert buf_params.length() == 8
+
+        let bindings = ComputeBindings.new()
+        bindings.buffer(0, buf_a)
+        bindings.buffer(1, buf_b)
+        bindings.buffer(2, buf_out)
+        bindings.buffer(3, buf_params)
+        queue.dispatch_1d(pso, bindings, 256, 64)?
+
+        let got = buf_out.read_f32s(0, count_f32)?
+        assert got.len() == count_f32
+        for i in 0..count_f32 {
+            assert got[i] == a_data[i] + b_data[i]
+        }
+    }
+}
+
+test "reduce_sum_with_static_tg_memory" {
+    provide { MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm_rt_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let lib_path = tmp.join("reduce.metallib")?
+        compile_metallib("examples/reduce.blood", lib_path)?
+
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+        let lib = Library.from_file(dev, lib_path)?
+        defer { Library.release(move lib) }
+        let func = lib.function("reduce_sum")?
+        defer { Function.release(move func) }
+        let pso = ComputePipeline.new(dev, func)?
+        defer { ComputePipeline.release(move pso) }
+
+        assert pso.static_threadgroup_memory() == 1024
+        assert pso.max_threads_per_threadgroup() >= 256
+
+        let n: u64 = 1024
+        let input_data: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            input_data.push(i.to_f32())
+        }
+
+        let buf_in = dev.new_buffer(n * 4)?
+        defer { Buffer.release(move buf_in) }
+        buf_in.write_f32s(0, input_data)?
+
+        let buf_partials = dev.new_buffer(4 * 4)?
+        defer { Buffer.release(move buf_partials) }
+
+        let params_data: [u32; 1] = [1024]
+        let buf_params = dev.new_buffer(4)?
+        defer { Buffer.release(move buf_params) }
+        buf_params.write_u32s(0, params_data)?
+        let params_check = buf_params.read_u32s(0, 1)?
+        assert params_check[0] == 1024
+
+        let bindings = ComputeBindings.new()
+        bindings.buffer(0, buf_in)
+        bindings.buffer(1, buf_partials)
+        bindings.buffer(2, buf_params)
+        queue.dispatch_1d(pso, bindings, 1024, 256)?
+
+        let partials = buf_partials.read_f32s(0, 4)?
+        assert partials.len() == 4
+        let total: f32 = partials[0] + partials[1] + partials[2] + partials[3]
+        assert total == 523776.0
+    }
+}
+
+test "library_from_source_and_buffer_bounds" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void saxpy(
+                const device float* x [[buffer(0)]],
+                device float* y [[buffer(1)]],
+                constant float& a [[buffer(2)]],
+                uint gid [[thread_position_in_grid]]
+            ) {
+                y[gid] = a * x[gid] + y[gid];
+            }
+            """
+        let lib = Library.from_source(dev, src, 0)?
+        defer { Library.release(move lib) }
+        let func = lib.function("saxpy")?
+        defer { Function.release(move func) }
+        let pso = ComputePipeline.new(dev, func)?
+        defer { ComputePipeline.release(move pso) }
+
+        let n: u64 = 64
+        let x_data: Vec<f32> = Vec.with_capacity(n)
+        let y_data: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            x_data.push((i + 1).to_f32())
+            y_data.push((i * 2).to_f32())
+        }
+
+        let buf_x = dev.new_buffer(n * 4)?
+        defer { Buffer.release(move buf_x) }
+        let buf_y = dev.new_buffer(n * 4)?
+        defer { Buffer.release(move buf_y) }
+        let buf_a = dev.new_buffer(4)?
+        defer { Buffer.release(move buf_a) }
+
+        buf_x.write_f32s(0, x_data)?
+        buf_y.write_f32s(0, y_data)?
+        let alpha: [f32; 1] = [3.0]
+        buf_a.write_f32s(0, alpha)?
+
+        let bindings = ComputeBindings.new()
+        bindings.buffer(0, buf_x)
+        bindings.buffer(1, buf_y)
+        bindings.buffer(2, buf_a)
+        queue.dispatch_1d(pso, bindings, n, 32)?
+
+        let got = buf_y.read_f32s(0, n)?
+        for i in 0..n {
+            assert got[i] == 3.0 * x_data[i] + y_data[i]
+        }
+
+        // Buffer bounds and wraparound checks.
+        let small = dev.new_buffer(16)?
+        defer { Buffer.release(move small) }
+        let four: [u8; 4] = [1, 2, 3, 4]
+        let dst: [u8; 4] = [0; 4]
+
+        expect_metal_err(try small.write_bytes(16, four), "write past end")
+        expect_metal_err(try small.write_bytes(14, four), "write straddle end")
+        expect_metal_err(try small.write_bytes(std.u64.MAX, four), "write u64::MAX offset")
+        expect_metal_err(try small.write_bytes(std.u64.MAX - 2, four), "write wraparound")
+
+        expect_metal_err(try small.read_bytes(16, 4), "read past end")
+        expect_metal_err(try small.read_bytes(14, 4), "read straddle end")
+        expect_metal_err(try small.read_bytes(std.u64.MAX, 1), "read u64::MAX offset")
+        expect_metal_err(try small.read_bytes(1, std.u64.MAX), "read u64::MAX len")
+        expect_metal_err(try small.read_bytes_into(std.u64.MAX - 1, mut dst), "read_into wraparound")
+
+        // Zero-length buffer allocation fails cleanly.
+        let zero_err = try {
+            let b = Buffer.new(dev, 0)?
+            Buffer.release(move b)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !zero_err.is_empty()
+
+        // Invalid MSL fails cleanly with non-empty message.
+        let bad_err = try {
+            let bad_lib = Library.from_source(dev, "kernel void broken( {", 0)?
+            Library.release(move bad_lib)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_err.is_empty()
+
+        // Invalid language version and embedded NUL paths/names fail cleanly.
+        let bad_ver_err = try {
+            let bad_lib = Library.from_source(dev, src, 0x12345)?
+            Library.release(move bad_lib)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_ver_err.is_empty()
+
+        let nul_path: [u8; 4] = ['a', 0, 'b', 'c']
+        let nul_name: [u8; 4] = ['s', 'a', 0, 'x']
+        let raw_dev = MetalSys.create_default_device()
+        assert raw_dev != 0
+        defer { MetalSys.release(raw_dev) }
+        assert MetalSys.new_library_file(raw_dev, nul_path) == 0
+        assert !read_last_err().is_empty()
+        let raw_lib = MetalSys.new_library_source(raw_dev, src, 0)
+        assert raw_lib != 0
+        defer { MetalSys.release(raw_lib) }
+        assert MetalSys.new_function(raw_lib, nul_name) == 0
+        assert !read_last_err().is_empty()
+    }
+}
+
+test "offscreen_render_pipeline_and_readback" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 fs_vert(uint vid [[vertex_id]]) {
+                float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+                return float4(pos[vid], 0.0, 1.0);
+            }
+            fragment float4 fs_frag() {
+                return float4(51.0 / 255.0, 153.0 / 255.0, 1.0, 1.0);
+            }
+            """
+        let lib = Library.from_source(dev, src, 0)?
+        defer { Library.release(move lib) }
+        let vert = lib.function("fs_vert")?
+        defer { Function.release(move vert) }
+        let frag = lib.function("fs_frag")?
+        defer { Function.release(move frag) }
+
+        let pso = RenderPipeline.new(dev, vert, frag, MTL_PIXEL_FORMAT_RGBA8_UNORM)?
+        defer { RenderPipeline.release(move pso) }
+
+        let usage = MTL_TEXTURE_USAGE_RENDER_TARGET | MTL_TEXTURE_USAGE_SHADER_READ
+        let tex = Texture.new_2d(dev, 4, 4, MTL_PIXEL_FORMAT_RGBA8_UNORM, usage)?
+        defer { Texture.release(move tex) }
+        assert tex.width() == 4
+        assert tex.height() == 4
+
+        queue.render_clear_draw(pso, mut tex, 3, 0.0, 0.0, 0.0, 1.0)?
+
+        let px = tex.read_rgba8(2, 2, 1, 1)?
+        assert px.len() == 4
+        assert px[0] == 51
+        assert px[1] == 153
+        assert px[2] == 255
+        assert px[3] == 255
+
+        let full = tex.read_rgba8(0, 0, 4, 4)?
+        assert full.len() == 64
+        for i in 0..16 {
+            let base = i * 4
+            assert full[base] == 51
+            assert full[base + 1] == 153
+            assert full[base + 2] == 255
+            assert full[base + 3] == 255
+        }
+
+        // Texture read bounds checks.
+        expect_metal_err(try tex.read_rgba8(3, 3, 2, 2), "texture read past end")
+        expect_metal_err(try tex.read_rgba8(std.u64.MAX, 0, 1, 1), "texture read wraparound")
+        let tiny: [u8; 3] = [0; 3]
+        expect_metal_err(try tex.read_rgba8_into(0, 0, 1, 1, mut tiny), "texture read_into small buffer")
+    }
+}
+
+test "forged_stale_and_wrong_type_handles_rejected" {
+    provide { MetalSys } {
+        let dst: [u8; 16] = [0; 16]
+        let src: [u8; 4] = [1, 2, 3, 4]
+        let forged: u64 = 0x41414141
+        let forged_tagged: u64 = (8 << 56) | (1 << 32) | 999999
+
+        // Forged handles never crash and fail cleanly.
+        assert MetalSys.buffer_read(forged, 0, mut dst) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.buffer_write(forged, 0, src) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.new_command_queue(forged) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.device_name(forged, mut dst) == 0
+        assert MetalSys.buffer_read(forged_tagged, 0, mut dst) != 0
+        assert !read_last_err().is_empty()
+        MetalSys.release(forged)
+        MetalSys.release(forged_tagged)
+        MetalSys.release(0)
+
+        let dev = MetalSys.create_default_device()
+        assert dev != 0
+        defer { MetalSys.release(dev) }
+        let queue = MetalSys.new_command_queue(dev)
+        assert queue != 0
+        defer { MetalSys.release(queue) }
+
+        // Stale handle (including double-release and slot reuse) rejected.
+        let b1 = MetalSys.new_buffer(dev, 16)
+        assert b1 != 0
+        MetalSys.release(b1)
+        MetalSys.release(b1)
+        assert MetalSys.buffer_length(b1) == 0
+        assert MetalSys.buffer_read(b1, 0, mut dst) != 0
+        assert !read_last_err().is_empty()
+
+        let b2 = MetalSys.new_buffer(dev, 16)
+        assert b2 != 0
+        defer { MetalSys.release(b2) }
+        assert b2 != b1
+        assert MetalSys.buffer_read(b1, 0, mut dst) != 0
+        assert MetalSys.buffer_read(b2, 0, mut dst) == 0
+
+        // Wrong-type handles rejected cleanly.
+        assert MetalSys.new_command_queue(b2) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.new_compute_pipeline(dev, b2) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.texture_read_rgba8(b2, 0, 0, 1, 1, mut dst) != 0
+        assert !read_last_err().is_empty()
+
+        let tex = MetalSys.new_texture_2d(dev, 2, 2, MTL_PIXEL_FORMAT_RGBA8_UNORM, MTL_TEXTURE_USAGE_RENDER_TARGET)
+        assert tex != 0
+        defer { MetalSys.release(tex) }
+        assert MetalSys.render_clear_draw(queue, b2, tex, 3, 0.0, 0.0, 0.0, 1.0) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.render_clear_draw(queue, 0, tex, 3, 0.0, 0.0, 0.0, 1.0) != 0
+        assert !read_last_err().is_empty()
+
+        // Exercise handle table growth past initial capacity (64) without realloc UB.
+        let handles: Vec<u64> = Vec.with_capacity(80)
+        for _ in 0..80 {
+            let h = MetalSys.new_buffer(dev, 16)
+            assert h != 0
+            handles.push(h)
+        }
+        for i in 0..80 {
+            assert MetalSys.buffer_length(handles[i]) == 16
+        }
+        for i in 0..80 {
+            MetalSys.release(handles[i])
+        }
+        assert MetalSys.buffer_length(handles[0]) == 0
+        assert MetalSys.buffer_length(handles[79]) == 0
+
+        // Mesh pipeline payload validation and wrong-kind rejection in render_clear_draw.
+        if MetalSys.device_supports_family(dev, METAL3) != 0 {
+            let mesh_src = """
+                #include <metal_stdlib>
+                using namespace metal;
+                struct VOut { float4 pos [[position]]; };
+                using TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;
+                [[mesh]] void mmain(TriMesh out_mesh) {
+                    out_mesh.set_primitive_count(0);
+                }
+                fragment float4 mfmain() {
+                    return float4(1.0);
+                }
+                """
+            let mlib = MetalSys.new_library_source(dev, mesh_src, 0x30000)
+            assert mlib != 0
+            defer { MetalSys.release(mlib) }
+            let mfn = MetalSys.new_function(mlib, "mmain")
+            assert mfn != 0
+            defer { MetalSys.release(mfn) }
+            let ffn = MetalSys.new_function(mlib, "mfmain")
+            assert ffn != 0
+            defer { MetalSys.release(ffn) }
+
+            // Non-zero payload_len without object function rejected; payload_len > 16384 rejected.
+            assert MetalSys.new_mesh_pipeline(dev, 0, mfn, ffn, MTL_PIXEL_FORMAT_RGBA8_UNORM, 64) == 0
+            assert !read_last_err().is_empty()
+            assert MetalSys.new_mesh_pipeline(dev, 0, mfn, ffn, MTL_PIXEL_FORMAT_RGBA8_UNORM, 16385) == 0
+            assert !read_last_err().is_empty()
+
+            let mpso = MetalSys.new_mesh_pipeline(dev, 0, mfn, ffn, MTL_PIXEL_FORMAT_RGBA8_UNORM, 0)
+            assert mpso != 0
+            defer { MetalSys.release(mpso) }
+            assert MetalSys.render_clear_draw(queue, mpso, tex, 3, 0.0, 0.0, 0.0, 1.0) != 0
+            assert !read_last_err().is_empty()
+        }
+    }
+}
+
+test "compute_and_resource_validation" {
+    provide { MetalSys } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void noop(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+                out[gid] = gid;
+            }
+            vertex float4 vmain(uint vid [[vertex_id]]) {
+                return float4(float(vid) * 0.0, 0.0, 0.0, 1.0);
+            }
+            vertex void vmain_void(uint vid [[vertex_id]]) {
+                (void)vid;
+            }
+            fragment float4 fmain() {
+                return float4(1.0, 0.0, 0.0, 1.0);
+            }
+            """
+        let lib = Library.from_source(dev, src, 0)?
+        defer { Library.release(move lib) }
+        let kfn = lib.function("noop")?
+        defer { Function.release(move kfn) }
+        let vfn = lib.function("vmain")?
+        defer { Function.release(move vfn) }
+        let vvoid_fn = lib.function("vmain_void")?
+        defer { Function.release(move vvoid_fn) }
+        let ffn = lib.function("fmain")?
+        defer { Function.release(move ffn) }
+
+        let cpso = ComputePipeline.new(dev, kfn)?
+        defer { ComputePipeline.release(move cpso) }
+        let buf = dev.new_buffer(64)?
+        defer { Buffer.release(move buf) }
+
+        // Unaligned tg_mem_bytes (4) and oversized tg_mem_bytes (1000000) rejected.
+        let b_unaligned = ComputeBindings.new()
+        b_unaligned.buffer(0, buf)
+        b_unaligned.threadgroup_memory(0, 4)
+        expect_metal_err(try queue.dispatch_1d(cpso, b_unaligned, 16, 16), "unaligned tg_mem_bytes")
+
+        let b_huge = ComputeBindings.new()
+        b_huge.buffer(0, buf)
+        b_huge.threadgroup_memory(0, 1000000)
+        expect_metal_err(try queue.dispatch_1d(cpso, b_huge, 16, 16), "oversized tg_mem_bytes")
+
+        // Buffer slot 31 rejected.
+        let b_slot31 = ComputeBindings.new()
+        b_slot31.buffer(31, buf)
+        expect_metal_err(try queue.dispatch_1d(cpso, b_slot31, 16, 16), "buffer slot 31")
+
+        // Invalid texture dimension (20000), pixel format (999999), and usage bit rejected.
+        let dim_err = try {
+            let t = Texture.new_2d(dev, 20000, 4, MTL_PIXEL_FORMAT_RGBA8_UNORM, MTL_TEXTURE_USAGE_SHADER_READ)?
+            Texture.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !dim_err.is_empty()
+
+        let fmt_err = try {
+            let t = Texture.new_2d(dev, 4, 4, 999999, MTL_TEXTURE_USAGE_SHADER_READ)?
+            Texture.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !fmt_err.is_empty()
+
+        let usage_err = try {
+            let t = Texture.new_2d(dev, 4, 4, MTL_PIXEL_FORMAT_RGBA8_UNORM, 0x8000)?
+            Texture.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !usage_err.is_empty()
+
+        // read_rgba8 on RGBA32Float texture rejected.
+        let usage = MTL_TEXTURE_USAGE_RENDER_TARGET | MTL_TEXTURE_USAGE_SHADER_READ
+        let f32_tex = Texture.new_2d(dev, 2, 2, MTL_PIXEL_FORMAT_RGBA32_FLOAT, usage)?
+        defer { Texture.release(move f32_tex) }
+        expect_metal_err(try f32_tex.read_rgba8(0, 0, 1, 1), "read_rgba8 on RGBA32Float")
+
+        // RenderPipeline.new_no_fragment passed to render_clear_draw rejected.
+        let no_frag_pso = RenderPipeline.new_no_fragment(dev, vvoid_fn)?
+        defer { RenderPipeline.release(move no_frag_pso) }
+        let rgba_tex = Texture.new_2d(dev, 2, 2, MTL_PIXEL_FORMAT_RGBA8_UNORM, usage)?
+        defer { Texture.release(move rgba_tex) }
+        expect_metal_err(try queue.render_clear_draw(no_frag_pso, mut rgba_tex, 3, 0.0, 0.0, 0.0, 1.0), "no-fragment render pipeline")
+
+        // Pipeline color0 format mismatch rejected.
+        let rgba_pso = RenderPipeline.new(dev, vfn, ffn, MTL_PIXEL_FORMAT_RGBA8_UNORM)?
+        defer { RenderPipeline.release(move rgba_pso) }
+        expect_metal_err(try queue.render_clear_draw(rgba_pso, mut f32_tex, 3, 0.0, 0.0, 0.0, 1.0), "render pipeline color0 format mismatch")
+
+        // Wrong functionType rejected (kernel in RenderPipeline.new, vertex in ComputePipeline.new).
+        let wrong_vert_err = try {
+            let p = RenderPipeline.new(dev, kfn, ffn, MTL_PIXEL_FORMAT_RGBA8_UNORM)?
+            RenderPipeline.release(move p)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !wrong_vert_err.is_empty()
+
+        let wrong_kern_err = try {
+            let p = ComputePipeline.new(dev, vfn)?
+            ComputePipeline.release(move p)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !wrong_kern_err.is_empty()
+
+        // CommandQueue.render_clear (no pipeline) clears to expected RGBA8 color.
+        queue.render_clear(mut rgba_tex, 102.0 / 255.0, 204.0 / 255.0, 51.0 / 255.0, 1.0)?
+        let cleared = rgba_tex.read_rgba8(0, 0, 2, 2)?
+        assert cleared.len() == 16
+        for i in 0..4 {
+            let base = i * 4
+            assert cleared[base] == 102
+            assert cleared[base + 1] == 204
+            assert cleared[base + 2] == 51
+            assert cleared[base + 3] == 255
+        }
+    }
+}
+
+priv fn make_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(((i * 37 + seed * 13 + 7) & 0xFF).to_u8())
+    }
+    out
+}
+
+priv fn assert_bytes_eq(got: [u8], expected: [u8]) needs { std.r#test.Asserts } {
+    assert got.len() == expected.len()
+    for i in 0..got.len() {
+        assert got[i] == expected[i]
+    }
+}
+
+priv fn check_tensor_2d_roundtrip(
+    dev: Device,
+    d0: u64,
+    d1: u64,
+    dtype: TensorDataType,
+    nbytes: u64,
+    seed: u64,
+) needs { MetalSys, std.r#test.Asserts } fails { MetalError } {
+    let t = dev.new_tensor_2d(d0, d1, dtype)?
+    defer { Tensor.release(move t) }
+    assert t.rank() == 2
+    assert t.dim(0) == d0
+    assert t.dim(1) == d1
+    assert t.dtype_raw() == dtype.raw_value()
+    assert TensorDataType.from_raw(t.dtype_raw()) == .Some(dtype)
+    assert !t.has_scales()
+
+    let pat = make_pattern(nbytes, seed)
+    t.write_data_2d(pat)?
+    let origin: [u64; 2] = [0, 0]
+    let dims: [u64; 2] = [d0, d1]
+    let strides: [u64; 2] = [1, d0]
+    let got = t.read_plane(.Data, origin, dims, strides)?
+    assert_bytes_eq(got, pat)
+}
+
+test "tensor_single_plane_roundtrip_and_validation" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+
+        let m4 = dev.supports_metal4()
+        let na = dev.supports_neural_accelerators()
+        let fp8 = dev.supports_native_fp8()
+        std.sys.Stdio.eprintln("metal4=$m4 neural_accel=$na native_fp8=$fp8")
+        if !m4 {
+            return
+        }
+
+        // Single-plane roundtrips across standard and format dtypes.
+        check_tensor_2d_roundtrip(dev, 4, 2, .Float16, 16, 1)?
+        check_tensor_2d_roundtrip(dev, 4, 2, .BFloat16, 16, 2)?
+        check_tensor_2d_roundtrip(dev, 8, 2, .Int8, 16, 3)?
+        check_tensor_2d_roundtrip(dev, 32, 2, .Int4, 32, 4)?
+        check_tensor_2d_roundtrip(dev, 32, 2, .Int2, 16, 40)?
+        check_tensor_2d_roundtrip(dev, 32, 2, .UInt2, 16, 41)?
+        check_tensor_2d_roundtrip(dev, 32, 2, .Fp8E4m3, 64, 5)?
+        check_tensor_2d_roundtrip(dev, 32, 2, .Fp4E2m1, 32, 6)?
+        assert TensorDataType.from_raw(9999) == .None
+
+        // 2-bit tensor requires 4-element alignment on origin[0] and dims[0].
+        let t2 = dev.new_tensor_2d(32, 1, .Int2)?
+        defer { Tensor.release(move t2) }
+        let t2_orig_bad: [u64; 2] = [2, 0]
+        let t2_dim_ok: [u64; 2] = [4, 1]
+        let t2_st_ok: [u64; 2] = [1, 4]
+        let t2_one: [u8; 1] = [0x55]
+        expect_metal_err(try t2.write_plane(.Data, t2_orig_bad, t2_dim_ok, t2_st_ok, t2_one), "unaligned Int2 origin[0]=2")
+
+        // Float32 and Int32 typed 2D helpers (including negative i32 values).
+        let tf = dev.new_tensor_2d(4, 2, .Float32)?
+        defer { Tensor.release(move tf) }
+        let fbytes = std.bytes.Bytes.with_capacity(32)
+        for i in 0..8 {
+            let v: f32 = (i.to_f32() - 3.5) * 2.0
+            fbytes.push_u32_le(v.to_bits())
+        }
+        tf.write_data_2d(fbytes)?
+        let fgot = tf.read_f32s_2d()?
+        assert fgot.len() == 8
+        for i in 0..8 {
+            assert fgot[i] == (i.to_f32() - 3.5) * 2.0
+        }
+        expect_metal_err(try tf.read_i32s_2d(), "read_i32s_2d on Float32 tensor")
+
+        let ti = dev.new_tensor_2d(4, 2, .Int32)?
+        defer { Tensor.release(move ti) }
+        let ibytes = std.bytes.Bytes.with_capacity(32)
+        ibytes.push_u32_le(0)
+        ibytes.push_u32_le(1)
+        ibytes.push_u32_le(0xFFFF_FFFF)
+        ibytes.push_u32_le(0x8000_0000)
+        ibytes.push_u32_le(0x7FFF_FFFF)
+        ibytes.push_u32_le(0xFFFF_F000)
+        ibytes.push_u32_le(42)
+        ibytes.push_u32_le(0xFFFF_FFD6)
+        ti.write_data_2d(ibytes)?
+        let igot = ti.read_i32s_2d()?
+        assert igot.len() == 8
+        assert igot[0] == 0
+        assert igot[1] == 1
+        assert igot[2] == -1
+        assert igot[3] == -2147483647 - 1
+        assert igot[4] == 2147483647
+        assert igot[5] == -4096
+        assert igot[6] == 42
+        assert igot[7] == -42
+
+        // Sub-byte byte-aligned slice write/read_plane_into on Int4 tensor.
+        let t4 = dev.new_tensor_2d(32, 2, .Int4)?
+        defer { Tensor.release(move t4) }
+        let zeros = make_pattern(32, 0)
+        for i in 0..32 {
+            zeros[i] = 0
+        }
+        t4.write_data_2d(zeros)?
+        let patch: [u8; 2] = [0xAB, 0xCD]
+        let s_orig: [u64; 2] = [4, 1]
+        let s_dims: [u64; 2] = [4, 1]
+        let s_strides: [u64; 2] = [1, 4]
+        t4.write_plane(.Data, s_orig, s_dims, s_strides, patch)?
+        let s_out: [u8; 2] = [0; 2]
+        t4.read_plane_into(.Data, s_orig, s_dims, s_strides, mut s_out)?
+        assert s_out[0] == 0xAB
+        assert s_out[1] == 0xCD
+
+        // Single-plane buffer-backed Float32 tensor shares storage.
+        let fbuf = dev.new_buffer(32)?
+        defer { Buffer.release(move fbuf) }
+        fbuf.write_bytes(0, fbytes)?
+        let bdims: [u64; 2] = [4, 2]
+        let bstrides: [u64; 2] = [1, 4]
+        let tbuf = dev.new_tensor_from_buffer(fbuf, 0, bdims, bstrides, .Float32, TENSOR_USAGE_COMPUTE)?
+        defer { Tensor.release(move tbuf) }
+        let tbuf_got = tbuf.read_f32s_2d()?
+        assert tbuf_got.len() == 8
+        assert tbuf_got[7] == 7.0
+
+        // Reject Fp8Ue8m0 (145) as primary data plane.
+        let ue_err = try {
+            let bad = dev.new_tensor_2d(32, 2, .Fp8Ue8m0)?
+            Tensor.release(move bad)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !ue_err.is_empty()
+
+        // Reject non-multiple-of-32 inner dim for Int4, Fp4E2m1, Fp8E4m3, and scaled Int8.
+        let bad_i4 = try {
+            let bad = dev.new_tensor_2d(16, 2, .Int4)?
+            Tensor.release(move bad)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_i4.is_empty()
+
+        let bad_fp4 = try {
+            let bad = dev.new_tensor_2d(30, 2, .Fp4E2m1)?
+            Tensor.release(move bad)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_fp4.is_empty()
+
+        let bad_scaled_i8 = try {
+            let bad = dev.new_mx_tensor_2d(16, 2, .Int8)?
+            Tensor.release(move bad)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_scaled_i8.is_empty()
+
+        // Reject ML usage bit on scaled tensor and >8-bit scaled tensor.
+        let d32: [u64; 2] = [32, 2]
+        let bad_ml = try {
+            let bad = dev.new_tensor(d32, .Fp4E2m1, TENSOR_USAGE_COMPUTE | TENSOR_USAGE_ML, true)?
+            Tensor.release(move bad)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_ml.is_empty()
+
+        let bad_wide = try {
+            let bad = dev.new_mx_tensor_2d(32, 2, .Float16)?
+            Tensor.release(move bad)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_wide.is_empty()
+
+        // Reject plane 1 on unscaled tensor, undersized sub-byte buffer, unaligned slice, bad strides, OOB.
+        let one_byte: [u8; 1] = [127]
+        let z0: [u64; 2] = [0, 0]
+        let d1x2: [u64; 2] = [1, 2]
+        let st1x1: [u64; 2] = [1, 1]
+        let two_bytes: [u8; 2] = [127, 127]
+        expect_metal_err(try t4.write_plane(.Scales, z0, d1x2, st1x1, two_bytes), "write scales on unscaled tensor")
+        expect_metal_err(try t4.read_plane(.Scales, z0, d1x2, st1x1), "read scales on unscaled tensor")
+
+        let short31 = make_pattern(31, 9)
+        let d32x2: [u64; 2] = [32, 2]
+        let st_packed: [u64; 2] = [1, 32]
+        expect_metal_err(try t4.write_plane(.Data, z0, d32x2, st_packed, short31), "undersized Int4 write (31 vs 32)")
+        expect_metal_err(try t4.read_plane_into(.Data, z0, d32x2, st_packed, mut short31), "undersized Int4 read_into")
+
+        let odd_orig: [u64; 2] = [1, 0]
+        let odd_dim: [u64; 2] = [3, 1]
+        let st_odd: [u64; 2] = [1, 3]
+        expect_metal_err(try t4.write_plane(.Data, odd_orig, s_dims, s_strides, patch), "unaligned Int4 origin[0]")
+        expect_metal_err(try t4.write_plane(.Data, z0, odd_dim, st_odd, patch), "unaligned Int4 dims[0]")
+        expect_metal_err(try t4.read_plane_into(.Data, odd_orig, s_dims, s_strides, mut s_out), "unaligned Int4 read origin[0]")
+
+        let bad_st: [u64; 2] = [1, 16]
+        expect_metal_err(try t4.write_plane(.Data, z0, d32x2, bad_st, zeros), "non-monotonic stride")
+        let zero_st: [u64; 2] = [0, 32]
+        expect_metal_err(try t4.write_plane(.Data, z0, d32x2, zero_st, zeros), "zero stride[0]")
+        let oob_orig: [u64; 2] = [30, 0]
+        expect_metal_err(try t4.write_plane(.Data, oob_orig, s_dims, s_strides, patch), "OOB slice write")
+        expect_metal_err(try t4.write_plane(.Data, z0, s_dims, s_strides, one_byte), "1-byte write for 2-byte Int4 slice")
+
+        // Forged / wrong-kind handle safety.
+        assert MetalSys.tensor_rank(0x41414141) == 0
+        assert MetalSys.tensor_has_scales(0x41414141) == 0
+        assert MetalSys.tensor_dtype(0x41414141) == 0
+        assert MetalSys.tensor_dim(0x41414141, 0) == 0
+        assert t4.dim(2) == 0
+        assert !read_last_err().is_empty()
+    }
+}
+
+test "tensor_multiplane_mx_and_buffer_backed" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        if !dev.supports_metal4() {
+            return
+        }
+
+        // MXFP4 (64 x 4): 32 bytes/row data (128B), 2 bytes/row UE8M0 scales (8B).
+        let mxfp4 = dev.new_mx_tensor_2d(64, 4, .Fp4E2m1)?
+        defer { Tensor.release(move mxfp4) }
+        assert mxfp4.rank() == 2
+        assert mxfp4.dim(0) == 64
+        assert mxfp4.dim(1) == 4
+        assert mxfp4.dtype_raw() == TensorDataType.Fp4E2m1.raw_value()
+        assert mxfp4.has_scales()
+
+        let d_pat = make_pattern(128, 11)
+        let s_pat = make_pattern(8, 22)
+        mxfp4.write_data_2d(d_pat)?
+        mxfp4.write_scales_2d(s_pat)?
+
+        let z0: [u64; 2] = [0, 0]
+        let d_dims: [u64; 2] = [64, 4]
+        let d_st: [u64; 2] = [1, 64]
+        let s_dims: [u64; 2] = [2, 4]
+        let s_st: [u64; 2] = [1, 2]
+        let d_got = mxfp4.read_plane(.Data, z0, d_dims, d_st)?
+        let s_got = mxfp4.read_plane(.Scales, z0, s_dims, s_st)?
+        assert_bytes_eq(d_got, d_pat)
+        assert_bytes_eq(s_got, s_pat)
+
+        // MXINT4 (32 x 2): 16 bytes/row data (32B), 1 byte/row UE8M0 scales (2B).
+        let mxint4 = dev.new_mx_tensor_2d(32, 2, .Int4)?
+        defer { Tensor.release(move mxint4) }
+        assert mxint4.has_scales()
+        let i_dpat = make_pattern(32, 33)
+        let i_spat: [u8; 2] = [127, 129]
+        mxint4.write_data_2d(i_dpat)?
+        mxint4.write_scales_2d(i_spat)?
+        let i_ddims: [u64; 2] = [32, 2]
+        let i_dst: [u64; 2] = [1, 32]
+        let i_sdims: [u64; 2] = [1, 2]
+        let i_sst: [u64; 2] = [1, 1]
+        assert_bytes_eq(mxint4.read_plane(.Data, z0, i_ddims, i_dst)?, i_dpat)
+        assert_bytes_eq(mxint4.read_plane(.Scales, z0, i_sdims, i_sst)?, i_spat)
+
+        // Buffer-backed multi-plane MXFP4 tensor with 128-byte aligned offsets and strides.
+        // For Fp4E2m1 (4-bit), 128 bytes = 256 elements.
+        let data_buf = dev.new_buffer(1024)?
+        defer { Buffer.release(move data_buf) }
+        let scale_buf = dev.new_buffer(1024)?
+        defer { Buffer.release(move scale_buf) }
+        let bb_dims: [u64; 2] = [64, 2]
+        let bb_strides: [u64; 2] = [1, 256]
+
+        let scaled_bb = dev.new_scaled_tensor_from_buffers(
+            data_buf,
+            128,
+            scale_buf,
+            128,
+            bb_dims,
+            bb_strides,
+            .Fp4E2m1,
+            TENSOR_USAGE_COMPUTE,
+        )?
+        defer { Tensor.release(move scaled_bb) }
+        assert scaled_bb.has_scales()
+
+        let bb_dpat = make_pattern(64, 44)
+        let bb_spat: [u8; 4] = [126, 127, 128, 129]
+        scaled_bb.write_data_2d(bb_dpat)?
+        scaled_bb.write_scales_2d(bb_spat)?
+        let bb_dst: [u64; 2] = [1, 64]
+        let bb_sdims: [u64; 2] = [2, 2]
+        let bb_sst: [u64; 2] = [1, 2]
+        assert_bytes_eq(scaled_bb.read_plane(.Data, z0, bb_dims, bb_dst)?, bb_dpat)
+        assert_bytes_eq(scaled_bb.read_plane(.Scales, z0, bb_sdims, bb_sst)?, bb_spat)
+
+        // Verify unaligned data/scale offsets and unaligned format row stride are rejected.
+        let bad_doff = try {
+            let b = dev.new_scaled_tensor_from_buffers(data_buf, 64, scale_buf, 128, bb_dims, bb_strides, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+            Tensor.release(move b)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_doff.is_empty()
+
+        let bad_soff = try {
+            let b = dev.new_scaled_tensor_from_buffers(data_buf, 128, scale_buf, 64, bb_dims, bb_strides, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+            Tensor.release(move b)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_soff.is_empty()
+
+        let unaligned_st: [u64; 2] = [1, 64]
+        let bad_bst = try {
+            let b = dev.new_tensor_from_buffer(data_buf, 128, bb_dims, unaligned_st, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+            Tensor.release(move b)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_bst.is_empty()
+
+        let ml_dims: [u64; 2] = [4, 2]
+        let ml_st_bad: [u64; 2] = [1, 4]
+        let bad_ml_st = try {
+            let b = dev.new_tensor_from_buffer(data_buf, 0, ml_dims, ml_st_bad, .Float32, TENSOR_USAGE_ML)?
+            Tensor.release(move b)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_ml_st.is_empty()
+
+        let ml_st_ok: [u64; 2] = [1, 16]
+        let bad_ml_off = try {
+            let b = dev.new_tensor_from_buffer(data_buf, 4, ml_dims, ml_st_ok, .Float32, TENSOR_USAGE_ML)?
+            Tensor.release(move b)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !bad_ml_off.is_empty()
+    }
+}
+
+test "metal4_command_queue_dispatch_and_mxfp4_matmul" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        if !dev.supports_metal4() {
+            return
+        }
+
+        let q4 = dev.new_command_queue_4()?
+        defer { CommandQueue4.release(move q4) }
+
+        // 1. Buffer + tensor + texture dispatch on Metal 4 command queue.
+        let add_src = """
+            #include <metal_stdlib>
+            #include <metal_tensor>
+            using namespace metal;
+            kernel void tensor_add_buf(
+                tensor<device float, dextents<int32_t, 2>> src [[buffer(0)]],
+                tensor<device float, dextents<int32_t, 2>> dst [[buffer(1)]],
+                constant float& bias [[buffer(2)]],
+                texture2d<float, access::read> dummy_tex [[texture(0)]],
+                uint2 gid [[thread_position_in_grid]]
+            ) {
+                if (gid.x < 4 && gid.y < 2) {
+                    float t0 = dummy_tex.read(uint2(0, 0)).r;
+                    dst[gid.x, gid.y] = src[gid.x, gid.y] + bias + t0;
+                }
+            }
+            """
+        let add_lib = Library.from_source(dev, add_src, 0x40000)?
+        defer { Library.release(move add_lib) }
+        let add_fn = add_lib.function("tensor_add_buf")?
+        defer { Function.release(move add_fn) }
+        let add_pso = ComputePipeline.new(dev, add_fn)?
+        defer { ComputePipeline.release(move add_pso) }
+
+        let t_src = dev.new_tensor_2d(4, 2, .Float32)?
+        defer { Tensor.release(move t_src) }
+        let t_dst = dev.new_tensor_2d(4, 2, .Float32)?
+        defer { Tensor.release(move t_dst) }
+        let in_bytes = std.bytes.Bytes.with_capacity(32)
+        for i in 0..8 {
+            in_bytes.push_u32_le((i + 1).to_f32().to_bits())
+        }
+        t_src.write_data_2d(in_bytes)?
+
+        let bias_buf = dev.new_buffer(4)?
+        defer { Buffer.release(move bias_buf) }
+        let bias_vals: [f32; 1] = [10.0]
+        bias_buf.write_f32s(0, bias_vals)?
+
+        let tex = dev.new_texture_2d(1, 1, MTL_PIXEL_FORMAT_RGBA8_UNORM, MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET)?
+        defer { Texture.release(move tex) }
+        let q3 = dev.new_command_queue()?
+        defer { CommandQueue.release(move q3) }
+        q3.render_clear(mut tex, 1.0, 0.0, 0.0, 1.0)?
+
+        // Slot validation checks on MTL4ArgumentTable.
+        let b_overlap = Compute4Bindings.new()
+        b_overlap.buffer(0, bias_buf)
+        b_overlap.tensor(0, t_src)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_overlap, 1, 8), "overlapping buffer and tensor slot 0")
+
+        let b_dup = Compute4Bindings.new()
+        b_dup.buffer(2, bias_buf)
+        b_dup.buffer(2, bias_buf)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_dup, 1, 8), "duplicate buffer slot 2")
+
+        let b_dup_ten = Compute4Bindings.new()
+        b_dup_ten.tensor(0, t_src)
+        b_dup_ten.tensor(0, t_dst)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_dup_ten, 1, 8), "duplicate tensor slot 0")
+
+        let b_dup_tex = Compute4Bindings.new()
+        b_dup_tex.texture(0, tex)
+        b_dup_tex.texture(0, tex)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_dup_tex, 1, 8), "duplicate texture slot 0")
+
+        let b_boob = Compute4Bindings.new()
+        b_boob.buffer(31, bias_buf)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_boob, 1, 8), "buffer slot 31 OOB")
+
+        let b_oob = Compute4Bindings.new()
+        b_oob.tensor(31, t_src)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_oob, 1, 8), "tensor slot 31 OOB")
+
+        let b_toob = Compute4Bindings.new()
+        b_toob.texture(128, tex)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_toob, 1, 8), "texture slot 128 OOB")
+
+        let r_dims: [u64; 2] = [4, 2]
+        let t_render = dev.new_tensor(r_dims, .Float32, TENSOR_USAGE_RENDER, false)?
+        defer { Tensor.release(move t_render) }
+        let b_render = Compute4Bindings.new()
+        b_render.tensor(0, t_render)
+        expect_metal_err(try q4.dispatch_1d(add_pso, b_render, 1, 8), "render-only tensor in compute4 dispatch")
+
+        let bindings = Compute4Bindings.new()
+        bindings.tensor(0, t_src)
+        bindings.tensor(1, t_dst)
+        bindings.buffer(2, bias_buf)
+        bindings.texture(0, tex)
+        expect_metal_err(try q4.dispatch_grid(add_pso, bindings, 0, 1, 1, 4, 2, 1), "zero grid dim")
+        expect_metal_err(try q4.dispatch_grid(add_pso, bindings, 1, 1, 1, 4, 0, 1), "zero tg dim")
+
+        q4.dispatch_grid(add_pso, bindings, 1, 1, 1, 4, 2, 1)?
+        let out_vals = t_dst.read_f32s_2d()?
+        assert out_vals.len() == 8
+        for i in 0..8 {
+            assert out_vals[i] == (i + 1).to_f32() + 10.0 + 1.0
+        }
+
+        // 2. Live MXFP4 matmul2d (MSL 4.1) with UE8M0 block-32 scales:
+        //    A = 1.0 (0x22) * 2^1 (128), B = 1.5 (0x33) * 2^2 (129), K = 32 -> 1.0 * 1.5 * 2 * 4 * 32 = 384.0.
+        let mm_src = """
+            #include <metal_stdlib>
+            #include <metal_tensor>
+            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+            using namespace metal;
+            using namespace mpp::tensor_ops;
+            using MxFp4Tensor = tensor<
+                device metal_fp4_e2m1_format,
+                dextents<int32_t, 2>,
+                tensor_handle,
+                tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>
+            >;
+            kernel void mxfp4_matmul(
+                MxFp4Tensor A [[buffer(0)]],
+                MxFp4Tensor B [[buffer(1)]],
+                tensor<device float, dextents<int32_t, 2>> C [[buffer(2)]]
+            ) {
+                constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false);
+                matmul2d<desc, execution_simdgroup> op;
+                op.run(A, B, C);
+            }
+            """
+        let mm_lib = Library.from_source(dev, mm_src, 0x40001)?
+        defer { Library.release(move mm_lib) }
+        let mm_fn = mm_lib.function("mxfp4_matmul")?
+        defer { Function.release(move mm_fn) }
+        let mm_pso = ComputePipeline.new(dev, mm_fn)?
+        defer { ComputePipeline.release(move mm_pso) }
+
+        let ten_a = dev.new_mx_tensor_2d(32, 32, .Fp4E2m1)?
+        defer { Tensor.release(move ten_a) }
+        let ten_b = dev.new_mx_tensor_2d(32, 32, .Fp4E2m1)?
+        defer { Tensor.release(move ten_b) }
+        let ten_c = dev.new_tensor_2d(32, 32, .Float32)?
+        defer { Tensor.release(move ten_c) }
+
+        let a_data = make_pattern(512, 0)
+        let b_data = make_pattern(512, 0)
+        for i in 0..512 {
+            a_data[i] = 0x22
+            b_data[i] = 0x33
+        }
+        let a_scales = make_pattern(32, 0)
+        let b_scales = make_pattern(32, 0)
+        for i in 0..32 {
+            a_scales[i] = 128
+            b_scales[i] = 129
+        }
+        ten_a.write_data_2d(a_data)?
+        ten_a.write_scales_2d(a_scales)?
+        ten_b.write_data_2d(b_data)?
+        ten_b.write_scales_2d(b_scales)?
+
+        let mm_bindings = Compute4Bindings.new()
+        mm_bindings.tensor(0, ten_a)
+        mm_bindings.tensor(1, ten_b)
+        mm_bindings.tensor(2, ten_c)
+        q4.dispatch_1d(mm_pso, mm_bindings, 1, 32)?
+
+        let c_vals = ten_c.read_f32s_2d()?
+        assert c_vals.len() == 1024
+        for i in 0..1024 {
+            assert c_vals[i] == 384.0
+        }
+
+        // 3. Buffer-backed scaled MXFP4 tensor dispatch + residency-set cleanup across 35 dispatches (>32 queue limit).
+        //    Note: non-zero data_offset is covered by CPU roundtrip in `tensor_multiplane_mx_and_buffer_backed`;
+        //    on macOS 27.3 beta (26C5047e) / Apple M3 Ultra, AGXG15X matmul2d clips trailing rows when data_offset > 0,
+        //    so exercise data_offset = 0 with 128-byte aligned scale_offset = 128 here.
+        let a_bb_data = dev.new_buffer(4096)?
+        defer { Buffer.release(move a_bb_data) }
+        let a_bb_scale = dev.new_buffer(4096 + 128)?
+        defer { Buffer.release(move a_bb_scale) }
+        let mm_dims: [u64; 2] = [32, 32]
+        let mm_strides: [u64; 2] = [1, 256]
+        let ten_a_bb = dev.new_scaled_tensor_from_buffers(
+            a_bb_data,
+            0,
+            a_bb_scale,
+            128,
+            mm_dims,
+            mm_strides,
+            .Fp4E2m1,
+            TENSOR_USAGE_COMPUTE,
+        )?
+        defer { Tensor.release(move ten_a_bb) }
+        ten_a_bb.write_data_2d(a_data)?
+        ten_a_bb.write_scales_2d(a_scales)?
+        let ten_c_bb = dev.new_tensor_2d(32, 32, .Float32)?
+        defer { Tensor.release(move ten_c_bb) }
+        let bb_bind = Compute4Bindings.new()
+        bb_bind.tensor(0, ten_a_bb)
+        bb_bind.tensor(1, ten_b)
+        bb_bind.tensor(2, ten_c_bb)
+        q4.dispatch_1d(mm_pso, bb_bind, 1, 32)?
+        let c_bb_vals = ten_c_bb.read_f32s_2d()?
+        assert c_bb_vals.len() == 1024
+        for i in 0..1024 {
+            assert c_bb_vals[i] == 384.0
+        }
+
+        for _ in 0..35 {
+            q4.dispatch_grid(add_pso, bindings, 1, 1, 1, 4, 2, 1)?
+        }
+
+        // 4. Grid-thread overflow checks on Metal 4 dispatch.
+        expect_metal_err(try q4.dispatch_1d(add_pso, bindings, 0x1000_0000, 32), "gx * tx exceeds UINT32_MAX")
+        expect_metal_err(try q4.dispatch_grid(add_pso, bindings, 0xFFFF_FFFF, 0xFFFF_FFFF, 2, 1, 1, 1), "gx * gy * gz overflows u64")
+    }
+}
+
+test "tensor_and_queue4_review_edge_cases" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        if !dev.supports_metal4() {
+            return
+        }
+
+        // Undersized scale_buf (160B and 248B) for 32x32 MXFP4 (strides=[1, 256], exact min 249B) rejected; 249B accepted.
+        let d_buf = dev.new_buffer(4096)?
+        defer { Buffer.release(move d_buf) }
+        let s_buf_160 = dev.new_buffer(160)?
+        defer { Buffer.release(move s_buf_160) }
+        let s_buf_248 = dev.new_buffer(248)?
+        defer { Buffer.release(move s_buf_248) }
+        let s_buf_249 = dev.new_buffer(249)?
+        defer { Buffer.release(move s_buf_249) }
+        let d32x32: [u64; 2] = [32, 32]
+        let st_256: [u64; 2] = [1, 256]
+
+        let e_160 = try {
+            let t = dev.new_scaled_tensor_from_buffers(d_buf, 0, s_buf_160, 0, d32x32, st_256, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+            Tensor.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !e_160.is_empty()
+
+        let e_248 = try {
+            let t = dev.new_scaled_tensor_from_buffers(d_buf, 0, s_buf_248, 0, d32x32, st_256, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+            Tensor.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !e_248.is_empty()
+
+        let t_249 = dev.new_scaled_tensor_from_buffers(d_buf, 0, s_buf_249, 0, d32x32, st_256, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+        Tensor.release(move t_249)
+
+        // usage == 0 rejected in new_tensor, new_tensor_from_buffer, and new_scaled_tensor_from_buffers.
+        let e_u0_a = try {
+            let t = dev.new_tensor(d32x32, .Float32, 0, false)?
+            Tensor.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !e_u0_a.is_empty()
+
+        let e_u0_b = try {
+            let t = dev.new_tensor_from_buffer(d_buf, 0, d32x32, st_256, .Fp4E2m1, 0)?
+            Tensor.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !e_u0_b.is_empty()
+
+        let e_u0_c = try {
+            let t = dev.new_scaled_tensor_from_buffers(d_buf, 0, s_buf_249, 0, d32x32, st_256, .Fp4E2m1, 0)?
+            Tensor.release(move t)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !e_u0_c.is_empty()
+
+        // Strided write_plane / read_plane on Int4 (dims=[32, 4], strides=[1, 64] -> 16B active + 16B pad per row).
+        // max_idx = 31*1 + 3*64 = 223 -> 224 elems -> 112 bytes.
+        let t_strided = dev.new_tensor_2d(32, 4, .Int4)?
+        defer { Tensor.release(move t_strided) }
+        let strided_in = make_pattern(112, 77)
+        let z0: [u64; 2] = [0, 0]
+        let d32x4: [u64; 2] = [32, 4]
+        let st_64: [u64; 2] = [1, 64]
+        let st_32: [u64; 2] = [1, 32]
+        t_strided.write_plane(.Data, z0, d32x4, st_64, strided_in)?
+        let packed_out = t_strided.read_plane(.Data, z0, d32x4, st_32)?
+        assert packed_out.len() == 64
+        for r in 0..4 {
+            for c in 0..16 {
+                assert packed_out[r * 16 + c] == strided_in[r * 32 + c]
+            }
+        }
+        let strided_out = t_strided.read_plane(.Data, z0, d32x4, st_64)?
+        assert strided_out.len() == 112
+        for r in 0..4 {
+            for c in 0..16 {
+                assert strided_out[r * 32 + c] == strided_in[r * 32 + c]
+            }
+        }
+
+        // Undersized strided write (111B < 112B) rejected.
+        let short_111 = make_pattern(111, 0)
+        expect_metal_err(try t_strided.write_plane(.Data, z0, d32x4, st_64, short_111), "undersized strided Int4 write")
+
+        // Non-unit strides[0] on sub-byte tensor rejected in write_plane, read_plane, and read_plane_into.
+        let bad_st0: [u64; 2] = [2, 64]
+        let big_buf = make_pattern(256, 0)
+        expect_metal_err(try t_strided.write_plane(.Data, z0, d32x4, bad_st0, big_buf), "non-unit strides[0] write on Int4")
+        expect_metal_err(try t_strided.read_plane(.Data, z0, d32x4, bad_st0), "non-unit strides[0] read on Int4")
+        expect_metal_err(try t_strided.read_plane_into(.Data, z0, d32x4, bad_st0, mut big_buf), "non-unit strides[0] read_into on Int4")
+
+        // OOB slice on plane == 1 (Scales): 32x2 MXINT4 has scale plane 1x2.
+        let mx = dev.new_mx_tensor_2d(32, 2, .Int4)?
+        defer { Tensor.release(move mx) }
+        let d1x1: [u64; 2] = [1, 1]
+        let st1x1: [u64; 2] = [1, 1]
+        let oob_x: [u64; 2] = [1, 0]
+        let oob_y: [u64; 2] = [0, 2]
+        let one: [u8; 1] = [127]
+        let one_out: [u8; 1] = [0]
+        expect_metal_err(try mx.write_plane(.Scales, oob_x, d1x1, st1x1, one), "OOB scale write axis 0")
+        expect_metal_err(try mx.write_plane(.Scales, oob_y, d1x1, st1x1, one), "OOB scale write axis 1")
+        expect_metal_err(try mx.read_plane(.Scales, oob_x, d1x1, st1x1), "OOB scale read axis 0")
+        expect_metal_err(try mx.read_plane_into(.Scales, oob_y, d1x1, st1x1, mut one_out), "OOB scale read_into axis 1")
+
+        // Stride byte-overflow when dims[i] == 1 rejected (Float32, bpe=4).
+        let tf1 = dev.new_tensor_2d(1, 1, .Float32)?
+        defer { Tensor.release(move tf1) }
+        let huge_st: [u64; 2] = [0x4000_0000_0000_0001, 0x4000_0000_0000_0001]
+        let four: [u8; 4] = [0; 4]
+        expect_metal_err(try tf1.write_plane(.Data, z0, d1x1, huge_st, four), "stride byte overflow with dims=1")
+        expect_metal_err(try tf1.read_plane(.Data, z0, d1x1, huge_st), "read stride byte overflow with dims=1")
+
+        // scale_offset != 0 with scale_buf == 0 and wrong-kind handles via raw MetalSys.
+        let r_dev = MetalSys.create_default_device()
+        assert r_dev != 0
+        defer { MetalSys.release(r_dev) }
+        let r_buf = MetalSys.new_buffer(r_dev, 4096)
+        assert r_buf != 0
+        defer { MetalSys.release(r_buf) }
+        let r_q3 = MetalSys.new_command_queue(r_dev)
+        assert r_q3 != 0
+        defer { MetalSys.release(r_q3) }
+
+        assert MetalSys.device_new_tensor_from_buffers(
+            r_dev,
+            r_buf,
+            0,
+            0,
+            128,
+            d32x32,
+            st_256,
+            2,
+            TensorDataType.Fp4E2m1.raw_value(),
+            TENSOR_USAGE_COMPUTE,
+        ) == 0
+        assert !read_last_err().is_empty()
+
+        // Buffer passed as tensor handle.
+        assert MetalSys.tensor_rank(r_buf) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.tensor_dim(r_buf, 0) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.tensor_dtype(r_buf) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.tensor_has_scales(r_buf) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.tensor_write_plane(r_buf, 0, z0, d1x1, st1x1, 2, four) != 0
+        assert !read_last_err().is_empty()
+        let four_out: [u8; 4] = [0; 4]
+        assert MetalSys.tensor_read_plane(r_buf, 0, z0, d1x1, st1x1, 2, mut four_out) != 0
+        assert !read_last_err().is_empty()
+
+        // CommandQueue (Metal 3) passed as CommandQueue4 handle.
+        let src = "kernel void k(device uint* o [[buffer(0)]]) { o[0] = 1; }"
+        let r_lib = MetalSys.new_library_source(r_dev, src, 0)
+        assert r_lib != 0
+        defer { MetalSys.release(r_lib) }
+        let r_fn = MetalSys.new_function(r_lib, "k")
+        assert r_fn != 0
+        defer { MetalSys.release(r_fn) }
+        let r_pso = MetalSys.new_compute_pipeline(r_dev, r_fn)
+        assert r_pso != 0
+        defer { MetalSys.release(r_pso) }
+        let dummy: [u64; 1] = [0]
+        assert MetalSys.queue4_dispatch_grid(r_q3, r_pso, 1, 1, 1, 1, 1, 1, dummy, dummy, 0, dummy, dummy, 0, dummy, dummy, 0) != 0
+        assert !read_last_err().is_empty()
+    }
+}
+
+
+priv fn expect_tex_err(dev: Device, desc: Texture2dDesc, label: str) needs { MetalSys, std.r#test.Asserts } {
+    let msg = try {
+        let t = dev.new_texture_2d_ex(desc)?
+        Texture.release(move t)
+        ""
+    } catch {
+        MetalError { message } => message
+    }
+    if msg.is_empty() {
+        std.r#test.fail_msg("expected MetalError creating texture for $label")
+    }
+}
+
+priv fn expect_icb_err(dev: Device, desc: IcbDesc, label: str) needs { MetalSys, std.r#test.Asserts } {
+    let msg = try {
+        let icb = dev.new_icb(desc)?
+        IndirectCommandBuffer.release(move icb)
+        ""
+    } catch {
+        MetalError { message } => message
+    }
+    if msg.is_empty() {
+        std.r#test.fail_msg("expected MetalError creating ICB for $label")
+    }
+}
+
+test "render_caps_and_fast_textures" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let caps = dev.render_caps()
+        let sparse = dev.sparse_tile_bytes()
+        std.sys.Stdio.eprintln("render_caps=${caps.bits} sparse_tile_bytes=$sparse")
+        assert caps.mesh_shaders()
+        assert caps.sample_count_4()
+        assert caps.raster_order_groups()
+        assert sparse > 0
+        if dev.supports_family(APPLE8) {
+            assert caps.lossy_compression()
+        }
+        if dev.supports_family(APPLE9) {
+            assert caps.dynamic_caching()
+        }
+
+        // Private buffer + GPU address + CPU access rejection + blit roundtrip.
+        let priv_buf = dev.new_buffer_private(64)?
+        defer { Buffer.release(move priv_buf) }
+        assert priv_buf.length() == 64
+        assert priv_buf.gpu_address() != 0
+        let pat = make_pattern(64, 91)
+        expect_metal_err(try priv_buf.write_bytes(0, pat), "write_bytes on Private buffer")
+        expect_metal_err(try priv_buf.read_bytes(0, 16), "read_bytes on Private buffer")
+
+        let src_buf = dev.new_buffer_bytes(pat)?
+        defer { Buffer.release(move src_buf) }
+        let dst_buf = dev.new_buffer(64)?
+        defer { Buffer.release(move dst_buf) }
+        queue.blit_copy_buffer(src_buf, 8, mut priv_buf, 16, 32)?
+        queue.blit_copy_buffer(priv_buf, 16, mut dst_buf, 4, 32)?
+        assert_bytes_eq(dst_buf.read_bytes(4, 32)?, pat[8..40])
+        assert last_gpu_time_ns() > 0
+
+        expect_metal_err(try queue.blit_copy_buffer(src_buf, 0, mut dst_buf, 0, 0), "blit_copy_buffer len=0")
+        expect_metal_err(try queue.blit_copy_buffer(src_buf, 60, mut dst_buf, 0, 8), "blit_copy_buffer src OOB")
+        expect_metal_err(try queue.blit_copy_buffer(src_buf, std.u64.MAX, mut dst_buf, 0, 1), "blit_copy_buffer wrap")
+
+        // Valid texture formats and storage modes.
+        let priv_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        priv_d.storage_mode = .Private
+        priv_d.usage = TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ
+        let priv_tex = dev.new_texture_2d_ex(priv_d)?
+        defer { Texture.release(move priv_tex) }
+
+        let mem_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        mem_d.storage_mode = .Memoryless
+        mem_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let mem_tex = dev.new_texture_2d_ex(mem_d)?
+        defer { Texture.release(move mem_tex) }
+
+        if caps.lossy_compression() {
+            let lossy_fmts: [u64; 14] = [
+                PIXEL_FORMAT_R8_UNORM,
+                PIXEL_FORMAT_R16_UNORM,
+                PIXEL_FORMAT_R16_FLOAT,
+                PIXEL_FORMAT_RG8_UNORM,
+                PIXEL_FORMAT_RG16_UNORM,
+                PIXEL_FORMAT_RG16_FLOAT,
+                PIXEL_FORMAT_RGBA8_UNORM,
+                PIXEL_FORMAT_RGBA8_UNORM_SRGB,
+                PIXEL_FORMAT_RGBA8_SNORM,
+                PIXEL_FORMAT_BGRA8_UNORM,
+                PIXEL_FORMAT_BGRA8_UNORM_SRGB,
+                PIXEL_FORMAT_RGB10A2_UNORM,
+                PIXEL_FORMAT_RGBA16_UNORM,
+                PIXEL_FORMAT_RGBA16_FLOAT,
+            ]
+            for lf in lossy_fmts {
+                let lossy_d = Texture2dDesc.new(8, 8, lf)
+                lossy_d.storage_mode = .Private
+                lossy_d.usage = TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ
+                lossy_d.compression = .Lossy
+                let lossy_tex = dev.new_texture_2d_ex(lossy_d)?
+                Texture.release(move lossy_tex)
+            }
+        }
+
+        let d32_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_DEPTH32_FLOAT)
+        d32_d.storage_mode = .Private
+        d32_d.usage = TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ
+        let d32_tex = dev.new_texture_2d_ex(d32_d)?
+        defer { Texture.release(move d32_tex) }
+
+        let d16_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_DEPTH16_UNORM)
+        d16_d.storage_mode = .Private
+        d16_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let d16_tex = dev.new_texture_2d_ex(d16_d)?
+        Texture.release(move d16_tex)
+
+        let s8_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_STENCIL8)
+        s8_d.storage_mode = .Private
+        s8_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let s8_tex = dev.new_texture_2d_ex(s8_d)?
+        Texture.release(move s8_tex)
+
+        let ds_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8)
+        ds_d.storage_mode = .Private
+        ds_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let ds_tex = dev.new_texture_2d_ex(ds_d)?
+        defer { Texture.release(move ds_tex) }
+
+        let r32u_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_R32_UINT)
+        r32u_d.usage = TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE
+        let r32u_tex = dev.new_texture_2d_ex(r32u_d)?
+        Texture.release(move r32u_tex)
+
+        let rgb9e5_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGB9E5_FLOAT)
+        rgb9e5_d.storage_mode = .Private
+        rgb9e5_d.usage = TEXTURE_USAGE_SHADER_READ
+        let rgb9e5_tex = dev.new_texture_2d_ex(rgb9e5_d)?
+        Texture.release(move rgb9e5_tex)
+
+        let mip_d = Texture2dDesc.new(8, 8, PIXEL_FORMAT_RGBA16_UNORM)
+        mip_d.mip_levels = 4
+        mip_d.storage_mode = .Private
+        mip_d.usage = TEXTURE_USAGE_SHADER_READ
+        let mip_tex = dev.new_texture_2d_ex(mip_d)?
+        Texture.release(move mip_tex)
+
+        // Clear Private RGBA8 + Depth32Float in a RenderPass and blit_copy_texture_to_buffer.
+        let clear_pass = RenderPass.new()
+        clear_pass.add_color(RenderAttachment.color_clear(priv_tex, 12.0 / 255.0, 34.0 / 255.0, 56.0 / 255.0, 1.0, .Store))
+        clear_pass.set_depth(d32_tex, .Clear, .Store, 0.25)
+        let _clear_ns = queue.submit_render_pass(clear_pass)?
+
+        let tb_buf = dev.new_buffer(256)?
+        defer { Buffer.release(move tb_buf) }
+        queue.blit_copy_texture_to_buffer(priv_tex, 0, mut tb_buf, 0, 16)?
+        let tb_bytes = tb_buf.read_bytes(0, 64)?
+        for i in 0..16 {
+            assert tb_bytes[i * 4 + 0] == 12
+            assert tb_bytes[i * 4 + 1] == 34
+            assert tb_bytes[i * 4 + 2] == 56
+            assert tb_bytes[i * 4 + 3] == 255
+        }
+        // Padded row stride (32 bytes/row) at offset 64.
+        queue.blit_copy_texture_to_buffer(priv_tex, 0, mut tb_buf, 64, 32)?
+        let row2 = tb_buf.read_bytes(64 + 64, 4)?
+        assert row2[0] == 12
+        assert row2[1] == 34
+        assert row2[2] == 56
+        assert row2[3] == 255
+
+        // Depth32Float texture-to-buffer blit.
+        let depth_buf = dev.new_buffer(64)?
+        defer { Buffer.release(move depth_buf) }
+        queue.blit_copy_texture_to_buffer(d32_tex, 0, mut depth_buf, 0, 16)?
+        let d_vals = depth_buf.read_f32s(0, 16)?
+        for i in 0..16 {
+            assert d_vals[i] == 0.25
+        }
+
+        // read_bytes on Shared RGBA32Float (16 bpp) and validation rejections.
+        let f32_d = Texture2dDesc.new(2, 2, PIXEL_FORMAT_RGBA32_FLOAT)
+        f32_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let f32_tex = dev.new_texture_2d_ex(f32_d)?
+        defer { Texture.release(move f32_tex) }
+        queue.render_clear(mut f32_tex, 1.5, 2.0, 0.5, 4.0)?
+        let raw_f = f32_tex.read_bytes(1, 0, 1, 1, 16)?
+        assert raw_f.len() == 16
+        assert std.f32.from_bits(read_u32_le(raw_f, 0)) == 1.5
+        assert std.f32.from_bits(read_u32_le(raw_f, 4)) == 2.0
+        assert std.f32.from_bits(read_u32_le(raw_f, 8)) == 0.5
+        assert std.f32.from_bits(read_u32_le(raw_f, 12)) == 4.0
+        expect_metal_err(try f32_tex.read_bytes(0, 0, 1, 1, 4), "wrong bpp on RGBA32Float")
+        expect_metal_err(try f32_tex.read_bytes(0, 0, 0, 1, 16), "empty region read_bytes")
+        expect_metal_err(try mem_tex.read_bytes(0, 0, 1, 1, 4), "read_bytes on Memoryless")
+        expect_metal_err(try priv_tex.read_bytes(0, 0, 1, 1, 4), "read_bytes on Private")
+        expect_metal_err(try d32_tex.read_bytes(0, 0, 1, 1, 4), "read_bytes on Depth32Float")
+
+        // Blit texture-to-buffer validation rejections.
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(mem_tex, 0, mut tb_buf, 0, 16), "blit from Memoryless")
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(ds_tex, 0, mut tb_buf, 0, 32), "blit from Depth32Float_Stencil8")
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(priv_tex, 1, mut tb_buf, 0, 16), "blit OOB mip")
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(priv_tex, 0, mut tb_buf, 0, 12), "blit bpr too small")
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(priv_tex, 0, mut tb_buf, 0, 18), "blit bpr unaligned")
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(priv_tex, 0, mut tb_buf, 224, 16), "blit dst OOB")
+
+        // Invalid texture descriptors.
+        let bad_shared_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_DEPTH32_FLOAT)
+        bad_shared_d.storage_mode = .Shared
+        bad_shared_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        expect_tex_err(dev, bad_shared_d, "Shared Depth32Float")
+
+        let bad_lossy_shared = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_lossy_shared.storage_mode = .Shared
+        bad_lossy_shared.compression = .Lossy
+        expect_tex_err(dev, bad_lossy_shared, "Lossy on Shared")
+
+        let bad_lossy_sw = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_lossy_sw.storage_mode = .Private
+        bad_lossy_sw.usage = TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE
+        bad_lossy_sw.compression = .Lossy
+        expect_tex_err(dev, bad_lossy_sw, "Lossy with ShaderWrite")
+
+        let bad_lossy_depth = Texture2dDesc.new(4, 4, PIXEL_FORMAT_DEPTH32_FLOAT)
+        bad_lossy_depth.storage_mode = .Private
+        bad_lossy_depth.usage = TEXTURE_USAGE_RENDER_TARGET
+        bad_lossy_depth.compression = .Lossy
+        expect_tex_err(dev, bad_lossy_depth, "Lossy Depth32Float")
+
+        let bad_lossy_9e5 = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGB9E5_FLOAT)
+        bad_lossy_9e5.storage_mode = .Private
+        bad_lossy_9e5.usage = TEXTURE_USAGE_SHADER_READ
+        bad_lossy_9e5.compression = .Lossy
+        expect_tex_err(dev, bad_lossy_9e5, "Lossy RGB9E5Float")
+
+        let bad_mem_sr = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_mem_sr.storage_mode = .Memoryless
+        bad_mem_sr.usage = TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ
+        expect_tex_err(dev, bad_mem_sr, "Memoryless with ShaderRead")
+
+        let bad_mem_mip = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_mem_mip.storage_mode = .Memoryless
+        bad_mem_mip.usage = TEXTURE_USAGE_RENDER_TARGET
+        bad_mem_mip.mip_levels = 2
+        expect_tex_err(dev, bad_mem_mip, "Memoryless mip_levels=2")
+
+        let bad_mip0 = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_mip0.mip_levels = 0
+        expect_tex_err(dev, bad_mip0, "mip_levels=0")
+
+        let bad_mip_hi = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_mip_hi.mip_levels = 4
+        expect_tex_err(dev, bad_mip_hi, "mip_levels=4 for 4x4")
+
+        let bad_sc = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_sc.sample_count = 3
+        expect_tex_err(dev, bad_sc, "sample_count=3")
+
+        let bad_msaa_mip = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        bad_msaa_mip.storage_mode = .Private
+        bad_msaa_mip.sample_count = 4
+        bad_msaa_mip.mip_levels = 2
+        expect_tex_err(dev, bad_msaa_mip, "sample_count=4 mip_levels=2")
+    }
+}
+
+test "tbdr_memoryless_mrt_and_msaa4x_resolve" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v_quad(uint vid [[vertex_id]], constant float &z [[buffer(0)]]) {
+                float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+                return float4(pos[vid], z, 1.0);
+            }
+            struct GOut {
+                float4 c0 [[color(0)]];
+                float4 c1 [[color(1)]];
+            };
+            fragment GOut f_gbuf(constant float4 &albedo [[buffer(0)]]) {
+                GOut o;
+                o.c0 = float4(0.0, 0.0, 0.0, 1.0);
+                o.c1 = albedo;
+                return o;
+            }
+            fragment float4 f_light(float4 gbuf [[color(1)]]) {
+                return float4(gbuf.r * 0.5, gbuf.g, 1.0 - gbuf.b, 1.0);
+            }
+            fragment float4 f_solid(constant float4 &col [[buffer(0)]]) {
+                return col;
+            }
+            """
+        let lib = dev.new_library_source(src, 0)?
+        defer { Library.release(move lib) }
+        let vfn = lib.function("v_quad")?
+        defer { Function.release(move vfn) }
+        let fgfn = lib.function("f_gbuf")?
+        defer { Function.release(move fgfn) }
+        let flfn = lib.function("f_light")?
+        defer { Function.release(move flfn) }
+        let fsfn = lib.function("f_solid")?
+        defer { Function.release(move fsfn) }
+
+        let mrt_desc = RenderPipelineDesc.new()
+        mrt_desc.color_formats[0] = PIXEL_FORMAT_RGBA8_UNORM
+        mrt_desc.color_formats[1] = PIXEL_FORMAT_RGBA8_UNORM
+        mrt_desc.color_count = 2
+        mrt_desc.depth_format = PIXEL_FORMAT_DEPTH32_FLOAT
+        let gbuf_pso = dev.new_render_pipeline_mrt(vfn, fgfn, mrt_desc)?
+        defer { RenderPipeline.release(move gbuf_pso) }
+        let light_pso = dev.new_render_pipeline_mrt(vfn, flfn, mrt_desc)?
+        defer { RenderPipeline.release(move light_pso) }
+
+        let ds_less_desc = DepthStencilDesc.new(.Less)
+        ds_less_desc.depth_write = true
+        let ds_less = dev.new_depth_stencil_state(ds_less_desc)?
+        defer { DepthStencilState.release(move ds_less) }
+        let ds_always = dev.new_depth_stencil_state(DepthStencilDesc.new(.Always))?
+        defer { DepthStencilState.release(move ds_always) }
+
+        let c0 = dev.new_texture_2d(4, 4, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move c0) }
+        let c1_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        c1_d.storage_mode = .Memoryless
+        c1_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let c1 = dev.new_texture_2d_ex(c1_d)?
+        defer { Texture.release(move c1) }
+        let depth_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_DEPTH32_FLOAT)
+        depth_d.storage_mode = .Memoryless
+        depth_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let depth = dev.new_texture_2d_ex(depth_d)?
+        defer { Texture.release(move depth) }
+
+        let z_near = dev.new_buffer(4)?
+        defer { Buffer.release(move z_near) }
+        let zn_v: [f32; 1] = [0.5]
+        z_near.write_f32s(0, zn_v)?
+        let z_far = dev.new_buffer(4)?
+        defer { Buffer.release(move z_far) }
+        let zf_v: [f32; 1] = [0.8]
+        z_far.write_f32s(0, zf_v)?
+
+        let alb_near = dev.new_buffer(16)?
+        defer { Buffer.release(move alb_near) }
+        let an_v: [f32; 4] = [200.0 / 255.0, 100.0 / 255.0, 55.0 / 255.0, 1.0]
+        alb_near.write_f32s(0, an_v)?
+        let alb_far = dev.new_buffer(16)?
+        defer { Buffer.release(move alb_far) }
+        let af_v: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+        alb_far.write_f32s(0, af_v)?
+
+        // Single-pass TBDR: near draw writes G-buffer + depth, far draw rejected, light draw fetches [[color(1)]].
+        let pass = RenderPass.new()
+        pass.add_color(RenderAttachment.color_clear(c0, 0.0, 0.0, 0.0, 1.0, .Store))
+        pass.add_color(RenderAttachment.color(c1, .DontCare, .DontCare))
+        pass.set_depth(depth, .Clear, .DontCare, 1.0)
+        pass.set_render_pipeline(gbuf_pso)
+        pass.set_depth_stencil(ds_less)
+        pass.set_cull_winding(.None, .CounterClockwise)
+        pass.set_buffer(RENDER_STAGE_VERTEX, 0, z_near, 0)
+        pass.set_buffer(RENDER_STAGE_FRAGMENT, 0, alb_near, 0)
+        pass.draw(.Triangle, 0, 3)
+        pass.set_buffer(RENDER_STAGE_VERTEX, 0, z_far, 0)
+        pass.set_buffer(RENDER_STAGE_FRAGMENT, 0, alb_far, 0)
+        pass.draw(.Triangle, 0, 3)
+        pass.set_render_pipeline(light_pso)
+        pass.set_depth_stencil(ds_always)
+        pass.set_buffer(RENDER_STAGE_VERTEX, 0, z_near, 0)
+        pass.draw(.Triangle, 0, 3)
+
+        let gpu_ns = queue.submit_render_pass(pass)?
+        assert gpu_ns > 0
+        assert last_gpu_time_ns() == gpu_ns
+
+        let px = c0.read_rgba8(2, 2, 1, 1)?
+        assert px[0] == 100
+        assert px[1] == 100
+        assert px[2] == 200
+        assert px[3] == 255
+
+        // Memoryless Load / Store must be rejected cleanly.
+        let bad_load = RenderPass.new()
+        bad_load.add_color(RenderAttachment.color(c1, .Load, .DontCare))
+        expect_metal_err(try queue.submit_render_pass(bad_load), "Memoryless LoadAction::Load")
+        let bad_store = RenderPass.new()
+        bad_store.add_color(RenderAttachment.color(c1, .DontCare, .Store))
+        expect_metal_err(try queue.submit_render_pass(bad_store), "Memoryless StoreAction::Store")
+
+        // MSAA 4x Memoryless + MultisampleResolve into 1x Shared target.
+        let msaa_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        msaa_d.sample_count = 4
+        msaa_d.storage_mode = .Memoryless
+        msaa_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let msaa_tex = dev.new_texture_2d_ex(msaa_d)?
+        defer { Texture.release(move msaa_tex) }
+        let res_tex = dev.new_texture_2d(4, 4, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move res_tex) }
+
+        let msaa_pso_d = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        msaa_pso_d.sample_count = 4
+        let msaa_pso = dev.new_render_pipeline_mrt(vfn, fsfn, msaa_pso_d)?
+        defer { RenderPipeline.release(move msaa_pso) }
+
+        let col_buf = dev.new_buffer(16)?
+        defer { Buffer.release(move col_buf) }
+        let cv: [f32; 4] = [60.0 / 255.0, 120.0 / 255.0, 180.0 / 255.0, 1.0]
+        col_buf.write_f32s(0, cv)?
+
+        let rpass = RenderPass.new()
+        rpass.add_color(RenderAttachment.color_clear_resolve(msaa_tex, res_tex, 0.0, 0.0, 0.0, 1.0, .MultisampleResolve))
+        rpass.set_render_pipeline(msaa_pso)
+        rpass.set_buffer(RENDER_STAGE_VERTEX, 0, z_near, 0)
+        rpass.set_buffer(RENDER_STAGE_FRAGMENT, 0, col_buf, 0)
+        rpass.draw(.Triangle, 0, 3)
+        let _msaa_ns = queue.submit_render_pass(rpass)?
+
+        let rpx = res_tex.read_rgba8(1, 3, 1, 1)?
+        assert rpx[0] == 60
+        assert rpx[1] == 120
+        assert rpx[2] == 180
+        assert rpx[3] == 255
+    }
+}
+
+test "mesh_draw_and_tile_dispatch" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        if !dev.supports_family(METAL3) {
+            return
+        }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Payload {
+                float4 color;
+                float depth;
+                float pad0;
+                float pad1;
+                float pad2;
+            };
+            struct VOut {
+                float4 pos [[position]];
+                float4 color;
+            };
+            using TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;
+            [[object]] void omain(
+                object_data Payload &pay [[payload]],
+                mesh_grid_properties mgp,
+                constant Payload &in_pay [[buffer(0)]]
+            ) {
+                pay = in_pay;
+                mgp.set_threadgroups_per_grid(uint3(1, 1, 1));
+            }
+            [[mesh]] void mmain(
+                TriMesh out_mesh,
+                const object_data Payload &pay [[payload]],
+                uint tid [[thread_index_in_threadgroup]]
+            ) {
+                float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+                if (tid < 3) {
+                    VOut v;
+                    v.pos = float4(pos[tid], pay.depth, 1.0);
+                    v.color = pay.color;
+                    out_mesh.set_vertex(tid, v);
+                }
+                if (tid == 0) {
+                    out_mesh.set_index(0, 0);
+                    out_mesh.set_index(1, 1);
+                    out_mesh.set_index(2, 2);
+                    out_mesh.set_primitive_count(1);
+                }
+            }
+            fragment float4 fmain(VOut in [[stage_in]]) {
+                return in.color;
+            }
+            struct TileColor {
+                half4 c0 [[color(0)]];
+            };
+            kernel void tmain(
+                imageblock<TileColor, imageblock_layout_implicit> img,
+                device uint *out_rgba [[buffer(0)]],
+                ushort2 tid_tile [[thread_position_in_threadgroup]],
+                ushort2 tg_id [[threadgroup_position_in_grid]]
+            ) {
+                if (tg_id.x == 0 && tg_id.y == 0 && tid_tile.x == 2 && tid_tile.y == 3) {
+                    half4 c = img.read(tid_tile).c0;
+                    uint r = uint(rint(float(c.r) * 255.0));
+                    uint g = uint(rint(float(c.g) * 255.0));
+                    uint b = uint(rint(float(c.b) * 255.0));
+                    uint a = uint(rint(float(c.a) * 255.0));
+                    out_rgba[0] = r | (g << 8) | (b << 16) | (a << 24);
+                }
+            }
+            """
+        let lib = dev.new_library_source(src, 0x30000)?
+        defer { Library.release(move lib) }
+        let ofn = lib.function("omain")?
+        defer { Function.release(move ofn) }
+        let mfn = lib.function("mmain")?
+        defer { Function.release(move mfn) }
+        let ffn = lib.function("fmain")?
+        defer { Function.release(move ffn) }
+        let tfn = lib.function("tmain")?
+        defer { Function.release(move tfn) }
+
+        let mdesc = MeshPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        mdesc.depth_format = PIXEL_FORMAT_DEPTH32_FLOAT
+        mdesc.payload_len = 32
+        let mpso = dev.new_mesh_pipeline_mrt_with_object(ofn, mfn, ffn, mdesc)?
+        defer { MeshPipeline.release(move mpso) }
+
+        let tdesc = TilePipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        let tpso = dev.new_tile_pipeline(tfn, tdesc)?
+        defer { TilePipeline.release(move tpso) }
+
+        let ib_len = tpso.imageblock_sample_len()
+        assert ib_len > 0
+
+        let ds_ge_desc = DepthStencilDesc.new(.GreaterEqual)
+        ds_ge_desc.depth_write = true
+        let ds_ge = dev.new_depth_stencil_state(ds_ge_desc)?
+        defer { DepthStencilState.release(move ds_ge) }
+
+        let color_tex = dev.new_texture_2d(16, 16, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move color_tex) }
+        let depth_d = Texture2dDesc.new(16, 16, PIXEL_FORMAT_DEPTH32_FLOAT)
+        depth_d.storage_mode = .Memoryless
+        depth_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let depth_tex = dev.new_texture_2d_ex(depth_d)?
+        defer { Texture.release(move depth_tex) }
+
+        // Reverse-Z: 0.75 is nearer than 0.25 (clear = 0.0).
+        let p_near_vals: [f32; 8] = [34.0 / 255.0, 170.0 / 255.0, 85.0 / 255.0, 1.0, 0.75, 0.0, 0.0, 0.0]
+        let p_near = dev.new_buffer(32)?
+        defer { Buffer.release(move p_near) }
+        p_near.write_f32s(0, p_near_vals)?
+        let p_far_vals: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0]
+        let p_far = dev.new_buffer(32)?
+        defer { Buffer.release(move p_far) }
+        p_far.write_f32s(0, p_far_vals)?
+
+        let out_buf = dev.new_buffer(4)?
+        defer { Buffer.release(move out_buf) }
+        let zero_u: [u32; 1] = [0]
+        out_buf.write_u32s(0, zero_u)?
+
+        let pass = RenderPass.new()
+        pass.add_color(RenderAttachment.color_clear(color_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        pass.set_depth(depth_tex, .Clear, .DontCare, 0.0)
+        pass.set_imageblock_sample_len(ib_len)
+        pass.set_tile_size(16, 16)
+        pass.set_mesh_pipeline(mpso)
+        pass.set_depth_stencil(ds_ge)
+        pass.set_buffer(RENDER_STAGE_OBJECT, 0, p_near, 0)
+        pass.draw_mesh(1, 1, 1, 1, 1, 1, 3, 1, 1)
+        pass.set_buffer(RENDER_STAGE_OBJECT, 0, p_far, 0)
+        pass.draw_mesh(1, 1, 1, 1, 1, 1, 3, 1, 1)
+        pass.set_tile_pipeline(tpso)
+        pass.set_buffer(RENDER_STAGE_TILE, 0, out_buf, 0)
+        pass.dispatch_tile(16, 16)
+
+        let _ns = queue.submit_render_pass(pass)?
+        let px = color_tex.read_rgba8(2, 3, 1, 1)?
+        assert px[0] == 34
+        assert px[1] == 170
+        assert px[2] == 85
+        assert px[3] == 255
+        let packed = out_buf.read_u32s(0, 1)?
+        assert packed[0] == 0xFF_55_AA_22
+    }
+}
+
+test "gpu_driven_icb_compute_to_render" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct IcbArgs {
+                command_buffer icb;
+                const device float4 *verts;
+            };
+            kernel void encode_icb(device IcbArgs &args [[buffer(0)]]) {
+                render_command cmd(args.icb, 0);
+                cmd.set_vertex_buffer(args.verts, 0);
+                cmd.draw_primitives(primitive_type::triangle, 0, 3, 1, 0);
+            }
+            vertex float4 v_icb(const device float4 *verts [[buffer(0)]], uint vid [[vertex_id]]) {
+                return verts[vid];
+            }
+            fragment float4 f_icb() {
+                return float4(25.0 / 255.0, 200.0 / 255.0, 150.0 / 255.0, 1.0);
+            }
+            """
+        let lib = dev.new_library_source(src, 0x30000)?
+        defer { Library.release(move lib) }
+        let kfn = lib.function("encode_icb")?
+        defer { Function.release(move kfn) }
+        let vfn = lib.function("v_icb")?
+        defer { Function.release(move vfn) }
+        let ffn = lib.function("f_icb")?
+        defer { Function.release(move ffn) }
+
+        let cpso = dev.new_compute_pipeline(kfn)?
+        defer { ComputePipeline.release(move cpso) }
+        let rdesc = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        rdesc.support_icb = true
+        let rpso = dev.new_render_pipeline_mrt(vfn, ffn, rdesc)?
+        defer { RenderPipeline.release(move rpso) }
+
+        let icb_d = IcbDesc.new(4, ICB_CMD_DRAW)
+        icb_d.inherit_pipeline_state = true
+        icb_d.inherit_buffers = false
+        icb_d.max_vertex_buffers = 1
+        let icb = dev.new_icb(icb_d)?
+        defer { IndirectCommandBuffer.release(move icb) }
+        icb.reset(0, 4)?
+        assert icb.gpu_resource_id() != 0
+
+        let verts: [f32; 12] = [
+            -1.0, -1.0, 0.0, 1.0,
+             3.0, -1.0, 0.0, 1.0,
+            -1.0,  3.0, 0.0, 1.0,
+        ]
+        let vbuf = dev.new_buffer(48)?
+        defer { Buffer.release(move vbuf) }
+        vbuf.write_f32s(0, verts)?
+
+        let arg_bytes = std.bytes.Bytes.with_capacity(16)
+        arg_bytes.push_u64_le(icb.gpu_resource_id())
+        arg_bytes.push_u64_le(vbuf.gpu_address())
+        let arg_buf = dev.new_buffer_bytes(arg_bytes)?
+        defer { Buffer.release(move arg_buf) }
+
+        let cbind = ComputeBindings.new()
+        cbind.buffer(0, arg_buf)
+        cbind.use_icb(icb, RESOURCE_USAGE_WRITE)
+        cbind.use_buffer(vbuf, RESOURCE_USAGE_READ)
+        queue.dispatch_1d(cpso, cbind, 1, 1)?
+        queue.optimize_icb(mut icb, 0, 1)?
+
+        let tex = dev.new_texture_2d(4, 4, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move tex) }
+        let pass = RenderPass.new()
+        pass.add_color(RenderAttachment.color_clear(tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        pass.set_render_pipeline(rpso)
+        pass.use_buffer(vbuf, RESOURCE_USAGE_READ, RENDER_STAGE_VERTEX)
+        pass.execute_icb(icb, 0, 1)
+        let _ns = queue.submit_render_pass(pass)?
+
+        let px = tex.read_rgba8(1, 2, 1, 1)?
+        assert px[0] == 25
+        assert px[1] == 200
+        assert px[2] == 150
+        assert px[3] == 255
+
+        // ICB validation & useResource memoryless rejection.
+        expect_metal_err(try icb.reset(3, 2), "icb.reset OOB")
+        expect_metal_err(try queue.optimize_icb(mut icb, 2, 3), "optimize_icb OOB")
+        expect_icb_err(dev, IcbDesc.new(0, ICB_CMD_DRAW), "icb max_commands=0")
+        expect_icb_err(dev, IcbDesc.new(4, ICB_CMD_DRAW | ICB_CMD_CONCURRENT_DISPATCH), "icb mixed draw+dispatch")
+        let bad_icb_inh = IcbDesc.new(4, ICB_CMD_DRAW)
+        bad_icb_inh.inherit_buffers = true
+        bad_icb_inh.max_vertex_buffers = 1
+        expect_icb_err(dev, bad_icb_inh, "icb inherit_buffers with max_vertex_buffers=1")
+
+        let mem_d = Texture2dDesc.new(2, 2, PIXEL_FORMAT_RGBA8_UNORM)
+        mem_d.storage_mode = .Memoryless
+        mem_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let mem_tex = dev.new_texture_2d_ex(mem_d)?
+        defer { Texture.release(move mem_tex) }
+        let bad_cb = ComputeBindings.new()
+        bad_cb.buffer(0, arg_buf)
+        bad_cb.use_texture(mem_tex, RESOURCE_USAGE_READ)
+        expect_metal_err(try queue.dispatch_1d(cpso, bad_cb, 1, 1), "compute useResource memoryless")
+    }
+}
+
+test "metal4_render_pass_and_residency_set" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        if !dev.supports_metal4() {
+            return
+        }
+        let q3 = dev.new_command_queue()?
+        defer { CommandQueue.release(move q3) }
+        let q4 = dev.new_command_queue_4()?
+        defer { CommandQueue4.release(move q4) }
+
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v_idx(const device float4 *verts [[buffer(0)]], uint vid [[vertex_id]]) {
+                return verts[vid];
+            }
+            fragment float4 f_tint(
+                constant float4 &tint [[buffer(0)]],
+                texture2d<float, access::read> bias_tex [[texture(0)]]
+            ) {
+                return tint + bias_tex.read(uint2(0, 0));
+            }
+            """
+        let lib = dev.new_library_source(src, 0)?
+        defer { Library.release(move lib) }
+        let vfn = lib.function("v_idx")?
+        defer { Function.release(move vfn) }
+        let ffn = lib.function("f_tint")?
+        defer { Function.release(move ffn) }
+
+        let rdesc = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        rdesc.depth_format = PIXEL_FORMAT_DEPTH32_FLOAT
+        let pso = dev.new_render_pipeline_mrt(vfn, ffn, rdesc)?
+        defer { RenderPipeline.release(move pso) }
+
+        // Index 0 is a dummy vertex; indices [0, 1, 2] with base_vertex=1 select vertices 1, 2, 3.
+        let verts: [f32; 16] = [
+             0.0,  0.0, 0.0, 1.0,
+            -1.0, -1.0, 0.5, 1.0,
+             3.0, -1.0, 0.5, 1.0,
+            -1.0,  3.0, 0.5, 1.0,
+        ]
+        let vbuf = dev.new_buffer(64)?
+        defer { Buffer.release(move vbuf) }
+        vbuf.write_f32s(0, verts)?
+
+        // First element is padding so index_offset = 4 exercises MTLGPUAddress + offset and indexBufferLength.
+        let indices: [u32; 4] = [99, 0, 1, 2]
+        let ibuf = dev.new_buffer(16)?
+        defer { Buffer.release(move ibuf) }
+        ibuf.write_u32s(0, indices)?
+
+        let tint_vals: [f32; 4] = [70.0 / 255.0, 80.0 / 255.0, 90.0 / 255.0, 0.0]
+        let tint_buf = dev.new_buffer(16)?
+        defer { Buffer.release(move tint_buf) }
+        tint_buf.write_f32s(0, tint_vals)?
+
+        let bias_tex = dev.new_texture_2d(1, 1, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move bias_tex) }
+        q3.render_clear(mut bias_tex, 10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 1.0)?
+
+        let out_tex = dev.new_texture_2d(8, 8, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move out_tex) }
+        let depth_d = Texture2dDesc.new(8, 8, PIXEL_FORMAT_DEPTH32_FLOAT)
+        depth_d.storage_mode = .Memoryless
+        depth_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let depth_tex = dev.new_texture_2d_ex(depth_d)?
+        defer { Texture.release(move depth_tex) }
+
+        // ResidencySet create/add/commit + memoryless rejection.
+        let rs = dev.new_residency_set(8)?
+        defer { ResidencySet.release(move rs) }
+        rs.add_buffer(vbuf)?
+        rs.add_buffer(ibuf)?
+        rs.add_texture(out_tex)?
+        expect_metal_err(try rs.add_texture(depth_tex), "residency_set_add memoryless texture")
+        rs.commit()?
+
+        // Metal 4 render pass with classic RenderPipeline, indexed draw, texture, and memoryless depth.
+        let pass = RenderPass.new()
+        pass.add_color(RenderAttachment.color_clear(out_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        pass.set_depth(depth_tex, .Clear, .DontCare, 1.0)
+        pass.set_render_pipeline(pso)
+        pass.set_buffer(RENDER_STAGE_VERTEX, 0, vbuf, 0)
+        pass.set_buffer(RENDER_STAGE_FRAGMENT, 0, tint_buf, 0)
+        pass.set_texture(RENDER_STAGE_FRAGMENT, 0, bias_tex)
+        pass.draw_indexed(.Triangle, 3, .UInt32, ibuf, 4, 1, 1, 0)
+
+        let gpu_ns = q4.submit_render_pass(pass)?
+        assert gpu_ns > 0
+        assert last_gpu_time_ns() == gpu_ns
+
+        let px = out_tex.read_rgba8(4, 4, 1, 1)?
+        assert px[0] == 80
+        assert px[1] == 100
+        assert px[2] == 120
+        assert px[3] == 255
+
+        // 13-byte UInt32 index buffer (unaligned total length, icount=3 -> aligned indexBufferLength=12).
+        let ibuf_13 = dev.new_buffer(13)?
+        defer { Buffer.release(move ibuf_13) }
+        let idx3: [u32; 3] = [0, 1, 2]
+        ibuf_13.write_u32s(0, idx3)?
+        let pass_13 = RenderPass.new()
+        pass_13.add_color(RenderAttachment.color_clear(out_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        pass_13.set_depth(depth_tex, .Clear, .DontCare, 1.0)
+        pass_13.set_render_pipeline(pso)
+        pass_13.set_buffer(RENDER_STAGE_VERTEX, 0, vbuf, 0)
+        pass_13.set_buffer(RENDER_STAGE_FRAGMENT, 0, tint_buf, 0)
+        pass_13.set_texture(RENDER_STAGE_FRAGMENT, 0, bias_tex)
+        pass_13.draw_indexed(.Triangle, 3, .UInt32, ibuf_13, 0, 1, 1, 0)
+        let _ns_13 = q4.submit_render_pass(pass_13)?
+        let px_13 = out_tex.read_rgba8(4, 4, 1, 1)?
+        assert px_13[0] == 80
+        assert px_13[1] == 100
+        assert px_13[2] == 120
+        assert px_13[3] == 255
+
+        // RenderPass error-path tests.
+        let icb = dev.new_icb(IcbDesc.new(2, ICB_CMD_DRAW))?
+        defer { IndirectCommandBuffer.release(move icb) }
+
+        let p_oob_idx = RenderPass.new()
+        p_oob_idx.add_color(RenderAttachment.color_clear(out_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_oob_idx.set_depth(depth_tex, .Clear, .DontCare, 1.0)
+        p_oob_idx.set_render_pipeline(pso)
+        p_oob_idx.draw_indexed(.Triangle, 4, .UInt32, ibuf, 4, 1, 0, 0)
+        expect_metal_err(try q4.submit_render_pass(p_oob_idx), "M4 OOB DrawIndexed")
+        expect_metal_err(try q3.submit_render_pass(p_oob_idx), "M3 OOB DrawIndexed")
+
+        let p_unaligned_idx = RenderPass.new()
+        p_unaligned_idx.add_color(RenderAttachment.color_clear(out_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_unaligned_idx.set_depth(depth_tex, .Clear, .DontCare, 1.0)
+        p_unaligned_idx.set_render_pipeline(pso)
+        p_unaligned_idx.draw_indexed(.Triangle, 3, .UInt32, ibuf, 2, 1, 0, 0)
+        expect_metal_err(try q4.submit_render_pass(p_unaligned_idx), "M4 unaligned DrawIndexed offset")
+
+        let p_oob_icb = RenderPass.new()
+        p_oob_icb.add_color(RenderAttachment.color_clear(out_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_oob_icb.execute_icb(icb, 1, 2)
+        expect_metal_err(try q4.submit_render_pass(p_oob_icb), "M4 OOB ExecuteIcb")
+
+        let p_no_pso = RenderPass.new()
+        p_no_pso.add_color(RenderAttachment.color_clear(out_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_no_pso.draw(.Triangle, 0, 3)
+        expect_metal_err(try q4.submit_render_pass(p_no_pso), "M4 Draw without pipeline")
+
+        let p_no_att = RenderPass.new()
+        expect_metal_err(try q4.submit_render_pass(p_no_att), "M4 attachmentless without rt_w/rt_h")
+
+        // Stale (released) texture handle rejected cleanly.
+        let tmp_tex = dev.new_texture_2d(2, 2, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET)?
+        let p_stale = RenderPass.new()
+        p_stale.add_color(RenderAttachment.color_clear(tmp_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        Texture.release(move tmp_tex)
+        expect_metal_err(try q4.submit_render_pass(p_stale), "M4 stale texture handle")
+
+        // Raw Metal 4 ABI checks (non-Metal-4 raw checks live in v030_review_regressions).
+        let r_dev = MetalSys.create_default_device()
+        assert r_dev != 0
+        defer { MetalSys.release(r_dev) }
+        let r_q3 = MetalSys.new_command_queue(r_dev)
+        assert r_q3 != 0
+        defer { MetalSys.release(r_q3) }
+        let r_q4 = MetalSys.device_new_queue4(r_dev)
+        assert r_q4 != 0
+        defer { MetalSys.release(r_q4) }
+        let r_buf = MetalSys.new_buffer(r_dev, 16)
+        assert r_buf != 0
+        defer { MetalSys.release(r_buf) }
+        let r_tex = MetalSys.new_texture_2d(r_dev, 2, 2, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET)
+        assert r_tex != 0
+        defer { MetalSys.release(r_tex) }
+
+        let c_cfg: [u64; 4] = [r_tex, 0, 2, 1]
+        let c_clr: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let d_cfg: [u64; 3] = [0, 0, 0]
+        let p_cfg: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+        let bad_op: [u64; 10] = [99, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let wrong_pso_op: [u64; 10] = [1, r_buf, 0, 0, 0, 0, 0, 0, 0, 0]
+        let ns_out: [u64; 1] = [0]
+        let ns_empty: [u64; 0] = []
+        let no_ops: [u64; 0] = []
+
+        assert MetalSys.queue4_submit_render_pass(r_q4, c_cfg, c_clr, d_cfg, 1.0, p_cfg, no_ops, mut ns_empty) == 0
+        assert MetalSys.queue4_submit_render_pass(r_q4, c_cfg, c_clr, d_cfg, 1.0, p_cfg, bad_op, mut ns_out) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.queue4_submit_render_pass(r_q4, c_cfg, c_clr, d_cfg, 1.0, p_cfg, wrong_pso_op, mut ns_out) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.queue4_submit_render_pass(r_q3, c_cfg, c_clr, d_cfg, 1.0, p_cfg, bad_op, mut ns_out) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.queue_submit_render_pass(r_q4, c_cfg, c_clr, d_cfg, 1.0, p_cfg, bad_op, mut ns_out) != 0
+        assert !read_last_err().is_empty()
+    }
+}
+
+test "v030_review_regressions" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let queue = dev.new_command_queue()?
+        defer { CommandQueue.release(move queue) }
+
+        // Private buffer write/read with len == 0 rejected.
+        let pbuf = dev.new_buffer_private(16)?
+        defer { Buffer.release(move pbuf) }
+        let empty_u8: [u8; 0] = []
+        expect_metal_err(try pbuf.write_bytes(0, empty_u8), "Private buffer zero-len write")
+        expect_metal_err(try pbuf.read_bytes_into(0, mut empty_u8), "Private buffer zero-len read_into")
+
+        // MSAA Shared, ShaderWrite, ShaderAtomic rejected; ShaderAtomic restricted to R32Uint/R32Sint.
+        let msaa_shared = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        msaa_shared.sample_count = 4
+        msaa_shared.storage_mode = .Shared
+        msaa_shared.usage = TEXTURE_USAGE_RENDER_TARGET
+        expect_tex_err(dev, msaa_shared, "MSAA Shared")
+
+        let msaa_sw = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        msaa_sw.sample_count = 4
+        msaa_sw.storage_mode = .Private
+        msaa_sw.usage = TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_WRITE
+        expect_tex_err(dev, msaa_sw, "MSAA ShaderWrite")
+
+        let msaa_atomic = Texture2dDesc.new(4, 4, PIXEL_FORMAT_R32_UINT)
+        msaa_atomic.sample_count = 4
+        msaa_atomic.storage_mode = .Private
+        msaa_atomic.usage = TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_ATOMIC
+        expect_tex_err(dev, msaa_atomic, "MSAA ShaderAtomic")
+
+        let atomic_rgba8 = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA8_UNORM)
+        atomic_rgba8.storage_mode = .Private
+        atomic_rgba8.usage = TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_ATOMIC
+        expect_tex_err(dev, atomic_rgba8, "ShaderAtomic on RGBA8Unorm")
+
+        let atomic_r32u_d = Texture2dDesc.new(4, 4, PIXEL_FORMAT_R32_UINT)
+        atomic_r32u_d.storage_mode = .Private
+        atomic_r32u_d.usage = TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_ATOMIC
+        let atomic_r32u = dev.new_texture_2d_ex(atomic_r32u_d)?
+        Texture.release(move atomic_r32u)
+
+        // Lossy on RGBA32Float (and RG11B10Float / integer R8Uint) rejected.
+        let lossy_f32 = Texture2dDesc.new(4, 4, PIXEL_FORMAT_RGBA32_FLOAT)
+        lossy_f32.storage_mode = .Private
+        lossy_f32.usage = TEXTURE_USAGE_SHADER_READ
+        lossy_f32.compression = .Lossy
+        expect_tex_err(dev, lossy_f32, "Lossy RGBA32Float")
+
+        let lossy_r8u = Texture2dDesc.new(4, 4, PIXEL_FORMAT_R8_UINT)
+        lossy_r8u.storage_mode = .Private
+        lossy_r8u.usage = TEXTURE_USAGE_SHADER_READ
+        lossy_r8u.compression = .Lossy
+        expect_tex_err(dev, lossy_r8u, "Lossy R8Uint")
+
+        // bytes_per_row > 32767 * bpp rejected.
+        let t1 = dev.new_texture_2d(1, 1, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET | TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move t1) }
+        let big_bpr_buf = dev.new_buffer(32768 * 4)?
+        defer { Buffer.release(move big_bpr_buf) }
+        expect_metal_err(try queue.blit_copy_texture_to_buffer(t1, 0, mut big_bpr_buf, 0, 32768 * 4), "blit bytes_per_row > 32767 * bpp")
+
+        // SetBuffer with offset == buf.length rejected.
+        let sbuf = dev.new_buffer(16)?
+        defer { Buffer.release(move sbuf) }
+        let p_end_off = RenderPass.new()
+        p_end_off.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_end_off.set_buffer(RENDER_STAGE_VERTEX, 0, sbuf, 16)
+        expect_metal_err(try queue.submit_render_pass(p_end_off), "SetBuffer offset == buf.length")
+
+        // Pipelines for ICB, blending, tile/mesh bounds, and render_clear_draw checks.
+        let src = """
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v_one(uint vid [[vertex_id]]) {
+                float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+                return float4(p[vid], 0.0, 1.0);
+            }
+            fragment float4 f_one() { return float4(1.0, 0.5, 0.0, 0.5); }
+            fragment uint4 f_u8() { return uint4(1, 2, 3, 255); }
+            struct G2 { float4 a [[color(0)]]; float4 b [[color(1)]]; };
+            fragment G2 f_mrt() { G2 g; g.a = float4(1.0); g.b = float4(1.0); return g; }
+            kernel void t_noop() {}
+            struct VM { float4 p [[position]]; };
+            using TM = metal::mesh<VM, void, 3, 1, metal::topology::triangle>;
+            [[mesh]] void m_noop(TM out_mesh) { out_mesh.set_primitive_count(0); }
+            """
+        let lib = dev.new_library_source(src, 0x30000)?
+        defer { Library.release(move lib) }
+        let vfn = lib.function("v_one")?
+        defer { Function.release(move vfn) }
+        let ffn = lib.function("f_one")?
+        defer { Function.release(move ffn) }
+        let fufn = lib.function("f_u8")?
+        defer { Function.release(move fufn) }
+        let fmfn = lib.function("f_mrt")?
+        defer { Function.release(move fmfn) }
+        let tfn = lib.function("t_noop")?
+        defer { Function.release(move tfn) }
+
+        let pso_no_icb = dev.new_render_pipeline_mrt(vfn, ffn, RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM))?
+        defer { RenderPipeline.release(move pso_no_icb) }
+        let tpso = dev.new_tile_pipeline(tfn, TilePipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM))?
+        defer { TilePipeline.release(move tpso) }
+
+        // Integer format blending rejected; RGBA32Float alpha blending verified live on Apple Silicon Macs (Mac2).
+        let int_blend_d = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UINT)
+        int_blend_d.blend_mode = .Alpha
+        let int_blend_err = try {
+            let p = dev.new_render_pipeline_mrt(vfn, fufn, int_blend_d)?
+            RenderPipeline.release(move p)
+            ""
+        } catch {
+            MetalError { message } => message
+        }
+        assert !int_blend_err.is_empty()
+
+        let f32_blend_d = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA32_FLOAT)
+        f32_blend_d.blend_mode = .Alpha
+        let f32_blend_pso = dev.new_render_pipeline_mrt(vfn, ffn, f32_blend_d)?
+        defer { RenderPipeline.release(move f32_blend_pso) }
+        let f32_rt_d = Texture2dDesc.new(2, 2, PIXEL_FORMAT_RGBA32_FLOAT)
+        f32_rt_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let f32_rt = dev.new_texture_2d_ex(f32_rt_d)?
+        defer { Texture.release(move f32_rt) }
+        let f32_pass = RenderPass.new()
+        f32_pass.add_color(RenderAttachment.color_clear(f32_rt, 0.0, 1.0, 0.0, 1.0, .Store))
+        f32_pass.set_render_pipeline(f32_blend_pso)
+        f32_pass.draw(.Triangle, 0, 3)
+        let _f32_ns = queue.submit_render_pass(f32_pass)?
+        let f32_px = f32_rt.read_bytes(0, 0, 1, 1, 16)?
+        assert std.f32.from_bits(read_u32_le(f32_px, 0)) == 0.5
+        assert std.f32.from_bits(read_u32_le(f32_px, 4)) == 0.75
+
+        // Compute ICB with render bind counts rejected; ExecuteIcb rejects compute ICB, support_icb=false, tile PSO, mesh PSO on draw ICB.
+        let bad_comp_icb = IcbDesc.new(2, ICB_CMD_CONCURRENT_DISPATCH)
+        bad_comp_icb.max_vertex_buffers = 1
+        expect_icb_err(dev, bad_comp_icb, "compute ICB with max_vertex_buffers=1")
+
+        let comp_icb = dev.new_icb(IcbDesc.new(2, ICB_CMD_CONCURRENT_DISPATCH))?
+        defer { IndirectCommandBuffer.release(move comp_icb) }
+        let draw_icb_d = IcbDesc.new(2, ICB_CMD_DRAW)
+        draw_icb_d.inherit_pipeline_state = true
+        let draw_icb = dev.new_icb(draw_icb_d)?
+        defer { IndirectCommandBuffer.release(move draw_icb) }
+
+        let p_comp_icb = RenderPass.new()
+        p_comp_icb.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_comp_icb.execute_icb(comp_icb, 0, 1)
+        expect_metal_err(try queue.submit_render_pass(p_comp_icb), "ExecuteIcb compute ICB")
+
+        let p_no_icb = RenderPass.new()
+        p_no_icb.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_no_icb.set_render_pipeline(pso_no_icb)
+        p_no_icb.execute_icb(draw_icb, 0, 1)
+        expect_metal_err(try queue.submit_render_pass(p_no_icb), "ExecuteIcb support_icb=false")
+
+        let p_tile_icb = RenderPass.new()
+        p_tile_icb.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_tile_icb.set_tile_pipeline(tpso)
+        p_tile_icb.execute_icb(draw_icb, 0, 1)
+        expect_metal_err(try queue.submit_render_pass(p_tile_icb), "ExecuteIcb tile PSO")
+
+        // DispatchTile exceeding encoder tile size rejected cleanly.
+        let p_big_tile = RenderPass.new()
+        p_big_tile.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+        p_big_tile.set_tile_size(16, 16)
+        p_big_tile.set_tile_pipeline(tpso)
+        p_big_tile.dispatch_tile(32, 16)
+        expect_metal_err(try queue.submit_render_pass(p_big_tile), "DispatchTile exceeds encoder tileWidth")
+
+        // Mesh PSO bounds & ExecuteIcb mismatch when Metal 3 is supported.
+        if dev.supports_family(METAL3) {
+            let mfn = lib.function("m_noop")?
+            defer { Function.release(move mfn) }
+            let md = MeshPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+            md.support_icb = true
+            let mpso = dev.new_mesh_pipeline_mrt(mfn, ffn, md)?
+            defer { MeshPipeline.release(move mpso) }
+
+            let p_mesh_icb = RenderPass.new()
+            p_mesh_icb.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+            p_mesh_icb.set_mesh_pipeline(mpso)
+            p_mesh_icb.execute_icb(draw_icb, 0, 1)
+            expect_metal_err(try queue.submit_render_pass(p_mesh_icb), "ExecuteIcb draw ICB with MeshPipeline")
+
+            let p_big_mesh = RenderPass.new()
+            p_big_mesh.add_color(RenderAttachment.color_clear(t1, 0.0, 0.0, 0.0, 1.0, .Store))
+            p_big_mesh.set_mesh_pipeline(mpso)
+            p_big_mesh.draw_mesh(1, 1, 1, 0, 0, 0, 1024, 1024, 1)
+            expect_metal_err(try queue.submit_render_pass(p_big_mesh), "DrawMesh exceeds maxTotalThreadsPerMeshThreadgroup")
+        }
+
+        // render_clear_draw rejects depth texture, MSAA texture, MRT pipeline, depth pipeline, and MSAA pipeline.
+        let depth_d = Texture2dDesc.new(2, 2, PIXEL_FORMAT_DEPTH32_FLOAT)
+        depth_d.storage_mode = .Private
+        depth_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let depth_t = dev.new_texture_2d_ex(depth_d)?
+        defer { Texture.release(move depth_t) }
+        expect_metal_err(try queue.render_clear(mut depth_t, 0.0, 0.0, 0.0, 1.0), "render_clear depth texture")
+
+        let msaa_d = Texture2dDesc.new(2, 2, PIXEL_FORMAT_RGBA8_UNORM)
+        msaa_d.storage_mode = .Private
+        msaa_d.sample_count = 4
+        msaa_d.usage = TEXTURE_USAGE_RENDER_TARGET
+        let msaa_t = dev.new_texture_2d_ex(msaa_d)?
+        defer { Texture.release(move msaa_t) }
+        expect_metal_err(try queue.render_clear(mut msaa_t, 0.0, 0.0, 0.0, 1.0), "render_clear MSAA texture")
+
+        let mrt_d = RenderPipelineDesc.new()
+        mrt_d.color_formats[0] = PIXEL_FORMAT_RGBA8_UNORM
+        mrt_d.color_formats[1] = PIXEL_FORMAT_RGBA8_UNORM
+        mrt_d.color_count = 2
+        let mrt_pso = dev.new_render_pipeline_mrt(vfn, fmfn, mrt_d)?
+        defer { RenderPipeline.release(move mrt_pso) }
+        expect_metal_err(try queue.render_clear_draw(mrt_pso, mut t1, 3, 0.0, 0.0, 0.0, 1.0), "render_clear_draw MRT pipeline")
+
+        let dpso_d = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        dpso_d.depth_format = PIXEL_FORMAT_DEPTH32_FLOAT
+        let dpso = dev.new_render_pipeline_mrt(vfn, ffn, dpso_d)?
+        defer { RenderPipeline.release(move dpso) }
+        expect_metal_err(try queue.render_clear_draw(dpso, mut t1, 3, 0.0, 0.0, 0.0, 1.0), "render_clear_draw depth pipeline")
+
+        let mpso_d = RenderPipelineDesc.single(PIXEL_FORMAT_RGBA8_UNORM)
+        mpso_d.sample_count = 4
+        let msaa_pso = dev.new_render_pipeline_mrt(vfn, ffn, mpso_d)?
+        defer { RenderPipeline.release(move msaa_pso) }
+        expect_metal_err(try queue.render_clear_draw(msaa_pso, mut t1, 3, 0.0, 0.0, 0.0, 1.0), "render_clear_draw MSAA pipeline")
+
+        // Non-Metal-4 raw-ABI checks (unconditional on supports_metal4).
+        let r_dev = MetalSys.create_default_device()
+        assert r_dev != 0
+        defer { MetalSys.release(r_dev) }
+        let r_q3 = MetalSys.new_command_queue(r_dev)
+        assert r_q3 != 0
+        defer { MetalSys.release(r_q3) }
+        let r_buf = MetalSys.new_buffer(r_dev, 16)
+        assert r_buf != 0
+        defer { MetalSys.release(r_buf) }
+        let r_tex = MetalSys.new_texture_2d(r_dev, 2, 2, PIXEL_FORMAT_RGBA8_UNORM, TEXTURE_USAGE_RENDER_TARGET)
+        assert r_tex != 0
+        defer { MetalSys.release(r_tex) }
+
+        let c_cfg: [u64; 4] = [r_tex, 0, 2, 1]
+        let c_clr: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+        let d_cfg: [u64; 3] = [0, 0, 0]
+        let p_cfg: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+        let bad_op: [u64; 10] = [99, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let wrong_pso_op: [u64; 10] = [1, r_buf, 0, 0, 0, 0, 0, 0, 0, 0]
+        let ns_out: [u64; 1] = [0]
+        let ns_empty: [u64; 0] = []
+        let no_ops: [u64; 0] = []
+
+        assert MetalSys.queue_submit_render_pass(r_q3, c_cfg, c_clr, d_cfg, 1.0, p_cfg, no_ops, mut ns_empty) == 0
+        assert MetalSys.queue_submit_render_pass(r_q3, c_cfg, c_clr, d_cfg, 1.0, p_cfg, bad_op, mut ns_out) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.queue_submit_render_pass(r_q3, c_cfg, c_clr, d_cfg, 1.0, p_cfg, wrong_pso_op, mut ns_out) != 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.render_pso_imageblock_sample_len(r_buf) == 0
+        assert !read_last_err().is_empty()
+        assert MetalSys.icb_gpu_resource_id(r_buf) == 0
+        assert !read_last_err().is_empty()
+        // Querying valid handle clears prior stale thread-local error.
+        assert MetalSys.buffer_gpu_address(r_buf) != 0
+        assert read_last_err().is_empty()
+    }
+}
+
+
+// --- v0.4.0 Tests ---
+
+priv fn expect_mmap_err(move res: Result<(Buffer, u64), MetalError>, label: str) needs { MetalSys, std.r#test.Asserts } {
+    match move res {
+        .Ok(p) => {
+            let (b, _) = p
+            Buffer.release(move b)
+            std.r#test.fail_msg("expected MetalError for $label")
+        }
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn expect_pso_err(move res: Result<ComputePipeline, MetalError>, label: str) needs { MetalSys, std.r#test.Asserts } {
+    match move res {
+        .Ok(p) => {
+            ComputePipeline.release(move p)
+            std.r#test.fail_msg("expected MetalError for $label")
+        }
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn expect_archive_err(move res: Result<BinaryArchive, MetalError>, label: str) needs { MetalSys, std.r#test.Asserts } {
+    match move res {
+        .Ok(a) => {
+            BinaryArchive.release(move a)
+            std.r#test.fail_msg("expected MetalError for $label")
+        }
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn expect_v04_icb_err(move res: Result<IndirectCommandBuffer, MetalError>, label: str) needs { MetalSys, std.r#test.Asserts } {
+    match move res {
+        .Ok(i) => {
+            IndirectCommandBuffer.release(move i)
+            std.r#test.fail_msg("expected MetalError for $label")
+        }
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn expect_lib_err(move res: Result<Library, MetalError>, label: str) needs { MetalSys, std.r#test.Asserts } {
+    match move res {
+        .Ok(l) => {
+            Library.release(move l)
+            std.r#test.fail_msg("expected MetalError for $label")
+        }
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn expect_ctx4_err(move res: Result<ComputeContext4, MetalError>, label: str) needs { MetalSys, std.r#test.Asserts } {
+    match move res {
+        .Ok(c) => {
+            ComputeContext4.release(move c)
+            std.r#test.fail_msg("expected MetalError for $label")
+        }
+        .Err(e) => assert !e.message.is_empty()
+    }
+}
+
+priv fn assert_f32_near(actual: f32, expected: f32, eps: f32) needs { std.r#test.Asserts } {
+    let diff = if actual >= expected { actual - expected } else { expected - actual }
+    assert diff <= eps
+}
+
+test "v04_mmap_ro_and_buffer_helpers" {
+    provide { MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm_rt_mmap_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let q = dev.new_command_queue()?
+        defer { CommandQueue.release(move q) }
+
+        // Write a non-page-aligned file (123 bytes: 30 u32s + 3 trailing bytes).
+        let payload: Vec<u8> = Vec.with_capacity(123)
+        for i in 0..123 {
+            payload.push(((i * 7 + 13) % 251).to_u8())
+        }
+        let file_path = tmp.join("weights.bin")?
+        std.sys.Fs.write(file_path, payload)?
+
+        let (mbuf, logical_len) = Buffer.from_mmap_ro(dev, file_path)?
+        defer { Buffer.release(move mbuf) }
+        assert logical_len == 123
+        assert mbuf.length() >= 123
+        assert mbuf.length() % 4096 == 0
+        assert mbuf.gpu_address() != 0
+
+        let read_back = mbuf.read_bytes(0, logical_len)?
+        assert read_back == payload
+
+        // Alias on Device.
+        let (mbuf2, logical_len2) = dev.mmap_buffer_ro(file_path)?
+        assert logical_len2 == 123
+        Buffer.release(move mbuf2)
+
+        // Read mmap buffer from a GPU compute kernel.
+        let src = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void copy_u8(device const uchar *in [[buffer(0)]],
+                    device uchar *out [[buffer(1)]],
+                    uint gid [[thread_position_in_grid]]) {
+    if (gid < 123u) {
+        out[gid] = in[gid] ^ 0x5Au;
+    }
+}
+"""
+        let lib = dev.new_library_source(src, 0)?
+        defer { Library.release(move lib) }
+        let kfn = lib.function("copy_u8")?
+        defer { Function.release(move kfn) }
+        let pso = dev.new_compute_pipeline(kfn)?
+        defer { ComputePipeline.release(move pso) }
+        let out_buf = dev.new_buffer(128)?
+        defer { Buffer.release(move out_buf) }
+        out_buf.fill_zero(0, 128)?
+
+        let pass = ComputePass.new()
+        pass.set_pipeline(pso)
+        pass.set_buffer(0, mbuf, 0)
+        pass.set_buffer(1, out_buf, 0)
+        pass.dispatch_threads(123, 1, 1, 32, 1, 1)
+        let _ = q.submit_compute_pass(pass)?
+
+        let gpu_out = out_buf.read_bytes(0, 123)?
+        for i in 0..123 {
+            let expected: u8 = payload[i] ^ 0x5A
+            assert gpu_out[i] == expected
+        }
+
+        // Read-only mmap buffer rejects CPU write, fill_zero, blit writes, tensor write_plane, and USE_RESOURCE write.
+        let one: [u8; 4] = [1, 2, 3, 4]
+        expect_metal_err(try mbuf.write_bytes(0, one), "mmap write_bytes")
+        expect_metal_err(try mbuf.fill_zero(0, 4), "mmap fill_zero")
+        expect_metal_err(try q.blit_copy_buffer(out_buf, 0, mut mbuf, 0, 4), "mmap blit_copy dst")
+
+        let ro_tex = dev.new_texture_2d(4, 4, MTL_PIXEL_FORMAT_RGBA8_UNORM, MTL_TEXTURE_USAGE_SHADER_READ | MTL_TEXTURE_USAGE_RENDER_TARGET)?
+        defer { Texture.release(move ro_tex) }
+        expect_metal_err(try q.blit_copy_texture_to_buffer(ro_tex, 0, mut mbuf, 0, 16), "mmap blit_copy_texture_to_buffer dst")
+
+        let use_w_pass = ComputePass.new()
+        use_w_pass.use_buffer(mbuf, RESOURCE_USAGE_WRITE)
+        expect_metal_err(try q.submit_compute_pass(use_w_pass), "compute pass use_buffer write on RO mmap")
+
+        let use_r_pass = ComputePass.new()
+        use_r_pass.use_buffer(mbuf, RESOURCE_USAGE_READ)
+        let _ = q.submit_compute_pass(use_r_pass)?
+
+        let use_w_cb = ComputeBindings.new()
+        use_w_cb.buffer(0, mbuf)
+        use_w_cb.buffer(1, out_buf)
+        use_w_cb.use_buffer(mbuf, RESOURCE_USAGE_WRITE)
+        expect_metal_err(try q.dispatch_1d(pso, use_w_cb, 1, 1), "dispatch_grid_ex use_buffer write on RO mmap")
+
+        let use_w_rp = RenderPass.new()
+        use_w_rp.add_color(RenderAttachment.color_clear(ro_tex, 0.0, 0.0, 0.0, 1.0, .Store))
+        use_w_rp.use_buffer(mbuf, RESOURCE_USAGE_WRITE, RENDER_STAGE_FRAGMENT)
+        expect_metal_err(try q.submit_render_pass(use_w_rp), "render pass use_buffer write on RO mmap")
+
+        if dev.supports_metal4() {
+            let td_dims: [u64; 2] = [32, 1]
+            let td_strides: [u64; 2] = [1, 32]
+            let t_ro_data = dev.new_tensor_from_buffer(mbuf, 0, td_dims, td_strides, .Float32, TENSOR_USAGE_COMPUTE)?
+            defer { Tensor.release(move t_ro_data) }
+            let z0: [u64; 2] = [0, 0]
+            let d1x1: [u64; 2] = [1, 1]
+            let st1x1: [u64; 2] = [1, 1]
+            expect_metal_err(try t_ro_data.write_plane(.Data, z0, d1x1, st1x1, one), "tensor write_plane on RO data buffer")
+
+            let use_tw = ComputePass.new()
+            use_tw.use_tensor(t_ro_data, RESOURCE_USAGE_WRITE)
+            expect_metal_err(try q.submit_compute_pass(use_tw), "use_tensor write on RO data tensor")
+
+            let rw_data = dev.new_buffer(4096)?
+            defer { Buffer.release(move rw_data) }
+            let fmt_strides: [u64; 2] = [1, 256]
+            let t_ro_scale = dev.new_scaled_tensor_from_buffers(rw_data, 0, mbuf, 0, td_dims, fmt_strides, .Fp4E2m1, TENSOR_USAGE_COMPUTE)?
+            defer { Tensor.release(move t_ro_scale) }
+            let one_b: [u8; 1] = [127]
+            expect_metal_err(try t_ro_scale.write_plane(.Scales, z0, d1x1, st1x1, one_b), "tensor write_plane on RO scale buffer")
+
+            let use_tsw = ComputePass.new()
+            use_tsw.use_tensor(t_ro_scale, RESOURCE_USAGE_WRITE)
+            expect_metal_err(try q.submit_compute_pass(use_tsw), "use_tensor write on RO scale tensor")
+        }
+
+        // Empty file, directory, and nonexistent path rejected.
+        let empty_path = tmp.join("empty.bin")?
+        let empty_bytes: Vec<u8> = []
+        std.sys.Fs.write(empty_path, empty_bytes)?
+        expect_mmap_err(try Buffer.from_mmap_ro(dev, empty_path), "mmap empty file")
+        expect_mmap_err(try Buffer.from_mmap_ro(dev, tmp.path()), "mmap directory")
+        let missing_path = tmp.join("does_not_exist.bin")?
+        expect_mmap_err(try Buffer.from_mmap_ro(dev, missing_path), "mmap missing file")
+        let nul_path: [u8; 3] = [97, 0, 98]
+        let log_out: [u64; 1] = [99]
+        let r_dev = MetalSys.create_default_device()
+        assert r_dev != 0
+        defer { MetalSys.release(r_dev) }
+        assert MetalSys.new_buffer_mmap_ro(r_dev, nul_path, mut log_out) == 0
+        assert log_out[0] == 0
+
+        // Typed host buffer helpers: u16, i32, f32, fill_zero.
+        let tbuf = dev.new_buffer(64)?
+        defer { Buffer.release(move tbuf) }
+        let u16_in: [u16; 4] = [0, 1, 0x1234, 0xFFFF]
+        tbuf.write_u16s(0, u16_in)?
+        let u16_out = tbuf.read_u16s(0, 4)?
+        assert u16_out.len() == 4
+        assert u16_out[0] == 0 && u16_out[1] == 1 && u16_out[2] == 0x1234 && u16_out[3] == 0xFFFF
+
+        let i32_in: [i32; 5] = [0, 1, -1, -2147483648, 2147483647]
+        tbuf.write_i32s(16, i32_in)?
+        let i32_out = tbuf.read_i32s(16, 5)?
+        assert i32_out.len() == 5
+        assert i32_out[0] == 0
+        assert i32_out[1] == 1
+        assert i32_out[2] == -1
+        assert i32_out[3] == -2147483648
+        assert i32_out[4] == 2147483647
+
+        let f32_in: [f32; 3] = [-3.5, 0.0, 42.25]
+        tbuf.write_f32s(40, f32_in)?
+        let f32_out = tbuf.read_f32s(40, 3)?
+        assert_f32_near(f32_out[0], -3.5, 0.0001)
+        assert_f32_near(f32_out[1], 0.0, 0.0001)
+        assert_f32_near(f32_out[2], 42.25, 0.0001)
+
+        // Partial fill_zero.
+        tbuf.fill_zero(20, 8)?
+        let i32_after = tbuf.read_i32s(16, 5)?
+        assert i32_after[0] == 0 && i32_after[1] == 0 && i32_after[2] == 0 && i32_after[3] == -2147483648 && i32_after[4] == 2147483647
+        expect_metal_err(try tbuf.fill_zero(60, 8), "fill_zero OOB")
+
+        let pbuf = dev.new_buffer_private(64)?
+        defer { Buffer.release(move pbuf) }
+        expect_metal_err(try pbuf.fill_zero(0, 64), "fill_zero private buffer")
+    }
+}
+
+test "v04_device_pso_queries_constants_archive_and_icb" {
+    provide { MetalSys, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bm_rt_v04_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let q = dev.new_command_queue()?
+        defer { CommandQueue.release(move q) }
+
+        let ws = dev.recommended_max_working_set_size()
+        assert ws > 0
+        assert dev.max_working_set_size() == ws
+        assert dev.max_buffer_length() >= 256 * 1024 * 1024
+        let alloc_before = dev.current_allocated_size()
+        let big = dev.new_buffer(4 * 1024 * 1024)?
+        let alloc_during = dev.current_allocated_size()
+        assert alloc_during >= alloc_before
+        Buffer.release(move big)
+
+        dev.set_maximize_concurrent_compilation(true)?
+        dev.set_maximize_concurrent_compilation(false)?
+
+        let freq = dev.timestamp_frequency()
+        if dev.supports_metal4() {
+            assert freq > 0
+        }
+
+        // Function constants + ComputePipelineDesc + BinaryArchive.
+        let src = """
+#include <metal_stdlib>
+using namespace metal;
+constant bool  k_add   [[function_constant(0)]];
+constant uint  k_u     [[function_constant(1)]];
+constant int   k_i     [[function_constant(2)]];
+constant float k_scale [[function_constant(3)]];
+
+kernel void spec_kernel(device const float *in [[buffer(0)]],
+                        device float *out [[buffer(1)]],
+                        uint gid [[thread_position_in_grid]]) {
+    float base = k_add ? (in[gid] + float(k_u) + float(k_i)) : (in[gid] - float(k_u) + float(k_i));
+    out[gid] = base * k_scale;
+}
+"""
+        let lib = dev.new_library_source(src, 0)?
+        defer { Library.release(move lib) }
+
+        let fc = FunctionConstants.new()
+        fc.set_bool(0, true)
+        fc.set_u32(1, 10)
+        fc.set_i32(2, -3)
+        fc.set_f32(3, 2.5)
+        let fn_add = lib.function_with_constants("spec_kernel", fc)?
+        defer { Function.release(move fn_add) }
+
+        fc.clear()
+        fc.set_bool(0, false)
+        fc.set_u32(1, 4)
+        fc.set_i32(2, -1)
+        fc.set_f32(3, -1.0)
+        let fn_sub = lib.function_with_constants("spec_kernel", fc)?
+        defer { Function.release(move fn_sub) }
+
+        let desc = ComputePipelineDesc.new()
+        desc.threadgroup_size_is_multiple_of_execution_width = true
+        desc.max_total_threads_per_threadgroup = 32
+        desc.required_threads_per_threadgroup = [32, 1, 1]
+        desc.support_indirect_command_buffers = true
+        desc.label = "spec_add"
+
+        let pso_add = dev.new_compute_pipeline_with_desc(fn_add, desc)?
+        defer { ComputePipeline.release(move pso_add) }
+        assert pso_add.thread_execution_width() >= 4
+        assert pso_add.max_threads_per_threadgroup() == 32
+        let _ = pso_add.forward_progress_usage()
+
+        // Explicit max_total_threads_per_threadgroup without required_threads_per_threadgroup.
+        let max_desc = ComputePipelineDesc.new()
+        max_desc.max_total_threads_per_threadgroup = 128
+        let pso_max = dev.new_compute_pipeline_with_desc(fn_add, max_desc)?
+        assert pso_max.max_threads_per_threadgroup() <= 128
+        ComputePipeline.release(move pso_max)
+
+        // Persistent kernel PSO & query.
+        let pdesc = ComputePipelineDesc.new()
+        pdesc.optimize_for_persistent_kernel = true
+        pdesc.label = "spec_persistent"
+        let pso_pers = dev.new_compute_pipeline_with_desc(fn_sub, pdesc)?
+        defer { ComputePipeline.release(move pso_pers) }
+        let rec_tgs = pso_pers.recommended_persistent_threadgroups(32, 1, 1)
+        assert read_last_err().is_empty()
+        let _ = rec_tgs
+        let fp = pso_pers.forward_progress_usage()
+        assert fp <= FORWARD_PROGRESS_SIMDGROUP_PARALLEL
+        assert pso_pers.recommended_persistent_threadgroups(0, 1, 1) == 0
+        assert !read_last_err().is_empty()
+
+        // Invalid descriptors rejected.
+        let bad_desc = ComputePipelineDesc.new()
+        bad_desc.required_threads_per_threadgroup = [32, 0, 0]
+        expect_pso_err(try dev.new_compute_pipeline_with_desc(fn_add, bad_desc), "partial zero required_threads")
+
+        let bad_desc2 = ComputePipelineDesc.new()
+        bad_desc2.max_total_threads_per_threadgroup = 64
+        bad_desc2.required_threads_per_threadgroup = [128, 1, 1]
+        expect_pso_err(try dev.new_compute_pipeline_with_desc(fn_add, bad_desc2), "req > max_threads")
+
+        // BinaryArchive roundtrip.
+        let arch_path = tmp.join("cache.metallib")?
+        {
+            let arch = dev.new_binary_archive()?
+            defer { BinaryArchive.release(move arch) }
+            arch.add_compute_pso_with_desc(fn_add, desc)?
+            arch.add_compute_pso(fn_sub)?
+            arch.serialize(arch_path)?
+        }
+
+        let arch2 = dev.open_binary_archive(arch_path)?
+        defer { BinaryArchive.release(move arch2) }
+        let pso_cached = dev.new_compute_pipeline_cached(fn_add, desc, arch2)?
+        defer { ComputePipeline.release(move pso_cached) }
+
+        let missing_arch = tmp.join("nope.metallib")?
+        expect_archive_err(try BinaryArchive.from_file(dev, missing_arch), "missing binary archive")
+
+        // Run both specialized PSOs (and check required_threads mismatch rejected).
+        let in_buf = dev.new_buffer(16)?
+        defer { Buffer.release(move in_buf) }
+        let out_buf = dev.new_buffer(16)?
+        defer { Buffer.release(move out_buf) }
+        let vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        in_buf.write_f32s(0, vals)?
+
+        let bad_tg = ComputePass.new()
+        bad_tg.set_pipeline(pso_cached)
+        bad_tg.set_buffer(0, in_buf, 0)
+        bad_tg.set_buffer(1, out_buf, 0)
+        bad_tg.dispatch_1d(1, 16)
+        expect_metal_err(try q.submit_compute_pass(bad_tg), "wrong requiredThreadsPerThreadgroup")
+
+        let ok_pass = ComputePass.new()
+        ok_pass.set_pipeline(pso_cached)
+        ok_pass.set_buffer(0, in_buf, 0)
+        ok_pass.set_buffer(1, out_buf, 0)
+        ok_pass.dispatch_threads(4, 1, 1, 32, 1, 1)
+        let _ = q.submit_compute_pass(ok_pass)?
+        let res_add = out_buf.read_f32s(0, 4)?
+        // (1 + 10 - 3) * 2.5 = 20.0
+        assert_f32_near(res_add[0], 20.0, 0.001)
+        assert_f32_near(res_add[3], 27.5, 0.001)
+
+        ok_pass.clear()
+        ok_pass.set_pipeline(pso_pers)
+        ok_pass.set_buffer(0, in_buf, 0)
+        ok_pass.set_buffer(1, out_buf, 0)
+        ok_pass.dispatch_threads(4, 1, 1, 32, 1, 1)
+        let _ = q.submit_compute_pass(ok_pass)?
+        let res_sub = out_buf.read_f32s(0, 4)?
+        // (1 - 4 - 1) * -1.0 = 4.0
+        assert_f32_near(res_sub[0], 4.0, 0.001)
+        assert_f32_near(res_sub[3], 1.0, 0.001)
+
+        // Persistent kernel query requires optimize_for_persistent_kernel = true.
+        assert pso_add.recommended_persistent_threadgroups(32, 1, 1) == 0
+        assert !read_last_err().is_empty()
+
+        // threadgroup_size_is_multiple_of_execution_width validation across all dispatch paths.
+        let simd_desc = ComputePipelineDesc.new()
+        simd_desc.threadgroup_size_is_multiple_of_execution_width = true
+        let pso_simd = dev.new_compute_pipeline_with_desc(fn_add, simd_desc)?
+        defer { ComputePipeline.release(move pso_simd) }
+        let simd_w = pso_simd.thread_execution_width()
+        if simd_w > 1 {
+            let bad_simd_pass = ComputePass.new()
+            bad_simd_pass.set_pipeline(pso_simd)
+            bad_simd_pass.set_buffer(0, in_buf, 0)
+            bad_simd_pass.set_buffer(1, out_buf, 0)
+            bad_simd_pass.dispatch_1d(1, 1)
+            expect_metal_err(try q.submit_compute_pass(bad_simd_pass), "tg_mult_of_simd in ComputePass")
+
+            let bad_simd_cb = ComputeBindings.new()
+            bad_simd_cb.buffer(0, in_buf)
+            bad_simd_cb.buffer(1, out_buf)
+            expect_metal_err(try q.dispatch_1d(pso_simd, bad_simd_cb, simd_w, 1), "tg_mult_of_simd in dispatch_grid_ex")
+
+            if dev.supports_metal4() {
+                let q4_simd = dev.new_command_queue_4()?
+                defer { CommandQueue4.release(move q4_simd) }
+                let bad_simd_c4 = Compute4Bindings.new()
+                bad_simd_c4.buffer(0, in_buf)
+                bad_simd_c4.buffer(1, out_buf)
+                expect_metal_err(try q4_simd.dispatch_1d(pso_simd, bad_simd_c4, 1, 1), "tg_mult_of_simd in queue4_dispatch_grid")
+            }
+        }
+
+        // Compute ICB creation & validation.
+        let icb_inh_d = ComputeIcbDesc.new(8)
+        icb_inh_d.inherit_pipeline_state = true
+        icb_inh_d.inherit_buffers = true
+        let icb_inh = dev.new_compute_icb(icb_inh_d)?
+        defer { IndirectCommandBuffer.release(move icb_inh) }
+        assert icb_inh.gpu_resource_id() != 0
+        icb_inh.reset(0, 8)?
+
+        let icb_own_d = ComputeIcbDesc.new(4)
+        icb_own_d.max_kernel_buffers = 4
+        let icb_own = dev.new_compute_icb(icb_own_d)?
+        defer { IndirectCommandBuffer.release(move icb_own) }
+        assert icb_own.gpu_resource_id() != 0
+
+        let icb_bad1 = ComputeIcbDesc.new(4)
+        icb_bad1.inherit_buffers = true
+        icb_bad1.max_kernel_buffers = 1
+        expect_v04_icb_err(try dev.new_compute_icb(icb_bad1), "compute ICB inherit_bufs with max_kbufs")
+        expect_v04_icb_err(try dev.new_compute_icb(ComputeIcbDesc.new(0)), "compute ICB max_cmds 0")
+
+        // Library.from_data using compiled metallib + error cases.
+        let lib_path = tmp.join("vec_add.metallib")?
+        compile_metallib("examples/vec_add.blood", lib_path)?
+        let lib_bytes = std.sys.Fs.read(lib_path)?
+        let mem_lib = dev.new_library_data(lib_bytes)?
+        defer { Library.release(move mem_lib) }
+        let va_fn = mem_lib.function("vec_add")?
+        Function.release(move va_fn)
+
+        let empty_u8: [u8; 0] = []
+        expect_lib_err(try Library.from_data(dev, empty_u8), "library from empty data")
+        let junk: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        expect_lib_err(try Library.from_data(dev, junk), "library from invalid data")
+    }
+}
+
+test "v04_shared_event_and_classic_compute_pass" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        let q = dev.new_command_queue()?
+        defer { CommandQueue.release(move q) }
+
+        // SharedEvent basics + timeout (including releasing with a pending timed-out waiter).
+        let ev = dev.new_shared_event(5)?
+        defer { SharedEvent.release(move ev) }
+        assert ev.signaled_value() == 5
+        assert ev.wait(5, 0)?
+        assert !ev.wait(6, 0)?
+        assert !ev.wait(6, 15)?
+        ev.set_value(10)?
+        assert ev.signaled_value() == 10
+        assert ev.wait(6, 200)?
+        assert ev.wait(10, 200)?
+
+        {
+            let ev_drop = dev.new_shared_event(0)?
+            defer { SharedEvent.release(move ev_drop) }
+            assert !ev_drop.wait(999, 5)?
+            for _ in 0..32 {
+                assert !ev_drop.wait(999, 1)?
+            }
+        }
+
+        let src = """
+#include <metal_stdlib>
+using namespace metal;
+struct Params {
+    uint count;
+    uint add_val;
+    uint mul_val;
+    uint pad;
+};
+kernel void affine_tg(device const uint *in [[buffer(0)]],
+                      device uint *out [[buffer(1)]],
+                      constant Params &p [[buffer(2)]],
+                      threadgroup uint *scratch [[threadgroup(0)]],
+                      uint gid [[thread_position_in_grid]],
+                      uint lid [[thread_position_in_threadgroup]]) {
+    uint v = (gid < p.count) ? in[gid] : 0u;
+    scratch[lid] = v + p.add_val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid < p.count) {
+        out[gid] = scratch[lid] * p.mul_val;
+    }
+}
+"""
+        let lib = dev.new_library_source(src, 0)?
+        defer { Library.release(move lib) }
+        let kfn = lib.function("affine_tg")?
+        defer { Function.release(move kfn) }
+        let pso = dev.new_compute_pipeline(kfn)?
+        defer { ComputePipeline.release(move pso) }
+
+        let a = dev.new_buffer(128)?
+        defer { Buffer.release(move a) }
+        let b = dev.new_buffer(128)?
+        defer { Buffer.release(move b) }
+        let ind = dev.new_buffer(32)?
+        defer { Buffer.release(move ind) }
+        let ind_args: [u32; 4] = [0, 2, 1, 1]
+        ind.write_u32s(0, ind_args)?
+
+        let rs = dev.new_residency_set(4)?
+        defer { ResidencySet.release(move rs) }
+        rs.add_buffer(a)?
+        rs.add_buffer(b)?
+        rs.add_buffer(ind)?
+        rs.commit()?
+        q.add_residency_set(rs)?
+
+        let pass = ComputePass.new()
+        // Wait for already-signaled ev=10, fill b[0..64] with 1 (0x01010101), copy to a[0..64].
+        pass.wait_event(ev, 10)
+        pass.blit_fill(b, 0, 64, 1)
+        pass.blit_copy(b, 0, a, 0, 64)
+        // Dispatch 1 (concurrent): b[0..13] = (a[i] + 2) * 3 using inline params & tg_mem.
+        pass.set_pipeline(pso)
+        pass.use_buffer(ind, RESOURCE_USAGE_READ)
+        pass.set_buffer(0, a, 0)
+        pass.set_buffer(1, b, 0)
+        let p1: [u32; 4] = [13, 2, 3, 0]
+        pass.set_u32s(2, p1)
+        pass.set_threadgroup_memory(0, 64)
+        pass.dispatch_threads(13, 1, 1, 8, 1, 1)
+        pass.memory_barrier()
+        // Dispatch 2: read from b[16..] (offset 16 bytes = 4 u32s), write to a[16..], using indirect dispatch (2*8=16 threads).
+        pass.set_buffer(0, b, 16)
+        pass.set_buffer(1, a, 16)
+        let p2: [u32; 4] = [8, 1, 2, 0]
+        pass.set_u32s(2, p2)
+        pass.dispatch_indirect(ind, 4, 8, 1, 1)
+        // Interleaved blit copy + dispatch without re-binding pso/buffers/tg_mem (verifies state replay).
+        pass.blit_copy(a, 16, a, 64, 32)
+        pass.set_buffer(0, a, 64)
+        pass.set_buffer(1, b, 64)
+        let p3: [u32; 4] = [8, 5, 1, 0]
+        pass.set_u32s(2, p3)
+        pass.dispatch_1d(1, 8)
+        pass.unbind_buffer(0)
+        pass.signal_event(ev, 11)
+
+        assert pass.op_count() > 0
+        let _ = q.submit_compute_pass_with_flags(pass, COMPUTE_FLAG_CONCURRENT)?
+        assert ev.signaled_value() == 11
+
+        let v0: u32 = 0x0101_0101
+        let d1: u32 = (v0 + 2) * 3
+        let d2: u32 = (d1 + 1) * 2
+        let d3: u32 = d2 + 5
+        let b_lo = b.read_u32s(0, 14)?
+        assert b_lo[0] == d1
+        assert b_lo[12] == d1
+        assert b_lo[13] == v0
+        let a_mid = a.read_u32s(16, 8)?
+        assert a_mid[0] == d2
+        assert a_mid[7] == d2
+        let b_hi = b.read_u32s(64, 8)?
+        assert b_hi[0] == d3
+        assert b_hi[7] == d3
+
+        // Classic compute pass error checks.
+        let bad = ComputePass.new()
+        bad.dispatch_1d(1, 1)
+        expect_metal_err(try q.submit_compute_pass(bad), "dispatch without pipeline")
+
+        bad.clear()
+        bad.blit_copy(a, 0, a, 8, 16)
+        expect_metal_err(try q.submit_compute_pass(bad), "overlapping blit_copy")
+
+        bad.clear()
+        bad.set_pipeline(pso)
+        bad.dispatch_indirect(ind, 2, 8, 1, 1)
+        expect_metal_err(try q.submit_compute_pass(bad), "unaligned dispatch_indirect")
+
+        bad.clear()
+        bad.barrier(1, 0, 0)
+        expect_metal_err(try q.submit_compute_pass(bad), "invalid barrier stage on classic queue")
+
+        bad.clear()
+        bad.barrier(0, 0, 4)
+        expect_metal_err(try q.submit_compute_pass(bad), "invalid barrier visibility on classic queue")
+
+        let empty_pass = ComputePass.new()
+        let _ = q.submit_compute_pass(empty_pass)?
+        expect_metal_err(try q.submit_compute_pass_with_flags(empty_pass, COMPUTE_FLAG_ASYNC), "async on classic queue")
+
+        q.remove_residency_set(rs)?
+    }
+}
+
+test "v04_metal4_compute_pass_ctx_counter_heap_and_async" {
+    provide { MetalSys, std.sys.Host } {
+        let dev = Device.default()?
+        defer { Device.release(move dev) }
+        if !dev.supports_metal4() {
+            return
+        }
+        let q4 = dev.new_command_queue_4()?
+        defer { CommandQueue4.release(move q4) }
+
+        let src = """
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms {
+    uint count;
+    uint bias;
+    uint pad[2];
+};
+kernel void add_bias(device const uint *in [[buffer(0)]],
+                     device uint *out [[buffer(1)]],
+                     constant Uniforms &u [[buffer(2)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid < u.count) {
+        out[gid] = in[gid] + u.bias;
+    }
+}
+"""
+        let lib = dev.new_library_source(src, 0)?
+        defer { Library.release(move lib) }
+        let kfn = lib.function("add_bias")?
+        defer { Function.release(move kfn) }
+        let pso = dev.new_compute_pipeline(kfn)?
+        defer { ComputePipeline.release(move pso) }
+
+        let a = dev.new_buffer(256)?
+        defer { Buffer.release(move a) }
+        let b = dev.new_buffer(256)?
+        defer { Buffer.release(move b) }
+        let ind = dev.new_buffer(32)?
+        defer { Buffer.release(move ind) }
+        let ind_args: [u32; 3] = [1, 1, 1]
+        ind.write_u32s(4, ind_args)?
+
+        let heap = dev.new_timestamp_counter_heap(4)?
+        defer { CounterHeap.release(move heap) }
+        assert heap.count() == 4
+
+        // 1) Transient Metal 4 submit (ctx4 == 0) with blit + barrier + set_bytes + timestamps + indirect dispatch.
+        let pass = ComputePass.new()
+        pass.sample_timestamp(heap, 0, true)
+        pass.blit_fill(a, 0, 64, 0)
+        pass.barrier(STAGE_BLIT, STAGE_DISPATCH, VISIBILITY_DEVICE)
+        pass.set_pipeline(pso)
+        pass.set_buffer(0, a, 0)
+        pass.set_buffer(1, b, 0)
+        let u1: [u32; 4] = [16, 7, 0, 0]
+        pass.set_u32s(2, u1)
+        pass.dispatch_1d(1, 16)
+        pass.memory_barrier()
+        pass.set_buffer(0, b, 0)
+        pass.set_buffer(1, a, 0)
+        let u2: [u32; 4] = [16, 3, 0, 0]
+        pass.set_u32s(2, u2)
+        pass.dispatch_indirect(ind, 4, 16, 1, 1)
+        pass.sample_timestamp(heap, 1, true)
+        let _ = q4.submit_compute_pass(pass)?
+
+        // Verify relaxed timestamp sampling in its own compute encoder with real work.
+        let rpass = ComputePass.new()
+        rpass.sample_timestamp(heap, 2, false)
+        rpass.set_pipeline(pso)
+        rpass.set_buffer(0, a, 0)
+        rpass.set_buffer(1, b, 0)
+        let u0: [u32; 4] = [16, 0, 0, 0]
+        rpass.set_u32s(2, u0)
+        rpass.dispatch_1d(1, 16)
+        let _ = q4.submit_compute_pass(rpass)?
+
+        let a_vals = a.read_u32s(0, 16)?
+        assert a_vals[0] == 10 && a_vals[15] == 10
+
+        let ts = heap.resolve_timestamps(0, 3)?
+        assert ts.len() == 3
+        assert ts[0] > 0
+        assert ts[1] >= ts[0]
+        assert ts[2] >= ts[1]
+
+        // 2) Reusable ComputeContext4 + persistent queue-attached ResidencySet + NO_AUTO_RESIDENCY + staging growth.
+        let rs = dev.new_residency_set(8)?
+        defer { ResidencySet.release(move rs) }
+        rs.add_buffer(a)?
+        rs.add_buffer(b)?
+        rs.add_buffer(ind)?
+        rs.commit()?
+        q4.add_residency_set(rs)?
+
+        let ctx0 = dev.new_compute_context_4()?
+        defer { ComputeContext4.release(move ctx0) }
+        let ctx1 = ComputeContext4.new_with_limits(dev, 8, 4, 0)?
+        defer { ComputeContext4.release(move ctx1) }
+
+        // Force staging buffer growth (> 4096 bytes) using multiple set_bytes ops.
+        let big_chunk: Vec<u8> = alloc_zero_vec(2048)
+        big_chunk[0] = 16
+        big_chunk[4] = 1
+        for step in 0..4 {
+            pass.clear()
+            pass.set_pipeline(pso)
+            pass.set_buffer(0, a, 0)
+            pass.set_buffer(1, b, 0)
+            // Dummy large set_bytes on slot 3 to exercise staging buffer growth across 3 * 2048 = 6144 bytes.
+            pass.set_bytes(3, big_chunk)
+            pass.set_bytes(3, big_chunk)
+            pass.set_bytes(3, big_chunk)
+            let us: [u32; 4] = [16, (step + 1).to_u32(), 0, 0]
+            pass.set_u32s(2, us)
+            pass.dispatch_1d(1, 16)
+            pass.barrier(STAGE_DISPATCH, STAGE_BLIT, VISIBILITY_DEVICE)
+            pass.blit_copy(b, 0, a, 0, 64)
+            let _ = q4.submit_compute_pass_with_ctx(mut ctx0, pass, COMPUTE_FLAG_NO_AUTO_RESIDENCY)?
+        }
+        // 10 + 1 + 2 + 3 + 4 = 20.
+        let after_loop = a.read_u32s(0, 16)?
+        assert after_loop[0] == 20 && after_loop[15] == 20
+
+        // 3) Async double-buffering with chained SharedEvent.
+        let ev = dev.new_shared_event(0)?
+        defer { SharedEvent.release(move ev) }
+
+        let p_ev1 = ComputePass.new()
+        p_ev1.set_pipeline(pso)
+        p_ev1.set_buffer(0, a, 0)
+        p_ev1.set_buffer(1, b, 0)
+        let ua: [u32; 4] = [16, 100, 0, 0]
+        p_ev1.set_u32s(2, ua)
+        p_ev1.dispatch_1d(1, 16)
+
+        let p_ev2 = ComputePass.new()
+        p_ev2.set_pipeline(pso)
+        p_ev2.set_buffer(0, b, 0)
+        p_ev2.set_buffer(1, a, 0)
+        let ub: [u32; 4] = [16, 200, 0, 0]
+        p_ev2.set_u32s(2, ub)
+        p_ev2.dispatch_1d(1, 16)
+
+        q4.submit_compute_pass_async(mut ctx0, p_ev1, COMPUTE_FLAG_NO_AUTO_RESIDENCY, ev, 1)?
+        q4.submit_compute_pass_async_after(mut ctx1, p_ev2, COMPUTE_FLAG_NO_AUTO_RESIDENCY, ev, 1, ev, 2)?
+        assert ev.wait(2, 5000)?
+        let after_async = a.read_u32s(0, 16)?
+        assert after_async[0] == 320 && after_async[15] == 320
+
+        // Non-increasing async signal values (<= signaledValue) are rejected.
+        expect_metal_err(try q4.submit_compute_pass_async(mut ctx0, p_ev1, COMPUTE_FLAG_NO_AUTO_RESIDENCY, ev, 2), "async sig_val == signaledValue")
+        expect_metal_err(try q4.submit_compute_pass_async(mut ctx0, p_ev1, COMPUTE_FLAG_NO_AUTO_RESIDENCY, ev, 1), "async sig_val < signaledValue")
+        expect_metal_err(try q4.submit_compute_pass_async(mut ctx0, p_ev1, COMPUTE_FLAG_NO_AUTO_RESIDENCY, ev, 0), "async sig_val == 0")
+
+        // 4) Reusing an in-flight ComputeContext4 before its signal event completes is rejected.
+        let gate = dev.new_shared_event(0)?
+        defer { SharedEvent.release(move gate) }
+        let done_ev = dev.new_shared_event(0)?
+        defer { SharedEvent.release(move done_ev) }
+        q4.submit_compute_pass_async_after(mut ctx0, p_ev1, COMPUTE_FLAG_NO_AUTO_RESIDENCY, gate, 1, done_ev, 1)?
+        expect_metal_err(try q4.submit_compute_pass_with_ctx(mut ctx0, p_ev1, COMPUTE_FLAG_NO_AUTO_RESIDENCY), "reuse in-flight ctx4")
+        gate.set_value(1)?
+        assert done_ev.wait(1, 5000)?
+
+        // After completion, ctx0 is reusable again.
+        let _ = q4.submit_compute_pass_with_ctx(mut ctx0, p_ev2, COMPUTE_FLAG_NO_AUTO_RESIDENCY)?
+        let final_a = a.read_u32s(0, 16)?
+        // p_ev1 computed b = 320 + 100 = 420; p_ev2 computed a = 420 + 200 = 620.
+        assert final_a[0] == 620 && final_a[15] == 620
+
+        // 5) Limits & validation checks.
+        expect_ctx4_err(try ComputeContext4.new_with_limits(dev, 32, 0, 0), "ctx4 max_buffers 32 > 31")
+        let tiny_ctx = ComputeContext4.new_with_limits(dev, 2, 0, 0)?
+        defer { ComputeContext4.release(move tiny_ctx) }
+        expect_metal_err(try q4.submit_compute_pass_with_ctx(mut tiny_ctx, p_ev1, COMPUTE_FLAG_NONE), "slot 2 exceeds ctx4 max_buffers 2")
+
+        // Classic queue rejects SAMPLE_TIMESTAMP and SET_TENSOR.
+        let q = dev.new_command_queue()?
+        defer { CommandQueue.release(move q) }
+        let ts_pass = ComputePass.new()
+        ts_pass.sample_timestamp(heap, 0, true)
+        expect_metal_err(try q.submit_compute_pass(ts_pass), "sample_timestamp on classic queue")
+
+        let ten = dev.new_tensor_2d(4, 1, .Float32)?
+        defer { Tensor.release(move ten) }
+        let ten_pass = ComputePass.new()
+        ten_pass.set_tensor(0, ten)
+        expect_metal_err(try q.submit_compute_pass(ten_pass), "set_tensor on classic queue")
+        // Metal 4 accepts binding a tensor and zero-count compute ICB execution.
+        let cicb_d = ComputeIcbDesc.new(2)
+        cicb_d.inherit_pipeline_state = true
+        cicb_d.inherit_buffers = true
+        let cicb = dev.new_compute_icb(cicb_d)?
+        defer { IndirectCommandBuffer.release(move cicb) }
+        let ricb = dev.new_icb(IcbDesc.new(2, ICB_CMD_DRAW))?
+        defer { IndirectCommandBuffer.release(move ricb) }
+        let icb_pso_d = ComputePipelineDesc.new()
+        icb_pso_d.support_indirect_command_buffers = true
+        let icb_pso = dev.new_compute_pipeline_with_desc(kfn, icb_pso_d)?
+        defer { ComputePipeline.release(move icb_pso) }
+
+        let bad_icb_p = ComputePass.new()
+        bad_icb_p.execute_icb(ricb, 0, 1)
+        expect_metal_err(try q4.submit_compute_pass(bad_icb_p), "execute render ICB in compute pass")
+        bad_icb_p.clear()
+        bad_icb_p.set_pipeline(pso)
+        bad_icb_p.execute_icb(cicb, 0, 1)
+        expect_metal_err(try q4.submit_compute_pass(bad_icb_p), "execute compute ICB without support_indirect_command_buffers")
+        bad_icb_p.clear()
+        bad_icb_p.set_pipeline(icb_pso)
+        bad_icb_p.execute_icb(cicb, 1, 2)
+        expect_metal_err(try q4.submit_compute_pass(bad_icb_p), "execute compute ICB OOB range")
+
+        let ok_icb_p = ComputePass.new()
+        ok_icb_p.set_pipeline(icb_pso)
+        ok_icb_p.set_tensor(0, ten)
+        ok_icb_p.execute_icb(cicb, 0, 0)
+        ok_icb_p.unbind_buffer(0)
+        let _ = q4.submit_compute_pass(ok_icb_p)?
+
+        // CounterHeap OOB resolve and resolve_timestamps_into.
+        let out_ts: [u64; 2] = [0, 0]
+        heap.resolve_timestamps_into(0, 2, mut out_ts)?
+        assert out_ts[0] == ts[0] && out_ts[1] == ts[1]
+        expect_metal_err(try heap.resolve_timestamps(3, 2), "counter heap resolve OOB")
+        expect_metal_err(try heap.resolve_timestamps_into(0, 3, mut out_ts), "counter heap resolve slice too short")
+
+        // Metal 4 zero-copy mmap buffer read under persistent residency set.
+        let tmp = std.r#test.TempDir.with_prefix("bm_rt_m4mmap_")?
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+        let mpath = tmp.join("m4.bin")?
+        let mbytes = std.bytes.Bytes.with_capacity(64)
+        for i in 0..16 {
+            mbytes.push_u32_le((i + 1).to_u32())
+        }
+        let mvec = std.bytes.Bytes.into_vec(move mbytes)
+        std.sys.Fs.write(mpath, mvec)?
+        let (mbuf, mlen) = Buffer.from_mmap_ro(dev, mpath)?
+        defer { Buffer.release(move mbuf) }
+        assert mlen == 64
+        rs.add_buffer(mbuf)?
+        rs.commit()?
+        let mpass = ComputePass.new()
+        mpass.set_pipeline(pso)
+        mpass.set_buffer(0, mbuf, 0)
+        mpass.set_buffer(1, b, 0)
+        let um: [u32; 4] = [16, 10, 0, 0]
+        mpass.set_u32s(2, um)
+        mpass.dispatch_1d(1, 16)
+        let _ = q4.submit_compute_pass_with_ctx(mut ctx0, mpass, COMPUTE_FLAG_NO_AUTO_RESIDENCY)?
+        let m_out = b.read_u32s(0, 16)?
+        assert m_out[0] == 11 && m_out[15] == 26
+
+        // Stale ComputeContext4 argument-table slots are zeroed between passes.
+        let stale_src = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void check_stale(device uint *out [[buffer(0)]],
+                        texture2d<float> opt_tex [[texture(0)]],
+                        device const uint *opt_buf [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        out[0] = is_null_texture(opt_tex) ? 1u : 0u;
+        out[1] = (opt_buf == nullptr) ? 1u : 0u;
+    }
+}
+"""
+        let stale_lib = dev.new_library_source(stale_src, 0)?
+        defer { Library.release(move stale_lib) }
+        let stale_fn = stale_lib.function("check_stale")?
+        defer { Function.release(move stale_fn) }
+        let stale_pso = dev.new_compute_pipeline(stale_fn)?
+        defer { ComputePipeline.release(move stale_pso) }
+        let stale_out = dev.new_buffer(16)?
+        defer { Buffer.release(move stale_out) }
+        let stale_tex = dev.new_texture_2d(1, 1, MTL_PIXEL_FORMAT_RGBA8_UNORM, MTL_TEXTURE_USAGE_SHADER_READ)?
+        defer { Texture.release(move stale_tex) }
+
+        let sp1 = ComputePass.new()
+        sp1.set_pipeline(stale_pso)
+        sp1.set_buffer(0, stale_out, 0)
+        sp1.set_texture(0, stale_tex)
+        sp1.set_buffer(2, a, 0)
+        sp1.dispatch_1d(1, 1)
+        let _ = q4.submit_compute_pass_with_ctx(mut ctx1, sp1, COMPUTE_FLAG_NONE)?
+        let sr1 = stale_out.read_u32s(0, 2)?
+        assert sr1[0] == 0 && sr1[1] == 0
+
+        // Note: `MTL_DEBUG_LAYER=1` aborts inside `MTL4DebugComputeCommandEncoder` when `opt_buf`
+        // (buffer(2)) is intentionally left unbound/null (which itself is caused by clearing the
+        // stale argument-table slot to 0). Run the null-slot readout when the debug layer is off.
+        let mtl_debug = match std.sys.Env.var("MTL_DEBUG_LAYER") {
+            .Some(v) if !v.is_empty() && v != "0" => true
+            _ => false
+        }
+        if !mtl_debug {
+            let sp2 = ComputePass.new()
+            sp2.set_pipeline(stale_pso)
+            sp2.set_buffer(0, stale_out, 0)
+            sp2.dispatch_1d(1, 1)
+            let _ = q4.submit_compute_pass_with_ctx(mut ctx1, sp2, COMPUTE_FLAG_NONE)?
+            let sr2 = stale_out.read_u32s(0, 2)?
+            assert sr2[0] == 1 && sr2[1] == 1
+        }
+
+        q4.remove_residency_set(rs)?
+    }
+}

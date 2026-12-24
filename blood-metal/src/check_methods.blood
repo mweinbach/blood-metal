@@ -1,0 +1,1515 @@
+namespace blood_metal
+
+priv fn c_resolve_msl_type_name(mut c: Checker, s: str) -> Option<TyId> {
+    if s == "size_t" { return .Some(c.ts.ty_size_t) }
+    if s == "ptrdiff_t" { return .Some(c.ts.ty_ptrdiff_t) }
+    if s == "void" { return .Some(c.ts.ty_void) }
+    if parse_scalar_name(s) is .Some(sc) {
+        return .Some(c.ts.scalar(sc))
+    }
+    if parse_vec_shorthand(s) is .Some(vi) {
+        return .Some(c.ts.intern(if vi.2 { TyKind.PackedVec { elem: vi.0, len: vi.1 } } else { TyKind.Vec { elem: vi.0, len: vi.1 } }))
+    }
+    if parse_mat_shorthand(s) is .Some(mi) {
+        return .Some(c.ts.intern(.Mat { elem: mi.0, cols: mi.1, rows: mi.2 }))
+    }
+    if c.struct_map.lookup(s) is .Some(si) {
+        let sname = c.ast.structs[si].name.clone()
+        return .Some(c.ts.intern(.Struct { name: sname, decl_idx: si, type_args: [] }))
+    }
+    if c.union_map.lookup(s) is .Some(ui) {
+        let uname = c.ast.unions[ui].name.clone()
+        return .Some(c.ts.intern(.Union { name: uname, decl_idx: ui }))
+    }
+    if c.enum_map.lookup(s) is .Some(ei) {
+        let ename = c.enum_infos[ei].name.clone()
+        let under = c.enum_infos[ei].underlying
+        return .Some(c.ts.intern(.Enum { name: ename, underlying: under }))
+    }
+    let is_tp = for tp in c.active_type_params {
+        if tp == s { break true }
+    } else {
+        false
+    }
+    if is_tp {
+        return .Some(c.ts.intern(.TypeParam(s.clone())))
+    }
+    .None
+}
+
+priv fn c_subst_struct_type_param(
+    mut c: Checker,
+    decl_idx: u64,
+    fn_idx: u64,
+    type_args: [str],
+    fn_tparams: [TypeParamDecl],
+    call_targs: [TypeArg],
+    ret_ty: TyId,
+) -> TyId {
+    if c.ts.get(ret_ty) is .TypeParam(tp_name) {
+        for fi in 0..fn_tparams.len() {
+            if fn_tparams[fi].name == tp_name {
+                if fi < call_targs.len() {
+                    if call_targs[fi] is .Type(tt) {
+                        return c_resolve_type(mut c, tt, false)
+                    }
+                }
+                return c.ts.ty_auto
+            }
+        }
+        if type_args.len() == 0 {
+            return ret_ty
+        }
+        let stps = if c.ast.fns[fn_idx].owner_type_params.len() > 0 {
+            c.ast.fns[fn_idx].owner_type_params.clone()
+        } else {
+            c.ast.structs[decl_idx].type_params.clone()
+        }
+        let lim = if stps.len() < type_args.len() { stps.len() } else { type_args.len() }
+        for ti in 0..lim {
+            if stps[ti].name == tp_name {
+                if c_resolve_msl_type_name(mut c, type_args[ti]) is .Some(sub_ty) {
+                    return sub_ty
+                }
+                break
+            }
+        }
+        return c.ts.ty_auto
+    }
+    ret_ty
+}
+
+priv fn c_unwrap_coop_elem_ty(ts: TypeStore, ty: TyId, depth: u64) -> TyId {
+    if depth > 64 || ty.idx >= ts.nodes.len() { return ty }
+    match ts.nodes[ty.idx] {
+        .DeclType { inner, .. } => c_unwrap_coop_elem_ty(ts, inner, depth + 1)
+        .Ptr { elem, .. } => c_unwrap_coop_elem_ty(ts, elem, depth + 1)
+        .Tensor { elem_ty, .. } => elem_ty
+        .CooperativeTensor { elem_ty, .. } => elem_ty
+        _ => ty
+    }
+}
+
+priv fn c_coop_tensor_elem(mut c: Checker, targs: [TypeArg], idx: u64) -> TyId {
+    if targs.len() > idx {
+        if c_type_arg_ident(c, targs[idx]) is .Some(id) {
+            if lookup_packed_format(id) is .Some(pf) {
+                if pf.0.ends_with("_format") {
+                    return c.ts.intern(.RawMsl(pf.0))
+                }
+            }
+        }
+        if targs[idx] is .Type(et) {
+            let rt = c_resolve_type(mut c, et, false)
+            return c_unwrap_coop_elem_ty(c.ts, rt, 0)
+        }
+    }
+    c.ts.ty_auto
+}
+
+priv fn c_check_static_struct_call(
+    mut c: Checker,
+    si: u64,
+    struct_type_args: [str],
+    head: str,
+    method: str,
+    targs: [TypeArg],
+    args: [CallArg],
+    eid: ExprId,
+) -> Option<TyId> {
+    let cands: Vec<u64> = []
+    for mfi in c.struct_methods[si] {
+        if c.fn_infos[mfi].name == method && !c.fn_infos[mfi].has_self && !c.fn_infos[mfi].is_constructor && !c.fn_infos[mfi].is_destructor {
+            cands.push(mfi)
+        }
+    }
+    if cands.len() == 0 {
+        return .None
+    }
+    let chosen = c_pick_overload(mut c, cands, args)
+    let finfo = c.fn_infos[chosen].clone()
+    c.cur_calls.push(chosen)
+    let n = if args.len() < finfo.params.len() { args.len() } else { finfo.params.len() }
+    for i in 0..n {
+        let p = finfo.params[i].clone()
+        let at = c_check_expr(mut c, args[i].expr, .Some(p.ty))
+        if p.is_mut && !args[i].is_mut {
+            c_err(mut c, "missing_mut", "", args[i].span, "parameter `${p.name}` is `mut`; write `mut` at the call site")
+        }
+        c_check_assignable(mut c, p.ty, at, args[i].expr, "argument `${p.name}` of `$head.$method`")
+    }
+    let ta_s: Vec<str> = []
+    for ta in targs {
+        match ta {
+            .Int { value, .. } => ta_s.push("$value")
+            .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+        }
+    }
+    c.expr_notes[eid.idx] = .StaticCall { callee_msl: "${escape_msl_ident(head)}::${escape_msl_ident(method)}", type_arg_msl: ta_s }
+    let fn_tps = c.ast.fns[chosen].type_params.clone()
+    .Some(c_subst_struct_type_param(mut c, si, chosen, struct_type_args, fn_tps, targs, finfo.ret_ty))
+}
+
+priv fn c_check_method_call(mut c: Checker, receiver: ExprId, method: str, targs: [TypeArg], args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    // `Sampler.new(...)`
+    if c.ast.exprs[receiver.idx].kind is .Ident("Sampler") && method == "new" {
+        return c_check_sampler_ctor(mut c, args, eid, span)
+    }
+
+    // Static method call on a user `struct`/`class` or type alias (`Complex.unit()`, `MultiT.get_block_size<...>(0)`).
+    if c.ast.exprs[receiver.idx].kind is .Ident(head_ref) {
+        let head = head_ref.clone()
+        if c_lookup_local(c, head).is_none() && c.const_map.lookup(head).is_none() {
+            if c.struct_map.lookup(head) is .Some(si) {
+                let no_targs: Vec<str> = []
+                if c_check_static_struct_call(mut c, si, no_targs, head, method, targs, args, eid) is .Some(mret) {
+                    return mret
+                }
+            } else if c.alias_map.lookup(head) is .Some(ai) {
+                let resolved_opt = c.alias_resolved[ai]
+                if resolved_opt is .Some(rt) {
+                    if c.ts.get(rt) is .Struct { decl_idx, type_args, .. } {
+                        if c_check_static_struct_call(mut c, decl_idx, type_args, head, method, targs, args, eid) is .Some(mret) {
+                            return mret
+                        }
+                        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+                        if type_args.len() > 0 {
+                            let ta_s: Vec<str> = []
+                            for ta in targs {
+                                match ta {
+                                    .Int { value, .. } => ta_s.push("$value")
+                                    .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+                                }
+                            }
+                            c.expr_notes[eid.idx] = .StaticCall { callee_msl: "${escape_msl_ident(head)}::${escape_msl_ident(method)}", type_arg_msl: ta_s }
+                            return c.ts.ty_auto
+                        }
+                        c_err(mut c, "unknown_method", "", span, "type `$head` has no static method `.$method`")
+                        return c.ts.ty_error
+                    }
+                }
+                for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+                let ta_s: Vec<str> = []
+                for ta in targs {
+                    match ta {
+                        .Int { value, .. } => ta_s.push("$value")
+                        .Type(tt) => ta_s.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+                    }
+                }
+                c.expr_notes[eid.idx] = .StaticCall { callee_msl: "${escape_msl_ident(head)}::${escape_msl_ident(method)}", type_arg_msl: ta_s }
+                if resolved_opt is .Some(rt) {
+                    if c.ts.nodes[rt.idx] is .Tensor { .. } {
+                        if method == "get_block_size" || method == "get_static_extent" || method == "get_rank" {
+                            return c.ts.ty_size_t
+                        }
+                        if method == "has_static_extent" {
+                            return c.ts.ty_bool
+                        }
+                        return c.ts.ty_auto
+                    }
+                    if c.ts.nodes[rt.idx] is .Extents { .. } {
+                        if method == "rank" || method == "rank_dynamic" || method == "static_extent" {
+                            return c.ts.ty_size_t
+                        }
+                        c_err(mut c, "unknown_method", "§2.22.1", span, "extents type `$head` has no static method `.$method`")
+                        return c.ts.ty_error
+                    }
+                }
+                if method == "get_block_size" || method == "get_static_extent" || method == "get_rank" {
+                    return c.ts.ty_size_t
+                }
+                if method == "has_static_extent" {
+                    return c.ts.ty_bool
+                }
+                return c.ts.ty_auto
+            }
+        }
+    }
+
+    let rty = c_default_lit_ty(c.ts, c_check_expr(mut c, receiver, .None))
+    c_unify_lit(mut c, receiver, rty)
+    let inner = match c.ts.nodes[rty.idx] {
+        .Ptr { elem, .. } => elem
+        .Uniform(elem) => elem
+        _ => rty
+    }
+
+    // Resolve generic method arguments if present (e.g. `t.slice<16, 16>(...)`, `x.extract<4>(0)`, `op.get_destination_cooperative_tensor<..., layout::linear>()`).
+    let targ_strs: Vec<str> = []
+    for ta in targs {
+        targ_strs.push(c_resolve_type_arg_msl(mut c, ta, span))
+    }
+    if targ_strs.len() > 0 {
+        c.expr_notes[eid.idx] = .MethodTypeArgs(targ_strs.clone())
+    }
+
+    // Blood explicit numeric conversions: `x.to_f32()`, `x.to_u32()`, `v.to_f16()`, etc.
+    if method.starts_with("to_") && args.len() == 0 && targs.len() == 0 {
+        let target_name = method[3..]
+        if parse_scalar_name(target_name) is .Some(sc) {
+            if sc is .Bf16 { c_require_version(mut c, .Metal3_1, "§2.1", span, "`.to_bf16()`") }
+            match c.ts.nodes[inner.idx] {
+                .Scalar(_) | .SizeT | .PtrDiffT | .IntLiteral | .FloatLiteral => {
+                    c.expr_notes[eid.idx] = .CastTo(scalar_msl(sc))
+                    return c.ts.scalar(sc)
+                }
+                .Enum { .. } => {
+                    if c_is_tagged_enum_ty(c, inner) {
+                        c_err(mut c, "invalid_cast", "§2.13", span, "cannot cast tagged enum `${format_msl_type(c.ts, inner)}` to `${scalar_msl(sc)}`")
+                        return c.ts.ty_error
+                    }
+                    c.expr_notes[eid.idx] = .CastTo(scalar_msl(sc))
+                    return c.ts.scalar(sc)
+                }
+                .Vec { len, .. } | .PackedVec { len, .. } => {
+                    c.expr_notes[eid.idx] = .CastTo("${scalar_msl(sc)}$len")
+                    return c.ts.intern(.Vec { elem: sc, len })
+                }
+                .Pixel { alu, .. } => {
+                    match c.ts.nodes[alu.idx] {
+                        .Scalar(_) => {
+                            c.expr_notes[eid.idx] = .CastTo(scalar_msl(sc))
+                            return c.ts.scalar(sc)
+                        }
+                        .Vec { len, .. } => {
+                            c.expr_notes[eid.idx] = .CastTo("${scalar_msl(sc)}$len")
+                            return c.ts.intern(.Vec { elem: sc, len })
+                        }
+                        _ => ()
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Permissive forwarding for deduced `auto` / `TypeParam` / `RawMsl` values.
+    if c.ts.nodes[inner.idx] is .Auto | .TypeParam(_) | .RawMsl(_) | .Error {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        return if c.ts.nodes[inner.idx] is .Error { c.ts.ty_error } else { c.ts.ty_auto }
+    }
+
+    // Texture methods (§6.13)
+    if c.ts.nodes[inner.idx] is .Texture { kind, elem, access, .. } {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        let color_ty = if texture_is_depth(kind) { c.ts.ty_f32 } else { c.ts.intern(.Vec { elem, len: 4 }) }
+        if method == "sample" || method == "sample_compare" || method == "gather" || method == "gather_compare" {
+            if !(access is .Sample) {
+                c_err(mut c, "tex_access_denied", "§2.9", span, "cannot call `.$method` on a texture without `Sample` access")
+            }
+            if (method == "sample_compare" || method == "gather_compare") && !texture_is_depth(kind) {
+                c_err(mut c, "tex_compare_depth", "§6.13", span, "`.$method` is only available on depth textures")
+            }
+            return if method == "gather" || method == "gather_compare" {
+                c.ts.intern(.Vec { elem: if texture_is_depth(kind) { Scalar.F32 } else { elem }, len: 4 })
+            } else {
+                color_ty
+            }
+        }
+        if method == "sparse_sample" || method == "sparse_sample_compare" || method == "sparse_gather" || method == "sparse_gather_compare" {
+            c_require_version(mut c, .Metal2_2, "§6.13", span, "`.$method`")
+            if !(access is .Sample) {
+                c_err(mut c, "tex_access_denied", "§2.9", span, "cannot call `.$method` on a texture without `Sample` access")
+            }
+            let val_ty = if method == "sparse_gather" || method == "sparse_gather_compare" {
+                c.ts.intern(.Vec { elem: if texture_is_depth(kind) { Scalar.F32 } else { elem }, len: 4 })
+            } else {
+                color_ty
+            }
+            return c.ts.intern(.SparseColor(val_ty))
+        }
+        if method == "read" || method == "block_read" {
+            if method == "block_read" {
+                c_require_version(mut c, .Metal4_1, "§6.13", span, "`.block_read`")
+                c.headers.tuple = true
+                if targs.len() == 2 {
+                    let w = c_type_arg_int(c, targs[0]) ?? 0
+                    let h = c_type_arg_int(c, targs[1]) ?? 0
+                    let is_1d = kind is .Tex1d | .Tex1dArray | .TexBuffer
+                    let ok_wh = if is_1d { w == 2 && h == 1 } else { (w == 2 && h == 1) || (w == 1 && h == 2) }
+                    if !ok_wh {
+                        c_err(mut c, "invalid_block_read", "§6.13", span, "`.block_read<$w, $h>` dimensions must be `<2, 1>` (or `<1, 2>` for 2D/3D textures)")
+                    }
+                    if !(access is .Sample | .Read | .ReadWrite) {
+                        c_err(mut c, "tex_access_denied", "§2.9", span, "cannot call `.block_read` on a `Write`-only texture")
+                    }
+                    return c.ts.intern(.BlockColor { elem: color_ty, w, h })
+                }
+                c_err(mut c, "invalid_block_read", "§6.13", span, "`.block_read<W, H>` requires 2 integer template arguments")
+                return c.ts.ty_error
+            }
+            if !(access is .Sample | .Read | .ReadWrite) {
+                c_err(mut c, "tex_access_denied", "§2.9", span, "cannot call `.$method` on a `Write`-only texture")
+            }
+            return color_ty
+        }
+        if method == "sparse_read" || method == "sparse_block_read" {
+            if !(access is .Sample | .Read | .ReadWrite) {
+                c_err(mut c, "tex_access_denied", "§2.9", span, "cannot call `.$method` on a `Write`-only texture")
+            }
+            if method == "sparse_block_read" {
+                c_require_version(mut c, .Metal4_1, "§6.13", span, "`.sparse_block_read`")
+                c.headers.tuple = true
+                if targs.len() == 2 {
+                    let w = c_type_arg_int(c, targs[0]) ?? 0
+                    let h = c_type_arg_int(c, targs[1]) ?? 0
+                    let is_1d = kind is .Tex1d | .Tex1dArray | .TexBuffer
+                    let ok_wh = if is_1d { w == 2 && h == 1 } else { (w == 2 && h == 1) || (w == 1 && h == 2) }
+                    if !ok_wh {
+                        c_err(mut c, "invalid_block_read", "§6.13", span, "`.sparse_block_read<$w, $h>` dimensions must be `<2, 1>` (or `<1, 2>` for 2D/3D textures)")
+                    }
+                    let bc = c.ts.intern(.BlockColor { elem: color_ty, w, h })
+                    return c.ts.intern(.SparseColor(bc))
+                }
+                c_err(mut c, "invalid_block_read", "§6.13", span, "`.sparse_block_read<W, H>` requires 2 integer template arguments")
+                return c.ts.intern(.SparseColor(c.ts.ty_error))
+            }
+            return c.ts.intern(.SparseColor(color_ty))
+        }
+        if method == "write" {
+            if !(access is .Write | .ReadWrite) {
+                c_err(mut c, "tex_access_denied", "§2.9", span, "cannot call `.write` on a read-only texture; use `Write` or `ReadWrite`")
+            }
+            c.cur_writes_mem = true
+            return c.ts.ty_void
+        }
+        if method == "calculate_unclamped_lod" || method == "calculate_clamped_lod" {
+            c.cur_uses_frag = true
+            return c.ts.ty_f32
+        }
+        if method == "get_width" || method == "get_height" || method == "get_depth"
+            || method == "get_array_size" || method == "get_num_mip_levels" || method == "get_num_samples"
+        {
+            return c.ts.ty_u32
+        }
+        if method == "fence" {
+            if !(access is .ReadWrite) {
+                c_err(mut c, "tex_access_denied", "§6.13.17", span, "texture `.fence()` requires `ReadWrite` access")
+            }
+            return c.ts.ty_void
+        }
+        // Texture atomics (§6.13, Metal 3.1+; cube textures Metal 4.0+)
+        if method.starts_with("atomic_") {
+            if texture_is_cube(kind) {
+                c_require_version(mut c, .Metal4_0, "§6.13.6", span, "cube texture atomic `.$method`")
+            } else {
+                c_require_version(mut c, .Metal3_1, "§6.13", span, "texture atomic `.$method`")
+            }
+            if !(access is .ReadWrite) && method != "atomic_load" {
+                c_err(mut c, "tex_atomic_access", "§6.13", span, "texture atomic `.$method` requires `ReadWrite` access")
+            }
+            if !(elem is .I32 | .U32 | .U64) {
+                c_err(mut c, "tex_atomic_type", "§6.13", span, "texture atomics require `i32`, `u32`, or `u64` component type")
+            }
+            if method == "atomic_store" || method == "atomic_min" || method == "atomic_max" {
+                c.cur_writes_mem = true
+                return c.ts.ty_void
+            }
+            if method == "atomic_compare_exchange_weak" {
+                c.cur_writes_mem = true
+                return c.ts.ty_bool
+            }
+            if method != "atomic_load" { c.cur_writes_mem = true }
+            return c.ts.intern(.Vec { elem, len: 4 })
+        }
+        c_err(mut c, "unknown_method", "§6.13", span, "unknown texture method `.$method`")
+        return c.ts.ty_error
+    }
+
+    // `SparseColor<T>` & `BlockColor<T, W, H>` (§6.13)
+    if c.ts.nodes[inner.idx] is .SparseColor(elem) {
+        if method == "value" { return elem }
+        if method == "resident" { return c.ts.ty_bool }
+    }
+    if c.ts.get(inner) is .BlockColor { elem, w, h } {
+        if method == "value" {
+            if targs.len() != 2 || args.len() != 0 {
+                c_err(mut c, "invalid_block_read", "§6.13", span, "`block_color::value<X, Y>()` takes 2 integer template arguments and no call arguments")
+            } else {
+                let x = c_type_arg_int(c, targs[0]) ?? 99
+                let y = c_type_arg_int(c, targs[1]) ?? 99
+                if x >= w || y >= h {
+                    c_err(mut c, "invalid_block_read", "§6.13", span, "`block_color::value<$x, $y>()` is out of bounds for `block_color<..., $w, $h>`")
+                }
+            }
+            return elem
+        }
+    }
+
+    // `SimdgroupMatrix<T, C, R>` (§6.8)
+    if c.ts.nodes[inner.idx] is .SimdgroupMatrix { .. } {
+        if method == "thread_elements" && args.len() == 0 {
+            return c.ts.ty_auto
+        }
+    }
+
+    // `Imageblock<T, L>` (§6.14, `metal_imageblocks`)
+    if c.ts.get(inner) is .Imageblock { struct_ty, explicit_layout } {
+        let rate_arg_idx: u64 = if method == "read" || method == "data" { 2 } else if method == "write" { 3 } else { 99 }
+        let arg0_ty = struct_ty
+        for i in 0..args.len() {
+            let h: Option<TyId> = if i == rate_arg_idx {
+                .Some(c.ts.intern(.MslEnum("imageblock_data_rate")))
+            } else { .None }
+            let at = c_check_expr(mut c, args[i].expr, h)
+            if i == 0 { arg0_ty = at }
+        }
+        if method == "get_width" || method == "get_height" || method == "get_num_samples"
+            || method == "get_num_colors" || method == "get_color_coverage_mask"
+        {
+            return c.ts.ty_u16
+        }
+        if method == "read" { return struct_ty }
+        if method == "write" { return c.ts.ty_void }
+        if method == "data" {
+            return c.ts.intern(.Ptr { space: .ThreadgroupImageblock, kind: .Ptr, mutable: true, volatile_qual: false, coherent: .Default, elem: struct_ty })
+        }
+        if method == "slice" {
+            let slice_elem = if args.len() == 0 {
+                c_err(mut c, "arity_mismatch", "§6.14", span, "`imageblock::slice` requires a member argument")
+                c.ts.ty_error
+            } else {
+                match c.ts.nodes[arg0_ty.idx] {
+                    .Ptr { elem, .. } => elem
+                    _ => arg0_ty
+                }
+            }
+            return c.ts.intern(.ImageblockSlice { elem: slice_elem, explicit_layout })
+        }
+    }
+
+    // `Interpolant<T, P>` (§6.12)
+    if c.ts.nodes[inner.idx] is .Interpolant { elem, .. } {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "interpolate_at_center" || method == "interpolate_at_centroid"
+            || method == "interpolate_at_offset" || method == "interpolate_at_sample"
+        {
+            return elem
+        }
+    }
+
+    // `VertexValue<T>` (§2.19)
+    if c.ts.nodes[inner.idx] is .VertexValue(elem) {
+        if method == "get" {
+            for a in args {
+                let _ = c_check_expr(mut c, a.expr, .Some(c.ts.intern(.MslEnum("vertex_index"))))
+            }
+            return elem
+        }
+    }
+
+    // `PatchControlPoint<T>` (§5.2.2)
+    if c.ts.nodes[inner.idx] is .PatchControlPoint(_) {
+        if method == "size" { return c.ts.ty_size_t }
+    }
+
+    // `MetalArray<T, N>` and `ArrayRef<T>` (§2.12.1)
+    let seq_elem: Option<TyId> = match c.ts.nodes[inner.idx] {
+        .MetalArray { elem, .. } | .ArrayRef(elem) => .Some(elem)
+        _ => .None
+    }
+    if seq_elem is .Some(elem) {
+        if method == "size" { return c.ts.ty_size_t }
+        if method == "empty" { return c.ts.ty_bool }
+        if method == "front" || method == "back" { return elem }
+        if method == "data" || method == "begin" || method == "end" {
+            if !(c.ts.nodes[rty.idx] is .Ptr { .. }) || (c.ts.nodes[inner.idx] is .ArrayRef { .. }) {
+                return c.ts.ty_auto
+            }
+            let ptr_space = match c.ts.nodes[rty.idx] {
+                .Ptr { space, .. } => space
+                _ => AddressSpace.Thread
+            }
+            let ptr_mut = match c.ts.nodes[rty.idx] {
+                .Ptr { space, mutable, .. } => mutable && !(space is .Constant)
+                _ => true
+            }
+            return c.ts.intern(.Ptr { space: ptr_space, kind: .Ptr, mutable: ptr_mut, volatile_qual: false, coherent: .Default, elem })
+        }
+    }
+
+    // `MeshGridProperties` (§2.20.1)
+    if c.ts.nodes[inner.idx] is .MeshGridProperties {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "set_threadgroups_per_grid" { return c.ts.ty_void }
+    }
+
+    // `Mesh<V, P, NV, NP, topo>` (§2.20.2)
+    if c.ts.nodes[inner.idx] is .Mesh { .. } {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "set_vertex" || method == "set_primitive" || method == "set_primitive_count"
+            || method == "set_index" || method == "set_indices"
+        {
+            return c.ts.ty_void
+        }
+    }
+
+    // `VisibleFnTable` (§2.15)
+    if c.ts.nodes[inner.idx] is .VisibleFnTable { .. } {
+        if method == "size" { return c.ts.ty_u32 }
+        if method == "empty" { return c.ts.ty_bool }
+    }
+
+    // `IntersectionFnTable` (§2.17.3)
+    if c.ts.nodes[inner.idx] is .IntersectionFnTable(_) {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "size" { return c.ts.ty_u32 }
+        if method == "empty" { return c.ts.ty_bool }
+        if method == "get_buffer" {
+            c_require_version(mut c, .Metal3_0, "§2.17.3", span, "`.get_buffer`")
+            if targs.len() >= 1 {
+                if targs[0] is .Type(bt) {
+                    let rt = c_resolve_type(mut c, bt, false)
+                    let is_ptr = rt.idx < c.ts.nodes.len() && (c.ts.nodes[rt.idx] is .Ptr { .. })
+                    if is_ptr { return rt }
+                    return c.ts.ty_auto
+                }
+            }
+            return c.ts.intern(.Ptr { space: .Device, kind: .Ptr, mutable: false, volatile_qual: false, coherent: .Default, elem: c.ts.ty_void })
+        }
+        if method == "get_visible_function_table" {
+            c_require_version(mut c, .Metal3_0, "§2.17.3", span, "`.get_visible_function_table`")
+            if targs.len() == 1 {
+                if targs[0] is .Type(ft) {
+                    let rt = c_resolve_type(mut c, ft, false)
+                    match c.ts.get(rt) {
+                        .FnPtr { params, ret } => {
+                            let ps: Vec<str> = []
+                            for p in params {
+                                ps.push(format_msl_type(c.ts, p))
+                            }
+                            let sig_args: Vec<str> = ["${format_msl_type(c.ts, ret)}(${std.text.join(ps, ", ")})"]
+                            c.expr_notes[eid.idx] = .MethodTypeArgs(sig_args)
+                            return c.ts.intern(.VisibleFnTable { params, ret })
+                        }
+                        .VisibleFnTable { .. } => return rt
+                        .TypeParam(_) | .Auto | .RawMsl(_) => return c.ts.ty_auto
+                        _ => {
+                            c_err(mut c, "invalid_vft_sig", "§2.17.3", span, "`.get_visible_function_table` requires a function signature `fn(Args...) -> Ret`")
+                            return c.ts.ty_error
+                        }
+                    }
+                }
+            }
+            c_err(mut c, "arity_mismatch", "§2.17.3", span, "`.get_visible_function_table<fn(Args...) -> Ret>` requires 1 function signature type argument")
+            return c.ts.ty_error
+        }
+        if method == "set_buffer" || method == "set_visible_function_table" {
+            c_require_version(mut c, .Metal3_1, "§2.17.3", span, "`.$method`")
+            return c.ts.ty_void
+        }
+    }
+
+    // `Intersector<Tags...>` (§6.19.2–§6.19.4)
+    if c.ts.nodes[inner.idx] is .Intersector(tags) {
+        let tag_copy = tags.clone()
+        let hint: Option<TyId> = if method == "assume_geometry_type" {
+            .Some(c.ts.intern(.MslEnum("geometry_type")))
+        } else if method == "force_opacity" {
+            .Some(c.ts.intern(.MslEnum("forced_opacity")))
+        } else if method == "set_triangle_cull_mode" {
+            .Some(c.ts.intern(.MslEnum("triangle_cull_mode")))
+        } else if method == "set_triangle_front_facing_winding" {
+            .Some(c.ts.intern(.MslEnum("winding")))
+        } else if method == "set_opacity_cull_mode" {
+            .Some(c.ts.intern(.MslEnum("opacity_cull_mode")))
+        } else if method == "set_geometry_cull_mode" {
+            .Some(c.ts.intern(.MslEnum("geometry_cull_mode")))
+        } else if method == "assume_curve_basis" {
+            .Some(c.ts.intern(.MslEnum("curve_basis")))
+        } else if method == "assume_curve_types" {
+            .Some(c.ts.intern(.MslEnum("curve_type")))
+        } else {
+            .None
+        }
+        for i in 0..args.len() {
+            let h: Option<TyId> = if i == 0 { hint } else { .None }
+            let _ = c_check_expr(mut c, args[i].expr, h)
+        }
+        if method == "intersect" {
+            return c.ts.intern(.IntersectionResult(tag_copy))
+        }
+        if method == "get_curve_basis" { return c.ts.intern(.MslEnum("curve_basis")) }
+        if method == "get_curve_type" { return c.ts.intern(.MslEnum("curve_type")) }
+        if method == "get_curve_control_point_count" { return c.ts.ty_u32 }
+        if method == "get_forced_opacity" { return c.ts.intern(.MslEnum("forced_opacity")) }
+        if method == "get_geometry_cull_mode" { return c.ts.intern(.MslEnum("geometry_cull_mode")) }
+        if method == "get_geometry_type" { return c.ts.intern(.MslEnum("geometry_type")) }
+        if method == "get_opacity_cull_mode" { return c.ts.intern(.MslEnum("opacity_cull_mode")) }
+        if method == "get_triangle_cull_mode" { return c.ts.intern(.MslEnum("triangle_cull_mode")) }
+        if method == "get_triangle_front_facing_winding" { return c.ts.intern(.MslEnum("winding")) }
+        if method == "should_accept_any_intersection" || method == "should_assume_identity_transforms" { return c.ts.ty_bool }
+        if method == "assume_geometry_type" || method == "assume_identity_transforms"
+            || method == "assume_instancing" || method == "assume_curve_types"
+            || method == "assume_curve_basis" || method == "assume_curve_control_point_count"
+            || method == "force_opacity" || method == "accept_any_intersection"
+            || method == "set_triangle_cull_mode" || method == "set_triangle_front_facing_winding"
+            || method == "set_opacity_cull_mode" || method == "set_geometry_cull_mode"
+            || method == "set_function_constants" || method == "set_geometry_multiplier"
+            || method == "set_ray_stride" || method == "set_intersection_function_table_offset"
+            || method == "set_ray_contribution"
+        {
+            return c.ts.ty_void
+        }
+    }
+
+    // `IntersectionQuery<Tags...>` (§6.19.5)
+    if c.ts.get(inner) is .IntersectionQuery(tags) {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "reset" || method == "abort"
+            || method == "commit_bounding_box_intersection" || method == "commit_triangle_intersection"
+            || method == "commit_curve_intersection"
+        {
+            return c.ts.ty_void
+        }
+        if method == "next"
+            || method == "is_candidate_triangle_front_facing" || method == "is_committed_triangle_front_facing"
+            || method == "is_candidate_non_opaque_bounding_box"
+        {
+            return c.ts.ty_bool
+        }
+        if method == "get_committed_intersection_type" || method == "get_candidate_intersection_type" {
+            return c.ts.intern(.MslEnum("intersection_type"))
+        }
+        if method == "get_committed_distance" || method == "get_candidate_triangle_distance"
+            || method == "get_candidate_curve_distance"
+            || method == "get_committed_curve_parameter" || method == "get_candidate_curve_parameter"
+            || method == "get_ray_min_distance" || method == "get_ray_max_distance"
+            || method == "get_committed_ray_max_distance" || method == "get_time"
+            || method == "get_candidate_motion_start_time" || method == "get_candidate_motion_end_time"
+            || method == "get_committed_motion_start_time" || method == "get_committed_motion_end_time"
+        {
+            if method == "get_candidate_curve_distance" {
+                c_require_version(mut c, .Metal3_1, "§6.19.5", span, "`get_candidate_curve_distance`")
+            }
+            return c.ts.ty_f32
+        }
+        if method == "get_acceleration_structure" {
+            let accel_tags: Vec<str> = []
+            for t in tags {
+                if t == "instancing" || t == "primitive_motion" || t == "instance_motion"
+                    || t == "extended_limits" || t.starts_with("curve_type_") || t == "curve_end_caps" || t.starts_with("max_levels<")
+                {
+                    accel_tags.push(t.clone())
+                }
+            }
+            return c.ts.intern(.AccelStruct { tags: accel_tags, legacy_name: .None })
+        }
+        if method == "get_intersection_params" {
+            return c.ts.intern(.RawMsl("intersection_params"))
+        }
+        if method == "get_candidate_primitive_data" || method == "get_committed_primitive_data" {
+            return c.ts.intern(.Ptr { space: .Device, kind: .Ptr, mutable: false, volatile_qual: false, coherent: .Default, elem: c.ts.ty_void })
+        }
+        if method == "get_committed_triangle_barycentric_coord" || method == "get_candidate_triangle_barycentric_coord" {
+            return c.ts.intern(.Vec { elem: .F32, len: 2 })
+        }
+        if method == "get_world_space_ray_origin" || method == "get_world_space_ray_direction"
+            || method == "get_candidate_ray_origin" || method == "get_candidate_ray_direction"
+            || method == "get_committed_ray_origin" || method == "get_committed_ray_direction"
+        {
+            return c.ts.intern(.Vec { elem: .F32, len: 3 })
+        }
+        if method.ends_with("_transform") {
+            return c.ts.intern(.Mat { elem: .F32, cols: 4, rows: 3 })
+        }
+        if method.starts_with("get_") {
+            return c.ts.ty_u32
+        }
+    }
+
+    // `IntersectionResultRef<Tags...>` (§2.17.5, Metal 3.2+)
+    if c.ts.get(inner) is .IntersectionResultRef(tags) {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "get_type" { return c.ts.intern(.MslEnum("intersection_type")) }
+        if method == "get_distance" || method == "get_ray_min_distance" || method == "get_curve_parameter" {
+            if method == "get_curve_parameter" && !tags.contains("curve_data") {
+                c_err(mut c, "missing_tag", "§2.17.5", span, "`get_curve_parameter` requires `curve_data` tag")
+            }
+            return c.ts.ty_f32
+        }
+        if method == "get_ray_origin" || method == "get_ray_direction" {
+            return c.ts.intern(.Vec { elem: .F32, len: 3 })
+        }
+        if method == "get_primitive_id" || method == "get_geometry_id" || method == "get_instance_id"
+            || method == "get_user_instance_id" || method == "get_instance_count" || method == "get_function_id"
+        {
+            if (method == "get_instance_id" || method == "get_user_instance_id") && !tags.contains("instancing") {
+                c_err(mut c, "missing_tag", "§2.17.5", span, "`$method` requires `instancing` tag")
+            }
+            if method == "get_function_id" {
+                c_require_version(mut c, .Metal4_1, "§2.17.5", span, "`intersection_result_ref::get_function_id`")
+                if !tags.contains("intersection_function_buffer") {
+                    c_err(mut c, "missing_tag", "§2.17.5", span, "`get_function_id` requires `intersection_function_buffer` tag")
+                }
+            }
+            return c.ts.ty_u32
+        }
+        if method == "get_triangle_barycentric_coord" {
+            if !tags.contains("triangle_data") {
+                c_err(mut c, "missing_tag", "§2.17.5", span, "`get_triangle_barycentric_coord` requires `triangle_data` tag")
+            }
+            return c.ts.intern(.Vec { elem: .F32, len: 2 })
+        }
+        if method == "is_triangle_front_facing" {
+            if !tags.contains("triangle_data") {
+                c_err(mut c, "missing_tag", "§2.17.5", span, "`is_triangle_front_facing` requires `triangle_data` tag")
+            }
+            return c.ts.ty_bool
+        }
+        if method == "get_object_to_world_transform" || method == "get_world_to_object_transform" {
+            if !tags.contains("instancing") || !tags.contains("world_space_data") {
+                c_err(mut c, "missing_tag", "§2.17.5", span, "`$method` requires `instancing` and `world_space_data` tags")
+            }
+            return c.ts.intern(.Mat { elem: .F32, cols: 4, rows: 3 })
+        }
+        if method == "get_primitive_data" {
+            return c.ts.intern(.Ptr { space: .Device, kind: .Ptr, mutable: false, volatile_qual: false, coherent: .Default, elem: c.ts.ty_void })
+        }
+        c_err(mut c, "unknown_method", "§2.17.5", span, "`intersection_result_ref` has no method `.$method`")
+        return c.ts.ty_error
+    }
+
+    // `PackedNumeric<Format, N>` (§2.21)
+    if c.ts.get(inner) is .PackedNumeric { format, count, bytes } {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "as_storage_type" {
+            let stor_sc = if format == "char" || format == "signed char" || format == "int8_t" { Scalar.I8 } else { Scalar.U8 }
+            return if bytes >= 1 && bytes <= 32 {
+                c.ts.intern(.PackedVec { elem: stor_sc, len: bytes.to_u8() })
+            } else {
+                c.ts.ty_error
+            }
+        }
+        if method == "extract" {
+            c_require_version(mut c, .Metal4_1, "§2.21", span, "`packed_numeric_type::extract`")
+            let k = if targs.len() == 1 { c_type_arg_int(c, targs[0]) ?? count } else { count }
+            if !packed_numeric_valid_pack_count(format, k) {
+                c_err(mut c, "invalid_packed_count", "§2.21", span, "`packed_numeric_type::extract<$k>` is not valid for format `$format`")
+                return c.ts.ty_error
+            }
+            return c.ts.intern(.PackedNumeric { format: format.clone(), count: k, bytes: (bytes * k) / (if count > 0 { count } else { 1 }) })
+        }
+    }
+
+    // `Tensor<...>` (§2.22.2.3)
+    if c.ts.get(inner) is .Tensor { elem_msl, elem_ty, space, extents_msl, tags, rank, index_ty, has_scales, static_dims, scale_block_factors, .. } {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "get" {
+            if targs.len() >= 1 {
+                if targs[0] is .Type(vt) {
+                    let is_data_plane = c.ast.types[vt.idx].kind is .Named { name: "tensor_plane_data" | "TensorPlaneData", .. }
+                    let is_scales_plane = c.ast.types[vt.idx].kind is .Named { name: "tensor_plane_scales" | "TensorPlaneScales", .. }
+                    if is_data_plane || is_scales_plane {
+                        if is_scales_plane && !has_scales {
+                            c_err(mut c, "invalid_tensor_tag", "§2.22.2.4", span, "`get<tensor_plane_scales>` requires a `tensor_blockwise<tensor_plane_scales, ...>` tag")
+                            return c.ts.ty_error
+                        }
+                        if targs.len() >= 2 {
+                            if targs[1] is .Type(vt2) {
+                                return c_resolve_type(mut c, vt2, false)
+                            }
+                        }
+                        if is_data_plane && !(c.ts.nodes[elem_ty.idx] is .RawMsl(_)) {
+                            return elem_ty
+                        }
+                        return c.ts.ty_auto
+                    }
+                    return c_resolve_type(mut c, vt, false)
+                }
+            }
+            return elem_ty
+        }
+        if method == "data" {
+            if elem_msl.contains("int8_t") || (elem_ty.idx < c.ts.nodes.len() && (c.ts.nodes[elem_ty.idx] is .RawMsl(_))) {
+                return c.ts.ty_auto
+            }
+            let is_const = (space is .Constant) || elem_msl.starts_with("const ")
+            let coh = if elem_msl.starts_with("coherent(device)") { Coherence.Device } else { Coherence.Default }
+            return c.ts.intern(.Ptr { space, kind: .Ptr, mutable: !is_const, volatile_qual: false, coherent: coh, elem: elem_ty })
+        }
+        if method == "set" {
+            if space is .Constant {
+                c_err(mut c, "write_constant", "§4.2", span, "cannot call `.set` on a `constant` tensor")
+            }
+            c.cur_writes_mem = true
+            return c.ts.ty_void
+        }
+        if method == "static_slice" {
+            c_err(mut c, "tensor_use_slice", "§2.22.2.3", span, "`static_slice` does not exist in Metal's `<metal_tensor>` header; use `slice<OtherExtents...>(index...)` instead (e.g., `a.slice<32, 32>(0, 0)`)")
+            return c.ts.ty_error
+        }
+        if method == "slice" {
+            let known_rank = extents_msl.starts_with("extents<") || extents_msl.starts_with("dextents<") || extents_msl == "auto"
+            if known_rank {
+                let noun = if rank == 1 { "argument" } else { "arguments" }
+                if args.len() != rank {
+                    c_err(mut c, "arity_mismatch", "§2.22.2.3", span, "`slice` expects $rank index $noun to match tensor rank, found ${args.len()}")
+                }
+                if targs.len() != 0 && targs.len() != rank {
+                    c_err(mut c, "arity_mismatch", "§2.22.2.3", span, "`slice` expects 0 or $rank extent type $noun to match tensor rank, found ${targs.len()}")
+                }
+            }
+            let new_rank = if targs.len() > 0 { targs.len() } else { rank }
+            let new_sdims: Vec<i64> = []
+            for ta in targs {
+                if c_type_arg_int(c, ta) is .Some(v) { new_sdims.push(v.to_i64()) } else { new_sdims.push(-1) }
+            }
+            if targs.len() > 0 {
+                let is_fmt_or_subbyte = if mpp_canonical_elem(elem_msl) is .Some(ce) {
+                    mpp_is_format_elem(ce) || mpp_is_subbyte_elem(ce)
+                } else {
+                    false
+                }
+                if is_fmt_or_subbyte || has_scales {
+                    if c_type_arg_int(c, targs[0]) is .Some(dim0) {
+                        if dim0 == 0 || (dim0 % 32) != 0 {
+                            c_err(mut c, "invalid_tensor_dim", "§2.22.2.3", span, "`slice` innermost static extent for a format or scaled tensor must be a positive multiple of 32 (got $dim0)")
+                        }
+                    }
+                }
+            }
+            return c.ts.intern(.Tensor {
+                elem_msl, elem_ty, space, extents_msl: "auto", descriptor: "tensor_offset",
+                tags, rank: new_rank, index_ty, has_scales, static_dims: new_sdims, scale_block_factors
+            })
+        }
+        if method == "get_extent" || method == "get_stride" || method == "get_static_extent" || method == "get_rank" || method == "get_stride_bytes" || method == "get_block_size" || method == "get_offset" {
+            if method == "get_stride_bytes" || method == "get_block_size" { c_require_version(mut c, .Metal4_1, "§2.22.2.4", span, "`.$method`") }
+            return c.ts.ty_size_t
+        }
+        if method == "has_static_extent" { return c.ts.ty_bool }
+        if method == "copy" {
+            c_require_version(mut c, .Metal4_0, "§2.22.2.3", span, "`.copy`")
+            return c.ts.ty_void
+        }
+        if method == "extents" {
+            if targs.len() > 0 { return c.ts.ty_auto }
+            if extents_msl.starts_with("dextents<") {
+                return c.ts.intern(.Extents { index_ty, dims_msl: "$rank", rank, is_dynamic: true, static_dims })
+            }
+            if extents_msl.starts_with("extents<") && extents_msl.ends_with(">") {
+                let pfx = "extents<${scalar_msl(index_ty)}, "
+                let dims_msl = if extents_msl.starts_with(pfx) && extents_msl.len() > pfx.len() + 1 {
+                    let dv: view str = extents_msl[pfx.len()..(extents_msl.len() - 1)]
+                    dv.to_owned()
+                } else {
+                    ""
+                }
+                return c.ts.intern(.Extents { index_ty, dims_msl, rank, is_dynamic: false, static_dims })
+            }
+            return c.ts.ty_auto
+        }
+    }
+
+    // `Extents` helper methods
+    if c.ts.nodes[inner.idx] is .Extents { .. } {
+        for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+        if method == "extent" || method == "rank" || method == "static_extent" || method == "rank_dynamic" {
+            return c.ts.ty_size_t
+        }
+    }
+
+    // `CooperativeTensor` (§2.22.3, `metal_cooperative_tensor`)
+    if c.ts.get(inner) is .CooperativeTensor { elem_ty, role, .. } {
+        let arg_tys: Vec<TyId> = []
+        for a in args { arg_tys.push(c_check_expr(mut c, a.expr, .None)) }
+        if method == "load" {
+            if arg_tys.len() >= 1 {
+                if c.ts.get(arg_tys[0]) is .Tensor { space, rank: trank, .. } {
+                    if (space is .Constant) && c.options.deployment_os_version < 270300 {
+                        c_err(mut c, "deployment_target_required", "MPPTensorOps", span, "loading a `cooperative_tensor` from a `constant` tensor requires deployment target 27.3 or later")
+                    }
+                    if role == "conv_dest" && trank != 1 && trank != 4 {
+                        c_err(mut c, "mpp_invalid_rank", "MPPTensorOps", span, "convolution2d `cooperative_tensor::load` source tensor must be rank 1 or 4 (got $trank)")
+                    } else if (role == "left" || role == "right" || role == "dest") && trank != 1 && trank != 2 {
+                        c_err(mut c, "mpp_invalid_rank", "MPPTensorOps", span, "matmul2d `cooperative_tensor::load` source tensor must be rank 1 or 2 (got $trank)")
+                    }
+                }
+            }
+            return c.ts.ty_void
+        }
+        if method == "store" {
+            if arg_tys.len() >= 1 {
+                if c.ts.get(arg_tys[0]) is .Tensor { space, .. } {
+                    if space is .Constant {
+                        c_err(mut c, "mpp_constant_dest", "MPPTensorOps", span, "cannot store a `cooperative_tensor` to a tensor in the `constant` address space")
+                    }
+                }
+            }
+            c.cur_writes_mem = true
+            return c.ts.ty_void
+        }
+        if method == "get_capacity" { return c.ts.ty_u16 }
+        if method == "get_rank" || method == "thread_storage_align" { return c.ts.ty_size_t }
+        if method == "is_valid_element" { return c.ts.ty_bool }
+        if method == "get" { return elem_ty }
+        if method == "set" { return c.ts.ty_void }
+        if method == "begin" || method == "end" || method == "get_iterator" || method == "map_iterator" || method == "get_multidimensional_index" {
+            return c.ts.ty_auto
+        }
+    }
+
+    // `CommandBuffer`, `RenderCommand`, `ComputeCommand` (§6.17)
+    if c.ts.nodes[inner.idx] is .CommandBuffer {
+        if method == "size" { return c.ts.ty_size_t }
+    }
+    if c.ts.nodes[inner.idx] is .RenderCommand | .ComputeCommand {
+        let is_render = c.ts.nodes[inner.idx] is .RenderCommand
+        let known = if is_render {
+            method == "reset" || method == "copy_command"
+                || method == "set_render_pipeline_state"
+                || method == "set_vertex_buffer" || method == "set_fragment_buffer"
+                || method == "set_object_buffer" || method == "set_mesh_buffer"
+                || method == "set_object_threadgroup_memory_length"
+                || method == "set_barrier" || method == "clear_barrier"
+                || method == "set_cull_mode" || method == "set_front_facing_winding"
+                || method == "set_triangle_fill_mode" || method == "set_depth_bias"
+                || method == "set_depth_clip_mode" || method == "set_depth_stencil_state"
+                || method == "draw_primitives" || method == "draw_indexed_primitives"
+                || method == "draw_patches" || method == "draw_indexed_patches"
+                || method == "draw_mesh_threadgroups" || method == "draw_mesh_threads"
+        } else {
+            method == "reset" || method == "copy_command"
+                || method == "set_compute_pipeline_state"
+                || method == "set_kernel_buffer"
+                || method == "set_threadgroup_memory_length"
+                || method == "set_stage_in_region"
+                || method == "set_imageblock_size"
+                || method == "set_barrier" || method == "clear_barrier"
+                || method == "concurrent_dispatch_threadgroups"
+                || method == "concurrent_dispatch_threads"
+        }
+        if !known {
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            let cmd_name = if is_render { "render_command" } else { "compute_command" }
+            let spec_ref = if is_render { "§6.17.1" } else { "§6.17.2" }
+            c_err(mut c, "unknown_method", spec_ref, span, "`$cmd_name` has no method `.$method`")
+            return c.ts.ty_error
+        }
+        if method == "set_render_pipeline_state" {
+            c_require_version(mut c, .Metal2_2, "§6.17.1", span, "`render_command::set_render_pipeline_state`")
+        }
+        if method == "set_imageblock_size" {
+            c_require_version(mut c, .Metal2_3, "§6.17.2", span, "`compute_command::set_imageblock_size`")
+            c_require_gpu_cap(mut c, .TileAndImageblock, "§6.17.2", span, "`compute_command::set_imageblock_size`")
+        }
+        if method == "set_object_buffer" || method == "set_mesh_buffer"
+            || method == "set_object_threadgroup_memory_length"
+            || method == "draw_mesh_threadgroups" || method == "draw_mesh_threads"
+        {
+            c_require_version(mut c, .Metal3_1, "§6.17.1", span, "`render_command::$method`")
+            c_require_gpu_cap(mut c, .MeshShaders, "§6.17.1", span, "`render_command::$method`")
+        }
+        if is_render && method == "set_vertex_buffer" && args.len() == 3 {
+            c_require_version(mut c, .Metal3_1, "§6.17.1", span, "3-argument `render_command::set_vertex_buffer(buf, stride, idx)`")
+        }
+        if !is_render && method == "set_kernel_buffer" && args.len() == 3 {
+            c_require_version(mut c, .Metal3_1, "§6.17.2", span, "3-argument `compute_command::set_kernel_buffer(buf, stride, idx)`")
+        }
+        if method == "set_cull_mode" || method == "set_front_facing_winding"
+            || method == "set_triangle_fill_mode" || method == "set_depth_bias"
+            || method == "set_depth_clip_mode" || method == "set_depth_stencil_state"
+        {
+            c_require_version(mut c, .Metal4_0, "§6.17.1", span, "`render_command::$method`")
+        }
+        if method == "draw_patches" || method == "draw_indexed_patches" {
+            c_require_gpu_cap(mut c, .Tessellation, "§6.17.1", span, "`render_command::$method`")
+            if args.len() >= 10 {
+                c_require_version(mut c, .Metal2_3, "§6.17.1", span, "`render_command::$method` with tessellation factor scale")
+            }
+        }
+        let hint0: Option<TyId> = if method == "draw_primitives" || method == "draw_indexed_primitives" {
+            .Some(c.ts.intern(.MslEnum("primitive_type")))
+        } else if method == "set_cull_mode" {
+            .Some(c.ts.intern(.MslEnum("cull_mode")))
+        } else if method == "set_front_facing_winding" {
+            .Some(c.ts.intern(.MslEnum("winding")))
+        } else if method == "set_triangle_fill_mode" {
+            .Some(c.ts.intern(.MslEnum("triangle_fill_mode")))
+        } else if method == "set_depth_clip_mode" {
+            .Some(c.ts.intern(.MslEnum("depth_clip_mode")))
+        } else {
+            .None
+        }
+        for i in 0..args.len() {
+            let h: Option<TyId> = if i == 0 { hint0 } else { .None }
+            let _ = c_check_expr(mut c, args[i].expr, h)
+        }
+        return c.ts.ty_void
+    }
+
+    // `RasterRateMapDecoder` (§6.18, `metal_graphics:209`)
+    if c.ts.nodes[inner.idx] is .RasterRateMapDecoder {
+        if args.len() < 1 || args.len() > 2 {
+            c_err(mut c, "arity_mismatch", "§6.18", span, "`rasterization_rate_map_decoder::$method` takes `(coords)` or `(coords, layer_index)`")
+        }
+        let first_ty = if args.len() > 0 { c_check_expr(mut c, args[0].expr, .None) } else { c.ts.intern(.Vec { elem: .F32, len: 2 }) }
+        for i in 1..args.len() { let _ = c_check_expr(mut c, args[i].expr, .Some(c.ts.ty_u32)) }
+        if method == "map_screen_to_physical_coordinates" || method == "map_physical_to_screen_coordinates" {
+            let ok = match c.ts.nodes[first_ty.idx] {
+                .Vec { elem, len } => len == 2 && (elem is .F32 | .U32)
+                .Auto | .Error => true
+                _ => false
+            }
+            if !ok {
+                c_err(mut c, "invalid_vrr_coord", "§6.18", span, "`$method` expects `Vec2<f32>` or `Vec2<u32>` coordinates")
+            }
+            return first_ty
+        }
+    }
+
+    // `OsLog` (§6.20, Metal 3.2+)
+    if c.ts.nodes[inner.idx] is .OsLog {
+        c_require_version(mut c, .Metal3_2, "§6.20", span, "`os_log`")
+        c.headers.logging = true
+        let fmt_idx: u64 = if method == "log_with_type" { 1 } else { 0 }
+        if method == "log_with_type" && args.len() > 0 {
+            let _ = c_check_expr(mut c, args[0].expr, .Some(c.ts.intern(.MslEnum("log_type"))))
+        }
+        if args.len() > fmt_idx {
+            let fe = args[fmt_idx].expr
+            if c.ast.exprs[fe.idx].kind is .StringLit(fmt_str) {
+                if check_os_log_format(fmt_str) is .Some(err_msg) {
+                    c_err(mut c, "invalid_log_format", "§6.20", args[fmt_idx].span, err_msg)
+                }
+            } else {
+                c_err(mut c, "log_format_literal", "§6.20", args[fmt_idx].span, "`os_log` format string must be a string literal")
+            }
+        }
+        for i in 0..args.len() {
+            if !(method == "log_with_type" && i == 0) {
+                let _ = c_check_expr(mut c, args[i].expr, .None)
+            }
+        }
+        if method == "log" || method == "log_debug" || method == "log_info"
+            || method == "log_error" || method == "log_fault" || method == "log_with_type"
+        {
+            return c.ts.ty_void
+        }
+    }
+
+    // `MatMul2d` (§7.2.1, `MPPTensorOpsMatMul2d.h`)
+    if c.ts.get(inner) is .MatMul2d { desc_expr, scope_msl } {
+        let arg_tys: Vec<TyId> = []
+        for a in args { arg_tys.push(c_check_expr(mut c, a.expr, .None)) }
+        let desc_opt = c.matmul_descs.lookup(desc_expr)
+        if method == "run" {
+            if arg_tys.len() != 3 {
+                c_err(mut c, "arity_mismatch", "§7.2.1", span, "`matmul2d::run` expects 3 operands `(left, right, destination)`, found ${arg_tys.len()}")
+                return c.ts.ty_void
+            }
+            for oi in 0..3 {
+                let inner_arg = match c.ts.nodes[arg_tys[oi].idx] {
+                    .Ptr { kind: .Ref, elem, .. } => elem
+                    _ => arg_tys[oi]
+                }
+                if c.ts.get(inner_arg) is .Tensor { index_ty, .. } {
+                    if !(index_ty is .I32) {
+                        c_err(mut c, "mpp_invalid_index_type", "§7.2.1", span, "`matmul2d` tensor index type must be `i32` (`int`)")
+                    }
+                }
+            }
+            let l_info = c_mpp_operand_info(c.ts, arg_tys[0])
+            let r_info = c_mpp_operand_info(c.ts, arg_tys[1])
+            let d_info = c_mpp_operand_info(c.ts, arg_tys[2])
+            let errs = mpp_validate_matmul2d_run(
+                desc_opt, scope_msl, c.options.deployment_os_version,
+                l_info.0, r_info.0, d_info.0,
+                l_info.1, r_info.1, d_info.1,
+                l_info.2, r_info.2, d_info.2,
+                l_info.3, r_info.3, d_info.3,
+                l_info.4, r_info.4, d_info.4,
+            )
+            for er in errs {
+                c_err(mut c, er.0, "§7.2.1", span, er.1)
+            }
+            if d_info.1 is .Some(.Device) { c.cur_writes_mem = true }
+            return c.ts.ty_void
+        }
+        if method == "is_compatible_as_left_input" || method == "is_compatible_as_right_input" {
+            c.headers.cooperative_tensor = true
+            return c.ts.ty_bool
+        }
+        if method.starts_with("get_") && method.ends_with("_cooperative_tensor") {
+            c.headers.cooperative_tensor = true
+            let role = if method == "get_left_input_cooperative_tensor" { "left" }
+                else if method == "get_right_input_cooperative_tensor" { "right" }
+                else if method == "get_destination_cooperative_tensor" { "dest" }
+                else if method == "get_row_reduction_destination_cooperative_tensor" { "row_red" }
+                else if method == "get_column_reduction_destination_cooperative_tensor" { "col_red" }
+                else { "" }
+            let ct_rank: u64 = if role == "row_red" || role == "col_red" { 1 } else { 2 }
+            let elem_idx: u64 = if role == "left" { 0 } else if role == "right" { 1 } else { 2 }
+            let ct_elem = c_coop_tensor_elem(mut c, targs, elem_idx)
+            let ct_elem_canon: Option<str> = if is_type_auto(ct_elem) || is_type_error(ct_elem) {
+                .None
+            } else {
+                mpp_canonical_elem(format_msl_type(c.ts, ct_elem))
+            }
+            let is_linear = false
+            if targ_strs.len() >= 5 {
+                if targ_strs[4].ends_with("::linear") || targ_strs[4] == "linear" {
+                    is_linear = true
+                }
+            } else if arg_tys.len() == 1 && (role == "left" || role == "right") {
+                if c.ts.get(arg_tys[0]) is .CooperativeTensor { is_linear: src_lin, .. } {
+                    is_linear = src_lin
+                }
+            }
+            if scope_msl == "execution_thread" {
+                c_err(mut c, "mpp_invalid_coop_scope", "§7.2.1", span, "cooperative tensors are not supported with `execution_thread` scope")
+            }
+            if (role == "left" || role == "right") && scope_msl != "execution_simdgroup" && scope_msl != "execution_thread" {
+                c_err(mut c, "mpp_invalid_coop_scope", "§7.2.1", span, "input cooperative tensors require `execution_simdgroup` scope (got `$scope_msl`)")
+            }
+            if (role == "left" || role == "right") && !is_linear {
+                if desc_opt is .Some(d) {
+                    if d.k_is_dynamic {
+                        c_err(mut c, "mpp_invalid_dim", "§7.2.1", span, "inner dimension K cannot be dynamic with input cooperative tensors")
+                    }
+                }
+            }
+            if is_linear {
+                let lerrs = mpp_validate_linear_layout(role, desc_opt, scope_msl, c.options.deployment_os_version, ct_elem_canon)
+                for er in lerrs {
+                    c_err(mut c, er.0, "§7.2.1", span, er.1)
+                }
+            }
+            return c.ts.intern(.CooperativeTensor {
+                elem_ty: ct_elem, msl_spelling: "auto", is_linear,
+                desc_name: desc_expr, scope_msl, role, rank: ct_rank
+            })
+        }
+    }
+
+    // `Conv2d` (§7.2.2, `MPPTensorOpsConvolution2d.h`)
+    if c.ts.get(inner) is .Conv2d { desc_expr, scope_msl } {
+        let arg_tys: Vec<TyId> = []
+        for a in args { arg_tys.push(c_check_expr(mut c, a.expr, .None)) }
+        if method == "set_offsets" {
+            if arg_tys.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§7.2.2", span, "`convolution2d::set_offsets` takes 1 `Vec2<i32>` argument")
+            }
+            return c.ts.ty_void
+        }
+        if method == "run" {
+            if arg_tys.len() != 3 {
+                c_err(mut c, "arity_mismatch", "§7.2.2", span, "`convolution2d::run` expects 3 operands `(activation, weights, destination)`")
+                return c.ts.ty_void
+            }
+            let a_elem: Option<str> = .None
+            let w_elem: Option<str> = .None
+            let d_elem: Option<str> = .None
+            for oi in 0..3 {
+                let info = c_mpp_operand_info(c.ts, arg_tys[oi])
+                if (oi == 0 || oi == 1) && info.4 {
+                    c_err(mut c, "mpp_invalid_coop_operand", "§7.2.2", span, "convolution2d only supports cooperative tensor for the destination operand")
+                }
+                if info.2 {
+                    c_err(mut c, "mpp_scaled_operand", "§7.2.2", span, "convolution2d does not support blockwise tensor_plane_scales")
+                }
+                if info.1 is .Some(.Constant) {
+                    let code = if oi == 2 { "mpp_constant_dest" } else { "mpp_constant_operand" }
+                    c_err(mut c, code, "§7.2.2", span, "convolution2d does not support tensors in the constant address space")
+                }
+                if info.1 is .Some(.Thread) {
+                    c_err(mut c, "mpp_thread_operand", "§7.2.2", span, "`convolution2d` does not support tensors in the `thread` address space (only `device` and `threadgroup` are supported)")
+                }
+                if oi == 0 {
+                    a_elem = info.0
+                } else if oi == 1 {
+                    w_elem = info.0
+                } else {
+                    d_elem = info.0
+                }
+                let inner_arg = match c.ts.nodes[arg_tys[oi].idx] {
+                    .Ptr { kind: .Ref, elem, .. } => elem
+                    _ => arg_tys[oi]
+                }
+                if c.ts.get(inner_arg) is .Tensor { space, rank, index_ty, .. } {
+                    if rank != 4 {
+                        c_err(mut c, "mpp_invalid_rank", "§7.2.2", span, "`convolution2d` tensor operand must have rank 4 (got $rank)")
+                    }
+                    if !(index_ty is .I32) {
+                        c_err(mut c, "mpp_invalid_index_type", "§7.2.2", span, "`convolution2d` tensor index type must be `i32` (`int`)")
+                    }
+                    if oi == 2 && (space is .Device) { c.cur_writes_mem = true }
+                }
+            }
+            if a_elem is .Some(ae) && w_elem is .Some(we) && d_elem is .Some(de) {
+                if !mpp_conv2d_dtypes_valid(ae, we, de) {
+                    c_err(mut c, "mpp_unsupported_dtypes", "§7.2.2", span, "unsupported `convolution2d` data type combination `($ae, $we) -> $de` (not in MPPTensorOpsConvolution2dImpl.h 17-entry matrix)")
+                }
+            }
+            return c.ts.ty_void
+        }
+        if method == "get_destination_cooperative_tensor" {
+            c.headers.cooperative_tensor = true
+            let ct_elem = c_coop_tensor_elem(mut c, targs, 2)
+            return c.ts.intern(.CooperativeTensor {
+                elem_ty: ct_elem, msl_spelling: "auto", is_linear: false,
+                desc_name: desc_expr, scope_msl, role: "conv_dest", rank: 4
+            })
+        }
+    }
+
+    // User-defined `struct` / `class` instance methods (§1.5.1, §1.5.2)
+    if c.ts.get(inner) is .Struct { decl_idx, name: sname, type_args } {
+        let cands: Vec<u64> = []
+        for mfi in c.struct_methods[decl_idx] {
+            if c.fn_infos[mfi].name == method && c.fn_infos[mfi].has_self && !c.fn_infos[mfi].is_constructor && !c.fn_infos[mfi].is_destructor {
+                cands.push(mfi)
+            }
+        }
+        if cands.len() > 0 {
+            let chosen = c_pick_overload(mut c, cands, args)
+            let finfo = c.fn_infos[chosen].clone()
+            c.cur_calls.push(chosen)
+            if !finfo.self_const {
+                if c.ts.nodes[rty.idx] is .Ptr { mutable: false, .. } {
+                    c_err(mut c, "write_readonly", "§4.1", span, "cannot call `mut self` method `$sname.$method` on a read-only reference")
+                }
+            }
+            let min_req: u64 = 0
+            for p in finfo.params { if !p.has_default { min_req += 1 } }
+            if args.len() < min_req || args.len() > finfo.params.len() {
+                c_err(mut c, "arity_mismatch", "§5.1", span, "method `$sname.$method` expects ${min_req}..=${finfo.params.len()} arguments, found ${args.len()}")
+            }
+            let n = if args.len() < finfo.params.len() { args.len() } else { finfo.params.len() }
+            for i in 0..n {
+                let p = finfo.params[i].clone()
+                let at = c_check_expr(mut c, args[i].expr, .Some(p.ty))
+                if p.is_mut && !args[i].is_mut {
+                    c_err(mut c, "missing_mut", "", args[i].span, "parameter `${p.name}` is `mut`; write `mut` at the call site")
+                }
+                c_check_assignable(mut c, p.ty, at, args[i].expr, "argument `${p.name}` of `$sname.$method`")
+            }
+            let fn_tps = c.ast.fns[chosen].type_params.clone()
+            return c_subst_struct_type_param(mut c, decl_idx, chosen, type_args, fn_tps, targs, finfo.ret_ty)
+        }
+    }
+
+    // `SimdVote` / `QuadVote` conversion
+    if c.ts.nodes[inner.idx] is .SimdVote | .QuadVote {
+        if method == "any" || method == "all" { return c.ts.ty_bool }
+    }
+
+    c_err(mut c, "unknown_method", "", span, "type `${format_msl_type(c.ts, inner)}` has no method `.$method`")
+    for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+    c.ts.ty_error
+}
+
+priv fn c_check_field(mut c: Checker, receiver: ExprId, name: str, eid: ExprId, span: Span) -> TyId {
+    // Enum / built-in enum qualified member: `MemFlags.Threadgroup`, `IntersectionType.Triangle`, `MyEnum.A`
+    if c.ast.exprs[receiver.idx].kind is .Ident(head) {
+        if c_lookup_local(c, head).is_none() && !c.const_map.contains(head) {
+            if head == "MemFlags" {
+                if resolve_mem_flag(name) is .Some(msl) {
+                    c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                    return c.ts.ty_mem_flags
+                }
+                c_err(mut c, "unknown_variant", "§6.10.1", span, "unknown `MemFlags` variant `$name`")
+                return c.ts.ty_error
+            }
+            if head == "MemoryOrder" {
+                if resolve_memory_order(name) is .Some(res) {
+                    c_require_version(mut c, res.1, "§6.16.1", span, "`${res.0}`")
+                    c.expr_notes[eid.idx] = .ResolvedEnum(res.0)
+                    return c.ts.ty_mem_order
+                }
+                c_err(mut c, "unknown_variant", "§6.16.1", span, "unknown `MemoryOrder` variant `$name`")
+                return c.ts.ty_error
+            }
+            if head == "ThreadScope" {
+                if resolve_thread_scope(name) is .Some(msl) {
+                    c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                    return c.ts.ty_thread_scope
+                }
+                c_err(mut c, "unknown_variant", "§6.16.2", span, "unknown `ThreadScope` variant `$name`")
+                return c.ts.ty_error
+            }
+            if canonical_msl_enum(head) is .Some(en) {
+                if resolve_msl_enum_variant(en, name) is .Some(msl) {
+                    c.expr_notes[eid.idx] = .ResolvedEnum(msl)
+                    return c.ts.intern(.MslEnum(en))
+                }
+                c_err(mut c, "unknown_variant", "§2", span, "unknown `$en` variant `$name`")
+                return c.ts.ty_error
+            }
+            if c.enum_map.lookup(head) is .Some(ei) {
+                let valid = for v in c.enum_infos[ei].variants {
+                    if v.0 == name { break true }
+                } else {
+                    false
+                }
+                if !valid {
+                    c_err(mut c, "unknown_variant", "", span, "enum `$head` has no variant `$name`")
+                }
+                c.expr_notes[eid.idx] = .ResolvedEnum("${escape_msl_ident(head)}::${escape_msl_ident(name)}")
+                return c.ts.intern(.Enum { name: head.clone(), underlying: c.enum_infos[ei].underlying })
+            }
+        }
+    }
+
+    let rty = c_check_expr(mut c, receiver, .None)
+    let inner = match c.ts.nodes[rty.idx] {
+        .Ptr { elem, .. } => elem
+        .Uniform(elem) => elem
+        _ => rty
+    }
+    match c.ts.get(inner) {
+        .Error => c.ts.ty_error
+        .Auto | .TypeParam(_) => c.ts.ty_auto
+        .RawMsl(spelling) => {
+            if spelling == "MTLAccelerationStructureInstanceDescriptor" || spelling == "MTLAccelerationStructureUserIDInstanceDescriptor" {
+                if name == "transformationMatrix" {
+                    c.ts.intern(.RawMsl("MTLPackedFloat4x3"))
+                } else if name == "options" || name == "mask" || name == "intersectionFunctionTableOffset" || name == "accelerationStructureIndex" {
+                    c.ts.ty_u32
+                } else if name == "userID" && spelling == "MTLAccelerationStructureUserIDInstanceDescriptor" {
+                    c.ts.ty_u32
+                } else {
+                    c_err(mut c, "unknown_field", "§6.19.6", span, "`$spelling` has no field `$name`")
+                    c.ts.ty_error
+                }
+            } else if spelling == "MTLDrawPrimitivesIndirectArguments" {
+                if name == "vertexCount" || name == "instanceCount" || name == "vertexStart" || name == "baseInstance" { c.ts.ty_u32 }
+                else { c_err(mut c, "unknown_field", "§6.11", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else if spelling == "MTLDrawIndexedPrimitivesIndirectArguments" {
+                if name == "indexCount" || name == "instanceCount" || name == "indexStart" || name == "baseVertex" || name == "baseInstance" { c.ts.ty_u32 }
+                else { c_err(mut c, "unknown_field", "§6.11", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else if spelling == "MTLDrawPatchIndirectArguments" {
+                if name == "patchCount" || name == "instanceCount" || name == "patchStart" || name == "baseInstance" { c.ts.ty_u32 }
+                else { c_err(mut c, "unknown_field", "§6.11", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else if spelling == "MTLQuadTessellationFactorsHalf" {
+                if name == "edgeTessellationFactor" { c.ts.intern(.Array { elem: c.ts.ty_f16, len: 4 }) }
+                else if name == "insideTessellationFactor" { c.ts.intern(.Array { elem: c.ts.ty_f16, len: 2 }) }
+                else { c_err(mut c, "unknown_field", "§5.2.2", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else if spelling == "MTLTriangleTessellationFactorsHalf" {
+                if name == "edgeTessellationFactor" { c.ts.intern(.Array { elem: c.ts.ty_f16, len: 3 }) }
+                else if name == "insideTessellationFactor" { c.ts.ty_f16 }
+                else { c_err(mut c, "unknown_field", "§5.2.2", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else if spelling == "MTLDispatchThreadgroupsIndirectArguments" {
+                if name == "threadgroupsPerGrid" { c.ts.intern(.Array { elem: c.ts.ty_u32, len: 3 }) }
+                else { c_err(mut c, "unknown_field", "§6.11", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else if spelling == "MTLDispatchThreadsIndirectArguments" {
+                if name == "threadsPerGrid" || name == "threadsPerThreadgroup" { c.ts.intern(.Array { elem: c.ts.ty_u32, len: 3 }) }
+                else { c_err(mut c, "unknown_field", "§6.11", span, "`$spelling` has no field `$name`"); c.ts.ty_error }
+            } else {
+                c.ts.ty_auto
+            }
+        }
+        .IntersectionFnBuffer => {
+            if name == "intersection_function_buffer" {
+                c.ts.intern(.Ptr { space: .Device, kind: .Ptr, mutable: false, volatile_qual: false, coherent: .Default, elem: c.ts.ty_void })
+            } else if name == "intersection_function_buffer_size" || name == "intersection_function_stride" {
+                c.ts.ty_size_t
+            } else {
+                c_err(mut c, "unknown_field", "§6.19.8", span, "`intersection_function_buffer_arguments` has no field `$name`")
+                c.ts.ty_error
+            }
+        }
+        .Vec { elem, len } | .PackedVec { elem, len } => {
+            match check_swizzle(name, len) {
+                .Valid { len: slen, .. } => {
+                    if slen == 1 { c.ts.scalar(elem) } else { c.ts.intern(.Vec { elem, len: slen }) }
+                }
+                .MixedSets => {
+                    c_err(mut c, "mixed_swizzle", "§2.2.1", span, "swizzle `.$name` cannot mix `.xyzw` and `.rgba` component sets")
+                    c.ts.ty_error
+                }
+                .OutOfRange { bad_index } => {
+                    c_err(mut c, "swizzle_oob", "§2.2.1", span, "swizzle `.$name` accesses component $bad_index of a $len-component vector")
+                    c.ts.ty_error
+                }
+                .TooLong => {
+                    c_err(mut c, "swizzle_too_long", "§2.2.1", span, "swizzle `.$name` cannot exceed 4 components")
+                    c.ts.ty_error
+                }
+                .NotSwizzle => {
+                    c_err(mut c, "unknown_field", "§2.2.1", span, "invalid vector component `.$name`")
+                    c.ts.ty_error
+                }
+            }
+        }
+        .Ray => {
+            if name == "origin" || name == "direction" {
+                c.ts.intern(.Vec { elem: .F32, len: 3 })
+            } else if name == "min_distance" || name == "max_distance" {
+                c.ts.ty_f32
+            } else {
+                c_err(mut c, "unknown_field", "§2.17.2", span, "`ray` has no field `$name`")
+                c.ts.ty_error
+            }
+        }
+        .IntersectionResult(tags) => {
+            if name == "type" {
+                c.ts.intern(.MslEnum("intersection_type"))
+            } else if name == "distance" || name == "curve_parameter" {
+                if name == "curve_parameter" && !tags.contains("curve_data") {
+                    c_err(mut c, "missing_tag", "§2.17.4", span, "`curve_parameter` requires `curve_data` tag")
+                }
+                c.ts.ty_f32
+            } else if name == "primitive_id" || name == "geometry_id" || name == "instance_id" || name == "user_instance_id" || name == "instance_count" || name == "function_id" {
+                if (name == "instance_id" || name == "user_instance_id") && !tags.contains("instancing") {
+                    c_err(mut c, "missing_tag", "§2.17.4", span, "`$name` requires `instancing` tag")
+                }
+                if name == "function_id" {
+                    c_require_version(mut c, .Metal4_1, "§2.17.4", span, "`intersection_result::function_id`")
+                    if !tags.contains("intersection_function_buffer") {
+                        c_err(mut c, "missing_tag", "§2.17.4", span, "`function_id` requires `intersection_function_buffer` tag")
+                    }
+                }
+                c.ts.ty_u32
+            } else if name == "triangle_barycentric_coord" {
+                if !tags.contains("triangle_data") {
+                    c_err(mut c, "missing_tag", "§2.17.4", span, "`triangle_barycentric_coord` requires `triangle_data` tag")
+                }
+                c.ts.intern(.Vec { elem: .F32, len: 2 })
+            } else if name == "triangle_front_facing" {
+                if !tags.contains("triangle_data") {
+                    c_err(mut c, "missing_tag", "§2.17.4", span, "`triangle_front_facing` requires `triangle_data` tag")
+                }
+                c.ts.ty_bool
+            } else if name == "object_to_world_transform" || name == "world_to_object_transform" {
+                c.ts.intern(.Mat { elem: .F32, cols: 4, rows: 3 })
+            } else if name == "primitive_data" {
+                c.ts.intern(.Ptr { space: .Device, kind: .Ptr, mutable: false, volatile_qual: false, coherent: .Default, elem: c.ts.ty_void })
+            } else {
+                c_err(mut c, "unknown_field", "§2.17.4", span, "`intersection_result` has no field `$name`")
+                c.ts.ty_error
+            }
+        }
+        .Mesh { .. } => {
+            if name == "max_vertices" || name == "max_primitives" || name == "indices_per_primitive" || name == "max_indices" {
+                c.ts.ty_u32
+            } else {
+                c_err(mut c, "unknown_field", "§2.20.2", span, "`mesh` has no field `$name`")
+                c.ts.ty_error
+            }
+        }
+        .Struct { decl_idx, name: sname, .. } => {
+            for fi in 0..c.ast.structs[decl_idx].fields.len() {
+                if c.ast.structs[decl_idx].fields[fi].name == name {
+                    return c.struct_field_tys[decl_idx][fi]
+                }
+            }
+            c_err(mut c, "unknown_field", "", span, "struct `$sname` has no field `$name`")
+            c.ts.ty_error
+        }
+        .Union { decl_idx, name: uname } => {
+            for fi in 0..c.ast.unions[decl_idx].fields.len() {
+                if c.ast.unions[decl_idx].fields[fi].name == name {
+                    return c.union_field_tys[decl_idx][fi]
+                }
+            }
+            c_err(mut c, "unknown_field", "§2.12", span, "union `$uname` has no field `$name`")
+            c.ts.ty_error
+        }
+        _ => {
+            c_err(mut c, "unknown_field", "", span, "type `${format_msl_type(c.ts, inner)}` has no field `$name`")
+            c.ts.ty_error
+        }
+    }
+}

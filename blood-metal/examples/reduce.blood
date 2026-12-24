@@ -1,0 +1,37 @@
+namespace shaders.reduce
+
+const TG_SIZE: u32 = 256
+
+@repr(C)
+pub struct ReduceParams {
+    pub count: u32
+}
+
+/// Parallel per-threadgroup sum reduction using threadgroup memory and barriers (MSL §4.4, §6.10.1).
+@kernel
+@max_total_threads_per_threadgroup(256)
+pub fn reduce_sum(
+    @buffer(0) input: Device<f32>,
+    @buffer(1) mut partials: Device<f32>,
+    @buffer(2) params: Constant<ReduceParams>,
+    @thread_position_in_grid gid: u32,
+    @thread_index_in_threadgroup tid: u32,
+    @threadgroup_position_in_grid tgid: u32,
+) {
+    @threadgroup let scratch: [f32; TG_SIZE]
+    scratch[tid] = if gid < params.count { input[gid] } else { 0.0 }
+    threadgroup_barrier(.Threadgroup)
+
+    let stride: u32 = TG_SIZE / 2
+    while stride > 0 {
+        if tid < stride {
+            scratch[tid] += scratch[tid + stride]
+        }
+        threadgroup_barrier(.Threadgroup)
+        stride >>= 1
+    }
+
+    if tid == 0 {
+        partials[tgid] = scratch[0]
+    }
+}

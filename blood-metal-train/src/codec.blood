@@ -1,0 +1,1852 @@
+namespace blood_metal_train
+
+priv const CDC_CRC32_POLY: u32 = 0xEDB8_8320
+priv const CDC_ADLER_MOD: u32 = 65521
+priv const CDC_ADLER_NMAX: u64 = 5552
+priv const CDC_ZIP_MAX_EOCD_SCAN: u64 = 65557
+priv const CDC_PNG_MAX_U31: u64 = 0x7FFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn cdc_copy_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cdc_read_u16_le(src: [u8], at: u64) -> u16 {
+    src[at].to_u16() | (src[at + 1].to_u16() << 8)
+}
+
+priv fn cdc_read_u32_le(src: [u8], at: u64) -> u32 {
+    src[at].to_u32()
+        | (src[at + 1].to_u32() << 8)
+        | (src[at + 2].to_u32() << 16)
+        | (src[at + 3].to_u32() << 24)
+}
+
+priv fn cdc_read_u32_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 24)
+        | (src[at + 1].to_u32() << 16)
+        | (src[at + 2].to_u32() << 8)
+        | src[at + 3].to_u32()
+}
+
+priv fn cdc_read_u64_le(src: [u8], at: u64) -> u64 {
+    src[at].to_u64()
+        | (src[at + 1].to_u64() << 8)
+        | (src[at + 2].to_u64() << 16)
+        | (src[at + 3].to_u64() << 24)
+        | (src[at + 4].to_u64() << 32)
+        | (src[at + 5].to_u64() << 40)
+        | (src[at + 6].to_u64() << 48)
+        | (src[at + 7].to_u64() << 56)
+}
+
+priv fn cdc_sort_ranges(mut ranges: Vec<(u64, u64)>) {
+    let n = ranges.len()
+    if n < 2 {
+        return
+    }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        while root * 2 + 1 < n {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < n && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let tmp = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = ranges[end]
+        ranges[end] = ranges[0]
+        ranges[0] = tmp
+        let root: u64 = 0
+        while root * 2 + 1 < end {
+            let child = root * 2 + 1
+            let swap_i = root
+            if ranges[swap_i].0 < ranges[child].0 || (ranges[swap_i].0 == ranges[child].0 && ranges[swap_i].1 < ranges[child].1) {
+                swap_i = child
+            }
+            if child + 1 < end && (ranges[swap_i].0 < ranges[child + 1].0 || (ranges[swap_i].0 == ranges[child + 1].0 && ranges[swap_i].1 < ranges[child + 1].1)) {
+                swap_i = child + 1
+            }
+            if swap_i == root { break }
+            let t2 = ranges[root]
+            ranges[root] = ranges[swap_i]
+            ranges[swap_i] = t2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn cdc_push_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn cdc_push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+    b.push_byte(((v >> 16) & 0xFF).to_u8())
+    b.push_byte(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn cdc_push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte(((v >> 24) & 0xFF).to_u8())
+    b.push_byte(((v >> 16) & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+    b.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn cdc_checked_add(a: u64, b: u64, kind: str, msg: str) -> u64 fails { TrainError } {
+    try { std.u64.checked_add(a, b)? } catch {
+        std.Overflow { .. } => fail train_err(kind, msg)
+    }
+}
+
+priv fn cdc_checked_mul(a: u64, b: u64, kind: str, msg: str) -> u64 fails { TrainError } {
+    try { std.u64.checked_mul(a, b)? } catch {
+        std.Overflow { .. } => fail train_err(kind, msg)
+    }
+}
+
+priv fn cdc_checked_numel(dims: [u64], kind: str) -> u64 fails { TrainError } {
+    let n: u64 = 1
+    for i in 0..dims.len() {
+        n = cdc_checked_mul(n, dims[i], kind, "tensor element count overflow")?
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// CRC32 (ISO 3309) & Adler32 (RFC 1950)
+// ---------------------------------------------------------------------------
+
+/// Computes the ISO 3309 / IEEE 802.3 reflected CRC32 checksum (`0xEDB88320`) of `data`.
+pub fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    if data.len() >= 64 {
+        let tbl: Vec<u32> = Vec.with_capacity(256)
+        for i in 0u32..256 {
+            let c = i
+            for _ in 0u32..8 {
+                if (c & 1) != 0 {
+                    c = CDC_CRC32_POLY ^ (c >> 1)
+                } else {
+                    c = c >> 1
+                }
+            }
+            tbl.push(c)
+        }
+        for i in 0..data.len() {
+            let idx = ((crc ^ data[i].to_u32()) & 0xFF).to_u64()
+            crc = tbl[idx] ^ (crc >> 8)
+        }
+    } else {
+        for i in 0..data.len() {
+            crc = crc ^ data[i].to_u32()
+            for _ in 0u32..8 {
+                if (crc & 1) != 0 {
+                    crc = CDC_CRC32_POLY ^ (crc >> 1)
+                } else {
+                    crc = crc >> 1
+                }
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Computes the RFC 1950 Adler32 checksum of `data`.
+pub fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        let rem = n - pos
+        let chunk = if rem < CDC_ADLER_NMAX { rem } else { CDC_ADLER_NMAX }
+        let end = pos + chunk
+        while pos < end {
+            a += data[pos].to_u32()
+            b += a
+            pos += 1
+        }
+        a = a % CDC_ADLER_MOD
+        b = b % CDC_ADLER_MOD
+    }
+    (b << 16) | a
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 DEFLATE & RFC 1950 zlib
+// ---------------------------------------------------------------------------
+
+priv struct BitReader {
+    pos: u64
+    bit_buf: u64
+    bit_cnt: u32
+}
+
+priv fn cdc_br_fill(mut br: BitReader, src: [u8], need: u32) {
+    while br.bit_cnt < need && br.pos < src.len() {
+        br.bit_buf = br.bit_buf | (src[br.pos].to_u64() << br.bit_cnt)
+        br.pos += 1
+        br.bit_cnt += 8
+    }
+}
+
+priv fn cdc_br_read(mut br: BitReader, src: [u8], n: u32) -> u32 fails { TrainError } {
+    if n == 0 {
+        return 0
+    }
+    cdc_br_fill(mut br, src, n)
+    if br.bit_cnt < n {
+        fail train_err("inflate", "unexpected EOF in deflate bitstream")
+    }
+    let mask: u64 = (1u64 << n) - 1
+    let val = (br.bit_buf & mask).to_u32()
+    br.bit_buf = br.bit_buf >> n
+    br.bit_cnt -= n
+    val
+}
+
+priv fn cdc_br_align_byte(mut br: BitReader) {
+    let drop = br.bit_cnt & 7
+    if drop > 0 {
+        br.bit_buf = br.bit_buf >> drop
+        br.bit_cnt -= drop
+    }
+}
+
+priv struct HuffTable {
+    counts: Vec<u16>
+    symbols: Vec<u16>
+}
+
+priv fn cdc_huff_build(
+    lengths: [u8],
+    max_syms: u64,
+    allow_empty: bool,
+    allow_single_len1: bool,
+) -> HuffTable fails { TrainError } {
+    if lengths.len() < max_syms {
+        fail train_err("inflate", "Huffman length table truncated")
+    }
+    let counts: Vec<u16> = Vec.with_capacity(16)
+    for _ in 0u64..16 {
+        counts.push(0)
+    }
+    for i in 0..max_syms {
+        let l = lengths[i]
+        if l > 15 {
+            fail train_err("inflate", "Huffman code length $l exceeds 15")
+        }
+        counts[l.to_u64()] += 1
+    }
+    let nonzero = max_syms - counts[0].to_u64()
+    if nonzero == 0 {
+        if allow_empty {
+            let empty_syms: Vec<u16> = []
+            return HuffTable { counts, symbols: empty_syms }
+        }
+        fail train_err("inflate", "empty Huffman tree")
+    }
+    let left: i32 = 1
+    for bits in 1u64..16 {
+        left = (left * 2) - counts[bits].to_i32()
+        if left < 0 {
+            fail train_err("inflate", "oversubscribed Huffman tree")
+        }
+    }
+    if left > 0 {
+        let is_single_len1 = nonzero == 1 && counts[1] == 1
+        if !(allow_single_len1 && is_single_len1) {
+            fail train_err("inflate", "incomplete Huffman tree")
+        }
+    }
+    let offs: Vec<u16> = Vec.with_capacity(16)
+    for _ in 0u64..16 {
+        offs.push(0)
+    }
+    for bits in 1u64..15 {
+        offs[bits + 1] = offs[bits] + counts[bits]
+    }
+    let symbols: Vec<u16> = Vec.with_capacity(nonzero)
+    for _ in 0..nonzero {
+        symbols.push(0)
+    }
+    for sym in 0..max_syms {
+        let l = lengths[sym].to_u64()
+        if l != 0 {
+            let p = offs[l].to_u64()
+            symbols[p] = (sym & 0xFFFF).to_u16()
+            offs[l] += 1
+        }
+    }
+    HuffTable { counts, symbols }
+}
+
+priv fn cdc_huff_decode(mut br: BitReader, src: [u8], tbl: HuffTable) -> u32 fails { TrainError } {
+    if tbl.symbols.is_empty() {
+        fail train_err("inflate", "unexpected symbol in empty Huffman table")
+    }
+    let code: i32 = 0
+    let first: i32 = 0
+    let index: i32 = 0
+    for bits in 1u64..16 {
+        if br.bit_cnt == 0 {
+            if br.pos >= src.len() {
+                fail train_err("inflate", "unexpected EOF decoding Huffman symbol")
+            }
+            br.bit_buf = src[br.pos].to_u64()
+            br.pos += 1
+            br.bit_cnt = 8
+        }
+        code = (code << 1) | (br.bit_buf & 1).to_i32()
+        br.bit_buf = br.bit_buf >> 1
+        br.bit_cnt -= 1
+        let count = tbl.counts[bits].to_i32()
+        if code - count < first {
+            let idx = (index + (code - first)).to_u64()
+            return tbl.symbols[idx].to_u32()
+        }
+        index += count
+        first = (first + count) << 1
+    }
+    fail train_err("inflate", "invalid Huffman code in deflate stream")
+}
+
+priv fn cdc_fixed_lit_table() -> HuffTable fails { TrainError } {
+    let lens: Vec<u8> = Vec.with_capacity(288)
+    for i in 0u64..288 {
+        if i <= 143 {
+            lens.push(8)
+        } else if i <= 255 {
+            lens.push(9)
+        } else if i <= 279 {
+            lens.push(7)
+        } else {
+            lens.push(8)
+        }
+    }
+    cdc_huff_build(lens, 288, false, false)?
+}
+
+priv fn cdc_fixed_dist_table() -> HuffTable fails { TrainError } {
+    let lens: Vec<u8> = Vec.with_capacity(32)
+    for _ in 0u64..32 {
+        lens.push(5)
+    }
+    cdc_huff_build(lens, 32, false, false)?
+}
+
+priv fn cdc_codelen_order(i: u64) -> u64 {
+    match i {
+        0 => 16
+        1 => 17
+        2 => 18
+        3 => 0
+        4 => 8
+        5 => 7
+        6 => 9
+        7 => 6
+        8 => 10
+        9 => 5
+        10 => 11
+        11 => 4
+        12 => 12
+        13 => 3
+        14 => 13
+        15 => 2
+        16 => 14
+        17 => 1
+        _ => 15
+    }
+}
+
+priv fn cdc_len_base(idx: u32) -> u32 {
+    match idx {
+        0 => 3
+        1 => 4
+        2 => 5
+        3 => 6
+        4 => 7
+        5 => 8
+        6 => 9
+        7 => 10
+        8 => 11
+        9 => 13
+        10 => 15
+        11 => 17
+        12 => 19
+        13 => 23
+        14 => 27
+        15 => 31
+        16 => 35
+        17 => 43
+        18 => 51
+        19 => 59
+        20 => 67
+        21 => 83
+        22 => 99
+        23 => 115
+        24 => 131
+        25 => 163
+        26 => 195
+        27 => 227
+        _ => 258
+    }
+}
+
+priv fn cdc_len_extra(idx: u32) -> u32 {
+    match idx {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => 0
+        8 | 9 | 10 | 11 => 1
+        12 | 13 | 14 | 15 => 2
+        16 | 17 | 18 | 19 => 3
+        20 | 21 | 22 | 23 => 4
+        24 | 25 | 26 | 27 => 5
+        _ => 0
+    }
+}
+
+priv fn cdc_dist_base(idx: u32) -> u32 {
+    match idx {
+        0 => 1
+        1 => 2
+        2 => 3
+        3 => 4
+        4 => 5
+        5 => 7
+        6 => 9
+        7 => 13
+        8 => 17
+        9 => 25
+        10 => 33
+        11 => 49
+        12 => 65
+        13 => 97
+        14 => 129
+        15 => 193
+        16 => 257
+        17 => 385
+        18 => 513
+        19 => 769
+        20 => 1025
+        21 => 1537
+        22 => 2049
+        23 => 3073
+        24 => 4097
+        25 => 6145
+        26 => 8193
+        27 => 12289
+        28 => 16385
+        _ => 24577
+    }
+}
+
+priv fn cdc_dist_extra(idx: u32) -> u32 {
+    match idx {
+        0 | 1 | 2 | 3 => 0
+        4 | 5 => 1
+        6 | 7 => 2
+        8 | 9 => 3
+        10 | 11 => 4
+        12 | 13 => 5
+        14 | 15 => 6
+        16 | 17 => 7
+        18 | 19 => 8
+        20 | 21 => 9
+        22 | 23 => 10
+        24 | 25 => 11
+        26 | 27 => 12
+        _ => 13
+    }
+}
+
+priv fn cdc_inflate_codes(
+    mut br: BitReader,
+    src: [u8],
+    lit_tbl: HuffTable,
+    dist_tbl: HuffTable,
+    mut out: Vec<u8>,
+    max_out_bytes: u64,
+) fails { TrainError } {
+    while true {
+        let sym = cdc_huff_decode(mut br, src, lit_tbl)?
+        if sym < 256 {
+            if out.len() >= max_out_bytes {
+                fail train_err("inflate", "deflate output exceeds max_out_bytes ($max_out_bytes)")
+            }
+            out.push((sym & 0xFF).to_u8())
+        } else if sym == 256 {
+            return
+        } else if sym <= 285 {
+            let lidx = sym - 257
+            let extra_l = cdc_len_extra(lidx)
+            let length = (cdc_len_base(lidx) + cdc_br_read(mut br, src, extra_l)?).to_u64()
+            let dsym = cdc_huff_decode(mut br, src, dist_tbl)?
+            if dsym >= 30 {
+                fail train_err("inflate", "invalid deflate distance symbol $dsym")
+            }
+            let extra_d = cdc_dist_extra(dsym)
+            let dist = (cdc_dist_base(dsym) + cdc_br_read(mut br, src, extra_d)?).to_u64()
+            if dist == 0 || dist > out.len() {
+                fail train_err("inflate", "deflate distance $dist exceeds output length ${out.len()}")
+            }
+            if length > max_out_bytes || out.len() > max_out_bytes - length {
+                fail train_err("inflate", "deflate output exceeds max_out_bytes ($max_out_bytes)")
+            }
+            for _ in 0..length {
+                let b = out[out.len() - dist]
+                out.push(b)
+            }
+        } else {
+            fail train_err("inflate", "invalid deflate literal/length symbol $sym")
+        }
+    }
+}
+
+priv fn cdc_inflate_raw_with_end(
+    src: [u8],
+    max_out_bytes: u64,
+) -> (Vec<u8>, u64) fails { TrainError } {
+    let br = BitReader { pos: 0, bit_buf: 0, bit_cnt: 0 }
+    let out: Vec<u8> = []
+    let fixed_ready = false
+    let fixed_lit = HuffTable { counts: [], symbols: [] }
+    let fixed_dist = HuffTable { counts: [], symbols: [] }
+
+    while true {
+        let bfinal = cdc_br_read(mut br, src, 1)?
+        let btype = cdc_br_read(mut br, src, 2)?
+        if btype == 0 {
+            cdc_br_align_byte(mut br)
+            let b0 = cdc_br_read(mut br, src, 8)?
+            let b1 = cdc_br_read(mut br, src, 8)?
+            let b2 = cdc_br_read(mut br, src, 8)?
+            let b3 = cdc_br_read(mut br, src, 8)?
+            let blen = b0 | (b1 << 8)
+            let bnlen = b2 | (b3 << 8)
+            if (blen ^ bnlen) != 0xFFFF {
+                fail train_err("inflate", "stored deflate block LEN/NLEN mismatch")
+            }
+            let need = blen.to_u64()
+            if need > max_out_bytes || out.len() > max_out_bytes - need {
+                fail train_err("inflate", "deflate output exceeds max_out_bytes ($max_out_bytes)")
+            }
+            let rem = need
+            while rem > 0 && br.bit_cnt >= 8 {
+                out.push((br.bit_buf & 0xFF).to_u8())
+                br.bit_buf = br.bit_buf >> 8
+                br.bit_cnt -= 8
+                rem -= 1
+            }
+            if src.len() - br.pos < rem {
+                fail train_err("inflate", "truncated stored deflate block")
+            }
+            for i in 0..rem {
+                out.push(src[br.pos + i])
+            }
+            br.pos += rem
+        } else if btype == 1 {
+            if !fixed_ready {
+                fixed_lit = cdc_fixed_lit_table()?
+                fixed_dist = cdc_fixed_dist_table()?
+                fixed_ready = true
+            }
+            cdc_inflate_codes(mut br, src, fixed_lit, fixed_dist, mut out, max_out_bytes)?
+        } else if btype == 2 {
+            let hlit = (cdc_br_read(mut br, src, 5)? + 257).to_u64()
+            let hdist = (cdc_br_read(mut br, src, 5)? + 1).to_u64()
+            let hclen = (cdc_br_read(mut br, src, 4)? + 4).to_u64()
+            if hlit > 286 {
+                fail train_err("inflate", "dynamic deflate HLIT $hlit exceeds 286")
+            }
+            if hdist > 30 {
+                fail train_err("inflate", "dynamic deflate HDIST $hdist exceeds 30")
+            }
+            let cl_lens: Vec<u8> = Vec.with_capacity(19)
+            for _ in 0u64..19 {
+                cl_lens.push(0)
+            }
+            for i in 0..hclen {
+                let v = cdc_br_read(mut br, src, 3)?
+                cl_lens[cdc_codelen_order(i)] = (v & 0xFF).to_u8()
+            }
+            let cl_tbl = cdc_huff_build(cl_lens, 19, false, false)?
+            let total = hlit + hdist
+            let lens: Vec<u8> = Vec.with_capacity(total)
+            while lens.len() < total {
+                let sym = cdc_huff_decode(mut br, src, cl_tbl)?
+                if sym < 16 {
+                    lens.push((sym & 0xFF).to_u8())
+                } else if sym == 16 {
+                    if lens.is_empty() {
+                        fail train_err("inflate", "deflate repeat code 16 with no preceding length")
+                    }
+                    let rep = (cdc_br_read(mut br, src, 2)? + 3).to_u64()
+                    if rep > total - lens.len() {
+                        fail train_err("inflate", "deflate code length table overflow")
+                    }
+                    let prev = lens[lens.len() - 1]
+                    for _ in 0..rep {
+                        lens.push(prev)
+                    }
+                } else if sym == 17 {
+                    let rep = (cdc_br_read(mut br, src, 3)? + 3).to_u64()
+                    if rep > total - lens.len() {
+                        fail train_err("inflate", "deflate code length table overflow")
+                    }
+                    for _ in 0..rep {
+                        lens.push(0)
+                    }
+                } else if sym == 18 {
+                    let rep = (cdc_br_read(mut br, src, 7)? + 11).to_u64()
+                    if rep > total - lens.len() {
+                        fail train_err("inflate", "deflate code length table overflow")
+                    }
+                    for _ in 0..rep {
+                        lens.push(0)
+                    }
+                } else {
+                    fail train_err("inflate", "invalid deflate code-length symbol $sym")
+                }
+            }
+            if lens[256] == 0 {
+                fail train_err("inflate", "dynamic deflate block missing end-of-block symbol 256")
+            }
+            let lit_view = lens.view_of()[0..hlit]
+            let dist_view = lens.view_of()[hlit..total]
+            let lit_tbl = cdc_huff_build(lit_view, hlit, false, true)?
+            let dist_tbl = cdc_huff_build(dist_view, hdist, true, true)?
+            cdc_inflate_codes(mut br, src, lit_tbl, dist_tbl, mut out, max_out_bytes)?
+        } else {
+            fail train_err("inflate", "reserved deflate block type 3")
+        }
+        if bfinal != 0 {
+            break
+        }
+    }
+    cdc_br_align_byte(mut br)
+    let buffered_bytes = (br.bit_cnt / 8).to_u64()
+    let consumed = if buffered_bytes <= br.pos { br.pos - buffered_bytes } else { 0 }
+    (move out, consumed)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (stored, fixed Huffman, and dynamic Huffman)
+/// into a byte vector capped at `max_out_bytes`.
+pub fn inflate_raw(src: [u8], max_out_bytes: u64) -> Vec<u8> fails { TrainError } {
+    let (out, _) = cdc_inflate_raw_with_end(src, max_out_bytes)?
+    out
+}
+
+/// Decompresses an RFC 1950 zlib stream into at most `max_out_bytes`, validating the header
+/// (`CM=8`, `CINFO<=7`, `FCHECK`, no `FDICT`) and trailing big-endian Adler32 checksum.
+pub fn inflate_zlib(src: [u8], max_out_bytes: u64) -> Vec<u8> fails { TrainError } {
+    if src.len() < 6 {
+        fail train_err("zlib", "truncated zlib stream: got ${src.len()} bytes, need >= 6")
+    }
+    let cmf = src[0]
+    let flg = src[1]
+    if (cmf & 0x0F) != 8 {
+        fail train_err("zlib", "unsupported zlib compression method ${cmf & 0x0F} (expected 8)")
+    }
+    if (cmf >> 4) > 7 {
+        fail train_err("zlib", "invalid zlib window size CINFO=${cmf >> 4}")
+    }
+    if ((cmf.to_u32() * 256 + flg.to_u32()) % 31) != 0 {
+        fail train_err("zlib", "invalid zlib header FCHECK")
+    }
+    if (flg & 0x20) != 0 {
+        fail train_err("zlib", "preset zlib dictionary (FDICT) is not supported")
+    }
+    let body = src[2..(src.len() - 4)]
+    let (out, consumed) = cdc_inflate_raw_with_end(body, max_out_bytes)?
+    let adler_pos = 2 + consumed
+    let expected = cdc_read_u32_be(src, adler_pos)
+    let actual = adler32(out)
+    if actual != expected {
+        fail train_err("zlib", "zlib Adler32 mismatch: expected $expected, got $actual")
+    }
+    out
+}
+
+/// Wraps `src` in a valid RFC 1950 zlib stream using uncompressed RFC 1951 stored blocks
+/// (`<= 65535` bytes each) and a trailing big-endian Adler32 checksum.
+pub fn deflate_zlib_stored(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let n_blocks = if n == 0 { 1 } else { ((n - 1) / 65535) + 1 }
+    let out = std.bytes.Bytes.with_capacity(6 + n + n_blocks * 5)
+    // CMF=0x78 (CM=8, CINFO=7), FLG=0x01 (FCHECK valid, FDICT=0, FLEVEL=0).
+    out.push_byte(0x78)
+    out.push_byte(0x01)
+    if n == 0 {
+        out.push_byte(0x01)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0xFFFF)
+    } else {
+        let pos: u64 = 0
+        while pos < n {
+            let rem = n - pos
+            let chunk = if rem < 65535 { rem } else { 65535 }
+            let end = pos + chunk
+            let bfinal: u8 = if end == n { 0x01 } else { 0x00 }
+            let blen = (chunk & 0xFFFF).to_u16()
+            out.push_byte(bfinal)
+            cdc_push_u16_le(mut out, blen)
+            cdc_push_u16_le(mut out, blen ^ 0xFFFF)
+            out.push_bytes(src[pos..end])
+            pos = end
+        }
+    }
+    cdc_push_u32_be(mut out, adler32(src))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// NumPy .npy v1.0 / v2.0 / v3.0
+// ---------------------------------------------------------------------------
+
+/// Parsed NumPy `.npy` header descriptor.
+@derive(Eq, Show)
+pub struct NpyHeader {
+    pub dtype: blood_metal_graph.DType
+    pub shape: Vec<u64>
+    pub fortran_order: bool
+    pub data_offset: u64
+    pub data_bytes: u64
+}
+
+/// Decoded contiguous row-major NumPy `.npy` array.
+@derive(Eq, Show)
+pub struct NpyArray {
+    pub dtype: blood_metal_graph.DType
+    pub shape: Vec<u64>
+    pub data: Vec<u8>
+}
+
+priv fn cdc_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn cdc_npy_skip_ws(hdr: [u8], mut pos: u64) {
+    while pos < hdr.len() && cdc_is_ascii_ws(hdr[pos]) {
+        pos += 1
+    }
+}
+
+priv fn cdc_npy_read_str(hdr: [u8], mut pos: u64) -> str fails { TrainError } {
+    if pos >= hdr.len() {
+        fail train_err("npy", "unexpected EOF reading quoted string in header")
+    }
+    let quote = hdr[pos]
+    if quote != '\'' && quote != '"' {
+        fail train_err("npy", "expected quoted string in header at byte $pos")
+    }
+    pos += 1
+    let buf = std.bytes.Bytes.new()
+    while pos < hdr.len() {
+        let ch = hdr[pos]
+        pos += 1
+        if ch == quote {
+            return try { buf.to_str()? } catch {
+                std.Malformed { .. } => fail train_err("npy", "header string is not valid UTF-8")
+            }
+        }
+        if ch == '\\' {
+            if pos >= hdr.len() {
+                fail train_err("npy", "unterminated escape in header string")
+            }
+            let esc = hdr[pos]
+            pos += 1
+            buf.push_byte(esc)
+        } else {
+            buf.push_byte(ch)
+        }
+    }
+    fail train_err("npy", "unterminated quoted string in header")
+}
+
+priv fn cdc_npy_match_ident(hdr: [u8], mut pos: u64, lit: str) -> bool {
+    if hdr.len() - pos < lit.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if hdr[pos + i] != lit.byte(i) {
+            return false
+        }
+    }
+    pos += lit.len()
+    true
+}
+
+priv fn cdc_npy_descr_to_dtype(descr: str) -> blood_metal_graph.DType fails { TrainError } {
+    if descr.starts_with(">") {
+        fail train_err("npy", "big-endian .npy dtype '$descr' is not supported")
+    }
+    if descr == "<f4" || descr == "=f4" || descr == "f4" { return .F32 }
+    if descr == "<f2" || descr == "=f2" || descr == "f2" { return .F16 }
+    if descr == "|u1" || descr == "=u1" || descr == "<u1" || descr == "u1" || descr == "B" { return .U8 }
+    if descr == "|i1" || descr == "=i1" || descr == "<i1" || descr == "i1" || descr == "b" { return .I8 }
+    if descr == "<i2" || descr == "=i2" || descr == "i2" { return .I16 }
+    if descr == "<u2" || descr == "=u2" || descr == "u2" { return .U16 }
+    if descr == "<i4" || descr == "=i4" || descr == "i4" { return .I32 }
+    if descr == "<u4" || descr == "=u4" || descr == "u4" { return .U32 }
+    if descr == "<i8" || descr == "=i8" || descr == "i8" { return .I64 }
+    if descr == "<u8" || descr == "=u8" || descr == "u8" { return .U64 }
+    if descr == "|b1" || descr == "=b1" || descr == "<b1" || descr == "b1" { return .Bool }
+    fail train_err("npy", "unsupported .npy dtype '$descr'")
+}
+
+priv fn cdc_dtype_to_npy_descr(dtype: blood_metal_graph.DType) -> str fails { TrainError } {
+    match dtype {
+        .F32 => "<f4"
+        .F16 => "<f2"
+        .U8 => "|u1"
+        .I8 => "|i1"
+        .I16 => "<i2"
+        .U16 => "<u2"
+        .I32 => "<i4"
+        .U32 => "<u4"
+        .I64 => "<i8"
+        .U64 => "<u8"
+        .Bool => "|b1"
+        _ => fail train_err("npy", "dtype ${dtype.short_name()} cannot be encoded to .npy")
+    }
+}
+
+/// Parses and validates a NumPy `.npy` v1.0 / v2.0 / v3.0 header from a full file or leading
+/// prefix slice `src` of a file whose total length is `total_file_size`.
+pub fn parse_npy_header(src: [u8], total_file_size: u64) -> NpyHeader fails { TrainError } {
+    if src.len() > total_file_size {
+        fail train_err("npy", "input slice length ${src.len()} exceeds total_file_size $total_file_size")
+    }
+    if src.len() < 10 {
+        fail train_err("npy", "truncated .npy preamble: got ${src.len()} bytes, need >= 10")
+    }
+    if src[0] != 0x93 || src[1] != 'N' || src[2] != 'U' || src[3] != 'M' || src[4] != 'P' || src[5] != 'Y' {
+        fail train_err("npy", "invalid .npy magic bytes")
+    }
+    let major = src[6]
+    let minor = src[7]
+    let hdr_start: u64 = 10
+    let hdr_len: u64 = 0
+    if major == 1 && minor == 0 {
+        hdr_len = cdc_read_u16_le(src, 8).to_u64()
+        hdr_start = 10
+    } else if (major == 2 || major == 3) && minor == 0 {
+        if src.len() < 12 {
+            fail train_err("npy", "truncated .npy v${major}.0 header length")
+        }
+        hdr_len = cdc_read_u32_le(src, 8).to_u64()
+        hdr_start = 12
+    } else {
+        fail train_err("npy", "unsupported .npy version ${major}.${minor}")
+    }
+    let data_offset = cdc_checked_add(hdr_start, hdr_len, "npy", ".npy header length overflow")?
+    if data_offset > src.len() {
+        fail train_err("npy", "truncated .npy header payload: got ${src.len()} bytes, need $data_offset")
+    }
+    let hdr = src[hdr_start..data_offset]
+    let pos: u64 = 0
+    cdc_npy_skip_ws(hdr, mut pos)
+    if pos >= hdr.len() || hdr[pos] != '{' {
+        fail train_err("npy", "expected '{' at start of .npy header dict")
+    }
+    pos += 1
+
+    let seen_descr = false
+    let seen_fortran = false
+    let seen_shape = false
+    let descr = ""
+    let fortran_order = false
+    let shape: Vec<u64> = []
+
+    while true {
+        cdc_npy_skip_ws(hdr, mut pos)
+        if pos >= hdr.len() {
+            fail train_err("npy", "unterminated .npy header dict")
+        }
+        if hdr[pos] == '}' {
+            pos += 1
+            break
+        }
+        let key = cdc_npy_read_str(hdr, mut pos)?
+        cdc_npy_skip_ws(hdr, mut pos)
+        if pos >= hdr.len() || hdr[pos] != ':' {
+            fail train_err("npy", "expected ':' after .npy header key '$key'")
+        }
+        pos += 1
+        cdc_npy_skip_ws(hdr, mut pos)
+
+        if key == "descr" {
+            if seen_descr { fail train_err("npy", "duplicate 'descr' field in .npy header") }
+            seen_descr = true
+            descr = cdc_npy_read_str(hdr, mut pos)?
+        } else if key == "fortran_order" {
+            if seen_fortran { fail train_err("npy", "duplicate 'fortran_order' field in .npy header") }
+            seen_fortran = true
+            if cdc_npy_match_ident(hdr, mut pos, "True") {
+                fortran_order = true
+            } else if cdc_npy_match_ident(hdr, mut pos, "False") {
+                fortran_order = false
+            } else {
+                fail train_err("npy", "expected True or False for 'fortran_order'")
+            }
+        } else if key == "shape" {
+            if seen_shape { fail train_err("npy", "duplicate 'shape' field in .npy header") }
+            seen_shape = true
+            if pos >= hdr.len() || hdr[pos] != '(' {
+                fail train_err("npy", "expected '(' for .npy 'shape' tuple")
+            }
+            pos += 1
+            while true {
+                cdc_npy_skip_ws(hdr, mut pos)
+                if pos >= hdr.len() {
+                    fail train_err("npy", "unterminated .npy 'shape' tuple")
+                }
+                if hdr[pos] == ')' {
+                    pos += 1
+                    break
+                }
+                let start = pos
+                while pos < hdr.len() && hdr[pos] >= '0' && hdr[pos] <= '9' {
+                    pos += 1
+                }
+                if pos == start {
+                    fail train_err("npy", "invalid dimension integer in .npy 'shape' tuple")
+                }
+                let num_s = try { std.bytes.to_str(hdr[start..pos])? } catch {
+                    std.Malformed { .. } => fail train_err("npy", "invalid UTF-8 in .npy shape")
+                }
+                let dim = try { std.num.parse_u64(num_s)? } catch {
+                    std.Malformed { .. } => fail train_err("npy", "invalid .npy shape dimension '$num_s'")
+                    std.Overflow { .. } => fail train_err("npy", ".npy shape dimension '$num_s' overflows u64")
+                }
+                shape.push(dim)
+                cdc_npy_skip_ws(hdr, mut pos)
+                if pos < hdr.len() && hdr[pos] == ',' {
+                    pos += 1
+                } else if pos < hdr.len() && hdr[pos] == ')' {
+                    pos += 1
+                    break
+                } else {
+                    fail train_err("npy", "expected ',' or ')' in .npy 'shape' tuple")
+                }
+            }
+        } else {
+            fail train_err("npy", "unknown .npy header key '$key'")
+        }
+
+        cdc_npy_skip_ws(hdr, mut pos)
+        if pos < hdr.len() && hdr[pos] == ',' {
+            pos += 1
+        } else if pos < hdr.len() && hdr[pos] == '}' {
+            pos += 1
+            break
+        } else {
+            fail train_err("npy", "expected ',' or '}' in .npy header dict")
+        }
+    }
+    cdc_npy_skip_ws(hdr, mut pos)
+    if pos != hdr.len() {
+        fail train_err("npy", "unexpected trailing content in .npy header at byte $pos")
+    }
+    if !seen_descr { fail train_err("npy", "missing 'descr' in .npy header") }
+    if !seen_fortran { fail train_err("npy", "missing 'fortran_order' in .npy header") }
+    if !seen_shape { fail train_err("npy", "missing 'shape' in .npy header") }
+
+    let dtype = cdc_npy_descr_to_dtype(descr)?
+    let numel = cdc_checked_numel(shape, "npy")?
+    let data_bytes = try { dtype.storage_bytes_checked(numel)? } catch {
+        e => fail wrap_graph_err("npy byte size", e)
+    }
+    let data_end = cdc_checked_add(data_offset, data_bytes, "npy", ".npy payload end overflow")?
+    if data_end > total_file_size {
+        fail train_err("npy", "truncated .npy payload: ends at $data_end past file size $total_file_size")
+    }
+    NpyHeader { dtype, shape, fortran_order, data_offset, data_bytes }
+}
+
+/// Decodes a C-contiguous little-endian NumPy `.npy` file from `src`.
+pub fn decode_npy(src: [u8]) -> NpyArray fails { TrainError } {
+    let hdr = parse_npy_header(src, src.len())?
+    if hdr.fortran_order {
+        fail train_err("npy", "fortran_order=True .npy arrays are not supported")
+    }
+    let data = cdc_copy_bytes(src[hdr.data_offset..(hdr.data_offset + hdr.data_bytes)])
+    NpyArray { dtype: hdr.dtype, shape: hdr.shape, data }
+}
+
+/// Encodes a contiguous little-endian tensor into a 64-byte-aligned NumPy `.npy` v1.0 (or
+/// v2.0 when the header exceeds 65535 bytes) byte vector.
+pub fn encode_npy(
+    dtype: blood_metal_graph.DType,
+    shape: [u64],
+    data: [u8],
+) -> Vec<u8> fails { TrainError } {
+    let descr = cdc_dtype_to_npy_descr(dtype)?
+    let numel = cdc_checked_numel(shape, "npy")?
+    let expected = try { dtype.storage_bytes_checked(numel)? } catch {
+        e => fail wrap_graph_err("encode_npy byte size", e)
+    }
+    if data.len() != expected {
+        fail train_err("npy", "encode_npy data length ${data.len()} != expected $expected bytes")
+    }
+    let dict = std.bytes.Bytes.with_capacity(64 + shape.len() * 8)
+    dict.push_str("{'descr': '")
+    dict.push_str(descr)
+    dict.push_str("', 'fortran_order': False, 'shape': (")
+    for i in 0..shape.len() {
+        if i > 0 {
+            dict.push_str(", ")
+        }
+        dict.push_u64(shape[i])
+    }
+    if shape.len() == 1 {
+        dict.push_byte(',')
+    }
+    dict.push_str("), }")
+
+    let unpadded = dict.len() + 1
+    let use_v2 = false
+    let preamble: u64 = 10
+    let rem1 = (preamble + unpadded) % 64
+    let pad1: u64 = if rem1 == 0 { 0 } else { 64 - rem1 }
+    if unpadded + pad1 > 65535 {
+        use_v2 = true
+        preamble = 12
+    }
+    let rem = (preamble + unpadded) % 64
+    let pad: u64 = if rem == 0 { 0 } else { 64 - rem }
+    let hdr_len = unpadded + pad
+    if hdr_len > std.u32.MAX.to_u64() {
+        fail train_err("npy", "encode_npy header length exceeds u32 maximum")
+    }
+    for _ in 0..pad {
+        dict.push_byte(' ')
+    }
+    dict.push_byte('\n')
+
+    let out = std.bytes.Bytes.with_capacity(preamble + hdr_len + data.len())
+    out.push_byte(0x93)
+    out.push_str("NUMPY")
+    if use_v2 {
+        out.push_byte(2)
+        out.push_byte(0)
+        cdc_push_u32_le(mut out, (hdr_len & 0xFFFF_FFFF).to_u32())
+    } else {
+        out.push_byte(1)
+        out.push_byte(0)
+        cdc_push_u16_le(mut out, (hdr_len & 0xFFFF).to_u16())
+    }
+    out.push_bytes(dict)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// ZIP / .npz
+// ---------------------------------------------------------------------------
+
+/// Central Directory descriptor for one entry inside a ZIP archive.
+@derive(Eq, Show)
+pub struct ZipEntryInfo {
+    pub name: str
+    pub method: u16
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub crc32: u32
+    pub local_header_offset: u64
+}
+
+/// Lists all entries in a standard (non-ZIP64, single-disk) ZIP archive `src` by locating the
+/// End of Central Directory record and parsing the Central Directory.
+pub fn list_zip_entries(src: [u8]) -> Vec<ZipEntryInfo> fails { TrainError } {
+    if src.len() < 22 {
+        fail train_err("zip", "archive too small for EOCD: got ${src.len()} bytes, need >= 22")
+    }
+    let min_pos: u64 = if src.len() > CDC_ZIP_MAX_EOCD_SCAN { src.len() - CDC_ZIP_MAX_EOCD_SCAN } else { 0 }
+    let found = false
+    let eocd: u64 = 0
+    let p = src.len() - 22
+    while true {
+        if cdc_read_u32_le(src, p) == 0x0605_4b50 {
+            let comm_len = cdc_read_u16_le(src, p + 20).to_u64()
+            if p + 22 + comm_len == src.len() {
+                found = true
+                eocd = p
+                break
+            }
+        }
+        if p == min_pos {
+            break
+        }
+        p -= 1
+    }
+    if !found {
+        fail train_err("zip", "could not locate ZIP End of Central Directory signature")
+    }
+    let disk_no = cdc_read_u16_le(src, eocd + 4)
+    let cd_disk = cdc_read_u16_le(src, eocd + 6)
+    let disk_entries = cdc_read_u16_le(src, eocd + 8)
+    let total_entries = cdc_read_u16_le(src, eocd + 10)
+    let cd_size = cdc_read_u32_le(src, eocd + 12).to_u64()
+    let cd_off = cdc_read_u32_le(src, eocd + 16).to_u64()
+
+    if disk_no == 0xFFFF || cd_disk == 0xFFFF || disk_entries == 0xFFFF || total_entries == 0xFFFF
+        || cd_size == 0xFFFF_FFFF || cd_off == 0xFFFF_FFFF
+    {
+        fail train_err("zip", "ZIP64 archives are not supported")
+    }
+    if disk_no != 0 || cd_disk != 0 || disk_entries != total_entries {
+        fail train_err("zip", "multi-disk ZIP archives are not supported")
+    }
+    let cd_end = cdc_checked_add(cd_off, cd_size, "zip", "ZIP central directory bounds overflow")?
+    if cd_end > eocd {
+        fail train_err("zip", "ZIP central directory [$cd_off..$cd_end) extends past EOCD at $eocd")
+    }
+
+    let entries: Vec<ZipEntryInfo> = Vec.with_capacity(total_entries.to_u64())
+    let seen_names: Set<str> = Set.new()
+    let seen_offsets: Set<u64> = Set.new()
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(total_entries.to_u64())
+    let cur = cd_off
+    for idx in 0..total_entries.to_u64() {
+        if cd_end - cur < 46 {
+            fail train_err("zip", "truncated central directory header at entry $idx")
+        }
+        if cdc_read_u32_le(src, cur) != 0x0201_4b50 {
+            fail train_err("zip", "invalid central directory signature at entry $idx")
+        }
+        let flags = cdc_read_u16_le(src, cur + 8)
+        if (flags & 1) != 0 {
+            fail train_err("zip", "encrypted ZIP entries are not supported (entry $idx)")
+        }
+        let method = cdc_read_u16_le(src, cur + 10)
+        let entry_crc = cdc_read_u32_le(src, cur + 16)
+        let comp_sz = cdc_read_u32_le(src, cur + 20).to_u64()
+        let uncomp_sz = cdc_read_u32_le(src, cur + 24).to_u64()
+        let name_len = cdc_read_u16_le(src, cur + 28).to_u64()
+        let extra_len = cdc_read_u16_le(src, cur + 30).to_u64()
+        let comm_len = cdc_read_u16_le(src, cur + 32).to_u64()
+        let loc_off = cdc_read_u32_le(src, cur + 42).to_u64()
+
+        if comp_sz == 0xFFFF_FFFF || uncomp_sz == 0xFFFF_FFFF || loc_off == 0xFFFF_FFFF {
+            fail train_err("zip", "ZIP64 entry sizes/offsets are not supported (entry $idx)")
+        }
+        let var_len = name_len + extra_len + comm_len
+        if cd_end - cur < 46 + var_len {
+            fail train_err("zip", "truncated central directory metadata at entry $idx")
+        }
+        let name = try { std.bytes.to_str(src[(cur + 46)..(cur + 46 + name_len)])? } catch {
+            std.Malformed { .. } => fail train_err("zip", "entry $idx filename is not valid UTF-8")
+        }
+        if !seen_names.insert(name.clone()) {
+            fail train_err("zip", "duplicate ZIP entry name '$name'")
+        }
+        if !seen_offsets.insert(loc_off) {
+            fail train_err("zip", "duplicate ZIP local header offset $loc_off for entry '$name'")
+        }
+        if loc_off > cd_off || cd_off - loc_off < 30 {
+            fail train_err("zip", "entry '$name' local header at $loc_off extends into central directory at $cd_off")
+        }
+        let l_name = cdc_read_u16_le(src, loc_off + 26).to_u64()
+        let l_extra = cdc_read_u16_le(src, loc_off + 28).to_u64()
+        let data_start = cdc_checked_add(loc_off + 30, l_name + l_extra, "zip", "local header offset overflow")?
+        let data_end = cdc_checked_add(data_start, comp_sz, "zip", "compressed entry range overflow")?
+        if data_end > cd_off {
+            fail train_err("zip", "entry '$name' data extends past central directory at $cd_off")
+        }
+        ranges.push((loc_off, data_end))
+        entries.push(ZipEntryInfo {
+            name
+            method
+            compressed_size: comp_sz
+            uncompressed_size: uncomp_sz
+            crc32: entry_crc
+            local_header_offset: loc_off
+        })
+        cur += 46 + var_len
+    }
+    if ranges.len() >= 2 {
+        cdc_sort_ranges(mut ranges)
+        for i in 1..ranges.len() {
+            if ranges[i].0 < ranges[i - 1].1 {
+                fail train_err("zip", "overlapping ZIP local entry ranges [${ranges[i - 1].0}, ${ranges[i - 1].1}) and [${ranges[i].0}, ${ranges[i].1})")
+            }
+        }
+    }
+    entries
+}
+
+/// Extracts and CRC32-verifies one `entry` from ZIP archive `src`, supporting `STORE` (`0`)
+/// and `DEFLATE` (`8`), rejecting outputs exceeding `max_out_bytes`.
+pub fn read_zip_entry(
+    src: [u8],
+    entry: ZipEntryInfo,
+    max_out_bytes: u64,
+) -> Vec<u8> fails { TrainError } {
+    if entry.uncompressed_size > max_out_bytes {
+        fail train_err("zip", "entry '${entry.name}' uncompressed size ${entry.uncompressed_size} exceeds limit $max_out_bytes")
+    }
+    let off = entry.local_header_offset
+    if off > src.len() || src.len() - off < 30 {
+        fail train_err("zip", "entry '${entry.name}' local header truncated at offset $off")
+    }
+    if cdc_read_u32_le(src, off) != 0x0403_4b50 {
+        fail train_err("zip", "entry '${entry.name}' invalid local file header signature")
+    }
+    let l_flags = cdc_read_u16_le(src, off + 6)
+    if (l_flags & 1) != 0 {
+        fail train_err("zip", "entry '${entry.name}' is encrypted")
+    }
+    let l_method = cdc_read_u16_le(src, off + 8)
+    let l_crc = cdc_read_u32_le(src, off + 14)
+    let l_comp = cdc_read_u32_le(src, off + 18).to_u64()
+    let l_uncomp = cdc_read_u32_le(src, off + 22).to_u64()
+    let l_name = cdc_read_u16_le(src, off + 26).to_u64()
+    let l_extra = cdc_read_u16_le(src, off + 28).to_u64()
+    let data_start = cdc_checked_add(off + 30, l_name + l_extra, "zip", "local header offset overflow")?
+    let data_end = cdc_checked_add(data_start, entry.compressed_size, "zip", "compressed entry range overflow")?
+    if data_end > src.len() {
+        fail train_err("zip", "entry '${entry.name}' data extends past end of archive")
+    }
+    if l_method != entry.method {
+        fail train_err("zip", "entry '${entry.name}' local header method $l_method != central directory method ${entry.method}")
+    }
+    if l_name != entry.name.len() {
+        fail train_err("zip", "entry '${entry.name}' local header filename length mismatch")
+    }
+    for ni in 0..l_name {
+        if src[off + 30 + ni] != entry.name.byte(ni) {
+            fail train_err("zip", "entry '${entry.name}' local header filename mismatch")
+        }
+    }
+    if (l_flags & 0x0008) == 0 {
+        if l_crc != entry.crc32 {
+            fail train_err("zip", "entry '${entry.name}' local header CRC32 mismatch")
+        }
+        // NumPy `savez_compressed` sets `0xFFFFFFFF` sentinels in LFH with a ZIP64 extra field (0x0001).
+        if l_uncomp == 0xFFFF_FFFF || l_comp == 0xFFFF_FFFF {
+            let ex_pos = off + 30 + l_name
+            let found_z64 = false
+            while data_start - ex_pos >= 4 {
+                let eid = cdc_read_u16_le(src, ex_pos)
+                let esz = cdc_read_u16_le(src, ex_pos + 2).to_u64()
+                ex_pos += 4
+                if data_start - ex_pos < esz {
+                    break
+                }
+                if eid == 0x0001 {
+                    let zpos = ex_pos
+                    let zend = ex_pos + esz
+                    if l_uncomp == 0xFFFF_FFFF {
+                        if zend - zpos < 8 {
+                            fail train_err("zip", "entry '${entry.name}' truncated ZIP64 local extra field")
+                        }
+                        l_uncomp = cdc_read_u64_le(src, zpos)
+                        zpos += 8
+                    }
+                    if l_comp == 0xFFFF_FFFF {
+                        if zend - zpos < 8 {
+                            fail train_err("zip", "entry '${entry.name}' truncated ZIP64 local extra field")
+                        }
+                        l_comp = cdc_read_u64_le(src, zpos)
+                        zpos += 8
+                    }
+                    found_z64 = true
+                    break
+                }
+                ex_pos += esz
+            }
+            if !found_z64 {
+                fail train_err("zip", "entry '${entry.name}' local header uses ZIP64 sentinel without ZIP64 extra field")
+            }
+        }
+        if l_comp != entry.compressed_size || l_uncomp != entry.uncompressed_size {
+            fail train_err("zip", "entry '${entry.name}' local header size mismatch")
+        }
+    }
+    let comp = src[data_start..data_end]
+    let raw: Vec<u8> = if entry.method == 0 {
+        if entry.compressed_size != entry.uncompressed_size {
+            fail train_err("zip", "stored entry '${entry.name}' compressed/uncompressed size mismatch")
+        }
+        cdc_copy_bytes(comp)
+    } else if entry.method == 8 {
+        let dec = inflate_raw(comp, entry.uncompressed_size)?
+        if dec.len() != entry.uncompressed_size {
+            fail train_err("zip", "deflated entry '${entry.name}' length ${dec.len()} != declared ${entry.uncompressed_size}")
+        }
+        dec
+    } else {
+        fail train_err("zip", "entry '${entry.name}' uses unsupported ZIP method ${entry.method}")
+    }
+    let actual_crc = crc32(raw)
+    if actual_crc != entry.crc32 {
+        fail train_err("zip", "entry '${entry.name}' CRC32 mismatch: expected ${entry.crc32}, got $actual_crc")
+    }
+    raw
+}
+
+/// Decodes all `*.npy` entries inside a NumPy `.npz` archive `src`, stripping the trailing
+/// `.npy` suffix from each map key (e.g. `depth_m.npy` -> `"depth_m"`).
+pub fn decode_npz(src: [u8], max_entry_bytes: u64) -> Map<str, NpyArray> fails { TrainError } {
+    let entries = list_zip_entries(src)?
+    let out: Map<str, NpyArray> = Map.new()
+    let total_decoded: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.name.ends_with(".npy") {
+            continue
+        }
+        let rem = if max_entry_bytes >= total_decoded { max_entry_bytes - total_decoded } else { 0 }
+        let raw = read_zip_entry(src, e, rem)?
+        total_decoded += raw.len()
+        let arr = decode_npy(raw)?
+        let stem: view str = e.name[0..(e.name.len() - 4)]
+        let key = stem.to_owned()
+        out.insert(move key, move arr)
+    }
+    out
+}
+
+/// Writes a minimal valid uncompressed (`STORE`, method `0`) ZIP archive containing `entries`.
+pub fn write_zip_stored(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { TrainError } {
+    if entries.len() >= 0xFFFF {
+        fail train_err("zip", "write_zip_stored supports fewer than 65535 entries")
+    }
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = Vec.with_capacity(entries.len())
+    let crcs: Vec<u32> = Vec.with_capacity(entries.len())
+    let seen_names: Set<str> = Set.new()
+
+    for i in 0..entries.len() {
+        let name = entries[i].0
+        let data = entries[i].1
+        if !seen_names.insert(name.clone()) {
+            fail train_err("zip", "write_zip_stored duplicate entry name '$name'")
+        }
+        if name.len() > 0xFFFF {
+            fail train_err("zip", "entry name length exceeds 65535 bytes")
+        }
+        if data.len() >= 0xFFFF_FFFF {
+            fail train_err("zip", "entry '$name' exceeds non-ZIP64 4 GiB limit")
+        }
+        if out.len() >= 0xFFFF_FFFF {
+            fail train_err("zip", "ZIP archive exceeds non-ZIP64 4 GiB limit")
+        }
+        let loc_off = (out.len() & 0xFFFF_FFFF).to_u32()
+        let crc = crc32(data)
+        let sz = (data.len() & 0xFFFF_FFFF).to_u32()
+        let nlen = (name.len() & 0xFFFF).to_u16()
+        offsets.push(loc_off)
+        crcs.push(crc)
+
+        cdc_push_u32_le(mut out, 0x0403_4b50)
+        cdc_push_u16_le(mut out, 20)
+        cdc_push_u16_le(mut out, 0x0800)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u32_le(mut out, crc)
+        cdc_push_u32_le(mut out, sz)
+        cdc_push_u32_le(mut out, sz)
+        cdc_push_u16_le(mut out, nlen)
+        cdc_push_u16_le(mut out, 0)
+        out.push_str(name)
+        out.push_bytes(data)
+    }
+
+    if out.len() >= 0xFFFF_FFFF {
+        fail train_err("zip", "ZIP central directory offset exceeds non-ZIP64 4 GiB limit")
+    }
+    let cd_start = out.len()
+    for i in 0..entries.len() {
+        let name = entries[i].0
+        let data = entries[i].1
+        let sz = (data.len() & 0xFFFF_FFFF).to_u32()
+        let nlen = (name.len() & 0xFFFF).to_u16()
+        cdc_push_u32_le(mut out, 0x0201_4b50)
+        cdc_push_u16_le(mut out, 20)
+        cdc_push_u16_le(mut out, 20)
+        cdc_push_u16_le(mut out, 0x0800)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u32_le(mut out, crcs[i])
+        cdc_push_u32_le(mut out, sz)
+        cdc_push_u32_le(mut out, sz)
+        cdc_push_u16_le(mut out, nlen)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u16_le(mut out, 0)
+        cdc_push_u32_le(mut out, 0)
+        cdc_push_u32_le(mut out, offsets[i])
+        out.push_str(name)
+    }
+    let cd_size = out.len() - cd_start
+    if cd_size >= 0xFFFF_FFFF {
+        fail train_err("zip", "ZIP central directory size exceeds non-ZIP64 4 GiB limit")
+    }
+    let cnt = (entries.len() & 0xFFFF).to_u16()
+    cdc_push_u32_le(mut out, 0x0605_4b50)
+    cdc_push_u16_le(mut out, 0)
+    cdc_push_u16_le(mut out, 0)
+    cdc_push_u16_le(mut out, cnt)
+    cdc_push_u16_le(mut out, cnt)
+    cdc_push_u32_le(mut out, (cd_size & 0xFFFF_FFFF).to_u32())
+    cdc_push_u32_le(mut out, (cd_start & 0xFFFF_FFFF).to_u32())
+    cdc_push_u16_le(mut out, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// PNG (RFC 2083)
+// ---------------------------------------------------------------------------
+
+/// Decoded non-interlaced PNG image stored in row-major interleaved `[H, W, C]` order.
+///
+/// For `bit_depth == 16`, samples are byte-swapped from PNG big-endian to little-endian `u16`
+/// so `data` matches host little-endian layout and `DType.U16` directly.
+@derive(Eq, Show)
+pub struct PngImage {
+    pub width: u32
+    pub height: u32
+    pub channels: u8
+    pub bit_depth: u8
+    pub data: Vec<u8>
+}
+
+priv fn cdc_is_tag(src: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    src[at] == a && src[at + 1] == b && src[at + 2] == c && src[at + 3] == d
+}
+
+priv fn cdc_paeth(a: u8, b: u8, c: u8) -> u32 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a.to_u32()
+    } else if pb <= pc {
+        b.to_u32()
+    } else {
+        c.to_u32()
+    }
+}
+
+priv fn cdc_write_png_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    cdc_push_u32_be(mut out, (data.len() & 0xFFFF_FFFF).to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4 + data.len())
+    crc_buf.push_str(tag)
+    crc_buf.push_bytes(data)
+    let c = crc32(crc_buf)
+    out.push_bytes(crc_buf)
+    cdc_push_u32_be(mut out, c)
+}
+
+/// Decodes a non-interlaced 8-bit or 16-bit PNG image (`Gray`, `RGB`, `Palette`, `GrayAlpha`,
+/// `RGBA`), validating CRCs for `IHDR`/`PLTE`/`IDAT`/`IEND`, concatenating `IDAT` chunks,
+/// reversing all 5 scanline filters, and enforcing `max_bytes` on the decoded pixel buffer.
+pub fn decode_png(src: [u8], max_bytes: u64) -> PngImage fails { TrainError } {
+    if src.len() < 8 {
+        fail train_err("png", "truncated PNG signature")
+    }
+    if src[0] != 137 || src[1] != 80 || src[2] != 78 || src[3] != 71
+        || src[4] != 13 || src[5] != 10 || src[6] != 26 || src[7] != 10
+    {
+        fail train_err("png", "invalid PNG signature")
+    }
+
+    let seen_ihdr = false
+    let seen_plte = false
+    let seen_idat = false
+    let idat_ended = false
+    let seen_iend = false
+    let width: u32 = 0
+    let height: u32 = 0
+    let bit_depth: u8 = 0
+    let color_type: u8 = 0
+    let raw_ch: u8 = 0
+    let out_ch: u8 = 0
+    let plte: Vec<u8> = []
+    let idat = std.bytes.Bytes.new()
+
+    let pos: u64 = 8
+    while pos < src.len() {
+        if src.len() - pos < 12 {
+            fail train_err("png", "truncated PNG chunk header at byte $pos")
+        }
+        let clen = cdc_read_u32_be(src, pos).to_u64()
+        if clen > CDC_PNG_MAX_U31 {
+            fail train_err("png", "PNG chunk length $clen exceeds 0x7FFF_FFFF at byte $pos")
+        }
+        if src.len() - (pos + 12) < clen {
+            fail train_err("png", "truncated PNG chunk payload at byte $pos")
+        }
+        let is_ihdr = cdc_is_tag(src, pos + 4, 'I', 'H', 'D', 'R')
+        let is_plte = cdc_is_tag(src, pos + 4, 'P', 'L', 'T', 'E')
+        let is_idat = cdc_is_tag(src, pos + 4, 'I', 'D', 'A', 'T')
+        let is_iend = cdc_is_tag(src, pos + 4, 'I', 'E', 'N', 'D')
+        if !is_ihdr && !is_plte && !is_idat && !is_iend && (src[pos + 4] & 0x20) == 0 {
+            fail train_err("png", "unsupported critical PNG chunk at byte $pos")
+        }
+
+        if is_ihdr || is_plte || is_idat || is_iend {
+            let crc_got = cdc_read_u32_be(src, pos + 8 + clen)
+            let crc_exp = crc32(src[(pos + 4)..(pos + 8 + clen)])
+            if crc_got != crc_exp {
+                fail train_err("png", "PNG chunk CRC32 mismatch at byte $pos")
+            }
+        }
+        let cdata = src[(pos + 8)..(pos + 8 + clen)]
+
+        if is_ihdr {
+            if seen_ihdr || pos != 8 {
+                fail train_err("png", "IHDR must be the unique first PNG chunk")
+            }
+            if clen != 13 {
+                fail train_err("png", "invalid IHDR length $clen (expected 13)")
+            }
+            width = cdc_read_u32_be(cdata, 0)
+            height = cdc_read_u32_be(cdata, 4)
+            bit_depth = cdata[8]
+            color_type = cdata[9]
+            let compression = cdata[10]
+            let filter_method = cdata[11]
+            let interlace = cdata[12]
+            if width == 0 || height == 0 || width > 0x7FFF_FFFF || height > 0x7FFF_FFFF {
+                fail train_err("png", "PNG dimensions must be in 1..=2147483647 (got ${width}x${height})")
+            }
+            if compression != 0 {
+                fail train_err("png", "unsupported PNG compression method $compression")
+            }
+            if filter_method != 0 {
+                fail train_err("png", "unsupported PNG filter method $filter_method")
+            }
+            if interlace != 0 {
+                fail train_err("png", "interlaced PNG images are not supported (interlace=$interlace)")
+            }
+            if color_type == 0 && (bit_depth == 8 || bit_depth == 16) {
+                raw_ch = 1
+                out_ch = 1
+            } else if color_type == 2 && (bit_depth == 8 || bit_depth == 16) {
+                raw_ch = 3
+                out_ch = 3
+            } else if color_type == 3 && bit_depth == 8 {
+                raw_ch = 1
+                out_ch = 3
+            } else if color_type == 4 && (bit_depth == 8 || bit_depth == 16) {
+                raw_ch = 2
+                out_ch = 2
+            } else if color_type == 6 && (bit_depth == 8 || bit_depth == 16) {
+                raw_ch = 4
+                out_ch = 4
+            } else {
+                fail train_err("png", "unsupported PNG color_type=$color_type bit_depth=$bit_depth")
+            }
+            seen_ihdr = true
+        } else {
+            if !seen_ihdr {
+                fail train_err("png", "PNG chunk encountered before IHDR")
+            }
+            if seen_idat && !is_idat {
+                idat_ended = true
+            }
+            if is_plte {
+                if color_type == 0 || color_type == 4 {
+                    fail train_err("png", "PLTE chunk is forbidden for grayscale PNG color_type=$color_type")
+                }
+                if seen_plte || seen_idat {
+                    fail train_err("png", "invalid PLTE chunk placement")
+                }
+                if clen < 3 || clen > 768 || (clen % 3) != 0 {
+                    fail train_err("png", "invalid PLTE chunk length $clen")
+                }
+                plte = cdc_copy_bytes(cdata)
+                seen_plte = true
+            } else if is_idat {
+                if idat_ended {
+                    fail train_err("png", "non-consecutive IDAT chunks in PNG")
+                }
+                idat.push_bytes(cdata)
+                seen_idat = true
+            } else if is_iend {
+                if clen != 0 {
+                    fail train_err("png", "invalid non-empty IEND chunk")
+                }
+                seen_iend = true
+                break
+            }
+        }
+        pos += 12 + clen
+    }
+
+    if !seen_ihdr { fail train_err("png", "missing IHDR chunk") }
+    if !seen_idat { fail train_err("png", "missing IDAT chunk") }
+    if !seen_iend { fail train_err("png", "missing IEND chunk") }
+    if color_type == 3 && !seen_plte {
+        fail train_err("png", "indexed-color PNG is missing PLTE chunk")
+    }
+
+    let bps: u64 = (bit_depth / 8).to_u64()
+    let bpp: u64 = raw_ch.to_u64() * bps
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let stride = cdc_checked_mul(w64, bpp, "png", "PNG scanline stride overflow")?
+    let raw_row_len = cdc_checked_add(stride, 1, "png", "PNG scanline size overflow")?
+    let expected_inflated = cdc_checked_mul(h64, raw_row_len, "png", "PNG inflated size overflow")?
+    let pixels = cdc_checked_mul(w64, h64, "png", "PNG pixel count overflow")?
+    let out_bytes = cdc_checked_mul(pixels, out_ch.to_u64() * bps, "png", "PNG output size overflow")?
+    if out_bytes > max_bytes {
+        fail train_err("png", "decoded PNG size $out_bytes exceeds max_bytes $max_bytes")
+    }
+
+    let inflated = inflate_zlib(idat, expected_inflated)?
+    if inflated.len() != expected_inflated {
+        fail train_err("png", "inflated PNG payload ${inflated.len()} != expected $expected_inflated bytes")
+    }
+
+    let recon_len = h64 * stride
+    let recon: Vec<u8> = Vec.with_capacity(recon_len)
+    for y in 0..h64 {
+        let in_base = y * raw_row_len
+        let ftype = inflated[in_base]
+        let row_src = in_base + 1
+        let row_dst = y * stride
+        if ftype == 0 {
+            for x in 0..stride {
+                recon.push(inflated[row_src + x])
+            }
+        } else if ftype == 1 {
+            for x in 0..stride {
+                let a: u32 = if x >= bpp { recon[row_dst + x - bpp].to_u32() } else { 0 }
+                recon.push(((inflated[row_src + x].to_u32() + a) & 0xFF).to_u8())
+            }
+        } else if ftype == 2 {
+            for x in 0..stride {
+                let b: u32 = if y > 0 { recon[row_dst + x - stride].to_u32() } else { 0 }
+                recon.push(((inflated[row_src + x].to_u32() + b) & 0xFF).to_u8())
+            }
+        } else if ftype == 3 {
+            for x in 0..stride {
+                let a: u32 = if x >= bpp { recon[row_dst + x - bpp].to_u32() } else { 0 }
+                let b: u32 = if y > 0 { recon[row_dst + x - stride].to_u32() } else { 0 }
+                recon.push(((inflated[row_src + x].to_u32() + ((a + b) >> 1)) & 0xFF).to_u8())
+            }
+        } else if ftype == 4 {
+            for x in 0..stride {
+                let a: u8 = if x >= bpp { recon[row_dst + x - bpp] } else { 0 }
+                let b: u8 = if y > 0 { recon[row_dst + x - stride] } else { 0 }
+                let c: u8 = if x >= bpp && y > 0 { recon[row_dst + x - stride - bpp] } else { 0 }
+                recon.push(((inflated[row_src + x].to_u32() + cdc_paeth(a, b, c)) & 0xFF).to_u8())
+            }
+        } else {
+            fail train_err("png", "invalid PNG scanline filter type $ftype at row $y")
+        }
+    }
+
+    if color_type == 3 {
+        let rgb = std.bytes.Bytes.with_capacity(out_bytes)
+        let n_entries = plte.len() / 3
+        for i in 0..recon.len() {
+            let idx = recon[i].to_u64()
+            if idx >= n_entries {
+                fail train_err("png", "PNG palette index $idx out of bounds (palette has $n_entries entries)")
+            }
+            let base = idx * 3
+            rgb.push_byte(plte[base])
+            rgb.push_byte(plte[base + 1])
+            rgb.push_byte(plte[base + 2])
+        }
+        return PngImage {
+            width
+            height
+            channels: 3
+            bit_depth: 8
+            data: std.bytes.Bytes.into_vec(move rgb)
+        }
+    }
+    if bit_depth == 16 {
+        let i: u64 = 0
+        while i + 1 < recon.len() {
+            let hi = recon[i]
+            let lo = recon[i + 1]
+            recon[i] = lo
+            recon[i + 1] = hi
+            i += 2
+        }
+    }
+    PngImage { width, height, channels: out_ch, bit_depth, data: recon }
+}
+
+/// Encodes an 8-bit row-major interleaved `[H, W, C]` image (`channels` in `1..=4`) into a
+/// valid lossless PNG using stored zlib blocks and filter type `0`.
+pub fn encode_png(width: u32, height: u32, channels: u8, data_u8: [u8]) -> Vec<u8> fails { TrainError } {
+    if width == 0 || height == 0 || width > 0x7FFF_FFFF || height > 0x7FFF_FFFF {
+        fail train_err("png", "encode_png dimensions must be in 1..=2147483647 (got ${width}x${height})")
+    }
+    let color_type: u8 = match channels {
+        1 => 0
+        2 => 4
+        3 => 2
+        4 => 6
+        _ => fail train_err("png", "encode_png requires 1, 2, 3, or 4 channels, got $channels")
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let stride = cdc_checked_mul(w64, channels.to_u64(), "png", "encode_png stride overflow")?
+    let expected = cdc_checked_mul(h64, stride, "png", "encode_png size overflow")?
+    if data_u8.len() != expected {
+        fail train_err("png", "encode_png data length ${data_u8.len()} != expected $expected bytes")
+    }
+    let filtered_cap = cdc_checked_add(expected, h64, "png", "encode_png filtered size overflow")?
+    let filtered = std.bytes.Bytes.with_capacity(filtered_cap)
+    for y in 0..h64 {
+        filtered.push_byte(0)
+        let row_off = y * stride
+        filtered.push_bytes(data_u8[row_off..(row_off + stride)])
+    }
+    let zdata = deflate_zlib_stored(filtered)
+
+    let out = std.bytes.Bytes.with_capacity(64 + zdata.len())
+    out.push_byte(137)
+    out.push_byte(80)
+    out.push_byte(78)
+    out.push_byte(71)
+    out.push_byte(13)
+    out.push_byte(10)
+    out.push_byte(26)
+    out.push_byte(10)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    cdc_push_u32_be(mut ihdr, width)
+    cdc_push_u32_be(mut ihdr, height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    cdc_write_png_chunk(mut out, "IHDR", ihdr)
+    let zoff: u64 = 0
+    while zoff < zdata.len() {
+        let rem = zdata.len() - zoff
+        let chunk_len = if rem < CDC_PNG_MAX_U31 { rem } else { CDC_PNG_MAX_U31 }
+        cdc_write_png_chunk(mut out, "IDAT", zdata[zoff..(zoff + chunk_len)])
+        zoff += chunk_len
+    }
+    let empty: Vec<u8> = []
+    cdc_write_png_chunk(mut out, "IEND", empty)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Converts `img` to normalized `f32` values in `[0.0, 1.0]` in `[H, W, C]` layout.
+pub fn PngImage.to_f32_hwc(img: PngImage) -> Vec<f32> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let c = img.channels.to_u64()
+    if w == 0 || h == 0 || c == 0 {
+        return []
+    }
+    let bps: u64 = if img.bit_depth == 16 { 2 } else { 1 }
+    let n_opt: Option<u64> = try {
+        let hw = std.u64.checked_mul(h, w)?
+        let hwc = std.u64.checked_mul(hw, c)?
+        let _ = std.u64.checked_mul(hwc, bps)?
+        .Some(hwc)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+    let .Some(total) = n_opt else { return [] }
+    if img.data.len() < total * bps {
+        return []
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    if img.bit_depth == 16 {
+        let inv: f32 = 1.0 / 65535.0
+        for i in 0..total {
+            out.push(cdc_read_u16_le(img.data, i * 2).to_f32() * inv)
+        }
+    } else {
+        let inv: f32 = 1.0 / 255.0
+        for i in 0..total {
+            out.push(img.data[i].to_f32() * inv)
+        }
+    }
+    out
+}
+
+/// Converts `img` to normalized `f32` values in `[0.0, 1.0]` in `[C, H, W]` layout.
+pub fn PngImage.to_f32_chw(img: PngImage) -> Vec<f32> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let c = img.channels.to_u64()
+    if w == 0 || h == 0 || c == 0 {
+        return []
+    }
+    let bps: u64 = if img.bit_depth == 16 { 2 } else { 1 }
+    let n_opt: Option<u64> = try {
+        let hw = std.u64.checked_mul(h, w)?
+        let hwc = std.u64.checked_mul(hw, c)?
+        let _ = std.u64.checked_mul(hwc, bps)?
+        .Some(hwc)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+    let .Some(total) = n_opt else { return [] }
+    if img.data.len() < total * bps {
+        return []
+    }
+    let hw = h * w
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for _ in 0..total {
+        out.push(0.0)
+    }
+    if img.bit_depth == 16 {
+        let inv: f32 = 1.0 / 65535.0
+        for y in 0..h {
+            for x in 0..w {
+                let pix = y * w + x
+                for ch in 0..c {
+                    let src_off = (pix * c + ch) * 2
+                    out[ch * hw + pix] = cdc_read_u16_le(img.data, src_off).to_f32() * inv
+                }
+            }
+        }
+    } else {
+        let inv: f32 = 1.0 / 255.0
+        for y in 0..h {
+            for x in 0..w {
+                let pix = y * w + x
+                for ch in 0..c {
+                    out[ch * hw + pix] = img.data[pix * c + ch].to_f32() * inv
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,154 @@
+namespace shaders.metal41_complete
+
+// Comprehensive Metal 4.1 & MSL stdlib coverage:
+// - Exact GPUCompiler 32023 `metal_config` `__HAVE_*` macros (including 4.1 removals)
+// - Generic address space (`Generic<T>`, `GenericRef<T>`)
+// - `@persistent`, `@forward_progress_usage`, `@contention_relief`, `@nodiscard`, `@always_inline`, `@maybe_unused`, `@restrict`
+// - `yield_simdgroup`, `critical_section`, 7 `atomic_{wait,notify}*_simdgroup`, `Atomic<bool>`, 2-arg & 3-arg barriers
+// - `texture2d::block_read<2, 1>` + `bc.value<X, Y>()` + `get<I>(bc)`, `read(sampler, coord, offset, lod)`, `filter::bicubic`
+// - `make_filled_matrix`, `make_uniform`, `make_array_ref`, `as_const`, `numeric_limits<f32>::epsilon()`, `assert`
+// - C++17 `*_v` variable templates (`is_device_coherent_v`, `is_execution_simdgroup_v`, `tuple_size_v`, `is_same_v`)
+// - `FunctionHandle`, `IntersectionFunctionHandle`, `mesh.max_primitives`, `simdgroup_matrix::thread_elements()`
+// - `pack_float_to_snorm10a2` / `unpack_snorm10a2_to_float`
+
+#if !defined(__HAVE_GENERIC_ADDRESS_SPACE__) || !defined(__HAVE_PERSISTENT__) || !defined(__HAVE_FORWARD_PROGRESS_USAGE__) || !defined(__HAVE_CONTENTION_RELIEF__) || !defined(__HAVE_YIELD_SIMDGROUP__) || !defined(__HAVE_ATOMIC_WAIT_NOTIFY__) || !defined(__HAVE_CRITICAL_SECTION__) || !defined(__HAVE_TEXTURE_BLOCK_READ__) || !defined(__HAVE_TEXTURE_COORD_OFFSET__) || !defined(__HAVE_TEXTURE_READ_SAMPLER__) || !defined(__HAVE_TUPLE_HELPER_CLASSES__) || !defined(__HAVE_TYPE_TRAIT_IS_DEVICE_COHERENT__) || !defined(__HAVE_BICUBIC_FILTERING__) || !defined(__HAVE_MAKE_FILLED_MATRIX__) || !defined(__HAVE_EXECUTION_UNIT__) || !defined(__HAVE_UTILITY_AS_CONST__)
+#error "Missing expected Metal 4.1 __HAVE_* feature macro"
+#endif
+
+#if defined(__HAVE_RELAXED_ORDER_ATOMIC__)
+#error "__HAVE_RELAXED_ORDER_ATOMIC__ was removed in Metal 4.1 metal_config"
+#endif
+
+pub const BICUBIC_SAMPLER: Sampler = Sampler.new(filter: .Bicubic, address: .ClampToEdge, bias: 0.0)
+pub const BLOCK_SAMPLER: Sampler = Sampler.new(coord: .Pixel, filter: .Nearest, address: .ClampToEdge)
+
+pub struct HalfAndPacked {
+    pub tag: u32
+    pub gain: f16
+    pub bfgain: bf16
+    pub p3: Packed3<f32>
+}
+
+pub struct HandleBox {
+    pub fn_h: FunctionHandle
+    pub isect_h: IntersectionFunctionHandle
+}
+
+pub struct CompleteMeshVert {
+    @position pub clip_pos: Vec4<f32>
+}
+
+@nodiscard
+@always_inline
+priv fn add_via_generic_ptr(mut p: Generic<f32>, delta: f32) -> f32 {
+    p[0] = p[0] + delta
+    p[0]
+}
+
+priv fn scale_via_generic_ref(mut r: GenericRef<f32>, k: f32) {
+    r = r * k
+}
+
+// Live GPU-executed kernel: generic address space, make_filled_matrix, make_uniform, as_const,
+// numeric_limits, traits, snorm10a2 pack/unpack, 2-arg (3.2+) & 3-arg (4.1+) barriers, Atomic<bool>, assert, @restrict.
+@kernel
+@contention_relief(automatic)
+pub fn metal41_generic_and_helpers(
+    @buffer(0) @restrict mut out: Device<Vec4<f32>>,
+    @buffer(1) mut flags: Device<Atomic<bool>>,
+    @buffer(2) mut raw_u32: Device<u32>,
+    @thread_index_in_threadgroup tid: u32,
+) {
+    @threadgroup let scratch: [f32; 4]
+    if tid == 0u {
+        let local_val: f32 = 3.0
+        scratch[0] = 5.0
+        let a = add_via_generic_ptr(mut &local_val, 1.0) // 4.0
+        let b = add_via_generic_ptr(mut &scratch[0], 2.0) // 7.0
+        let tmp: f32 = 10.0
+        scale_via_generic_ref(mut tmp, 2.0) // 20.0
+
+        let m = make_filled_matrix<f32, 2, 2>(2.5)
+        let u = make_uniform(3u)
+        let x: f32 = 1.5
+        let rx = as_const(x)
+        let eps = numeric_limits<f32>::epsilon()
+        let traits_ok = (is_same_v<f32, f32> && is_execution_simdgroup_v<ExecutionSimdgroup> && is_execution_dthreads_v<ExecutionDThreads> && is_execution_dsimdgroups_v<ExecutionDSimdgroups> && !is_device_coherent_v<f32> && tuple_size_v<BlockColor<Vec4<f32>, 2, 1>> == 2) ? 1.0 : 0.0
+        assert(traits_ok > 0.5)
+        assert(eps > 0.0)
+
+        let packed = pack_float_to_snorm10a2(Vec4<f32>(0.5, -0.5, 1.0, 1.0))
+        let unpacked = unpack_snorm10a2_to_float(packed)
+
+        atomic_store_explicit(flags[0], true, .Relaxed)
+        let fv = atomic_load_explicit(flags[0], .Relaxed)
+        let uv: u32 = u
+        raw_u32[0] = fv ? uv : 0u
+
+        let sum_a = a + b + tmp // 31.0
+        out[0] = Vec4<f32>(sum_a, m[0].x + rx, traits_ok, unpacked.x)
+    }
+    threadgroup_barrier(.Threadgroup, .Threadgroup)
+    threadgroup_barrier(.Device | .Threadgroup, .SeqCst, .Threadgroup)
+    simdgroup_barrier(.Threadgroup, .Simdgroup)
+}
+
+// Live GPU-executed kernel: Metal 4.1 texture block_read<2, 1> (value<X, Y>() & get<I>()) + read(sampler, coord, offset, lod).
+@kernel
+pub fn metal41_block_read(
+    @texture(0) tex: Texture2d<f32, Sample>,
+    @buffer(0) mut out: Device<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    if tid != 0u { return }
+    let bc = tex.block_read<2, 1>(BLOCK_SAMPLER, Vec2<i32>(0, 0))
+    let p0 = bc.value<0, 0>()
+    let p1 = get<1>(bc)
+    let p2 = tex.read(BLOCK_SAMPLER, Vec2<i32>(0, 0), Vec2<i32>(2, 0), 0u)
+    let bic = tex.sample(BICUBIC_SAMPLER, Vec2<f32>(0.5, 0.5), level(0.0))
+    out[0] = p0 + p1
+    out[1] = p2
+    out[2] = bic
+}
+
+// Compile-verified Metal 4.1 persistent scheduling, atomic wait/notify, yield_simdgroup, critical_section, handles, array_ref.
+@kernel
+@persistent
+@forward_progress_usage(simdgroup_parallel)
+@contention_relief(none)
+pub fn metal41_persistent_sync(
+    @buffer(0) mut sig: Device<Atomic<u32>>,
+    @buffer(1) mut gate: Device<u32>,
+    @buffer(2) handles: Constant<HandleBox>,
+    @thread_index_in_threadgroup tid: u32,
+) {
+    let arr: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let aref = make_array_ref(arr, 4)
+    let sg: SimdgroupFloat8x8 = make_filled_simdgroup_matrix<f32, 8, 8>(aref[0])
+    let _ = sg.thread_elements()
+    let is_null_h = is_null_function_handle(handles.fn_h)
+    if tid == 0u && !is_null_h {
+        yield_simdgroup(1u)
+        atomic_wait_simdgroup(sig[0], 0u)
+        atomic_wait_explicit_simdgroup(sig[0], 0u, .Acquire, .Device)
+        let _ = atomic_wait_value_simdgroup(sig[0], 0u)
+        let _ = atomic_wait_value_explicit_simdgroup(sig[0], 0u, .Acquire, .Device)
+        let _ = atomic_wait_with_predicate_explicit_simdgroup(sig[0], { cur: u32 => cur > 0u }, .Acquire, .Device)
+        critical_section({ => gate[0] == 0u }, { => { gate[0] = 1u } })
+        atomic_notify_one_simdgroup(sig[0])
+        atomic_notify_all_simdgroup(sig[0])
+    }
+}
+
+@mesh
+pub fn metal41_mesh_props(
+    mut out: Mesh<CompleteMeshVert, Void, 3, 1, Triangle>,
+    @buffer(0) mut counts: Device<u32>,
+    @thread_index_in_threadgroup tid: u32,
+) {
+    if tid == 0u {
+        let _ = out.max_vertices + out.max_primitives + out.indices_per_primitive + out.max_indices
+        out.set_primitive_count(0u)
+    }
+    let _ = counts
+}

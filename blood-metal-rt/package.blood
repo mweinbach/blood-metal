@@ -1,0 +1,12 @@
+Package {
+    name: "blood_metal_rt"
+    version: "0.4.0"
+    ffi: Ffi {
+        symbols: ["bm_*"]
+        macos: Link {
+            c_sources: ["src/metal_shim.m"]
+            c_flags: ["-fno-objc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Metal", "Foundation", "CoreFoundation"]
+        }
+    }
+}

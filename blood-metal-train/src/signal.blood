@@ -1,0 +1,943 @@
+namespace blood_metal_train
+
+priv const SIG_DEG_TO_RAD: f32 = 0.017453292519943295
+priv const SIG_RAD_TO_DEG: f32 = 57.29577951308232
+priv const SIG_INV_12_92: f32 = 1.0 / 12.92
+priv const SIG_INV_1_055: f32 = 1.0 / 1.055
+priv const SIG_SRGB_OFF: f32 = 0.055 / 1.055
+priv const SIG_INV_GAMMA: f32 = 1.0 / 2.4
+priv const SIG_LAB_DELTA3: f32 = 216.0 / 24389.0
+priv const SIG_LAB_THIRD: f32 = 1.0 / 3.0
+priv const SIG_LAB_SLOPE: f32 = 841.0 / 108.0
+priv const SIG_LAB_OFFSET: f32 = 4.0 / 29.0
+priv const SIG_INV_D65_X: f32 = 1.0 / 0.95047
+priv const SIG_INV_D65_Z: f32 = 1.0 / 1.08883
+
+priv fn sig_cast_if(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    dt: blood_metal_graph.DType,
+) -> blood_metal_graph.NodeId {
+    if g.dtype_of(x) == dt { x } else { g.cast(x, dt) }
+}
+
+priv fn sig_const(
+    mut g: blood_metal_graph.Graph,
+    val: f64,
+    dt: blood_metal_graph.DType,
+) -> blood_metal_graph.NodeId {
+    g.const_scalar(blood_metal_graph.encode_scalar_bits(val, dt), dt)
+}
+
+priv fn sig_safe_eps_sq(eps: f32) -> f32 {
+    let e = if eps > 0.0 { eps.to_f64() } else { 1.0e-7 }
+    let e2 = e * e
+    if e2 < 1.0e-24 { 1.0e-24 } else { e2.to_f32() }
+}
+
+priv fn sig_channel(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    ch: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let starts: Vec<u64> = [0, ch, 0, 0]
+    let ends: Vec<u64> = [n, ch + 1, h, w]
+    let steps: Vec<u64> = [1, 1, 1, 1]
+    g.slice(x, starts, ends, steps)
+}
+
+priv fn sig_slice4(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    h0: u64,
+    h1: u64,
+    hs: u64,
+    w0: u64,
+    w1: u64,
+    ws: u64,
+) -> blood_metal_graph.NodeId {
+    let sx = g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let starts: Vec<u64> = [0, 0, h0, w0]
+    let ends: Vec<u64> = [n, c, h1, w1]
+    let steps: Vec<u64> = [1, 1, hs, ws]
+    g.slice(x, starts, ends, steps)
+}
+
+priv fn sig_pow7(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let x2 = g.square(x)
+    let x4 = g.square(x2)
+    let x6 = g.mul(x4, x2)
+    g.mul(x6, x)
+}
+
+priv fn sig_reduce_sum_f32(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let xf = sig_cast_if(mut g, x, .F32)
+    let sh = g.shape_of(xf)
+    if sh.rank() == 0 {
+        return xf
+    }
+    let n = sh.numel()
+    if n == 0 {
+        return g.const_f32(0.0)
+    }
+    let flat = if sh.rank() == 1 { xf } else { g.reshape(xf, blood_metal_graph.Shape.d1(n)) }
+    g.reduce(.Sum, flat, 0, false)
+}
+
+priv fn sig_reduce_mean_f32(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let xf = sig_cast_if(mut g, x, .F32)
+    let sh = g.shape_of(xf)
+    if sh.rank() == 0 {
+        return xf
+    }
+    let n = sh.numel()
+    if n == 0 {
+        return g.const_f32(0.0)
+    }
+    let flat = if sh.rank() == 1 { xf } else { g.reshape(xf, blood_metal_graph.Shape.d1(n)) }
+    g.reduce(.Mean, flat, 0, false)
+}
+
+priv fn sig_srgb_to_linear_f32(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let thresh = g.const_f32(0.04045)
+    let is_lo = g.binary(.Le, x, thresh)
+    let lin_lo = g.scale_bias(x, SIG_INV_12_92, 0.0)
+    let shifted = g.scale_bias(x, SIG_INV_1_055, SIG_SRGB_OFF)
+    let eps_c = g.const_f32(1.0e-7)
+    let safe_base = g.binary(.Max, shifted, eps_c)
+    let gamma = g.const_f32(2.4)
+    let lin_hi = g.binary(.Pow, safe_base, gamma)
+    g.where_op(is_lo, lin_lo, lin_hi)
+}
+
+priv fn sig_linear_to_srgb_f32(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let thresh = g.const_f32(0.0031308)
+    let is_lo = g.binary(.Le, x, thresh)
+    let srgb_lo = g.scale_bias(x, 12.92, 0.0)
+    let eps_c = g.const_f32(1.0e-7)
+    let safe_x = g.binary(.Max, x, eps_c)
+    let inv_gamma = g.const_f32(SIG_INV_GAMMA)
+    let powered = g.binary(.Pow, safe_x, inv_gamma)
+    let srgb_hi = g.scale_bias(powered, 1.055, -0.055)
+    g.where_op(is_lo, srgb_lo, srgb_hi)
+}
+
+priv fn sig_linear_rgb_to_xyz_f32(
+    mut g: blood_metal_graph.Graph,
+    rgb: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let r = sig_channel(mut g, rgb, 0)
+    let gr = sig_channel(mut g, rgb, 1)
+    let b = sig_channel(mut g, rgb, 2)
+    let x0 = g.scale_bias(r, 0.4124564, 0.0)
+    let x1 = g.scale_bias(gr, 0.3575761, 0.0)
+    let x2 = g.scale_bias(b, 0.1804375, 0.0)
+    let cx = g.add(g.add(x0, x1), x2)
+    let y0 = g.scale_bias(r, 0.2126729, 0.0)
+    let y1 = g.scale_bias(gr, 0.7151522, 0.0)
+    let y2 = g.scale_bias(b, 0.0721750, 0.0)
+    let cy = g.add(g.add(y0, y1), y2)
+    let z0 = g.scale_bias(r, 0.0193339, 0.0)
+    let z1 = g.scale_bias(gr, 0.1191920, 0.0)
+    let z2 = g.scale_bias(b, 0.9503041, 0.0)
+    let cz = g.add(g.add(z0, z1), z2)
+    let parts: Vec<blood_metal_graph.NodeId> = [cx, cy, cz]
+    g.concat(parts, 1)
+}
+
+priv fn sig_lab_f(
+    mut g: blood_metal_graph.Graph,
+    t: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    // delta = 6 / 29; delta^3 = 216 / 24389; slope = 1 / (3 * delta^2) = 841 / 108; offset = 4 / 29.
+    let delta3 = g.const_f32(SIG_LAB_DELTA3)
+    let is_hi = g.binary(.Gt, t, delta3)
+    let eps_c = g.const_f32(1.0e-7)
+    let safe_t = g.binary(.Max, t, eps_c)
+    let third = g.const_f32(SIG_LAB_THIRD)
+    let hi = g.binary(.Pow, safe_t, third)
+    let lo = g.scale_bias(t, SIG_LAB_SLOPE, SIG_LAB_OFFSET)
+    g.where_op(is_hi, hi, lo)
+}
+
+priv fn sig_xyz_to_lab_f32(
+    mut g: blood_metal_graph.Graph,
+    xyz: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let x = sig_channel(mut g, xyz, 0)
+    let y = sig_channel(mut g, xyz, 1)
+    let z = sig_channel(mut g, xyz, 2)
+    let xn = g.scale_bias(x, SIG_INV_D65_X, 0.0)
+    let zn = g.scale_bias(z, SIG_INV_D65_Z, 0.0)
+    let fx = sig_lab_f(mut g, xn)
+    let fy = sig_lab_f(mut g, y)
+    let fz = sig_lab_f(mut g, zn)
+    let l_star = g.scale_bias(fy, 116.0, -16.0)
+    let a_star = g.scale_bias(g.sub(fx, fy), 500.0, 0.0)
+    let b_star = g.scale_bias(g.sub(fy, fz), 200.0, 0.0)
+    let parts: Vec<blood_metal_graph.NodeId> = [l_star, a_star, b_star]
+    g.concat(parts, 1)
+}
+
+priv fn sig_hue_deg(
+    mut g: blood_metal_graph.Graph,
+    y: blood_metal_graph.NodeId,
+    x: blood_metal_graph.NodeId,
+    zero: blood_metal_graph.NodeId,
+    eps_c: blood_metal_graph.NodeId,
+    c360: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let is_zero = g.binary(.LogicalAnd, g.binary(.Eq, x, zero), g.binary(.Eq, y, zero))
+    let safe_x = g.where_op(is_zero, eps_c, x)
+    let rad = g.atan2(y, safe_x)
+    let deg_raw = g.scale_bias(rad, SIG_RAD_TO_DEG, 0.0)
+    let deg = g.where_op(is_zero, zero, deg_raw)
+    let is_neg = g.binary(.Lt, deg, zero)
+    let shifted = g.where_op(is_neg, g.scale_bias(deg, 1.0, 360.0), deg)
+    let is_ge = g.binary(.Ge, shifted, c360)
+    g.where_op(is_ge, g.scale_bias(shifted, 1.0, -360.0), shifted)
+}
+
+// Color space conversions & perceptual color difference (NCHW [N, 3, H, W])
+
+/// IEC 61966-2-1 sRGB to linear RGB conversion with `pow` guarded against zero/negative bases.
+pub fn srgb_to_linear(
+    mut g: blood_metal_graph.Graph,
+    srgb: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let dt = g.dtype_of(srgb)
+    let xf = sig_cast_if(mut g, srgb, .F32)
+    let out = sig_srgb_to_linear_f32(mut g, xf)
+    sig_cast_if(mut g, out, dt)
+}
+
+/// IEC 61966-2-1 linear RGB to sRGB conversion with `pow` guarded against zero/negative bases.
+pub fn linear_to_srgb(
+    mut g: blood_metal_graph.Graph,
+    lin: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let dt = g.dtype_of(lin)
+    let xf = sig_cast_if(mut g, lin, .F32)
+    let out = sig_linear_to_srgb_f32(mut g, xf)
+    sig_cast_if(mut g, out, dt)
+}
+
+/// Linear sRGB/Rec.709 (D65) to CIE XYZ conversion for NCHW `[N, 3, H, W]`.
+pub fn linear_rgb_to_xyz(
+    mut g: blood_metal_graph.Graph,
+    rgb: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let dt = g.dtype_of(rgb)
+    let xf = sig_cast_if(mut g, rgb, .F32)
+    let out = sig_linear_rgb_to_xyz_f32(mut g, xf)
+    sig_cast_if(mut g, out, dt)
+}
+
+/// CIE XYZ (D65 white `Xn = 0.95047, Yn = 1.0, Zn = 1.08883`) to CIE 1976 L*a*b* (`[N, 3, H, W]`).
+pub fn xyz_to_lab(
+    mut g: blood_metal_graph.Graph,
+    xyz: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let dt = g.dtype_of(xyz)
+    let xf = sig_cast_if(mut g, xyz, .F32)
+    let out = sig_xyz_to_lab_f32(mut g, xf)
+    sig_cast_if(mut g, out, dt)
+}
+
+/// sRGB to CIE 1976 L*a*b* (D65) conversion for NCHW `[N, 3, H, W]`.
+pub fn srgb_to_lab(
+    mut g: blood_metal_graph.Graph,
+    srgb: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let dt = g.dtype_of(srgb)
+    let xf = sig_cast_if(mut g, srgb, .F32)
+    let lin = sig_srgb_to_linear_f32(mut g, xf)
+    let xyz = sig_linear_rgb_to_xyz_f32(mut g, lin)
+    let lab = sig_xyz_to_lab_f32(mut g, xyz)
+    sig_cast_if(mut g, lab, dt)
+}
+
+/// Differentiable Sharma, Wu & Dalal (2005) CIEDE2000 per-pixel color difference (`kL = kC = kH = 1`).
+///
+/// Accepts `lab1, lab2` of shape `[N, 3, H, W]` and returns `[N, 1, H, W]` (`F32`).
+pub fn ciede2000(
+    mut g: blood_metal_graph.Graph,
+    lab1: blood_metal_graph.NodeId,
+    lab2: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let x1 = sig_cast_if(mut g, lab1, .F32)
+    let x2 = sig_cast_if(mut g, lab2, .F32)
+    let l1 = sig_channel(mut g, x1, 0)
+    let a1 = sig_channel(mut g, x1, 1)
+    let b1 = sig_channel(mut g, x1, 2)
+    let l2 = sig_channel(mut g, x2, 0)
+    let a2 = sig_channel(mut g, x2, 1)
+    let b2 = sig_channel(mut g, x2, 2)
+
+    let eps_sq = sig_safe_eps_sq(eps)
+    let eps_f = std.f32.sqrt(eps_sq)
+    let zero = g.const_f32(0.0)
+    let eps_c = g.const_f32(eps_f)
+    let eps_sq_c = g.const_f32(eps_sq)
+    let c180 = g.const_f32(180.0)
+    let c360 = g.const_f32(360.0)
+
+    let c1 = g.sqrt(g.scale_bias(g.add(g.square(a1), g.square(b1)), 1.0, eps_sq))
+    let c2 = g.sqrt(g.scale_bias(g.add(g.square(a2), g.square(b2)), 1.0, eps_sq))
+    let c_bar = g.scale_bias(g.add(c1, c2), 0.5, 0.0)
+    let cb_ratio = g.scale_bias(c_bar, 0.04, 0.0)
+    let cb7 = sig_pow7(mut g, cb_ratio)
+    let cb_frac = g.div(cb7, g.scale_bias(cb7, 1.0, 1.0))
+    let g_term = g.scale_bias(g.sqrt(g.scale_bias(cb_frac, 1.0, eps_sq)), -0.5, 0.5)
+    let one_plus_g = g.scale_bias(g_term, 1.0, 1.0)
+
+    let a1p = g.mul(one_plus_g, a1)
+    let a2p = g.mul(one_plus_g, a2)
+    let c1p_sq = g.add(g.square(a1p), g.square(b1))
+    let c2p_sq = g.add(g.square(a2p), g.square(b2))
+    let c1p = g.sqrt(g.scale_bias(c1p_sq, 1.0, eps_sq))
+    let c2p = g.sqrt(g.scale_bias(c2p_sq, 1.0, eps_sq))
+
+    let h1p = sig_hue_deg(mut g, b1, a1p, zero, eps_c, c360)
+    let h2p = sig_hue_deg(mut g, b2, a2p, zero, eps_c, c360)
+
+    let dl_p = g.sub(l2, l1)
+    let dc_p = g.sub(c2p, c1p)
+
+    let both_pos = g.binary(.LogicalAnd, g.binary(.Gt, c1p_sq, eps_sq_c), g.binary(.Gt, c2p_sq, eps_sq_c))
+    let dh_diff = g.sub(h2p, h1p)
+    let abs_dh_diff = g.unary(.Abs, dh_diff)
+    let dh_le = g.binary(.Le, abs_dh_diff, c180)
+    let dh_gt = g.binary(.Gt, dh_diff, c180)
+    let dh_wrap = g.where_op(dh_gt, g.scale_bias(dh_diff, 1.0, -360.0), g.scale_bias(dh_diff, 1.0, 360.0))
+    let dh_raw = g.where_op(dh_le, dh_diff, dh_wrap)
+    let dh_p = g.where_op(both_pos, dh_raw, zero)
+
+    let half_dh_rad = g.scale_bias(dh_p, (0.5 * SIG_DEG_TO_RAD.to_f64()).to_f32(), 0.0)
+    let c12_root = g.sqrt(g.scale_bias(g.mul(c1p, c2p), 1.0, eps_sq))
+    let d_big_h_p = g.mul(g.scale_bias(c12_root, 2.0, 0.0), g.unary(.Sin, half_dh_rad))
+
+    let l_bar_p = g.scale_bias(g.add(l1, l2), 0.5, 0.0)
+    let c_bar_p = g.scale_bias(g.add(c1p, c2p), 0.5, 0.0)
+
+    let h_sum = g.add(h1p, h2p)
+    let abs_h12 = g.unary(.Abs, g.sub(h1p, h2p))
+    let h_le = g.binary(.Le, abs_h12, c180)
+    let h_sum_lt = g.binary(.Lt, h_sum, c360)
+    let h_avg_wrap = g.where_op(
+        h_sum_lt,
+        g.scale_bias(h_sum, 0.5, 180.0),
+        g.scale_bias(h_sum, 0.5, -180.0),
+    )
+    let h_avg = g.where_op(h_le, g.scale_bias(h_sum, 0.5, 0.0), h_avg_wrap)
+    let h_bar_p = g.where_op(both_pos, h_avg, h_sum)
+
+    let deg_r = SIG_DEG_TO_RAD.to_f64()
+    let a_t1 = g.scale_bias(h_bar_p, deg_r.to_f32(), (-30.0 * deg_r).to_f32())
+    let a_t2 = g.scale_bias(h_bar_p, (2.0 * deg_r).to_f32(), 0.0)
+    let a_t3 = g.scale_bias(h_bar_p, (3.0 * deg_r).to_f32(), (6.0 * deg_r).to_f32())
+    let a_t4 = g.scale_bias(h_bar_p, (4.0 * deg_r).to_f32(), (-63.0 * deg_r).to_f32())
+    let t1 = g.scale_bias(g.unary(.Cos, a_t1), -0.17, 1.0)
+    let t2 = g.scale_bias(g.unary(.Cos, a_t2), 0.24, 0.0)
+    let t3 = g.scale_bias(g.unary(.Cos, a_t3), 0.32, 0.0)
+    let t4 = g.scale_bias(g.unary(.Cos, a_t4), -0.20, 0.0)
+    let t_wt = g.add(g.add(t1, t2), g.add(t3, t4))
+
+    let theta_z = g.scale_bias(h_bar_p, 0.04, -11.0)
+    let d_theta = g.scale_bias(g.exp(g.neg(g.square(theta_z))), 30.0, 0.0)
+
+    let cbp_ratio = g.scale_bias(c_bar_p, 0.04, 0.0)
+    let cbp7 = sig_pow7(mut g, cbp_ratio)
+    let cbp_frac = g.div(cbp7, g.scale_bias(cbp7, 1.0, 1.0))
+    let r_c = g.scale_bias(g.sqrt(g.scale_bias(cbp_frac, 1.0, eps_sq)), 2.0, 0.0)
+
+    let lm50_sq = g.square(g.scale_bias(l_bar_p, 1.0, -50.0))
+    let sl_num = g.scale_bias(lm50_sq, 0.015, 0.0)
+    let sl_den = g.sqrt(g.scale_bias(lm50_sq, 1.0, 20.0))
+    let s_l = g.scale_bias(g.div(sl_num, sl_den), 1.0, 1.0)
+    let s_c = g.scale_bias(c_bar_p, 0.045, 1.0)
+    let s_h = g.scale_bias(g.mul(c_bar_p, t_wt), 0.015, 1.0)
+
+    let two_dt_rad = g.scale_bias(d_theta, (2.0 * deg_r).to_f32(), 0.0)
+    let r_t = g.neg(g.mul(g.unary(.Sin, two_dt_rad), r_c))
+
+    let term_l = g.div(dl_p, s_l)
+    let term_c = g.div(dc_p, s_c)
+    let term_h = g.div(d_big_h_p, s_h)
+    let cross = g.mul(r_t, g.mul(term_c, term_h))
+    let de_sq_raw = g.add(g.add(g.square(term_l), g.square(term_c)), g.add(g.square(term_h), cross))
+    let de_sq = g.binary(.Max, de_sq_raw, zero)
+    g.sqrt(g.scale_bias(de_sq, 1.0, eps_sq))
+}
+
+/// Differentiable CIEDE2000 per-pixel difference directly from NCHW `[N, 3, H, W]` sRGB inputs.
+pub fn ciede2000_srgb(
+    mut g: blood_metal_graph.Graph,
+    srgb1: blood_metal_graph.NodeId,
+    srgb2: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let f1 = sig_cast_if(mut g, srgb1, .F32)
+    let f2 = sig_cast_if(mut g, srgb2, .F32)
+    let lin1 = sig_srgb_to_linear_f32(mut g, f1)
+    let xyz1 = sig_linear_rgb_to_xyz_f32(mut g, lin1)
+    let lab1 = sig_xyz_to_lab_f32(mut g, xyz1)
+    let lin2 = sig_srgb_to_linear_f32(mut g, f2)
+    let xyz2 = sig_linear_rgb_to_xyz_f32(mut g, lin2)
+    let lab2 = sig_xyz_to_lab_f32(mut g, xyz2)
+    ciede2000(mut g, lab1, lab2, eps)
+}
+
+// Spatial derivatives, filters, pyramids & wavelets
+
+/// Forward finite differences `(dx, dy)` along `W` and `H` for NCHW `[N, C, H, W]`.
+///
+/// `dx` has shape `[N, C, H, max(W - 1, 0)]` and `dy` has shape `[N, C, max(H - 1, 0), W]`.
+pub fn image_gradients_xy(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> (blood_metal_graph.NodeId, blood_metal_graph.NodeId) {
+    let sx = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    let zero_bits = blood_metal_graph.encode_scalar_bits(0.0, dt)
+    let dx = if w > 1 {
+        let right = sig_slice4(mut g, x, 0, h, 1, 1, w, 1)
+        let left = sig_slice4(mut g, x, 0, h, 1, 0, w - 1, 1)
+        g.sub(right, left)
+    } else {
+        g.fill(zero_bits, dt, blood_metal_graph.Shape.d4(n, c, h, 0))
+    }
+    let dy = if h > 1 {
+        let down = sig_slice4(mut g, x, 1, h, 1, 0, w, 1)
+        let up = sig_slice4(mut g, x, 0, h - 1, 1, 0, w, 1)
+        g.sub(down, up)
+    } else {
+        g.fill(zero_bits, dt, blood_metal_graph.Shape.d4(n, c, 0, w))
+    }
+    (dx, dy)
+}
+
+/// Computes normalized 1D Gaussian kernel weights of length `2 * radius + 1`.
+pub fn gaussian_kernel_weights(sigma: f32, radius: u32) -> Vec<f32> {
+    let r = radius.to_u64()
+    let k = 2 * r + 1
+    let s = sigma.to_f64()
+    if r == 0 || !std.f64.is_finite(s) || s <= 0.0 {
+        let out: Vec<f32> = Vec.with_capacity(k)
+        for i in 0..k {
+            out.push(if i == r { 1.0 } else { 0.0 })
+        }
+        return out
+    }
+    let raw: Vec<f64> = Vec.with_capacity(k)
+    let denom = 2.0 * s * s
+    let sum: f64 = 0.0
+    for i in 0..k {
+        let d = i.to_f64() - r.to_f64()
+        let v = std.f64.exp(-(d * d) / denom)
+        raw.push(v)
+        sum += v
+    }
+    let out: Vec<f32> = Vec.with_capacity(k)
+    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 }
+    for i in 0..k {
+        out.push((raw[i] * inv).to_f32())
+    }
+    out
+}
+
+priv fn sig_eff_pad_mode(mode: blood_metal_graph.PadMode, pad_before: u64, pad_after: u64, dim: u64) -> blood_metal_graph.PadMode {
+    if (mode is .Reflect) && dim >= 1 && (pad_before >= dim || pad_after >= dim) {
+        return .Replicate
+    }
+    mode
+}
+
+/// Parameter-free 1D convolution along height (`axis = 2`) for NCHW `[N, C, H, W]`.
+///
+/// Uses `pad_with_mode` and weighted shifted slices (falling back from `.Reflect` to
+/// `.Replicate` when `H` is smaller than the padding radius).
+pub fn separable_conv1d_h(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    weights: [f32],
+    mode: blood_metal_graph.PadMode,
+) -> blood_metal_graph.NodeId {
+    let sx = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let k = weights.len()
+    if k == 0 {
+        return g.fill(blood_metal_graph.encode_scalar_bits(0.0, dt), dt, sx)
+    }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    if k == 1 {
+        let w0 = weights[0]
+        if w0 == 1.0 { return x }
+        return g.scale_bias(x, w0, 0.0)
+    }
+    let pb = k / 2
+    let pa = k - 1 - pb
+    let eff_mode = sig_eff_pad_mode(mode, pb, pa, h)
+    let before: Vec<u64> = [0, 0, pb, 0]
+    let after: Vec<u64> = [0, 0, pa, 0]
+    let padded = g.pad_with_mode(x, eff_mode, before, after, blood_metal_graph.encode_scalar_bits(0.0, dt))
+    let acc: Option<blood_metal_graph.NodeId> = .None
+    for i in 0..k {
+        let wi = weights[i]
+        if wi == 0.0 {
+            continue
+        }
+        let tap = sig_slice4(mut g, padded, i, i + h, 1, 0, w, 1)
+        let term = if wi == 1.0 { tap } else { g.scale_bias(tap, wi, 0.0) }
+        if acc is .Some(prev) {
+            acc = .Some(g.add(prev, term))
+        } else {
+            acc = .Some(term)
+        }
+    }
+    if acc is .Some(res) {
+        return res
+    }
+    g.fill(blood_metal_graph.encode_scalar_bits(0.0, dt), dt, sx)
+}
+
+/// Parameter-free 1D convolution along width (`axis = 3`) for NCHW `[N, C, H, W]`.
+///
+/// Uses `pad_with_mode` and weighted shifted slices (falling back from `.Reflect` to
+/// `.Replicate` when `W` is smaller than the padding radius).
+pub fn separable_conv1d_w(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    weights: [f32],
+    mode: blood_metal_graph.PadMode,
+) -> blood_metal_graph.NodeId {
+    let sx = g.shape_of(x)
+    let dt = g.dtype_of(x)
+    let k = weights.len()
+    if k == 0 {
+        return g.fill(blood_metal_graph.encode_scalar_bits(0.0, dt), dt, sx)
+    }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 1 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 1 }
+    if k == 1 {
+        let w0 = weights[0]
+        if w0 == 1.0 { return x }
+        return g.scale_bias(x, w0, 0.0)
+    }
+    let pb = k / 2
+    let pa = k - 1 - pb
+    let eff_mode = sig_eff_pad_mode(mode, pb, pa, w)
+    let before: Vec<u64> = [0, 0, 0, pb]
+    let after: Vec<u64> = [0, 0, 0, pa]
+    let padded = g.pad_with_mode(x, eff_mode, before, after, blood_metal_graph.encode_scalar_bits(0.0, dt))
+    let acc: Option<blood_metal_graph.NodeId> = .None
+    for i in 0..k {
+        let wi = weights[i]
+        if wi == 0.0 {
+            continue
+        }
+        let tap = sig_slice4(mut g, padded, 0, h, 1, i, i + w, 1)
+        let term = if wi == 1.0 { tap } else { g.scale_bias(tap, wi, 0.0) }
+        if acc is .Some(prev) {
+            acc = .Some(g.add(prev, term))
+        } else {
+            acc = .Some(term)
+        }
+    }
+    if acc is .Some(res) {
+        return res
+    }
+    g.fill(blood_metal_graph.encode_scalar_bits(0.0, dt), dt, sx)
+}
+
+/// Separable reflect-padded 3x3 Sobel gradients `(gx, gy)` for NCHW `[N, C, H, W]` (zero extra params).
+pub fn sobel_xy(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> (blood_metal_graph.NodeId, blood_metal_graph.NodeId) {
+    let smooth: Vec<f32> = [1.0, 2.0, 1.0]
+    let diff: Vec<f32> = [-1.0, 0.0, 1.0]
+    let sh = separable_conv1d_h(mut g, x, smooth, .Reflect)
+    let gx = separable_conv1d_w(mut g, sh, diff, .Reflect)
+    let sw = separable_conv1d_w(mut g, x, smooth, .Reflect)
+    let gy = separable_conv1d_h(mut g, sw, diff, .Reflect)
+    (gx, gy)
+}
+
+/// Separable reflect-padded 2D Gaussian blur for NCHW `[N, C, H, W]` (zero extra params).
+pub fn gaussian_blur_2d(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    sigma: f32,
+    radius: u32,
+) -> blood_metal_graph.NodeId {
+    let s = sigma.to_f64()
+    if radius == 0 || !std.f64.is_finite(s) || s <= 0.0 {
+        return x
+    }
+    let weights = gaussian_kernel_weights(sigma, radius)
+    let tmp = separable_conv1d_h(mut g, x, weights, .Reflect)
+    separable_conv1d_w(mut g, tmp, weights, .Reflect)
+}
+
+/// Builds a Laplacian pyramid `[high_0, high_1, ..., low_{L-1}]` for NCHW `[N, C, H, W]`.
+pub fn laplacian_pyramid(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    levels: u32,
+    sigma: f32,
+) -> Vec<blood_metal_graph.NodeId> {
+    let pyr: Vec<blood_metal_graph.NodeId> = Vec.with_capacity(levels.to_u64())
+    if levels == 0 {
+        return pyr
+    }
+    let s = sigma.to_f64()
+    let radius: u32 = if std.f64.is_finite(s) && s > 0.0 {
+        let r = std.f64.ceil(3.0 * s)
+        if r < 1.0 { 1 } else { r.to_u32() }
+    } else {
+        0
+    }
+    let cur = x
+    for _ in 1u32..levels {
+        let sc = g.shape_of(cur)
+        let h: u64 = if sc.rank() >= 3 { sc.dims[2] } else { 1 }
+        let w: u64 = if sc.rank() >= 4 { sc.dims[3] } else { 1 }
+        if h <= 1 && w <= 1 {
+            break
+        }
+        let blurred = gaussian_blur_2d(mut g, cur, sigma, radius)
+        let nh: u64 = if h > 1 { (h + 1) / 2 } else { 1 }
+        let nw: u64 = if w > 1 { (w + 1) / 2 } else { 1 }
+        let down_attr = blood_metal_graph.Resize2dAttr {
+            mode: .Bilinear
+            out_h: nh.to_u32()
+            out_w: nw.to_u32()
+            align_corners: false
+        }
+        let down = g.resize2d(blurred, down_attr)
+        let up_attr = blood_metal_graph.Resize2dAttr {
+            mode: .Bilinear
+            out_h: h.to_u32()
+            out_w: w.to_u32()
+            align_corners: false
+        }
+        let up = g.resize2d(down, up_attr)
+        let high = g.sub(cur, up)
+        pyr.push(high)
+        cur = down
+    }
+    pyr.push(cur)
+    pyr
+}
+
+/// Orthonormal single-level 2D Haar DWT returning `(LL, LH, HL, HH)` of shape `[N, C, H/2, W/2]`.
+pub fn haar_dwt_2d(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> (blood_metal_graph.NodeId, blood_metal_graph.NodeId, blood_metal_graph.NodeId, blood_metal_graph.NodeId) {
+    let sx = g.shape_of(x)
+    let n: u64 = if sx.rank() >= 1 { sx.dims[0] } else { 1 }
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 1 }
+    let h: u64 = if sx.rank() >= 3 { sx.dims[2] } else { 0 }
+    let w: u64 = if sx.rank() >= 4 { sx.dims[3] } else { 0 }
+    let he = (h / 2) * 2
+    let we = (w / 2) * 2
+    if he == 0 || we == 0 {
+        let dt = g.dtype_of(x)
+        let z = blood_metal_graph.encode_scalar_bits(0.0, dt)
+        let sh = blood_metal_graph.Shape.d4(n, c, he / 2, we / 2)
+        let ll = g.fill(z, dt, sh.clone())
+        let lh = g.fill(z, dt, sh.clone())
+        let hl = g.fill(z, dt, sh.clone())
+        let hh = g.fill(z, dt, sh)
+        return (ll, lh, hl, hh)
+    }
+    let x00 = sig_slice4(mut g, x, 0, he, 2, 0, we, 2)
+    let x01 = sig_slice4(mut g, x, 0, he, 2, 1, we, 2)
+    let x10 = sig_slice4(mut g, x, 1, he, 2, 0, we, 2)
+    let x11 = sig_slice4(mut g, x, 1, he, 2, 1, we, 2)
+    let r0_s = g.add(x00, x01)
+    let r0_d = g.sub(x00, x01)
+    let r1_s = g.add(x10, x11)
+    let r1_d = g.sub(x10, x11)
+    let ll = g.scale_bias(g.add(r0_s, r1_s), 0.5, 0.0)
+    let lh = g.scale_bias(g.sub(r0_s, r1_s), 0.5, 0.0)
+    let hl = g.scale_bias(g.add(r0_d, r1_d), 0.5, 0.0)
+    let hh = g.scale_bias(g.sub(r0_d, r1_d), 0.5, 0.0)
+    (ll, lh, hl, hh)
+}
+
+/// Orthonormal inverse single-level 2D Haar DWT reconstructing `[N, C, 2H, 2W]` from `(ll, lh, hl, hh)`.
+pub fn haar_idwt_2d(
+    mut g: blood_metal_graph.Graph,
+    ll: blood_metal_graph.NodeId,
+    lh: blood_metal_graph.NodeId,
+    hl: blood_metal_graph.NodeId,
+    hh: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let s = g.shape_of(ll)
+    let n: u64 = if s.rank() >= 1 { s.dims[0] } else { 1 }
+    let c: u64 = if s.rank() >= 2 { s.dims[1] } else { 1 }
+    let h: u64 = if s.rank() >= 3 { s.dims[2] } else { 0 }
+    let w: u64 = if s.rank() >= 4 { s.dims[3] } else { 0 }
+    let lp_s = g.add(ll, lh)
+    let lp_d = g.sub(ll, lh)
+    let hp_s = g.add(hl, hh)
+    let hp_d = g.sub(hl, hh)
+    let x00 = g.scale_bias(g.add(lp_s, hp_s), 0.5, 0.0)
+    let x01 = g.scale_bias(g.sub(lp_s, hp_s), 0.5, 0.0)
+    let x10 = g.scale_bias(g.add(lp_d, hp_d), 0.5, 0.0)
+    let x11 = g.scale_bias(g.sub(lp_d, hp_d), 0.5, 0.0)
+    let parts: Vec<blood_metal_graph.NodeId> = [x00, x01, x10, x11]
+    let packed = g.concat(parts, 1)
+    let d6: Vec<u64> = [n, 2, 2, c, h, w]
+    let r6 = g.reshape(packed, blood_metal_graph.Shape.new(move d6))
+    let perm: Vec<u32> = [0, 3, 4, 1, 5, 2]
+    let t6 = g.transpose(r6, perm)
+    g.reshape(t6, blood_metal_graph.Shape.d4(n, c, h * 2, w * 2))
+}
+
+/// Slices a 2D spatial bilateral grid using `guide` and soft Gaussian softmax weights over `bin_centers`.
+///
+/// Accepts `grid` as 5D `[N, C, D, Gh, Gw]` or 4D `[N, C * D, Gh, Gw]` (`D = bin_centers.len()`),
+/// and `guide` as 4D `[N, 1, H, W]` or 3D `[N, H, W]`. Returns `[N, C, H, W]`.
+pub fn bilateral_grid_slice_2d(
+    mut g: blood_metal_graph.Graph,
+    grid: blood_metal_graph.NodeId,
+    guide: blood_metal_graph.NodeId,
+    bin_centers: [f32],
+    sigma: f32,
+) -> blood_metal_graph.NodeId {
+    let sg = g.shape_of(grid)
+    let su = g.shape_of(guide)
+    let dt = g.dtype_of(grid)
+    let d_bins = bin_centers.len()
+    let n: u64 = if sg.rank() >= 1 { sg.dims[0] } else { 1 }
+    let out_h: u64 = if su.rank() >= 4 { su.dims[2] } else if su.rank() >= 3 { su.dims[1] } else { 1 }
+    let out_w: u64 = if su.rank() >= 4 { su.dims[3] } else if su.rank() >= 3 { su.dims[2] } else { 1 }
+    if d_bins == 0 {
+        return g.fill(blood_metal_graph.encode_scalar_bits(0.0, dt), dt, blood_metal_graph.Shape.d4(n, 0, out_h, out_w))
+    }
+    let c: u64 = if sg.rank() >= 5 { sg.dims[1] } else if sg.rank() >= 2 { sg.dims[1] / d_bins } else { 1 }
+    let gh: u64 = if sg.rank() >= 5 { sg.dims[3] } else if sg.rank() >= 3 { sg.dims[2] } else { 1 }
+    let gw: u64 = if sg.rank() >= 5 { sg.dims[4] } else if sg.rank() >= 4 { sg.dims[3] } else { 1 }
+    let grid_4d = if sg.rank() == 4 {
+        grid
+    } else {
+        g.reshape(grid, blood_metal_graph.Shape.d4(n, c * d_bins, gh, gw))
+    }
+    let r_attr = blood_metal_graph.Resize2dAttr {
+        mode: .Bilinear
+        out_h: out_h.to_u32()
+        out_w: out_w.to_u32()
+        align_corners: false
+    }
+    let up_4d = g.resize2d(grid_4d, r_attr)
+    if d_bins == 1 {
+        return up_4d
+    }
+    let d5_up: Vec<u64> = [n, c, d_bins, out_h, out_w]
+    let up_5d = g.reshape(up_4d, blood_metal_graph.Shape.new(move d5_up))
+    let guide_f32 = sig_cast_if(mut g, guide, .F32)
+    let d5_g: Vec<u64> = [n, 1, 1, out_h, out_w]
+    let guide_5d = g.reshape(guide_f32, blood_metal_graph.Shape.new(move d5_g))
+    let sigma_f64 = sigma.to_f64()
+    let safe_sigma = if std.f64.is_nan(sigma_f64) || sigma_f64 < 1.0e-6 { 1.0e-6 } else { sigma_f64 }
+    let inv_two_s2 = (-0.5 / (safe_sigma * safe_sigma)).to_f32()
+    let logits_list: Vec<blood_metal_graph.NodeId> = Vec.with_capacity(d_bins)
+    for k in 0..d_bins {
+        let ctr = sig_const(mut g, bin_centers[k].to_f64(), .F32)
+        let diff = g.sub(guide_5d, ctr)
+        let sq = g.square(diff)
+        let logit = g.scale_bias(sq, inv_two_s2, 0.0)
+        logits_list.push(logit)
+    }
+    let logits = g.concat(logits_list, 2)
+    let weights_f32 = g.softmax(logits, 2)
+    let weights = sig_cast_if(mut g, weights_f32, dt)
+    let weighted = g.mul(up_5d, weights)
+    g.reduce(.Sum, weighted, 2, false)
+}
+
+priv fn sig_split_complex(
+    mut g: blood_metal_graph.Graph,
+    spec: blood_metal_graph.NodeId,
+) -> (blood_metal_graph.NodeId, blood_metal_graph.NodeId) {
+    let sh = g.shape_of(spec)
+    let r = sh.rank()
+    let s_re: Vec<u64> = Vec.with_capacity(r)
+    let e_re: Vec<u64> = Vec.with_capacity(r)
+    let s_im: Vec<u64> = Vec.with_capacity(r)
+    let e_im: Vec<u64> = Vec.with_capacity(r)
+    let steps: Vec<u64> = Vec.with_capacity(r)
+    for i in 0..r {
+        if i + 1 == r {
+            s_re.push(0)
+            e_re.push(1)
+            s_im.push(1)
+            e_im.push(2)
+        } else {
+            s_re.push(0)
+            e_re.push(sh.dims[i])
+            s_im.push(0)
+            e_im.push(sh.dims[i])
+        }
+        steps.push(1)
+    }
+    let re = g.slice(spec, s_re, e_re, steps)
+    let im = g.slice(spec, s_im, e_im, steps)
+    (re, im)
+}
+
+/// Phase-coherent normalized cross-spectral MTF scalar using orthonormal `rfft2`:
+/// `sum(Re(Fp * conj(Ft))) / (sqrt(sum(|Fp|^2) + eps^2) * sqrt(sum(|Ft|^2) + eps^2))` (`F32` scalar).
+pub fn cross_spectral_mtf(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = sig_cast_if(mut g, pred, .F32)
+    let tf = sig_cast_if(mut g, target, .F32)
+    let fp = g.rfft2(pf, .Ortho)
+    let ft = g.rfft2(tf, .Ortho)
+    let (pr, pi) = sig_split_complex(mut g, fp)
+    let (tr, ti) = sig_split_complex(mut g, ft)
+    let cross_re = g.add(g.mul(pr, tr), g.mul(pi, ti))
+    let pp = g.add(g.square(pr), g.square(pi))
+    let pt = g.add(g.square(tr), g.square(ti))
+    let num = sig_reduce_sum_f32(mut g, cross_re)
+    let eps2 = sig_safe_eps_sq(eps)
+    let sum_pp = sig_reduce_sum_f32(mut g, pp)
+    let sum_pt = sig_reduce_sum_f32(mut g, pt)
+    let sp = g.sqrt(g.scale_bias(sum_pp, 1.0, eps2))
+    let st = g.sqrt(g.scale_bias(sum_pt, 1.0, eps2))
+    g.div(num, g.mul(sp, st))
+}
+
+/// Peak signal-to-noise ratio `10 * log10(max_val^2 / (mse + eps))` in dB (`F32` scalar).
+pub fn psnr(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    max_val: f32,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = sig_cast_if(mut g, pred, .F32)
+    let tf = sig_cast_if(mut g, target, .F32)
+    let diff = g.sub(pf, tf)
+    let sq = g.square(diff)
+    let mse = sig_reduce_mean_f32(mut g, sq)
+    let safe_eps = if eps > 0.0 { eps } else { 1.0e-10 }
+    let den = g.scale_bias(mse, 1.0, safe_eps)
+    let mv2 = g.const_f32((max_val.to_f64() * max_val.to_f64()).to_f32())
+    let ratio = g.div(mv2, den)
+    g.scale_bias(g.log10(ratio), 10.0, 0.0)
+}
+
+/// Rec.709 luminance `0.2126 * R + 0.7152 * G + 0.0722 * B` (`[N, 3, H, W] -> [N, 1, H, W]`).
+pub fn rgb_to_luma(
+    mut g: blood_metal_graph.Graph,
+    rgb: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let r = sig_channel(mut g, rgb, 0)
+    let gr = sig_channel(mut g, rgb, 1)
+    let b = sig_channel(mut g, rgb, 2)
+    let wr = g.scale_bias(r, 0.2126, 0.0)
+    let wg = g.scale_bias(gr, 0.7152, 0.0)
+    let wb = g.scale_bias(b, 0.0722, 0.0)
+    g.add(g.add(wr, wg), wb)
+}
+
+/// Per-channel NCHW standardization `(x[:, c] - mean[c]) / std_vals[c]`.
+pub fn normalize_mean_std(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    mean: [f32],
+    std_vals: [f32],
+) -> blood_metal_graph.NodeId {
+    let sx = g.shape_of(x)
+    let c: u64 = if sx.rank() >= 2 { sx.dims[1] } else { 0 }
+    if c == 0 {
+        return x
+    }
+    let parts: Vec<blood_metal_graph.NodeId> = Vec.with_capacity(c)
+    for i in 0..c {
+        let m: f64 = if i < mean.len() { mean[i].to_f64() } else { 0.0 }
+        let s_raw: f64 = if i < std_vals.len() { std_vals[i].to_f64() } else { 1.0 }
+        let inv_s: f64 = if s_raw != 0.0 { 1.0 / s_raw } else { 1.0 }
+        let ch = sig_channel(mut g, x, i)
+        let norm_ch = g.scale_bias(ch, inv_s.to_f32(), (-m * inv_s).to_f32())
+        parts.push(norm_ch)
+    }
+    if parts.len() == 1 {
+        return parts[0]
+    }
+    g.concat(parts, 1)
+}
+
+/// One-hot encodes integer `indices` by inserting an axis of length `num_classes` at `axis`.
+pub fn one_hot(
+    mut g: blood_metal_graph.Graph,
+    indices: blood_metal_graph.NodeId,
+    num_classes: u64,
+    axis: u32,
+    dtype: blood_metal_graph.DType,
+) -> blood_metal_graph.NodeId {
+    let si = g.shape_of(indices)
+    let r = si.rank()
+    let ax_raw = axis.to_u64()
+    let ax = if ax_raw > r { r } else { ax_raw }
+    let dst_dims: Vec<u64> = Vec.with_capacity(r + 1)
+    let src_dims: Vec<u64> = Vec.with_capacity(r + 1)
+    for i in 0u64..=r {
+        if i == ax {
+            dst_dims.push(num_classes)
+            src_dims.push(1)
+        }
+        if i < r {
+            dst_dims.push(si.dims[i])
+            src_dims.push(si.dims[i])
+        }
+    }
+    let dst = g.fill(
+        blood_metal_graph.encode_scalar_bits(0.0, dtype),
+        dtype,
+        blood_metal_graph.Shape.new(move dst_dims),
+    )
+    let idx_r = g.reshape(indices, blood_metal_graph.Shape.new(src_dims.clone()))
+    let src = g.fill(
+        blood_metal_graph.encode_scalar_bits(1.0, dtype),
+        dtype,
+        blood_metal_graph.Shape.new(move src_dims),
+    )
+    g.scatter_add(dst, idx_r, src, ax.to_u32())
+}

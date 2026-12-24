@@ -1,0 +1,181 @@
+namespace shaders.mpp_neural_mlp
+
+// Full Metal 4.1 / macOS 27.3 Metal Performance Primitives (MPPTensorOpsMatMul2d.h):
+// - 2-layer neural-rendering MLP with `matmul2d_cooperative_tensor_layout::linear` (27.3+)
+// - `constant` address-space weight tensors (27.3+)
+// - `slice`, `is_compatible_as_left_input`, cooperative tensor handoff
+// - `reduce_rows` / `reduce_columns`, `reduction_operation_identity<T>`, `is_iterator_compatible`
+// - `matmul2d_descriptor::mode::multiply_accumulate`
+// - Dedicated `matmul2d_f16_verify` & `matmul2d_linear_verify` kernels for live MTL4 GPU verification.
+
+#if !defined(__HAVE_TENSOR__)
+#error "mpp_neural_mlp requires Metal 4.0+ tensor support"
+#endif
+
+type Layout = MatMul2dLayout
+
+/// 16x16x16 FP16 x FP16 -> FP32 matmul executed directly on GPU via MTL4ArgumentTable + MTLTensor.
+@kernel
+pub fn matmul2d_f16_verify(
+    @buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+    @buffer(1) b: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Extents<i32, 16, 16>>,
+) {
+    const desc = matmul2d_descriptor(16, 16, 16)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+    op.run(a, b, c)
+}
+
+/// 32x16x16 FP16 x FP16 -> FP32 with macOS 27.3 `linear` destination cooperative tensor + bias add.
+@kernel
+pub fn matmul2d_linear_verify(
+    @buffer(0) a: Tensor<Device<f16>, Extents<i32, 16, 32>>,
+    @buffer(1) b: Tensor<Device<f16>, Extents<i32, 16, 16>>,
+    @buffer(2) bias: Device<f32>,
+    @buffer(3) mut c: Tensor<Device<f32>, Extents<i32, 16, 32>>,
+    @buffer(4) mut row_max: Device<f32>,
+    @buffer(5) mut row_sum: Device<f32>,
+) {
+    const N: i32 = 16
+    const desc = matmul2d_descriptor(32, 16, 16)
+    let op: MatMul2d<desc, ExecutionSimdgroup>
+
+    let acc = op.get_destination_cooperative_tensor<decltype(a), decltype(b), f32, i32, Layout::linear>()
+    op.run(a, b, acc)
+
+    // Each thread owns whole contiguous rows of length N under `linear` layout.
+    let cap = acc.get_capacity()
+    let num_rows = cap / 16u16
+    for r in 0u16..num_rows {
+        let row_id = acc.get_multidimensional_index(r * 16u16)[1]
+        let bval = bias[row_id]
+        #pragma clang loop unroll(full)
+        for col in 0..N {
+            let idx = r * 16u16 + static_cast<u16>(col)
+            acc[idx] += bval
+        }
+    }
+
+    // Linear row reductions (max and sum) using `reduction_operation_identity`.
+    let rr_max = op.get_row_reduction_destination_cooperative_tensor<decltype(a), decltype(b), f32, i32, Layout::linear>()
+    reduce_rows(acc, rr_max, .Max, reduction_operation_identity<f32>::max_identity)
+    let rr_sum = op.get_row_reduction_destination_cooperative_tensor<decltype(a), decltype(b), f32, i32, Layout::linear>()
+    reduce_rows(acc, rr_sum, .Sum, reduction_operation_identity<f32>::sum_identity)
+
+    for r in 0u16..num_rows {
+        let row_id = rr_max.get_multidimensional_index(r)[0]
+        row_max[row_id] = rr_max[r]
+        row_sum[row_id] = rr_sum[r]
+    }
+    acc.store(c)
+}
+
+/// 2-layer neural-rendering MLP (32 pixels/SIMD-group: 64 -> 128 -> 64) with ReLU and RMSNorm.
+@kernel
+pub fn neural_mlp_2layer(
+    @buffer(0) features: Device<f16>,
+    @buffer(1) w1: Tensor<Constant<f16>, Extents<i32, 128, 64>>,
+    @buffer(2) w2: Tensor<Device<f16>, Extents<i32, 64, 128>>,
+    @buffer(3) mut y_out: Tensor<Device<f16>, Extents<i32, 64, DynamicExtent>>,
+    @buffer(4) mut col_min: Tensor<Device<f16>, Dextents<i32, 1>>,
+    @threadgroup_position_in_grid tgid: u32,
+) {
+    const K: i32 = 64
+    const H: i32 = 128
+    const N: i32 = 64
+    const desc1 = matmul2d_descriptor(32, H, K)
+    const desc2 = matmul2d_descriptor(32, N, H)
+    let op1: MatMul2d<desc1, ExecutionSimdgroup>
+    let op2: MatMul2d<desc2, ExecutionSimdgroup>
+
+    // Linear left input: gather each thread's contiguous rows directly from `features`.
+    let x = op1.get_left_input_cooperative_tensor<f16, f16, f16, i32, Layout::linear>()
+    for r in 0u16..(x.get_capacity() / 64u16) {
+        let pixel = static_cast<i32>(tgid) * 32 + x.get_multidimensional_index(r * 64u16)[1]
+        for c in 0..K {
+            x[r * 64u16 + static_cast<u16>(c)] = features[pixel * K + c]
+        }
+    }
+
+    // Hidden layer: automatic destination layout + fused ReLU.
+    let h = op1.get_destination_cooperative_tensor<decltype(w1), decltype(w1), f16>()
+    op1.run(x, w1, h)
+    #pragma clang loop unroll(full)
+    for i in 0u16..h.get_capacity() {
+        if h.is_valid_element(i) {
+            h[i] = max(h[i], 0.0h)
+        }
+    }
+
+    if !op2.is_compatible_as_left_input<f16, f16, f16>(h) {
+        return
+    }
+    let h2 = op2.get_left_input_cooperative_tensor<f16, f16, f16>(h)
+
+    // Output layer: linear layout for per-pixel RMSNorm + column-min reduction.
+    let y = op2.get_destination_cooperative_tensor<decltype(w2), decltype(w2), f16, i32, Layout::linear>()
+    op2.run(h2, w2, y)
+
+    let cr_min = op2.get_column_reduction_destination_cooperative_tensor<decltype(w2), decltype(w2), f16, i32, Layout::linear>()
+    reduce_columns(y, cr_min, .Min, reduction_operation_identity<f16>::min_identity)
+    cr_min.store(col_min)
+
+    for r in 0u16..(y.get_capacity() / 64u16) {
+        let sum_sq: f32 = 0.0
+        for c in 0..N {
+            let v = y[r * 64u16 + static_cast<u16>(c)].to_f32()
+            sum_sq += v * v
+        }
+        let scale = rsqrt(sum_sq / 64.0 + 1.0e-6).to_f16()
+        for c in 0..N {
+            y[r * 64u16 + static_cast<u16>(c)] *= scale
+        }
+    }
+
+    // Verify `is_iterator_compatible` + `map_iterator` against a reduction destination cooperative tensor.
+    let rr_sum = op2.get_row_reduction_destination_cooperative_tensor<decltype(w2), decltype(w2), f16, i32, Layout::linear>()
+    reduce_rows(y, rr_sum, .Sum, reduction_operation_identity<f16>::sum_identity)
+    if is_iterator_compatible(y, rr_sum) {
+        let it = y.begin()
+        while it != y.end() {
+            let rit = rr_sum.map_iterator(it)
+            y.set(it, y.get(it) + rr_sum.get(rit) * 0.0h)
+            it += 1
+        }
+    }
+    let m_y = y_out.slice<64, 32>(0, static_cast<i32>(tgid) * 32)
+    y.store(m_y)
+}
+
+pub struct TiledGemmParams {
+    pub k_total: i32
+}
+
+/// Tiled GEMM demonstrating `matmul2d_descriptor::mode::multiply_accumulate` and `slice`.
+@kernel
+pub fn matmul2d_accumulate_tiled(
+    @buffer(0) a: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(1) b: Tensor<Device<f16>, Dextents<i32, 2>>,
+    @buffer(2) mut c: Tensor<Device<f32>, Dextents<i32, 2>>,
+    @buffer(3) params: Constant<TiledGemmParams>,
+    @threadgroup_position_in_grid tgid: Vec2<u32>,
+) {
+    const desc = matmul2d_descriptor(32, 32, 16, false, false, false, .MultiplyAccumulate)
+    let op: MatMul2d<desc, ExecutionSimdgroups<4>>
+    let m_c = c.slice(static_cast<i32>(tgid.x) * 32, static_cast<i32>(tgid.y) * 32)
+    let acc = op.get_destination_cooperative_tensor<decltype(a), decltype(b), f32>()
+    #pragma clang loop unroll(full)
+    for i in 0u16..acc.get_capacity() {
+        if acc.is_valid_element(i) {
+            acc[i] = 0.0
+        }
+    }
+    let k: i32 = 0
+    while k < params.k_total {
+        let m_a = a.slice(k, static_cast<i32>(tgid.y) * 32)
+        let m_b = b.slice(static_cast<i32>(tgid.x) * 32, k)
+        op.run(m_a, m_b, acc)
+        k += 16
+    }
+    acc.store(m_c)
+}

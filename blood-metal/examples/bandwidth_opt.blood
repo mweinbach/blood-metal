@@ -1,0 +1,122 @@
+namespace shaders.bandwidth_opt
+
+// Demonstrates Round 3 optimization and memory-analysis patterns:
+// - Full unrolling, loop-invariant hoisting, straight-line load CSE, FMA fusion,
+//   and dead-local pruning (`saxpy_opt`, `weighted_dot_hoist`).
+// - Uncoalesced strided reads vs. bank-conflict-free tiled transpose
+//   (`transpose_naive`, `transpose_tiled`).
+// - Cold AoS field reads (`aos_cold_read`) and padded `Vec3<f32>` vs. `Vec4<f16>`
+//   (`vec3_vs_fp16`) for `blood-metal analyze`.
+
+pub struct BigParticle {
+    pub pos: Vec4<f32>
+    pub vel: Vec4<f32>
+    pub acc: Vec4<f32>
+    pub mass: f32
+    pub life: f32
+    pub flags: u32
+    pub pad: u32
+}
+
+/// Four-wide SAXPY per thread with duplicate read CSE, invariant weight hoist,
+/// and a pure folded constant pruned at `-O2`.
+@kernel
+pub fn saxpy_opt(
+    @buffer(0) x: Device<f32>,
+    @buffer(1) y: Device<f32>,
+    @buffer(2) scale: Constant<f32>,
+    @buffer(3) weights: Device<f32>,
+    @buffer(4) mut out: Device<f32>,
+    @thread_position_in_grid tid: u32,
+) {
+    let base = tid * 4u
+    let dup = y[base] + y[base]
+    for k in 0u..4u {
+        let idx = base + k
+        out[idx] = x[idx] * scale + y[idx] + weights[0u]
+    }
+    out[base] += dup
+    let dead_k: f32 = 1.0 + 2.0
+    out[base] += dead_k
+}
+
+/// Weighted 64-element `Vec4<f32>` dot product with invariant bias hoisting,
+/// FMA contraction, `__restrict`, and `-O3` partial unrolling.
+@kernel
+pub fn weighted_dot_hoist(
+    @buffer(0) a: Device<Vec4<f32>>,
+    @buffer(1) w: Device<Vec4<f32>>,
+    @buffer(2) bias: Device<Vec4<f32>>,
+    @buffer(3) mut out: Device<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let acc = Vec4<f32>(0.0)
+    for k in 0u..64u {
+        acc += a[tid * 64u + k] * w[k] + bias[0u]
+    }
+    out[tid] = acc
+}
+
+/// Naive matrix transpose with uncoalesced column-stride reads from `src`.
+@kernel
+pub fn transpose_naive(
+    @buffer(0) src: Device<f32>,
+    @buffer(1) mut dst: Device<f32>,
+    @buffer(2) dim: Constant<u32>,
+    @thread_position_in_grid gid: Vec2<u32>,
+) {
+    if gid.x >= dim || gid.y >= dim {
+        return
+    }
+    dst[gid.y * dim + gid.x] = src[gid.x * dim + gid.y]
+}
+
+/// Coalesced 16x16 tiled matrix transpose using a 16x17 padded threadgroup tile
+/// to avoid power-of-2 shared-memory bank conflicts.
+@kernel
+@max_total_threads_per_threadgroup(256)
+pub fn transpose_tiled(
+    @buffer(0) src: Device<f32>,
+    @buffer(1) mut dst: Device<f32>,
+    @buffer(2) dim: Constant<u32>,
+    @thread_position_in_grid gid: Vec2<u32>,
+    @thread_position_in_threadgroup lid: Vec2<u32>,
+    @threadgroup_position_in_grid tgid: Vec2<u32>,
+) {
+    @threadgroup let tile: [f32; 272]
+    let gx = tgid.x * 16u + lid.x
+    let gy = tgid.y * 16u + lid.y
+    if gx < dim && gy < dim {
+        tile[lid.y * 17u + lid.x] = src[gy * dim + gx]
+    }
+    threadgroup_barrier(.Threadgroup)
+    let ox = tgid.y * 16u + lid.x
+    let oy = tgid.x * 16u + lid.y
+    if ox < dim && oy < dim {
+        dst[oy * dim + ox] = tile[lid.x * 17u + lid.y]
+    }
+    let _ = gid
+}
+
+/// Reads a single 4-byte field from a 64-byte AoS particle struct (`aos_strided_read`).
+@kernel
+pub fn aos_cold_read(
+    @buffer(0) ps: Device<BigParticle>,
+    @buffer(1) mut out: Device<f32>,
+    @thread_position_in_grid tid: u32,
+) {
+    out[tid] = ps[tid].mass
+}
+
+/// Reads padded 16-byte `Vec3<f32>` alongside compact 8-byte `Vec4<f16>` (`vec3_padding_waste`).
+@kernel
+pub fn vec3_vs_fp16(
+    @buffer(0) v3: Device<Vec3<f32>>,
+    @buffer(1) h4: Device<Vec4<f16>>,
+    @buffer(2) mut out: Device<Vec4<f16>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let a = v3[tid]
+    let b = h4[tid]
+    out[tid] = b + Vec4<f16>(a.x.to_f16(), a.y.to_f16(), a.z.to_f16(), 0.0h)
+}

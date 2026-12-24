@@ -1,0 +1,113 @@
+namespace shaders.classes_and_preprocessor
+
+// C++17 preprocessor (#include, #pragma once, #define, #if, #pragma METAL),
+// structs/classes, member functions, address-space qualifiers, constructors,
+// destructors, mutable fields, default member initializers, operator overloading,
+// `const fn` (constexpr), and generic `type` aliases (MSL §1.5–§1.6).
+
+#pragma METAL fp contract(fast)
+#include "common_math.bloodh"
+#include "common_math.bloodh"
+
+type Pair<T> = Array<T, 2>
+
+pub struct Complex {
+    pub re: f32 = 0.0
+    pub im: f32 = 0.0
+    pub mut reads: i32 = 0
+}
+
+@constructor
+pub const fn Complex.init(r: f32, i: f32) {
+    self.re = r
+    self.im = i
+}
+
+@operator("+")
+pub const fn Complex.add(@thread self, rhs: Complex) -> Complex {
+    Complex(self.re + rhs.re, self.im + rhs.im)
+}
+
+@operator("+=")
+pub fn Complex.add_assign(@thread mut self, rhs: Complex) {
+    self.re += rhs.re
+    self.im += rhs.im
+}
+
+@operator("-")
+pub const fn Complex.neg(@thread self) -> Complex {
+    Complex(-self.re, -self.im)
+}
+
+pub fn Complex.mag2_dev(@device self) -> f32 {
+    self.reads += 1
+    SQR(self.re) + SQR(self.im)
+}
+
+pub const fn Complex.unit() -> Complex {
+    Complex(1.0, 0.0)
+}
+
+class Accumulator {
+    total: f32 = 0.0
+
+    @constructor
+    pub fn init(seed: f32) {
+        self.total = seed
+    }
+
+    pub fn push(@thread mut self, v: f32) {
+        self.total += v
+    }
+
+    pub fn value(@thread self) -> f32 {
+        self.total
+    }
+
+    @destructor
+    pub fn drop(mut self) {
+        self.total = 0.0
+    }
+}
+
+pub struct Box<T> {
+    pub value: T
+}
+
+@constructor
+pub fn Box<T>.init(v: T) {
+    self.value = v
+}
+
+pub fn Box<T>.get(@thread self) -> T {
+    self.value
+}
+
+@operator("[]")
+pub const fn Complex.index(@thread self, i: u32) -> f32 {
+    (i == 0u) ? self.re : self.im
+}
+
+const UNIFIED_FLAG: i32 = HAS_UNIFIED_METAL
+
+@kernel
+pub fn complex_ops(
+    @buffer(0) mut items: Device<Complex>,
+    @buffer(1) mut out: Device<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let m2 = items[tid].mag2_dev()
+    let a = Complex(items[tid].re, items[tid].im)
+    let b = a + Complex.unit()
+    let c = -Complex(0.0, 1.0)
+    let sum = b
+    sum += c
+
+    let acc = Accumulator(clamp01(0.5))
+    acc.push(DEFAULT_SCALE)
+
+    let boxed = Box<f32>(sum.re)
+    let bx: f32 = boxed.get()
+    let pr: Pair<f32> = [m2, bx]
+    out[tid] = Vec4<f32>(pr[0], pr[1], sum[1u], acc.value())
+}

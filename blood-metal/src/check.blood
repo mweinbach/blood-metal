@@ -1,0 +1,1657 @@
+namespace blood_metal
+
+/// Resource slot group (MSL §5.2.1).
+@derive(Copy, Eq, Show)
+pub enum BindingKind {
+    Buffer
+    Texture
+    Sampler
+    Threadgroup
+}
+
+pub fn binding_kind_attr(k: BindingKind) -> str {
+    match k {
+        .Buffer => "buffer"
+        .Texture => "texture"
+        .Sampler => "sampler"
+        .Threadgroup => "threadgroup"
+    }
+}
+
+/// Resolved argument binding metadata for a function parameter.
+@derive(Eq, Show)
+pub enum ParamBinding {
+    None
+    Resource { kind: BindingKind, index: u64, index_expr: Option<str>, explicit: bool }
+    StageIn
+    Builtin { name: str }
+    Color { index: u64, index_expr: Option<str> }
+    Payload
+    ImageblockData { master: Option<str> }
+}
+
+/// Resolved function parameter metadata.
+@derive(Eq, Show)
+pub struct ParamInfo {
+    pub name: str
+    pub ty: TyId
+    pub is_mut: bool
+    pub is_read_only: bool
+    pub has_default: bool
+    pub binding: ParamBinding
+    pub fn_const_guard: Option<str>
+    pub raster_order_group: Option<str>
+    pub post_depth_coverage: bool
+}
+
+/// Resolved enum declaration metadata.
+@derive(Eq, Show)
+pub struct EnumInfo {
+    pub name: str
+    pub underlying: Scalar
+    pub variants: Vec<(str, i64)>
+    pub is_tagged: bool = false
+    pub payload_tys: Vec<Vec<TyId>> = []
+    pub payload_fields: Vec<Vec<str>> = []
+}
+
+/// Classification of a program-scope `const` declaration.
+@derive(Eq, Show)
+pub enum ConstKind {
+    Regular
+    FnConst { index: u64 }
+    GlobalBuiltin { attr: str }
+    GlobalBinding { kind: BindingKind, index: u64 }
+    SamplerConst { options: Vec<str> }
+    OsLogConst { subsystem: str, category: str }
+}
+
+/// Resolved program-scope constant metadata.
+@derive(Eq, Show)
+pub struct ConstInfo {
+    pub name: str
+    pub ty: TyId
+    pub kind: ConstKind
+    pub is_static: bool
+    pub is_extern: bool
+    pub depends_on_fn_const: bool
+    pub const_int: Option<u64>
+}
+
+/// Resolved function metadata (used for emission, call-graph checks, and reflection).
+@derive(Eq, Show)
+pub struct FnInfo {
+    pub name: str
+    pub api_name: str
+    pub stage: Stage
+    pub is_static: bool = false
+    pub is_const: bool = false
+    pub is_extern: bool
+    pub owner_struct: Option<u64> = .None
+    pub is_constructor: bool = false
+    pub is_destructor: bool = false
+    pub has_self: bool = false
+    pub self_space: Option<AddressSpace> = .None
+    pub self_const: bool = true
+    pub operator_sym: Option<str> = .None
+    pub params: Vec<ParamInfo>
+    pub ret_ty: TyId
+    pub early_fragment_tests: bool
+    pub persistent: bool = false
+    pub forward_progress_usage: Option<str> = .None
+    pub contention_relief: Option<str> = .None
+    pub patch_kind: Option<str>
+    pub patch_count: Option<u64>
+    pub max_threads_per_tg: Option<u64>
+    pub req_threads_per_tg: Vec<u64>
+    pub max_tg_per_mesh: Option<u64>
+    pub user_annotation: Option<str>
+    pub intersection_args: Vec<str>
+    pub uses_frag_only: bool
+    pub uses_discard: bool = false
+    pub uses_barrier: bool
+    pub writes_memory: bool
+    pub calls: Vec<u64>
+    pub static_tg_mem_bytes: u64 = 0
+    pub span: Span
+}
+
+/// Resolved explicit template instantiation (MSL §5.1.11).
+@derive(Eq, Show)
+pub struct InstantiationInfo {
+    pub fn_idx: u64
+    pub fn_name: str
+    pub type_arg_msl: Vec<str>
+    pub host_name: Option<str>
+    pub user_annotation: Option<str>
+    pub attrs: Vec<Attr>
+}
+
+/// Side-table emission hint attached to each `ExprId`.
+@derive(Eq, Show)
+pub enum ExprNote {
+    None
+    LiteralScalar(Scalar)
+    ResolvedEnum(str)
+    SamplerCtor(Vec<str>)
+    CastTo(str)
+    VecCtor { msl_type: str }
+    MatCtor { msl_type: str }
+    RawCtor { msl_type: str }
+    AsType { msl_type: str }
+    StaticCast { msl_type: str }
+    SizeOf { msl_type: str }
+    AlignOf { msl_type: str }
+    PlacementNew { space_msl: str, msl_type: str }
+    VarTemplate { msl_expr: str }
+    GenericCall { callee_msl: str, type_arg_msl: Vec<str> }
+    StaticCall { callee_msl: str, type_arg_msl: Vec<str> }
+    MethodTypeArgs(Vec<str>)
+    AtomicCall { msl_name: str, append_relaxed: bool }
+    StructResolved { decl_idx: u64, name: str }
+    LambdaMeta { param_tys: Vec<str>, ret_ty: Option<str> }
+    TaggedCtor { msl_fn: str }
+    OptionSome { elem_msl: str }
+    OptionNone { elem_msl: str }
+}
+
+/// Complete checked module passed from `check` to `emit`, `reflect`, `header`, and `pipeline`.
+pub struct CheckedModule {
+    pub ast: Ast
+    pub ts: TypeStore
+    pub options: Options
+    pub headers: RequiredHeaders
+    pub min_gpu_family: GpuFamily
+    pub matmul_descs: Map<str, MatMulDescInfo>
+    pub struct_order: Vec<u64>
+    pub struct_field_tys: Vec<Vec<TyId>>
+    pub struct_methods: Vec<Vec<u64>>
+    pub struct_spec_args: Vec<Vec<str>>
+    pub struct_aligns: Vec<u64>
+    pub field_aligns: Vec<Vec<u64>>
+    pub field_bits: Vec<Vec<Option<u64>>>
+    pub union_field_tys: Vec<Vec<TyId>>
+    pub union_aligns: Vec<u64>
+    pub enum_infos: Vec<EnumInfo>
+    pub alias_msl: Vec<str>
+    pub const_infos: Vec<ConstInfo>
+    pub fn_infos: Vec<FnInfo>
+    pub fn_spec_args: Vec<Vec<str>>
+    pub inst_infos: Vec<InstantiationInfo>
+    pub expr_tys: Vec<TyId>
+    pub expr_notes: Vec<ExprNote>
+    pub stmt_tys: Vec<TyId>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv struct LocalVar {
+    name: str
+    ty: TyId
+    is_mut: bool
+    const_int: Option<u64> = .None
+}
+
+priv struct LoopCtx {
+    binding_tys: Vec<TyId>
+    break_ty: Option<TyId>
+    is_stateful: bool
+}
+
+priv struct Checker {
+    ast: Ast
+    ts: TypeStore
+    options: Options
+    headers: RequiredHeaders
+    min_gpu_family: GpuFamily
+    matmul_descs: Map<str, MatMulDescInfo>
+    diags: Vec<Diagnostic>
+
+    struct_map: Map<str, u64>
+    union_map: Map<str, u64>
+    enum_map: Map<str, u64>
+    alias_map: Map<str, u64>
+    alias_resolved: Vec<Option<TyId>>
+    alias_visiting: Vec<bool>
+    const_map: Map<str, u64>
+    fn_map: Map<str, Vec<u64>>
+
+    struct_order: Vec<u64>
+    struct_state: Vec<u8>
+    struct_field_tys: Vec<Vec<TyId>>
+    struct_methods: Vec<Vec<u64>>
+    struct_spec_args: Vec<Vec<str>>
+    struct_aligns: Vec<u64>
+    field_aligns: Vec<Vec<u64>>
+    field_bits: Vec<Vec<Option<u64>>>
+    union_field_tys: Vec<Vec<TyId>>
+    union_aligns: Vec<u64>
+    enum_infos: Vec<EnumInfo>
+    alias_msl: Vec<str>
+    const_infos: Vec<ConstInfo>
+    fn_infos: Vec<FnInfo>
+    fn_spec_args: Vec<Vec<str>>
+    inst_infos: Vec<InstantiationInfo>
+
+    expr_tys: Vec<TyId>
+    expr_notes: Vec<ExprNote>
+    stmt_tys: Vec<TyId>
+
+    active_type_params: Vec<str>
+    cur_self_ty: Option<TyId>
+    cur_fn: Option<u64>
+    cur_stage: Stage
+    cur_ret: TyId
+    scopes: Vec<Vec<LocalVar>>
+    loops: Vec<LoopCtx>
+    cur_uses_frag: bool
+    cur_uses_discard: bool
+    cur_uses_barrier: bool
+    cur_writes_mem: bool
+    cur_calls: Vec<u64>
+    cur_saw_fn_const: bool
+}
+
+priv fn c_err(mut c: Checker, code: str, spec: str, span: Span, msg: str) {
+    c.diags.push(diag_error(code, spec, span, msg))
+}
+
+priv fn c_err_note(mut c: Checker, code: str, spec: str, span: Span, msg: str, note: str) {
+    c.diags.push(diag_error_note(code, spec, span, msg, note))
+}
+
+priv fn c_warn(mut c: Checker, code: str, spec: str, span: Span, msg: str) {
+    c.diags.push(diag_warning(code, spec, span, msg))
+}
+
+priv fn c_require_version(mut c: Checker, min: LanguageVersion, spec: str, span: Span, feature: str) {
+    if !c.options.version.at_least(min) {
+        c_err(
+            mut c,
+            "version_required",
+            spec,
+            span,
+            "$feature requires ${min.label()} or later (target is ${c.options.version.label()})"
+        )
+    }
+}
+
+priv fn c_require_gpu_cap(mut c: Checker, cap: GpuCap, spec: str, span: Span, feature: str) {
+    c.min_gpu_family = gpu_family_join_min(c.min_gpu_family, gpu_cap_min_family(cap))
+    if !c.options.gpu_family.supports(cap) {
+        c_err(
+            mut c,
+            "gpu_family_required",
+            spec,
+            span,
+            "$feature requires ${gpu_cap_requirement_label(cap)} (target is ${c.options.gpu_family.mtl_enum_name()})"
+        )
+    }
+}
+
+priv fn c_resolve_type_arg_msl(mut c: Checker, ta: TypeArg, span: Span) -> str {
+    match ta {
+        .Int { value, .. } => "$value"
+        .Type(tt) => {
+            if c.ast.types[tt.idx].kind.clone() is .Named { name, args, member: .None } {
+                if args.len() == 0 {
+                    if name == "dynamic_extent" || name == "DynamicExtent" {
+                        return "dynamic_extent"
+                    }
+                    if c_eval_const_int_name(c, name).is_some() {
+                        return escape_msl_ident(name)
+                    }
+                    if name == "int8_t" { return "int8_t" }
+                    if name == "uint8_t" { return "uint8_t" }
+                    if name == "signed char" { return "signed char" }
+                    if lookup_packed_format(name) is .Some(pf) {
+                        if pf.0.ends_with("_format") || name == "Int8b" || name == "UInt8b" || name == "Uint8b" {
+                            c_require_version(mut c, pf.1.min_version, "§2.21", span, "format type `${pf.0}`")
+                            return pf.0
+                        }
+                    }
+                    if resolve_msl_enum_variant("matmul2d_cooperative_tensor_layout", name) is .Some(lv) {
+                        return lv
+                    }
+                    if resolve_msl_enum_variant("rounding_mode", name) is .Some(rv) {
+                        return rv
+                    }
+                    if resolve_msl_enum_variant("saturation_mode", name) is .Some(sv) {
+                        return sv
+                    }
+                }
+            }
+            let rt = c_resolve_type(mut c, tt, false)
+            format_msl_type(c.ts, rt)
+        }
+    }
+}
+
+priv fn c_mpp_operand_info(ts: TypeStore, tid: TyId) -> (Option<str>, Option<AddressSpace>, bool, Option<u64>, bool) {
+    let inner = match ts.nodes[tid.idx] {
+        .Ptr { kind: .Ref, elem, .. } => elem
+        _ => tid
+    }
+    match ts.get(inner) {
+        .Tensor { elem_msl, elem_ty, space, has_scales, rank, .. } => {
+            let ec: Option<str> = if is_type_error(elem_ty) { .None } else { mpp_canonical_elem(elem_msl) }
+            (ec, .Some(space), has_scales, .Some(rank), false)
+        }
+        .CooperativeTensor { elem_ty, rank, .. } => {
+            let ec: Option<str> = if is_type_auto(elem_ty) || is_type_error(elem_ty) { .None } else { mpp_canonical_elem(format_msl_type(ts, elem_ty)) }
+            (ec, .None, false, .Some(rank), true)
+        }
+        _ => (.None, .None, false, .None, false)
+    }
+}
+
+priv fn c_try_static_bool(c: Checker, eid: ExprId) -> Option<bool> {
+    match c.ast.exprs[eid.idx].kind {
+        .BoolLit { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn c_expr_is_dynamic_extent(c: Checker, eid: ExprId) -> bool {
+    match c.ast.exprs[eid.idx].kind {
+        .Ident(n) => n == "dynamic_extent" || n == "DynamicExtent"
+        .VarTemplate { name, .. } => name == "dynamic_length_v"
+        .Call { callee, args, .. } => {
+            if c.ast.exprs[callee.idx].kind is .Ident("static_cast") {
+                args.len() == 1 && c_expr_is_dynamic_extent(c, args[0].expr)
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn c_try_parse_matmul_desc(c: Checker, eid: ExprId) -> Option<MatMulDescInfo> {
+    if c.ast.exprs[eid.idx].kind.clone() is .Call { callee, args, .. } {
+        let is_mm = match c.ast.exprs[callee.idx].kind {
+            .Ident(n) => n == "matmul2d_descriptor" || n == "MatMul2dDescriptor"
+            _ => false
+        }
+        if !is_mm || args.len() < 2 { return .None }
+        let m: Option<i64> = if c_try_static_u64(c, args[0].expr) is .Some(v) { .Some(v.to_i64()) } else { .None }
+        let n: Option<i64> = if c_try_static_u64(c, args[1].expr) is .Some(v) { .Some(v.to_i64()) } else { .None }
+        let k: Option<i64> = .None
+        let k_dyn = true
+        if args.len() >= 3 {
+            if c_expr_is_dynamic_extent(c, args[2].expr) {
+                k_dyn = true
+            } else if c_try_static_u64(c, args[2].expr) is .Some(v) {
+                k = .Some(v.to_i64())
+                k_dyn = false
+            } else {
+                k_dyn = false
+            }
+        }
+        let tl = if args.len() >= 4 { c_try_static_bool(c, args[3].expr) ?? false } else { false }
+        let tr = if args.len() >= 5 { c_try_static_bool(c, args[4].expr) ?? false } else { false }
+        let rp = if args.len() >= 6 { c_try_static_bool(c, args[5].expr) ?? false } else { false }
+        let is_acc = if args.len() >= 7 {
+            match c.ast.exprs[args[6].expr.idx].kind {
+                .DotVariant(vn) => to_snake_case(vn) == "multiply_accumulate"
+                .Field { name: fnm, .. } => to_snake_case(fnm) == "multiply_accumulate"
+                .Path(parts) => parts.len() > 0 && to_snake_case(parts[parts.len() - 1]) == "multiply_accumulate"
+                _ => false
+            }
+        } else { false }
+        return .Some(MatMulDescInfo {
+            m, n, k, k_is_dynamic: k_dyn,
+            transpose_left: tl, transpose_right: tr,
+            relaxed_precision: rp, is_accumulate: is_acc
+        })
+    }
+    .None
+}
+
+priv fn c_push_scope(mut c: Checker) {
+    c.scopes.push([])
+}
+
+priv fn c_pop_scope(mut c: Checker) {
+    if c.scopes.len() > 0 {
+        c.scopes.truncate(c.scopes.len() - 1)
+    }
+}
+
+priv fn c_define_local(mut c: Checker, move name: str, ty: TyId, is_mut: bool) {
+    if c.scopes.len() > 0 && name != "_" {
+        let top = c.scopes.len() - 1
+        c.scopes[top].push(LocalVar { name, ty, is_mut, const_int: .None })
+    }
+}
+
+priv fn c_define_local_const(mut c: Checker, move name: str, ty: TyId, const_int: Option<u64>) {
+    if c.scopes.len() > 0 && name != "_" {
+        let top = c.scopes.len() - 1
+        c.scopes[top].push(LocalVar { name, ty, is_mut: false, const_int })
+    }
+}
+
+priv fn c_lookup_local(c: Checker, name: str) -> Option<LocalVar> {
+    let i = c.scopes.len()
+    while i > 0 {
+        i -= 1
+        let j = c.scopes[i].len()
+        while j > 0 {
+            j -= 1
+            if c.scopes[i][j].name == name {
+                return .Some(c.scopes[i][j].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn c_eval_const_int_name(c: Checker, name: str) -> Option<u64> {
+    if c_lookup_local(c, name) is .Some(lv) {
+        if lv.const_int is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if c.const_map.lookup(name) is .Some(ci) {
+        if ci < c.const_infos.len() {
+            if c.const_infos[ci].const_int is .Some(v) {
+                return .Some(v)
+            }
+        }
+        if c.ast.consts[ci].init is .Some(init_e) {
+            return c_try_static_u64(c, init_e)
+        }
+    }
+    .None
+}
+
+priv fn c_try_static_u64_depth(c: Checker, eid: ExprId, depth: u64) -> Option<u64> {
+    if depth > 64 { return .None }
+    match c.ast.exprs[eid.idx].kind {
+        .IntLit(raw) => parse_int_value(raw)
+        .Ident(name) => {
+            if c_lookup_local(c, name) is .Some(lv) {
+                if lv.const_int is .Some(v) {
+                    return .Some(v)
+                }
+            }
+            if c.const_map.lookup(name) is .Some(ci) {
+                if ci < c.const_infos.len() {
+                    if c.const_infos[ci].const_int is .Some(v) {
+                        return .Some(v)
+                    }
+                }
+                if c.ast.consts[ci].init is .Some(ie) {
+                    if ie.idx != eid.idx {
+                        return c_try_static_u64_depth(c, ie, depth + 1)
+                    }
+                }
+            }
+            .None
+        }
+        .Binary { op, lhs, rhs } => {
+            let a = c_try_static_u64_depth(c, lhs, depth + 1)?
+            let b = c_try_static_u64_depth(c, rhs, depth + 1)?
+            match op {
+                .Add => .Some(a.wrapping_add(b))
+                .Sub => if a >= b { .Some(a - b) } else { .None }
+                .Mul => .Some(a.wrapping_mul(b))
+                .Div => if b > 0 { .Some(a / b) } else { .None }
+                .Rem => if b > 0 { .Some(a % b) } else { .None }
+                .Shl => if b < 64 { .Some(a << b) } else { .None }
+                .Shr => if b < 64 { .Some(a >> b) } else { .None }
+                .BitOr => .Some(a | b)
+                .BitAnd => .Some(a & b)
+                .BitXor => .Some(a ^ b)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn c_try_static_u64(c: Checker, eid: ExprId) -> Option<u64> {
+    c_try_static_u64_depth(c, eid, 0)
+}
+
+priv fn c_extract_align_attr(mut c: Checker, attrs: [Attr]) -> u64 {
+    let align: u64 = 1
+    for a in attrs {
+        if a.name == "align" {
+            if a.args.len() != 1 {
+                c_err(mut c, "invalid_align", "§2.5", a.span, "`@align` requires a single power-of-two integer argument")
+            } else {
+                match a.args[0] {
+                    .Int { value, .. } => {
+                        if !is_power_of_two(value) {
+                            c_err(mut c, "invalid_align", "§2.5", a.span, "alignment `$value` must be a power of two")
+                        } else if value > align {
+                            align = value
+                        }
+                    }
+                    _ => c_err(mut c, "invalid_align", "§2.5", a.span, "`@align` requires an integer argument")
+                }
+            }
+        }
+    }
+    align
+}
+
+priv fn c_extract_bits_attr(mut c: Checker, attrs: [Attr]) -> Option<u64> {
+    if find_attr(attrs, "bits") is .Some(ai) {
+        let a = attrs[ai].clone()
+        if a.args.len() == 1 {
+            if a.args[0] is .Int { value, .. } {
+                if value == 0 || value > 64 {
+                    c_err(mut c, "invalid_bitfield", "§2.12", a.span, "bitfield width `$value` must be in 1..=64")
+                }
+                return .Some(value)
+            }
+        }
+        c_err(mut c, "invalid_bitfield", "§2.12", a.span, "`@bits` requires a single integer width")
+    }
+    .None
+}
+
+priv fn c_check_aggregate_field_forbidden(mut c: Checker, ty: TyId, span: Span, owner: str) {
+    match c.ts.nodes[ty.idx] {
+        .IntersectionQuery(_) => c_err(mut c, "non_copyable_field", "§2.17.8", span, "`intersection_query` cannot be a member of `$owner`")
+        .IntersectionResultRef(_) => c_err(mut c, "non_copyable_field", "§2.17.5", span, "`intersection_result_ref` cannot be a member of `$owner`")
+        .Tensor { descriptor, .. } if descriptor == "tensor_inline" => {
+            c_err(mut c, "tensor_inline_field", "§2.22.2.7", span, "shader-allocated `tensor_inline` cannot be a member of `$owner`")
+        }
+        .CooperativeTensor { .. } => {
+            c_err(mut c, "coop_tensor_field", "§2.22.3", span, "`cooperative_tensor` cannot be a member of `$owner`")
+        }
+        _ => ()
+    }
+}
+
+priv fn c_check_payload_field_ty(mut c: Checker, ty: TyId, span: Span, owner: str) {
+    match c.ts.nodes[ty.idx] {
+        .Ptr { kind: .Ref, .. } => c_err(mut c, "invalid_payload_type", "", span, "`$owner` cannot contain a reference type")
+        .Void => c_err(mut c, "invalid_payload_type", "", span, "`$owner` cannot contain `void` / `()`")
+        .Uniform(_) => c_err(mut c, "invalid_payload_type", "§2.14.2", span, "`$owner` cannot contain `Uniform<T>`")
+        .Atomic(_) => c_err(mut c, "invalid_payload_type", "§2.15", span, "`$owner` cannot contain an atomic type")
+        _ => ()
+    }
+    c_check_aggregate_field_forbidden(mut c, ty, span, owner)
+}
+
+priv fn c_ty_reaches_enum(c: Checker, ty: TyId, target_ei: u64, mut vis_e: Set<u64>, mut vis_s: Set<u64>, mut vis_u: Set<u64>, depth: u64) -> bool {
+    if depth > 256 || ty.idx >= c.ts.nodes.len() { return false }
+    match c.ts.nodes[ty.idx] {
+        .Enum { name, .. } => {
+            if c.enum_map.lookup(name) is .Some(ei) {
+                if ei == target_ei { return true }
+                if ei < c.enum_infos.len() && c.enum_infos[ei].is_tagged && vis_e.insert(ei) {
+                    for vi in 0..c.enum_infos[ei].payload_tys.len() {
+                        for fty in c.enum_infos[ei].payload_tys[vi] {
+                            if c_ty_reaches_enum(c, fty, target_ei, mut vis_e, mut vis_s, mut vis_u, depth + 1) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Struct { decl_idx, .. } => {
+            if decl_idx < c.struct_field_tys.len() && vis_s.insert(decl_idx) {
+                for fty in c.struct_field_tys[decl_idx] {
+                    if c_ty_reaches_enum(c, fty, target_ei, mut vis_e, mut vis_s, mut vis_u, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Union { decl_idx, .. } => {
+            if decl_idx < c.union_field_tys.len() && vis_u.insert(decl_idx) {
+                for fty in c.union_field_tys[decl_idx] {
+                    if c_ty_reaches_enum(c, fty, target_ei, mut vis_e, mut vis_s, mut vis_u, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Option(elem) | .Array { elem, .. } | .MetalArray { elem, .. } | .Uniform(elem) => {
+            c_ty_reaches_enum(c, elem, target_ei, mut vis_e, mut vis_s, mut vis_u, depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn c_check_tagged_enum_cycles(mut c: Checker) {
+    for ei in 0..c.enum_infos.len() {
+        if !c.enum_infos[ei].is_tagged { continue }
+        let vis_e: Set<u64> = Set.new()
+        let vis_s: Set<u64> = Set.new()
+        let vis_u: Set<u64> = Set.new()
+        let is_cyc = for vi in 0..c.enum_infos[ei].payload_tys.len() {
+            let hit = for fty in c.enum_infos[ei].payload_tys[vi] {
+                if c_ty_reaches_enum(c, fty, ei, mut vis_e, mut vis_s, mut vis_u, 0) {
+                    break true
+                }
+            } else { false }
+            if hit { break true }
+        } else { false }
+        if is_cyc {
+            let ename = c.enum_infos[ei].name.clone()
+            let esp = if ei < c.ast.enums.len() { c.ast.enums[ei].span } else { Span.at(0) }
+            c_err(mut c, "recursive_type", "§2", esp, "recursive tagged enum `$ename` has infinite size")
+        }
+    }
+}
+
+priv fn c_visit_union(mut c: Checker, ui: u64) {
+    let ud = c.ast.unions[ui].clone()
+    let u_align = c_extract_align_attr(mut c, ud.attrs)
+    let max_size: u64 = 0
+    let ftys: Vec<TyId> = []
+    let flayouts: Vec<FieldLayout> = []
+    let seen: Set<str> = Set.new()
+    for fi in 0..ud.fields.len() {
+        let fd = ud.fields[fi].clone()
+        if !seen.insert(fd.name.clone()) {
+            c_err(mut c, "duplicate_field", "§2.12", fd.span, "duplicate field `${fd.name}` in union `${ud.name}`")
+        }
+        let fty = c_resolve_type(mut c, fd.ty, fd.is_mut)
+        c_check_aggregate_field_forbidden(mut c, fty, fd.span, ud.name)
+        c_ensure_nested_structs(mut c, fty)
+        ftys.push(fty)
+        let lay = type_layout(c.ts, fty)
+        let fsize = if lay is .Some(l) { l.size } else { 0 }
+        let falign = if lay is .Some(l) { l.align } else { 1 }
+        if fsize > max_size { max_size = fsize }
+        if falign > u_align { u_align = falign }
+        flayouts.push(FieldLayout { name: fd.name, msl_type: format_msl_type(c.ts, fty), offset: 0, size: fsize, align: falign })
+    }
+    let total = align_up(if max_size == 0 { u_align } else { max_size }, u_align)
+    c.union_aligns[ui] = u_align
+    c.union_field_tys[ui] = ftys
+    c.ts.unions[ui] = StructLayout { name: ud.name, size: total, align: u_align, fields: flayouts }
+}
+
+priv fn c_visit_struct(mut c: Checker, si: u64) {
+    if c.struct_state[si] == 2 { return }
+    let sname = c.ast.structs[si].name.clone()
+    let sspan = c.ast.structs[si].span
+    if c.struct_state[si] == 1 {
+        c_err(mut c, "cyclic_struct", "§2.12", sspan, "struct `$sname` recursively contains itself")
+        return
+    }
+    c.struct_state[si] = 1
+
+    let is_spec = c.ast.structs[si].is_specialization
+    if is_spec {
+        if c.struct_map.lookup(sname) is .Some(primary_i) {
+            if primary_i != si { c_visit_struct(mut c, primary_i) }
+        }
+    }
+    let saved_tp = c.active_type_params.clone()
+    let is_template = c.ast.structs[si].type_params.len() > 0 || is_spec
+    for tp in c.ast.structs[si].type_params {
+        c.active_type_params.push(tp.name.clone())
+    }
+    if is_spec {
+        let sargs: Vec<str> = []
+        let raw_sa = c.ast.structs[si].spec_args.clone()
+        for sa in raw_sa {
+            match sa {
+                .Int { value, .. } => sargs.push("$value")
+                .Type(tt) => sargs.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+            }
+        }
+        c.struct_spec_args[si] = sargs
+    }
+
+    let s_align = c_extract_align_attr(mut c, c.ast.structs[si].attrs.clone())
+    let fcount = c.ast.structs[si].fields.len()
+    let ftys: Vec<TyId> = []
+    let faligns: Vec<u64> = []
+    let fbits: Vec<Option<u64>> = []
+    let flayouts: Vec<FieldLayout> = []
+    let offset: u64 = 0
+    let seen_names: Set<str> = Set.new()
+
+    for fi in 0..fcount {
+        let fd = c.ast.structs[si].fields[fi].clone()
+        if !seen_names.insert(fd.name.clone()) {
+            c_err(mut c, "duplicate_field", "§2.12", fd.span, "duplicate field `${fd.name}` in struct `$sname`")
+        }
+        let fty = c_resolve_type(mut c, fd.ty, fd.is_mut)
+        c_check_aggregate_field_forbidden(mut c, fty, fd.span, sname)
+        c_ensure_nested_structs(mut c, fty)
+        let fa = c_extract_align_attr(mut c, fd.attrs)
+        let fb = c_extract_bits_attr(mut c, fd.attrs)
+        ftys.push(fty)
+        faligns.push(fa)
+        fbits.push(fb)
+
+        let lay = type_layout(c.ts, fty)
+        let fsize: u64 = if lay is .Some(l) { l.size } else { 0 }
+        let base_align: u64 = if lay is .Some(l) { l.align } else { 1 }
+        let eff_align = if fa > base_align { fa } else { base_align }
+        offset = align_up(offset, eff_align)
+        if eff_align > s_align {
+            s_align = eff_align
+        }
+        flayouts.push(FieldLayout {
+            name: fd.name
+            msl_type: format_msl_type(c.ts, fty)
+            offset
+            size: fsize
+            align: eff_align
+        })
+        offset += fsize
+    }
+
+    c.active_type_params = saved_tp
+    let total_size = if is_template { 0 } else if fcount == 0 { s_align } else { align_up(offset, s_align) }
+    c.struct_aligns[si] = s_align
+    c.struct_field_tys[si] = ftys
+    c.field_aligns[si] = faligns
+    c.field_bits[si] = fbits
+    c.ts.structs[si] = StructLayout {
+        name: sname
+        size: total_size
+        align: if is_template { 0 } else { s_align }
+        fields: flayouts
+    }
+    if !is_template {
+        c_finalize_arg_buffer(mut c, si)
+    }
+    c.struct_state[si] = 2
+    c.struct_order.push(si)
+}
+
+priv fn c_ensure_nested_structs(mut c: Checker, ty: TyId) {
+    match c.ts.get(ty) {
+        .Struct { decl_idx, .. } => c_visit_struct(mut c, decl_idx)
+        .Array { elem, .. } | .MetalArray { elem, .. } | .PatchControlPoint(elem) | .Option(elem) => c_ensure_nested_structs(mut c, elem)
+        _ => ()
+    }
+}
+
+priv fn c_is_valid_fn_const_type(ts: TypeStore, ty: TyId) -> bool {
+    match ts.nodes[ty.idx] {
+        .Scalar(_) | .Vec { .. } | .Error => true
+        _ => false
+    }
+}
+
+priv fn c_is_stage_in_field_allowed(ts: TypeStore, ty: TyId, stage: Stage, is_patch: bool) -> bool {
+    match ts.nodes[ty.idx] {
+        .Scalar(_) | .Vec { .. } | .Error => true
+        .Interpolant { .. } | .VertexValue(_) => stage is .Fragment
+        .PatchControlPoint(_) => (stage is .Vertex) && is_patch
+        .Struct { .. } => (stage is .Vertex && is_patch) || (stage is .Fragment)
+        _ => false
+    }
+}
+
+priv fn c_is_gfx_return_field_allowed(ts: TypeStore, ty: TyId) -> bool {
+    match ts.nodes[ty.idx] {
+        .Scalar(_) | .Vec { .. } | .Error => true
+        .Array { elem, .. } => match ts.nodes[elem.idx] {
+            .Scalar(.F32) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn c_is_color_type(ts: TypeStore, ty: TyId) -> bool {
+    let sc = match ts.nodes[ty.idx] {
+        .Scalar(s) => s
+        .Vec { elem, .. } => elem
+        .Error => return true
+        _ => return false
+    }
+    sc is .F32 | .F16 | .I32 | .U32 | .I16 | .U16
+}
+
+priv fn c_vec_or_scalar_is_int(ts: TypeStore, ty: TyId) -> bool {
+    match ts.nodes[ty.idx] {
+        .Scalar(s) => scalar_is_int(s)
+        .Vec { elem, .. } => scalar_is_int(elem)
+        _ => false
+    }
+}
+
+priv fn c_check_consts(mut c: Checker) {
+    let used_fn_const_ids: Set<u64> = Set.new()
+    for ci in 0..c.ast.consts.len() {
+        let cd = c.ast.consts[ci].clone()
+        let ty = c_resolve_type(mut c, cd.ty, false)
+        let kind = ConstKind.Regular
+        let depends_fc = false
+        let cint: Option<u64> = .None
+
+        if find_attr(cd.attrs, "function_constant") is .Some(ai) {
+            let a = cd.attrs[ai].clone()
+            if a.args.len() != 1 {
+                c_err(mut c, "invalid_fn_const", "§5.8.1", a.span, "`@function_constant` at program scope requires an integer index (0..=65535)")
+            } else {
+                match a.args[0] {
+                    .Int { value, .. } => {
+                        if value > 65535 {
+                            c_err(mut c, "fn_const_range", "§5.8.1", a.span, "function constant index $value exceeds maximum 65535")
+                        }
+                        if !used_fn_const_ids.insert(value) {
+                            c_err(mut c, "duplicate_fn_const", "§5.8.1", a.span, "duplicate function constant index $value")
+                        }
+                        kind = .FnConst { index: value }
+                    }
+                    _ => c_err(mut c, "invalid_fn_const", "§5.8.1", a.span, "program-scope `@function_constant` index must be an unsigned integer")
+                }
+            }
+            if !c_is_valid_fn_const_type(c.ts, ty) {
+                c_err(mut c, "invalid_fn_const_type", "§5.8.1", cd.span, "function constant `${cd.name}` must have a scalar or vector type")
+            }
+            if cd.init.is_some() {
+                c_err(mut c, "fn_const_init", "§5.8.1", cd.span, "function constant `${cd.name}` must not have an initializer")
+            }
+        } else {
+            let found_global = for a in cd.attrs {
+                if lookup_builtin_input(a.name) is .Some(bs) {
+                    c_require_version(mut c, .Metal3_1, "§5.9", a.span, "program-scope global built-in `@${a.name}`")
+                    if !bs.allow_kernel && !bs.allow_object && !bs.allow_mesh {
+                        c_err(mut c, "invalid_global_builtin", "§5.9", a.span, "global built-in `@${a.name}` is only supported for kernel/mesh/object built-ins")
+                    }
+                    if !is_type_error(ty) && !builtin_shape_matches(c.ts, ty, bs.shape) {
+                        c_err(mut c, "builtin_type_mismatch", "§5.9", cd.span, "`@${a.name}` requires ${builtin_shape_desc(bs.shape)}, found `${format_msl_type(c.ts, ty)}`")
+                    }
+                    kind = .GlobalBuiltin { attr: a.name.clone() }
+                    break true
+                }
+                let bk: Option<BindingKind> = if a.name == "buffer" {
+                    .Some(.Buffer)
+                } else if a.name == "texture" {
+                    .Some(.Texture)
+                } else if a.name == "sampler" {
+                    .Some(.Sampler)
+                } else if a.name == "threadgroup" {
+                    .Some(.Threadgroup)
+                } else {
+                    .None
+                }
+                if bk is .Some(bkind) {
+                    c_require_version(mut c, .Metal3_2, "§5.9", a.span, "program-scope global resource binding `@${a.name}`")
+                    let idx: u64 = if a.args.len() == 1 {
+                        match a.args[0] { .Int { value, .. } => value, _ => 0 }
+                    } else {
+                        c_err(mut c, "invalid_binding", "§5.9", a.span, "program-scope `@${a.name}` requires an explicit integer index")
+                        0
+                    }
+                    kind = .GlobalBinding { kind: bkind, index: idx }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_global {
+                if cd.is_extern && cd.init.is_none() {
+                    () // Valid `extern constant T name;` (§5.3)
+                } else if cd.init is .Some(init_e) {
+                    c.cur_saw_fn_const = false
+                    let init_ty = c_check_expr(mut c, init_e, .Some(ty))
+                    depends_fc = c.cur_saw_fn_const
+                    if c.ts.nodes[ty.idx] is .Sampler {
+                        match c.expr_notes[init_e.idx].clone() {
+                            .SamplerCtor(opts) => kind = .SamplerConst { options: opts }
+                            _ => ()
+                        }
+                    } else if c.ts.nodes[ty.idx] is .OsLog {
+                        if c.ast.exprs[init_e.idx].kind is .Call { args, .. } {
+                            if args.len() == 2 {
+                                let sub = match c.ast.exprs[args[0].expr.idx].kind { .StringLit(s) => s.clone(), _ => "" }
+                                let cat = match c.ast.exprs[args[1].expr.idx].kind { .StringLit(s) => s.clone(), _ => "" }
+                                kind = .OsLogConst { subsystem: sub, category: cat }
+                            }
+                        }
+                    } else {
+                        c_check_assignable(mut c, ty, init_ty, init_e, "constant initializer")
+                        cint = c_try_static_u64(c, init_e)
+                        if c_try_parse_matmul_desc(c, init_e) is .Some(md) {
+                            c.matmul_descs.insert(cd.name.clone(), md)
+                        }
+                    }
+                } else {
+                    c_err(mut c, "const_uninitialized", "§4.2", cd.span, "program-scope `const ${cd.name}` in the `constant` address space must be initialized")
+                }
+            }
+        }
+
+        c.const_infos[ci] = ConstInfo {
+            name: cd.name
+            ty
+            kind
+            is_static: cd.is_static
+            is_extern: cd.is_extern
+            depends_on_fn_const: depends_fc
+            const_int: cint
+        }
+    }
+}
+
+priv fn c_is_valid_operator_sym(sym: str) -> bool {
+    sym == "+" || sym == "-" || sym == "*" || sym == "/" || sym == "%"
+        || sym == "&" || sym == "|" || sym == "^" || sym == "<<" || sym == ">>"
+        || sym == "==" || sym == "!=" || sym == "<" || sym == "<=" || sym == ">" || sym == ">="
+        || sym == "+=" || sym == "-=" || sym == "*=" || sym == "/=" || sym == "%="
+        || sym == "&=" || sym == "|=" || sym == "^="
+        || sym == "!" || sym == "~" || sym == "[]" || sym == "()"
+}
+
+priv fn c_binop_sym(op: BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Shl => "<<"
+        .Shr => ">>"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+    }
+}
+
+priv fn c_assignop_sym(op: AssignOp) -> str {
+    match op {
+        .Assign => "="
+        .Add => "+="
+        .Sub => "-="
+        .Mul => "*="
+        .Div => "/="
+        .Rem => "%="
+        .BitAnd => "&="
+        .BitOr => "|="
+        .BitXor => "^="
+        .Shl => "<<="
+        .Shr => ">>="
+    }
+}
+
+priv fn c_lookup_struct_op(c: Checker, ty: TyId, sym: str, arity: u64) -> Option<(u64, TyId)> {
+    let inner = match c.ts.nodes[ty.idx] {
+        .Ptr { elem, .. } => elem
+        _ => ty
+    }
+    if c.ts.nodes[inner.idx] is .Struct { decl_idx, .. } {
+        for mfi in c.struct_methods[decl_idx] {
+            let fi = c.fn_infos[mfi].clone()
+            if fi.operator_sym is .Some(os) {
+                if os == sym && fi.has_self && fi.params.len() == arity {
+                    return .Some((mfi, fi.ret_ty))
+                }
+            }
+        }
+    }
+    for fi_idx in 0..c.fn_infos.len() {
+        let fi = c.fn_infos[fi_idx].clone()
+        if fi.owner_struct.is_none() {
+            if fi.operator_sym is .Some(os) {
+                if os == sym && fi.params.len() == arity + 1 {
+                    if c_types_compat(c.ts, fi.params[0].ty, inner) {
+                        return .Some((fi_idx, fi.ret_ty))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn c_pick_overload(mut c: Checker, cands: Vec<u64>, args: [CallArg]) -> u64 {
+    if cands.len() == 1 { return cands[0] }
+    let arg_tys: Vec<TyId> = []
+    for a in args {
+        arg_tys.push(c_default_lit_ty(c.ts, c_check_expr(mut c, a.expr, .None)))
+    }
+    let fallback = cands[0]
+    for fi in cands {
+        let params = c.fn_infos[fi].params.clone()
+        let min_req: u64 = 0
+        for p in params { if !p.has_default { min_req += 1 } }
+        if args.len() < min_req || args.len() > params.len() { continue }
+        fallback = fi
+        let all_match = for i in 0..args.len() {
+            if !c_types_compat(c.ts, params[i].ty, arg_tys[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match { return fi }
+    }
+    fallback
+}
+
+priv fn c_check_overloads(mut c: Checker) {
+    let entries = c.fn_map.keys_view().to_vec()
+    for name in entries {
+        if c.fn_map.lookup(name) is .Some(cands) {
+            if cands.len() <= 1 { continue }
+            for i in 0..cands.len() {
+                let a = c.fn_infos[cands[i]].clone()
+                if stage_is_entry(a.stage) || (a.stage is .Intersection) {
+                    c_err(mut c, "duplicate_fn", "§1.5.1", a.span, "cannot overload Metal `@${stage_name(a.stage)}` function `${a.name}`")
+                    break
+                }
+                for j in (i + 1)..cands.len() {
+                    let b = c.fn_infos[cands[j]].clone()
+                    if a.params.len() == b.params.len() && c.ast.fns[cands[i]].type_params.len() == c.ast.fns[cands[j]].type_params.len() {
+                        let same = for k in 0..a.params.len() {
+                            if a.params[k].ty != b.params[k].ty { break false }
+                        } else {
+                            true
+                        }
+                        if same {
+                            c_err(mut c, "duplicate_fn", "§1.5.1", b.span, "duplicate function overload `${b.name}` with identical parameter types")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn c_check_call_graph(mut c: Checker) {
+    let n = c.fn_infos.len()
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            let calls = c.fn_infos[i].calls.clone()
+            for callee in calls {
+                if c.fn_infos[callee].uses_frag_only && !c.fn_infos[i].uses_frag_only {
+                    c.fn_infos[i].uses_frag_only = true
+                    changed = true
+                }
+                if c.fn_infos[callee].uses_discard && !c.fn_infos[i].uses_discard {
+                    c.fn_infos[i].uses_discard = true
+                    changed = true
+                }
+                if c.fn_infos[callee].uses_barrier && !c.fn_infos[i].uses_barrier {
+                    c.fn_infos[i].uses_barrier = true
+                    changed = true
+                }
+                if c.fn_infos[callee].writes_memory && !c.fn_infos[i].writes_memory {
+                    c.fn_infos[i].writes_memory = true
+                    changed = true
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        let fi = c.fn_infos[i].clone()
+        if fi.uses_frag_only && !(fi.stage is .Fragment | .Helper | .Visible | .Stitchable) {
+            c_err(mut c, "frag_only_call", "§6.11.1", fi.span, "`@${stage_name(fi.stage)}` function `${fi.name}` (directly or via a helper) calls a fragment-only function")
+        }
+        if fi.uses_barrier && (fi.stage is .Vertex | .Intersection) {
+            let spec = if fi.stage is .Intersection { "§5.1.6" } else { "§6.10" }
+            c_err(mut c, "barrier_wrong_stage", spec, fi.span, "`@${stage_name(fi.stage)}` function `${fi.name}` cannot execute a threadgroup or SIMD-group barrier")
+        }
+        if (fi.stage is .Vertex) && fi.writes_memory && fi.ret_ty != c.ts.ty_void && !is_type_error(fi.ret_ty) {
+            c_err(mut c, "vertex_write_nonvoid", "§5.11", fi.span, "`@vertex` function `${fi.name}` writes to a buffer or texture and therefore must return `()` (`void`)")
+        }
+        if (fi.stage is .Fragment) && fi.early_fragment_tests && fi.uses_discard {
+            c_warn(mut c, "early_ft_discard", "§5.1.2", fi.span, "`@early_fragment_tests` is combined with `discard_fragment()` in `${fi.name}`; depth/stencil tests and writes still occur before discard")
+        }
+    }
+
+    for start in 0..n {
+        let stg = c.fn_infos[start].stage
+        if !(stg is .Vertex | .Fragment | .Kernel | .Object | .Mesh | .Intersection) {
+            continue
+        }
+        let color: Vec<u8> = []
+        for _ in 0..n { color.push(0) }
+        if c_has_cycle(c, start, mut color) {
+            let fi = c.fn_infos[start].clone()
+            if stg is .Kernel {
+                c_require_version(mut c, .Metal2_4, "§1.5.4", fi.span, "recursion in `@kernel` function `${fi.name}`")
+            } else {
+                c_err(mut c, "recursion_forbidden", "§1.5.4", fi.span, "recursion is only supported in `@kernel` functions, not `@${stage_name(fi.stage)}` function `${fi.name}`")
+            }
+        }
+    }
+}
+
+priv fn c_has_cycle(c: Checker, u: u64, mut color: Vec<u8>) -> bool {
+    color[u] = 1
+    for v in c.fn_infos[u].calls {
+        if color[v] == 1 { return true }
+        if color[v] == 0 && c_has_cycle(c, v, mut color) { return true }
+    }
+    color[u] = 2
+    false
+}
+
+/// Type-checks and validates a parsed `Ast` against the Metal Shading Language Specification v4.1.
+pub fn check_ast(move ast: Ast, move init_diags: Vec<Diagnostic>, options: Options) -> CheckedModule {
+    let ts = TypeStore.new()
+    let n_exprs = ast.exprs.len()
+    let n_stmts = ast.stmts.len()
+    let n_structs = ast.structs.len()
+    let n_unions = ast.unions.len()
+    let n_aliases = ast.aliases.len()
+    let n_consts = ast.consts.len()
+    let n_fns = ast.fns.len()
+
+    let expr_tys: Vec<TyId> = []
+    let expr_notes: Vec<ExprNote> = []
+    for _ in 0..n_exprs {
+        expr_tys.push(ts.ty_error)
+        expr_notes.push(.None)
+    }
+    let stmt_tys: Vec<TyId> = []
+    for _ in 0..n_stmts { stmt_tys.push(ts.ty_error) }
+
+    let struct_state: Vec<u8> = []
+    let struct_field_tys: Vec<Vec<TyId>> = []
+    let struct_aligns: Vec<u64> = []
+    let struct_methods: Vec<Vec<u64>> = []
+    let struct_spec_args: Vec<Vec<str>> = []
+    let field_aligns: Vec<Vec<u64>> = []
+    let field_bits: Vec<Vec<Option<u64>>> = []
+    for _ in 0..n_structs {
+        struct_state.push(0)
+        struct_field_tys.push([])
+        struct_methods.push([])
+        struct_spec_args.push([])
+        struct_aligns.push(1)
+        field_aligns.push([])
+        field_bits.push([])
+        ts.structs.push(StructLayout { name: "", size: 0, align: 0, fields: [] })
+    }
+    let union_field_tys: Vec<Vec<TyId>> = []
+    let union_aligns: Vec<u64> = []
+    for _ in 0..n_unions {
+        union_field_tys.push([])
+        union_aligns.push(1)
+        ts.unions.push(StructLayout { name: "", size: 0, align: 0, fields: [] })
+    }
+    let alias_resolved: Vec<Option<TyId>> = []
+    let alias_visiting: Vec<bool> = []
+    let alias_msl: Vec<str> = []
+    for _ in 0..n_aliases {
+        alias_resolved.push(.None)
+        alias_visiting.push(false)
+        alias_msl.push("")
+    }
+    let const_infos: Vec<ConstInfo> = []
+    for _ in 0..n_consts {
+        const_infos.push(ConstInfo {
+            name: "", ty: ts.ty_error, kind: .Regular,
+            is_static: false, is_extern: false, depends_on_fn_const: false, const_int: .None
+        })
+    }
+    let fn_infos: Vec<FnInfo> = []
+    let fn_spec_args: Vec<Vec<str>> = []
+    for _ in 0..n_fns {
+        fn_spec_args.push([])
+        fn_infos.push(FnInfo {
+            name: "", api_name: "", stage: .Helper, is_extern: false, params: [], ret_ty: ts.ty_void,
+            early_fragment_tests: false, patch_kind: .None, patch_count: .None,
+            max_threads_per_tg: .None, req_threads_per_tg: [], max_tg_per_mesh: .None,
+            user_annotation: .None, intersection_args: [],
+            uses_frag_only: false, uses_discard: false, uses_barrier: false, writes_memory: false, calls: [],
+            span: Span.at(0)
+        })
+    }
+
+    let c = Checker {
+        ast
+        ts
+        options
+        headers: RequiredHeaders.none()
+        min_gpu_family: .Any
+        matmul_descs: Map.new()
+        diags: init_diags
+        struct_map: Map.new()
+        union_map: Map.new()
+        enum_map: Map.new()
+        alias_map: Map.new()
+        alias_resolved
+        alias_visiting
+        const_map: Map.new()
+        fn_map: Map.new()
+        struct_order: []
+        struct_state
+        struct_field_tys
+        struct_methods
+        struct_spec_args
+        struct_aligns
+        field_aligns
+        field_bits
+        union_field_tys
+        union_aligns
+        enum_infos: []
+        alias_msl
+        const_infos
+        fn_infos
+        fn_spec_args
+        inst_infos: []
+        expr_tys
+        expr_notes
+        stmt_tys
+        active_type_params: []
+        cur_self_ty: .None
+        cur_fn: .None
+        cur_stage: .Helper
+        cur_ret: TyId { idx: 1 }
+        scopes: []
+        loops: []
+        cur_uses_frag: false
+        cur_uses_discard: false
+        cur_uses_barrier: false
+        cur_writes_mem: false
+        cur_calls: []
+        cur_saw_fn_const: false
+    }
+
+    // Pass 1: register top-level declarations and check enums.
+    for i in 0..c.ast.structs.len() {
+        if c.ast.structs[i].is_specialization { continue }
+        let nm = c.ast.structs[i].name.clone()
+        if c.struct_map.contains(nm) {
+            c_err(mut c, "duplicate_type", "", c.ast.structs[i].span, "duplicate struct `$nm`")
+        } else {
+            c.struct_map.insert(move nm, i)
+        }
+    }
+    for i in 0..c.ast.structs.len() {
+        if !c.ast.structs[i].is_specialization { continue }
+        let nm = c.ast.structs[i].name.clone()
+        if c.struct_map.lookup(nm) is .Some(pi) {
+            let need = c.ast.structs[pi].type_params.len()
+            let got = c.ast.structs[i].spec_args.len()
+            if need == 0 {
+                c_err(mut c, "not_a_template", "§1.5.2", c.ast.structs[i].span, "cannot specialize non-template struct/class `$nm`")
+            } else if got != need {
+                c_err(mut c, "arity_mismatch", "§1.5.2", c.ast.structs[i].span, "specialization of `$nm` expects $need template argument(s), found $got")
+            }
+        } else {
+            c_err(mut c, "not_a_template", "§1.5.2", c.ast.structs[i].span, "cannot specialize unknown template struct/class `$nm`")
+        }
+    }
+    for i in 0..c.ast.unions.len() {
+        let nm = c.ast.unions[i].name.clone()
+        if c.union_map.contains(nm) || c.struct_map.contains(nm) {
+            c_err(mut c, "duplicate_type", "", c.ast.unions[i].span, "duplicate union `$nm`")
+        } else {
+            c.union_map.insert(move nm, i)
+        }
+    }
+    for i in 0..c.ast.enums.len() {
+        let ed = c.ast.enums[i].clone()
+        let is_dup_enum = c.enum_map.contains(ed.name) || c.struct_map.contains(ed.name) || c.union_map.contains(ed.name)
+        if is_dup_enum {
+            c_err(mut c, "duplicate_type", "", ed.span, "duplicate enum `${ed.name}`")
+        }
+        let under = Scalar.U32
+        if find_attr(ed.attrs, "repr") is .Some(ai) {
+            for ra in ed.attrs[ai].args {
+                if ra is .Ident { name, .. } {
+                    if parse_scalar_name(name) is .Some(sc) && scalar_is_int(sc) {
+                        under = sc
+                    }
+                }
+            }
+        }
+        let vars: Vec<(str, i64)> = []
+        let ptys_all: Vec<Vec<TyId>> = []
+        let pfields_all: Vec<Vec<str>> = []
+        let has_any_payload = for v in ed.variants {
+            if v.has_payload { break true }
+        } else { false }
+        let is_tagged = ed.is_tagged || has_any_payload
+        let seen_vars: Set<str> = Set.new()
+        let next_val: i64 = 0
+        let next_overflow = false
+        for vi in 0..ed.variants.len() {
+            let v = ed.variants[vi].clone()
+            if !seen_vars.insert(v.name.clone()) {
+                c_err(mut c, "duplicate_variant", "§2.13", v.span, "duplicate variant `${v.name}` in enum `${ed.name}`")
+            }
+            if is_tagged && v.value.is_some() {
+                c_err(mut c, "tagged_enum_discriminant", "", v.span, "explicit discriminants are not supported on payload-carrying enums")
+            }
+            let dv = if is_tagged {
+                vi.to_i64()
+            } else if v.value is .Some(ev) {
+                ev
+            } else {
+                if next_overflow {
+                    c_err(mut c, "enum_overflow", "§2.13", v.span, "enum discriminant overflows `i64`")
+                }
+                next_val
+            }
+            vars.push((v.name.clone(), dv))
+            ptys_all.push([])
+            pfields_all.push([])
+            if !is_tagged {
+                if dv == 9223372036854775807 {
+                    next_overflow = true
+                } else {
+                    next_val = dv + 1
+                    next_overflow = false
+                }
+            }
+        }
+        if !is_dup_enum {
+            c.enum_map.insert(ed.name.clone(), i)
+        }
+        c.enum_infos.push(EnumInfo {
+            name: ed.name
+            underlying: if is_tagged { Scalar.U32 } else { under }
+            variants: vars
+            is_tagged
+            payload_tys: ptys_all
+            payload_fields: pfields_all
+        })
+    }
+    for i in 0..c.ast.aliases.len() {
+        let nm = c.ast.aliases[i].name.clone()
+        if c.alias_map.contains(nm) || c.struct_map.contains(nm) || c.union_map.contains(nm) || c.enum_map.contains(nm) {
+            c_err(mut c, "duplicate_type", "", c.ast.aliases[i].span, "duplicate type `$nm`")
+        } else {
+            c.alias_map.insert(move nm, i)
+        }
+    }
+    for i in 0..c.ast.consts.len() {
+        let nm = c.ast.consts[i].name.clone()
+        if c.const_map.contains(nm) {
+            c_err(mut c, "duplicate_const", "", c.ast.consts[i].span, "duplicate constant `$nm`")
+        } else {
+            c.const_map.insert(move nm, i)
+        }
+    }
+    for i in 0..c.ast.fns.len() {
+        if c.ast.fns[i].owner_struct_idx is .Some(osi) {
+            c.struct_methods[osi].push(i)
+            continue
+        }
+        if c.ast.fns[i].owner_type.clone() is .Some(oname) {
+            if c.struct_map.lookup(oname) is .Some(si) {
+                c.struct_methods[si].push(i)
+            }
+            continue
+        }
+        if c.ast.fns[i].is_specialization { continue }
+        let nm = c.ast.fns[i].name.clone()
+        if c.fn_map.lookup(nm) is .Some(existing) {
+            let updated = existing
+            updated.push(i)
+            c.fn_map.insert(move nm, move updated)
+        } else {
+            c.fn_map.insert(move nm, [i])
+        }
+    }
+
+    // Pass 2: resolve aliases & compute struct/union layouts in topological order.
+    for i in 0..c.ast.aliases.len() {
+        let tid = c.ast.aliases[i].target
+        if c.ast.aliases[i].type_params.len() == 0 {
+            let r = c_resolve_type(mut c, tid, false)
+            c.alias_resolved[i] = .Some(r)
+            c.alias_msl[i] = format_msl_type(c.ts, r)
+        } else {
+            let saved_tp = c.active_type_params.clone()
+            for tp in c.ast.aliases[i].type_params {
+                c.active_type_params.push(tp.name.clone())
+            }
+            let r = c_resolve_type(mut c, tid, false)
+            c.alias_msl[i] = format_msl_type(c.ts, r)
+            c.active_type_params = saved_tp
+        }
+    }
+    for i in 0..c.ast.unions.len() {
+        c_visit_union(mut c, i)
+    }
+    for i in 0..c.ast.structs.len() {
+        c_visit_struct(mut c, i)
+    }
+    for ei in 0..c.ast.enums.len() {
+        if !c.enum_infos[ei].is_tagged { continue }
+        let ed = c.ast.enums[ei].clone()
+        for vi in 0..ed.variants.len() {
+            let v = ed.variants[vi].clone()
+            let vtys: Vec<TyId> = []
+            let vfields: Vec<str> = []
+            if v.payload_tuple.len() > 0 {
+                for tid in v.payload_tuple {
+                    let rt = c_resolve_type(mut c, tid, false)
+                    let tsp = c.ast.types[tid.idx].span
+                    c_check_payload_field_ty(mut c, rt, tsp, ed.name)
+                    vtys.push(rt)
+                }
+            } else if v.payload_struct.len() > 0 {
+                let seen_pf: Set<str> = Set.new()
+                for fd in v.payload_struct {
+                    if !seen_pf.insert(fd.name.clone()) {
+                        c_err(mut c, "duplicate_field", "§2.12", fd.span, "duplicate field `${fd.name}` in variant `${ed.name}.${v.name}`")
+                    }
+                    let rt = c_resolve_type(mut c, fd.ty, fd.is_mut)
+                    c_check_payload_field_ty(mut c, rt, fd.span, ed.name)
+                    vtys.push(rt)
+                    vfields.push(fd.name.clone())
+                }
+            }
+            c.enum_infos[ei].payload_tys[vi] = vtys
+            c.enum_infos[ei].payload_fields[vi] = vfields
+        }
+    }
+    c_check_tagged_enum_cycles(mut c)
+
+    // Pass 3: check program-scope constants, function constants, and global bindings.
+    c_check_consts(mut c)
+
+    // Check default member initializers on structs/classes so literal types are resolved.
+    for si in 0..c.ast.structs.len() {
+        let saved_tp = c.active_type_params.clone()
+        for tp in c.ast.structs[si].type_params {
+            c.active_type_params.push(tp.name.clone())
+        }
+        for fi in 0..c.ast.structs[si].fields.len() {
+            if c.ast.structs[si].fields[fi].default_val is .Some(de) {
+                let fty = c.struct_field_tys[si][fi]
+                let dt = c_check_expr(mut c, de, .Some(fty))
+                c_check_assignable(mut c, fty, dt, de, "default member initializer")
+            }
+        }
+        c.active_type_params = saved_tp
+    }
+
+    // Pass 4: check function signatures, overloads, and explicit template instantiations.
+    let seen_host: Set<str> = Set.new()
+    for i in 0..c.ast.fns.len() {
+        c_check_fn_sig(mut c, i, mut seen_host)
+    }
+    c_check_overloads(mut c)
+    c_check_instantiations(mut c, mut seen_host)
+
+    // Reject duplicate `trait` declarations and validate `impl Trait for Type` blocks.
+    let seen_traits: Set<str> = Set.new()
+    for ti in 0..c.ast.traits.len() {
+        let tname = c.ast.traits[ti].name.clone()
+        let tsp = c.ast.traits[ti].span
+        if seen_traits.contains(tname) {
+            c_err(mut c, "duplicate_trait", "", tsp, "duplicate trait `$tname`")
+        } else {
+            let _ = seen_traits.insert(move tname)
+        }
+    }
+    for ic_idx in 0..c.ast.impls.len() {
+        let ic = c.ast.impls[ic_idx].clone()
+        let trait_idx_opt: Option<u64> = for ti in 0..c.ast.traits.len() {
+            if c.ast.traits[ti].name == ic.trait_name { break .Some(ti) }
+        } else { .None }
+        let .Some(ti) = trait_idx_opt else {
+            c_err(mut c, "unknown_trait", "", ic.span, "unknown trait `${ic.trait_name}` in `impl` block")
+            continue
+        }
+        let .Some(si) = c.struct_map.lookup(ic.target_type) else {
+            c_err(mut c, "unknown_type", "", ic.span, "unknown target type `${ic.target_type}` in `impl ${ic.trait_name} for ${ic.target_type}`")
+            continue
+        }
+        let tmethods = c.ast.traits[ti].methods.clone()
+        for tm in tmethods {
+            let has_m = for mn in ic.method_names {
+                if mn == tm.name { break true }
+            } else { false }
+            if !has_m {
+                c_err(mut c, "missing_trait_method", "", ic.span, "`impl ${ic.trait_name} for ${ic.target_type}` is missing required method `${tm.name}`")
+                continue
+            }
+            let sig_ok = for mfi in c.struct_methods[si] {
+                if mfi < c.fn_infos.len() && c.fn_infos[mfi].name == tm.name {
+                    if c.fn_infos[mfi].has_self == tm.has_self && c.fn_infos[mfi].params.len() == tm.param_count {
+                        break true
+                    }
+                }
+            } else { false }
+            if !sig_ok {
+                c_err(mut c, "trait_method_mismatch", "", ic.span, "method `${tm.name}` in `impl ${ic.trait_name} for ${ic.target_type}` does not match trait signature")
+            }
+        }
+    }
+
+    // Check top-level `static_assert`s.
+    for i in 0..c.ast.static_asserts.len() {
+        let ce = c.ast.static_asserts[i].cond
+        let _ = c_check_expr(mut c, ce, .Some(c.ts.ty_bool))
+    }
+
+    // Pass 5: check function bodies.
+    let exported_matmul_descs = c.matmul_descs.clone()
+    for i in 0..c.ast.fns.len() {
+        let .Some(body_id) = c.ast.fns[i].body else { continue }
+        let finfo = c.fn_infos[i].clone()
+        let saved_tp = c.active_type_params.clone()
+        let saved_self = c.cur_self_ty
+        if finfo.owner_struct is .Some(si) {
+            let stps = if c.ast.fns[i].owner_type_params.len() > 0 {
+                c.ast.fns[i].owner_type_params.clone()
+            } else {
+                c.ast.structs[si].type_params.clone()
+            }
+            for tp in stps {
+                c.active_type_params.push(tp.name.clone())
+            }
+            let ta_names: Vec<str> = if c.ast.structs[si].is_specialization {
+                c.struct_spec_args[si].clone()
+            } else {
+                let ns: Vec<str> = []
+                for tp in stps { ns.push(tp.name.clone()) }
+                ns
+            }
+            c.cur_self_ty = .Some(c.ts.intern(.Struct { name: c.ast.structs[si].name.clone(), decl_idx: si, type_args: ta_names }))
+        }
+        for tp in c.ast.fns[i].type_params {
+            c.active_type_params.push(tp.name.clone())
+        }
+        c.cur_fn = .Some(i)
+        c.cur_stage = finfo.stage
+        c.cur_ret = finfo.ret_ty
+        c.cur_uses_frag = false
+        c.cur_uses_discard = false
+        c.cur_uses_barrier = false
+        c.cur_writes_mem = false
+        c.cur_calls = []
+        c.scopes = []
+        c.loops = []
+        c_push_scope(mut c)
+        if c.cur_self_ty is .Some(st) {
+            if finfo.has_self || finfo.is_constructor || finfo.is_destructor {
+                let spc = finfo.self_space ?? AddressSpace.Thread
+                let is_mut_self = finfo.is_constructor || finfo.is_destructor || !finfo.self_const
+                let self_ptr = c.ts.intern(.Ptr {
+                    space: spc, kind: .Ref, mutable: is_mut_self, volatile_qual: false, coherent: .Default, elem: st
+                })
+                c_define_local(mut c, "self", self_ptr, is_mut_self)
+            }
+        }
+        for p in finfo.params {
+            c_define_local(mut c, p.name.clone(), p.ty, p.is_mut)
+        }
+        let saved_mm = c.matmul_descs.clone()
+        let body_ty = c_check_block(mut c, body_id, .Some(finfo.ret_ty))
+        let mm_keys = c.matmul_descs.keys_view().to_vec()
+        for mk in mm_keys {
+            if c.matmul_descs.lookup(mk) is .Some(md) {
+                exported_matmul_descs.insert("${i}:${mk}", md)
+                if !exported_matmul_descs.contains(mk) {
+                    exported_matmul_descs.insert(mk.clone(), md)
+                }
+            }
+        }
+        c.matmul_descs = saved_mm
+        if c.ast.blocks[body_id.idx].tail is .Some(te) {
+            if finfo.ret_ty != c.ts.ty_void && !is_type_error(finfo.ret_ty) && !c_expr_diverges(c, te, 0) {
+                c_check_assignable(mut c, finfo.ret_ty, body_ty, te, "function return value")
+            }
+        }
+        c_pop_scope(mut c)
+        c.active_type_params = saved_tp
+        c.cur_self_ty = saved_self
+        c.fn_infos[i].uses_frag_only = c.cur_uses_frag
+        c.fn_infos[i].uses_discard = c.cur_uses_discard
+        c.fn_infos[i].uses_barrier = c.cur_uses_barrier
+        c.fn_infos[i].writes_memory = c.cur_writes_mem
+        c.fn_infos[i].calls = c.cur_calls.clone()
+    }
+
+    // Pass 6: call-graph capability propagation & recursion validation.
+    c_check_call_graph(mut c)
+
+    // Pass 7: compile-time `static_assert` evaluation, hardware limits, control flow, and uniformity.
+    c_eval_static_asserts(mut c)
+    let tg_sizes = c_check_hardware_limits(mut c)
+    for fi in 0..tg_sizes.len() {
+        c.fn_infos[fi].static_tg_mem_bytes = tg_sizes[fi]
+    }
+    c_check_control_flow(mut c)
+    c_check_uniformity(mut c)
+
+    CheckedModule {
+        ast: c.ast
+        ts: c.ts
+        options: c.options
+        headers: c.headers
+        min_gpu_family: c.min_gpu_family
+        matmul_descs: exported_matmul_descs
+        struct_order: c.struct_order
+        struct_field_tys: c.struct_field_tys
+        struct_methods: c.struct_methods
+        struct_spec_args: c.struct_spec_args
+        struct_aligns: c.struct_aligns
+        field_aligns: c.field_aligns
+        field_bits: c.field_bits
+        union_field_tys: c.union_field_tys
+        union_aligns: c.union_aligns
+        enum_infos: c.enum_infos
+        alias_msl: c.alias_msl
+        const_infos: c.const_infos
+        fn_infos: c.fn_infos
+        fn_spec_args: c.fn_spec_args
+        inst_infos: c.inst_infos
+        expr_tys: c.expr_tys
+        expr_notes: c.expr_notes
+        stmt_tys: c.stmt_tys
+        diagnostics: c.diags
+    }
+}

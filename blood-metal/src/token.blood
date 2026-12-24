@@ -1,0 +1,206 @@
+namespace blood_metal
+
+/// Token classification for the Blood-to-Metal frontend.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Eof
+    Ident
+    IntLit
+    FloatLit
+    StringLit
+    Pragma
+
+    // Keywords
+    KwNamespace
+    KwPub
+    KwPriv
+    KwFn
+    KwStruct
+    KwEnum
+    KwType
+    KwConst
+    KwLet
+    KwMut
+    KwMove
+    KwIf
+    KwElse
+    KwFor
+    KwIn
+    KwWhile
+    KwLoop
+    KwMatch
+    KwReturn
+    KwBreak
+    KwContinue
+    KwTrue
+    KwFalse
+
+    // Delimiters
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+
+    // Punctuation
+    At
+    Comma
+    Colon
+    ColonColon
+    Semi
+    Dot
+    DotDot
+    DotDotEq
+    Arrow
+    FatArrow
+    Question
+
+    // Operators
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Bang
+    Eq
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Shl
+    Shr
+    AmpAmp
+    PipePipe
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+}
+
+/// A single lexed token referencing its byte span in the source buffer.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+}
+
+pub struct LexResult {
+    pub tokens: Vec<Token>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+pub fn token_lexeme(src: str, tok: Token) -> str {
+    let n = src.len()
+    let s = if tok.span.start > n { n } else { tok.span.start }
+    let e = if tok.span.end > n { n } else if tok.span.end < s { s } else { tok.span.end }
+    if !src.is_char_boundary(s) { s = src.floor_char_boundary(s) }
+    if !src.is_char_boundary(e) { e = src.floor_char_boundary(e) }
+    if e < s { e = s }
+    let v: view str = src[s..e]
+    v.to_owned()
+}
+
+pub fn token_view(src: view str, tok: Token) -> view str {
+    let n = src.len()
+    let s = if tok.span.start > n { n } else { tok.span.start }
+    let e = if tok.span.end > n { n } else if tok.span.end < s { s } else { tok.span.end }
+    while s > 0 && s < n && (src.byte(s) & 0xC0) == 0x80 { s -= 1 }
+    while e > 0 && e < n && (src.byte(e) & 0xC0) == 0x80 { e -= 1 }
+    if e < s { e = s }
+    src[s..e]
+}
+
+pub fn token_kind_name(k: TokenKind) -> str {
+    match k {
+        .Eof => "end of file"
+        .Ident => "identifier"
+        .IntLit => "integer literal"
+        .FloatLit => "float literal"
+        .StringLit => "string literal"
+        .Pragma => "`#pragma`"
+        .KwNamespace => "`namespace`"
+        .KwPub => "`pub`"
+        .KwPriv => "`priv`"
+        .KwFn => "`fn`"
+        .KwStruct => "`struct`"
+        .KwEnum => "`enum`"
+        .KwType => "`type`"
+        .KwConst => "`const`"
+        .KwLet => "`let`"
+        .KwMut => "`mut`"
+        .KwMove => "`move`"
+        .KwIf => "`if`"
+        .KwElse => "`else`"
+        .KwFor => "`for`"
+        .KwIn => "`in`"
+        .KwWhile => "`while`"
+        .KwLoop => "`loop`"
+        .KwMatch => "`match`"
+        .KwReturn => "`return`"
+        .KwBreak => "`break`"
+        .KwContinue => "`continue`"
+        .KwTrue => "`true`"
+        .KwFalse => "`false`"
+        .LParen => "`(`"
+        .RParen => "`)`"
+        .LBrace => "`{`"
+        .RBrace => "`}`"
+        .LBracket => "`[`"
+        .RBracket => "`]`"
+        .At => "`@`"
+        .Comma => "`,`"
+        .Colon => "`:`"
+        .ColonColon => "`::`"
+        .Semi => "`;`"
+        .Dot => "`.`"
+        .DotDot => "`..`"
+        .DotDotEq => "`..=`"
+        .Arrow => "`->`"
+        .FatArrow => "`=>`"
+        .Question => "`?`"
+        .Plus => "`+`"
+        .Minus => "`-`"
+        .Star => "`*`"
+        .Slash => "`/`"
+        .Percent => "`%`"
+        .Amp => "`&`"
+        .Pipe => "`|`"
+        .Caret => "`^`"
+        .Tilde => "`~`"
+        .Bang => "`!`"
+        .Eq => "`=`"
+        .EqEq => "`==`"
+        .BangEq => "`!=`"
+        .Lt => "`<`"
+        .LtEq => "`<=`"
+        .Gt => "`>`"
+        .GtEq => "`>=`"
+        .Shl => "`<<`"
+        .Shr => "`>>`"
+        .AmpAmp => "`&&`"
+        .PipePipe => "`||`"
+        .PlusEq => "`+=`"
+        .MinusEq => "`-=`"
+        .StarEq => "`*=`"
+        .SlashEq => "`/=`"
+        .PercentEq => "`%=`"
+        .AmpEq => "`&=`"
+        .PipeEq => "`|=`"
+        .CaretEq => "`^=`"
+        .ShlEq => "`<<=`"
+        .ShrEq => "`>>=`"
+    }
+}

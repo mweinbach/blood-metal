@@ -1,0 +1,1330 @@
+namespace blood_metal
+
+priv fn c_check_std_call(mut c: Checker, name: str, kind: StdFnKind, targs: [TypeArg], args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    if name == "nextafter" {
+        c_require_version(mut c, .Metal3_1, "§6.6", span, "`nextafter`")
+    }
+    match kind {
+        .IsFnConstDefined => {
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§5.8.1", span, "`is_function_constant_defined` expects 1 argument")
+            } else {
+                match c.ast.exprs[args[0].expr.idx].kind {
+                    .Ident(cn) => {
+                        if c.const_map.lookup(cn) is .Some(ci) {
+                            if !(c.const_infos[ci].kind is .FnConst { .. }) {
+                                c_err(mut c, "not_fn_const", "§5.8.1", args[0].span, "`$cn` is not a `@function_constant`")
+                            }
+                            c.cur_saw_fn_const = true
+                        } else {
+                            c_err(mut c, "unknown_ident", "§5.8.1", args[0].span, "unknown function constant `$cn`")
+                        }
+                    }
+                    _ => c_err(mut c, "not_fn_const", "§5.8.1", args[0].span, "expected a `@function_constant` identifier")
+                }
+            }
+            c.ts.ty_bool
+        }
+        .AsType => {
+            if targs.len() != 1 || args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§2.23", span, "`as_type<T>(x)` expects 1 type argument and 1 value argument")
+                return c.ts.ty_error
+            }
+            let dst = match targs[0] { .Type(tid) => c_resolve_type(mut c, tid, false), _ => c.ts.ty_error }
+            let src_raw = c_check_expr(mut c, args[0].expr, .None)
+            let src = c_default_lit_ty(c.ts, src_raw)
+            c_unify_lit(mut c, args[0].expr, src)
+            if type_layout(c.ts, dst) is .Some(dl) && type_layout(c.ts, src) is .Some(sl) {
+                if dl.size != sl.size {
+                    c_err(mut c, "as_type_size", "§2.23", span, "`as_type` requires equal sizes: source `${format_msl_type(c.ts, src)}` is ${sl.size} bytes, target `${format_msl_type(c.ts, dst)}` is ${dl.size} bytes")
+                }
+            }
+            c.expr_notes[eid.idx] = .AsType { msl_type: format_msl_type(c.ts, dst) }
+            dst
+        }
+        .StaticCast => {
+            if targs.len() != 1 || args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§2.23", span, "`static_cast<T>(x)` expects 1 type argument and 1 value argument")
+                return c.ts.ty_error
+            }
+            let dst = match targs[0] { .Type(tid) => c_resolve_type(mut c, tid, false), _ => c.ts.ty_error }
+            let _ = c_check_expr(mut c, args[0].expr, .None)
+            c.expr_notes[eid.idx] = .StaticCast { msl_type: format_msl_type(c.ts, dst) }
+            dst
+        }
+        .SizeOf | .AlignOf => {
+            if targs.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§2.5", span, "`$name<T>()` expects 1 type argument")
+                return c.ts.ty_u64
+            }
+            let t = match targs[0] { .Type(tid) => c_resolve_type(mut c, tid, false), _ => c.ts.ty_error }
+            let msl = format_msl_type(c.ts, t)
+            c.expr_notes[eid.idx] = if kind is .SizeOf { ExprNote.SizeOf { msl_type: msl } } else { ExprNote.AlignOf { msl_type: msl } }
+            c.ts.ty_size_t
+        }
+        .PlacementNew => {
+            c_require_version(mut c, .Metal4_1, "§6.2", span, "placement `new`")
+            if targs.len() != 1 || args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§6.2", span, "`placement_new<T>(ptr)` expects 1 type argument and 1 pointer argument")
+                return c.ts.ty_error
+            }
+            let elem = match targs[0] { .Type(tid) => c_resolve_type(mut c, tid, false), _ => c.ts.ty_error }
+            let pty = c_check_expr(mut c, args[0].expr, .None)
+            let space = match c.ts.nodes[pty.idx] {
+                .Ptr { space: sp, .. } if sp is .Device | .Threadgroup | .Thread => sp
+                _ => {
+                    c_err(mut c, "invalid_placement_new", "§6.2", args[0].span, "placement `new` requires a `Device`, `Threadgroup`, or `Thread` pointer")
+                    AddressSpace.Device
+                }
+            }
+            c_require_gpu_cap(mut c, .PlacementNew, "§6.2", span, "`placement_new`")
+            c.expr_notes[eid.idx] = .PlacementNew { space_msl: address_space_msl(space), msl_type: format_msl_type(c.ts, elem) }
+            c.ts.intern(.Ptr { space, kind: .Ptr, mutable: true, volatile_qual: false, coherent: .Default, elem })
+        }
+        .Deinterleave => {
+            c_require_version(mut c, .Metal4_1, "§6.4", span, "`deinterleave`")
+            c_require_gpu_cap(mut c, .InterleaveBits, "§6.4", span, "`deinterleave`")
+            if args.len() != 1 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            match c.ts.nodes[a.idx] {
+                .Scalar(.U16) => c.ts.intern(.Vec { elem: .U8, len: 2 })
+                .Scalar(.U32) => c.ts.intern(.Vec { elem: .U16, len: 2 })
+                .Scalar(.U64) => c.ts.intern(.Vec { elem: .U32, len: 2 })
+                _ => c.ts.intern(.Vec { elem: .U8, len: 2 })
+            }
+        }
+        .Interleave => {
+            c_require_version(mut c, .Metal4_1, "§6.4", span, "`interleave`")
+            c_require_gpu_cap(mut c, .InterleaveBits, "§6.4", span, "`interleave`")
+            if args.len() < 1 || args.len() > 2 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            if args.len() == 2 { let _ = c_check_expr(mut c, args[1].expr, .Some(a)) }
+            let sc = match c.ts.nodes[a.idx] { .Scalar(s) => s, .Vec { elem: s, .. } => s, _ => Scalar.U16 }
+            match sc {
+                .U8 => c.ts.ty_u16
+                .U16 => c.ts.ty_u32
+                .U32 => c.ts.ty_u64
+                _ => c.ts.ty_u32
+            }
+        }
+        .AbsDiff => {
+            if args.len() != 2 { return c.ts.ty_error }
+            let a = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            c_unify_lit(mut c, args[0].expr, a)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            match c_scalar_of_num(c.ts, a) {
+                .Some((s, len)) => {
+                    let us = match s {
+                        .I8 => Scalar.U8
+                        .I16 => Scalar.U16
+                        .I32 => Scalar.U32
+                        .I64 => Scalar.U64
+                        _ => s
+                    }
+                    if len == 1 { c.ts.scalar(us) } else { c.ts.intern(.Vec { elem: us, len }) }
+                }
+                .None => a
+            }
+        }
+        .Ilogb => {
+            if args.len() != 1 { return c.ts.ty_i32 }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            match c.ts.nodes[a.idx] { .Vec { len, .. } => c.ts.intern(.Vec { elem: .I32, len }), _ => c.ts.ty_i32 }
+        }
+        .FloatOutRef => {
+            if args.len() != 2 { return c.ts.ty_error }
+            let a = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            c_unify_lit(mut c, args[0].expr, a)
+            let _ = c_check_expr(mut c, args[1].expr, .None)
+            a
+        }
+        .MakeFilledMatrix => {
+            c_require_version(mut c, .Metal2_3, "§6.7", span, "`make_filled_matrix`")
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            if targs.len() == 3 {
+                let sc = c_resolve_type_arg_scalar(mut c, targs[0], span, "`make_filled_matrix`") ?? Scalar.F32
+                let cols = (c_type_arg_int(c, targs[1]) ?? 4).to_u8()
+                let rows = (c_type_arg_int(c, targs[2]) ?? 4).to_u8()
+                c.expr_notes[eid.idx] = .GenericCall { callee_msl: "make_filled_matrix", type_arg_msl: [scalar_msl(sc), "$cols", "$rows"] }
+                return c.ts.intern(.Mat { elem: sc, cols, rows })
+            }
+            c.ts.ty_auto
+        }
+        .SimdgroupMatVoid => {
+            c_require_version(mut c, .Metal2_3, "§6.8", span, "`$name`")
+            c_require_gpu_cap(mut c, .SimdgroupMatrix, "§6.8", span, "`$name`")
+            c.headers.simdgroup_matrix = true
+            for a in args {
+                let at = c_check_expr(mut c, a.expr, .None)
+                if name == "simdgroup_multiply" || name == "simdgroup_multiply_accumulate" {
+                    let inner = match c.ts.nodes[at.idx] {
+                        .Ptr { elem, .. } => elem
+                        _ => at
+                    }
+                    if c.ts.nodes[inner.idx] is .SimdgroupMatrix { elem, .. } {
+                        if !(elem is .F16 | .Bf16 | .F32) {
+                            c_err(mut c, "invalid_simdgroup_matrix_elem", "§6.8", a.span, "`$name` only supports `f16`, `bf16`, or `f32` `SimdgroupMatrix` operands (got `${scalar_blood(elem)}`)")
+                        }
+                    }
+                }
+            }
+            if name == "simdgroup_store" { c.cur_writes_mem = true }
+            c.ts.ty_void
+        }
+        .SimdgroupMatFill => {
+            c_require_version(mut c, .Metal2_3, "§6.8.1", span, "`$name`")
+            c_require_gpu_cap(mut c, .SimdgroupMatrix, "§6.8.1", span, "`$name`")
+            c.headers.simdgroup_matrix = true
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            if targs.len() == 3 {
+                let .Type(elem_tid) = targs[0] else {
+                    c_err(mut c, "invalid_simdgroup_matrix_elem", "§6.8.1", span, "`$name` expects a type argument (`f16`, `bf16`, or `f32`), not an integer")
+                    return c.ts.ty_error
+                }
+                let elem_resolved = c_resolve_type(mut c, elem_tid, false)
+                let sc_opt: Option<Scalar> = match c.ts.nodes[elem_resolved.idx] {
+                    .Scalar(s) => .Some(s)
+                    _ => .None
+                }
+                let .Some(sc) = sc_opt else {
+                    if !(c.ts.nodes[elem_resolved.idx] is .Error) {
+                        c_err(mut c, "invalid_simdgroup_matrix_elem", "§6.8.1", span, "`$name` only supports `f16`, `bf16`, or `f32` (got `${format_msl_type(c.ts, elem_resolved)}`)")
+                    }
+                    return c.ts.ty_error
+                }
+                if sc is .Bf16 {
+                    c_require_version(mut c, .Metal3_1, "§6.8.1", span, "`$name<bfloat, ...>`")
+                    c_require_gpu_cap(mut c, .BFloat, "§6.8.1", span, "`$name<bfloat, ...>`")
+                }
+                if !(sc is .F16 | .Bf16 | .F32) {
+                    c_err(mut c, "invalid_simdgroup_matrix_elem", "§6.8.1", span, "`$name` only supports `f16`, `bf16`, or `f32`")
+                    return c.ts.ty_error
+                }
+                let cols_opt = c_type_arg_int(c, targs[1])
+                let rows_opt = c_type_arg_int(c, targs[2])
+                if cols_opt is .Some(cols_u64) && rows_opt is .Some(rows_u64) {
+                    if !(cols_u64 == 8 && rows_u64 == 8) {
+                        c_err(mut c, "invalid_simdgroup_matrix_dim", "§6.8.1", span, "`$name` only supports 8x8 dimensions (got ${cols_u64}x${rows_u64})")
+                    }
+                } else {
+                    if cols_opt is .Some(cols_u64) {
+                        if cols_u64 != 8 {
+                            c_err(mut c, "invalid_simdgroup_matrix_dim", "§6.8.1", span, "`$name` only supports 8x8 dimensions (got ${cols_u64} columns)")
+                        }
+                    }
+                    if rows_opt is .Some(rows_u64) {
+                        if rows_u64 != 8 {
+                            c_err(mut c, "invalid_simdgroup_matrix_dim", "§6.8.1", span, "`$name` only supports 8x8 dimensions (got ${rows_u64} rows)")
+                        }
+                    }
+                }
+                let cols_s = c_resolve_type_arg_msl(mut c, targs[1], span)
+                let rows_s = c_resolve_type_arg_msl(mut c, targs[2], span)
+                let c_val = cols_opt ?? 8
+                let r_val = rows_opt ?? 8
+                let cols: u8 = if c_val <= 255 { c_val.to_u8() } else { 8 }
+                let rows: u8 = if r_val <= 255 { r_val.to_u8() } else { 8 }
+                c.expr_notes[eid.idx] = .GenericCall { callee_msl: name.clone(), type_arg_msl: [scalar_msl(sc), cols_s, rows_s] }
+                return c.ts.intern(.SimdgroupMatrix { elem: sc, cols, rows })
+            }
+            c.ts.ty_auto
+        }
+        .Barrier => {
+            c.cur_uses_barrier = true
+            if args.len() < 1 || args.len() > 3 {
+                c_err(mut c, "arity_mismatch", "§6.10.1", span, "`$name` takes 1 to 3 arguments `(mem_flags, [thread_scope | memory_order, thread_scope?])`")
+                return c.ts.ty_void
+            }
+            let _ = c_check_expr(mut c, args[0].expr, .Some(c.ts.ty_mem_flags))
+            if args.len() == 2 {
+                // Metal 3.2+ supports `(mem_flags, thread_scope)`; Metal 4.1+ adds `(mem_flags, memory_order, thread_scope?)`.
+                let is_scope_variant = match c.ast.exprs[args[1].expr.idx].kind {
+                    .DotVariant(vn) => resolve_thread_scope(vn).is_some()
+                    .Ident(vn) => resolve_thread_scope(vn).is_some()
+                    .Field { name: fnm, .. } => resolve_thread_scope(fnm).is_some()
+                    _ => false
+                }
+                if is_scope_variant {
+                    c_require_version(mut c, .Metal3_2, "§6.10.1", span, "`$name` with `thread_scope`")
+                    let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_thread_scope))
+                } else {
+                    c_require_version(mut c, .Metal4_1, "§6.10.1", span, "`$name` with explicit `memory_order`")
+                    let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_mem_order))
+                }
+            } else if args.len() == 3 {
+                c_require_version(mut c, .Metal4_1, "§6.10.1", span, "`$name` with explicit `memory_order` and `thread_scope`")
+                let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_mem_order))
+                let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_thread_scope))
+            }
+            c.ts.ty_void
+        }
+        .YieldSimdgroup => {
+            c_require_version(mut c, .Metal4_1, "§6.10", span, "`yield_simdgroup`")
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§6.10", span, "`yield_simdgroup(t)` takes 1 `u32` argument")
+            } else {
+                let _ = c_check_expr(mut c, args[0].expr, .Some(c.ts.ty_u32))
+            }
+            c.ts.ty_void
+        }
+        .CriticalSection => {
+            c_require_version(mut c, .Metal4_1, "§6.10", span, "`critical_section`")
+            if args.len() != 2 {
+                c_err(mut c, "arity_mismatch", "§6.10", span, "`critical_section(predicate, body)` takes 2 callable arguments")
+            }
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.ts.ty_void
+        }
+        .FragDiscard => {
+            c.cur_uses_frag = true
+            c.cur_uses_discard = true
+            if args.len() != 0 { c_err(mut c, "arity_mismatch", "§6.11.1.3", span, "`discard_fragment()` takes no arguments") }
+            c.ts.ty_void
+        }
+        .FragDeriv => {
+            c.cur_uses_frag = true
+            if args.len() != 1 { return c.ts.ty_error }
+            let at = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            c_unify_lit(mut c, args[0].expr, at)
+            at
+        }
+        .FragNumSamples => { c.cur_uses_frag = true; c.ts.ty_u32 }
+        .FragSamplePos => {
+            c.cur_uses_frag = true
+            if args.len() == 1 { let _ = c_check_expr(mut c, args[0].expr, .Some(c.ts.ty_u32)) }
+            c.ts.intern(.Vec { elem: .F32, len: 2 })
+        }
+        .SimdIsHelper => { c.cur_uses_frag = true; c.ts.ty_bool }
+        .SimdVoteFn => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_bool)) }; c.ts.ty_simd_vote }
+        .QuadVoteFn => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_bool)) }; c.ts.ty_quad_vote }
+        .SimdShuffleFill => {
+            c_require_version(mut c, .Metal2_4, "§6.10.2", span, "`$name`")
+            if args.len() < 3 || args.len() > 4 {
+                c_err(mut c, "arity_mismatch", "§6.10.2", span, "`$name` takes 3 or 4 arguments")
+                return c.ts.ty_error
+            }
+            let a = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_u16))
+            if args.len() == 4 { let _ = c_check_expr(mut c, args[3].expr, .Some(c.ts.ty_u16)) }
+            a
+        }
+        .AtomicFence => {
+            c_require_version(mut c, .Metal3_2, "§6.16.3", span, "`atomic_thread_fence`")
+            if args.len() < 2 || args.len() > 3 { return c.ts.ty_void }
+            let _ = c_check_expr(mut c, args[0].expr, .Some(c.ts.ty_mem_flags))
+            let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_mem_order))
+            if args.len() == 3 { let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_thread_scope)) }
+            c.ts.ty_void
+        }
+        .AtomicLoad => {
+            let shorthand = !name.ends_with("_explicit")
+            let msl_name = if shorthand { "${name}_explicit" } else { name.clone() }
+            if args.len() == 0 { return c.ts.ty_error }
+            let at = c_check_expr(mut c, args[0].expr, .None)
+            let elem_sc = match c.ts.nodes[at.idx] {
+                .Atomic(s) => s
+                .Error => Scalar.U32
+                _ => { c_err(mut c, "not_atomic", "§6.16", args[0].span, "`$name` requires an `Atomic<T>` operand"); Scalar.U32 }
+            }
+            if !shorthand && args.len() >= 2 {
+                let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_mem_order))
+                c_check_atomic_order(mut c, args[1].expr, args.len() >= 3, span)
+            }
+            if !shorthand && args.len() >= 3 {
+                c_require_version(mut c, .Metal4_1, "§6.16.4", span, "atomic with `mem_flags`")
+                let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_mem_flags))
+            }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name, append_relaxed: shorthand }
+            c.ts.scalar(elem_sc)
+        }
+        .AtomicStore => {
+            let shorthand = !name.ends_with("_explicit")
+            let msl_name = if shorthand { "${name}_explicit" } else { name.clone() }
+            let need_min: u64 = if shorthand { 2 } else { 3 }
+            if args.len() < need_min { return c.ts.ty_void }
+            let at = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_lvalue_mutable(mut c, args[0].expr)
+            let elem_sc = match c.ts.nodes[at.idx] {
+                .Atomic(s) => s
+                _ => { c_err(mut c, "not_atomic", "§6.16", args[0].span, "`$name` requires an `Atomic<T>` operand"); Scalar.U32 }
+            }
+            let vt = c_check_expr(mut c, args[1].expr, .Some(c.ts.scalar(elem_sc)))
+            c_check_assignable(mut c, c.ts.scalar(elem_sc), vt, args[1].expr, "atomic store value")
+            if !shorthand && args.len() >= 3 {
+                let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_mem_order))
+                c_check_atomic_order(mut c, args[2].expr, args.len() >= 4, span)
+            }
+            if !shorthand && args.len() >= 4 {
+                c_require_version(mut c, .Metal4_1, "§6.16.4", span, "atomic with `mem_flags`")
+                let _ = c_check_expr(mut c, args[3].expr, .Some(c.ts.ty_mem_flags))
+            }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name, append_relaxed: shorthand }
+            c.ts.ty_void
+        }
+        .AtomicFetchOp => {
+            let shorthand = !name.ends_with("_explicit")
+            let msl_name = if shorthand { "${name}_explicit" } else { name.clone() }
+            let need_min: u64 = if shorthand { 2 } else { 3 }
+            if args.len() < need_min { return c.ts.ty_error }
+            let at = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_lvalue_mutable(mut c, args[0].expr)
+            let elem_sc = match c.ts.nodes[at.idx] {
+                .Atomic(s) => s
+                _ => { c_err(mut c, "not_atomic", "§6.16", args[0].span, "`$name` requires an `Atomic<T>` operand"); Scalar.U32 }
+            }
+            let et = c.ts.scalar(elem_sc)
+            let vt = c_check_expr(mut c, args[1].expr, .Some(et))
+            c_check_assignable(mut c, et, vt, args[1].expr, "atomic operand")
+            if !shorthand && args.len() >= 3 {
+                let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_mem_order))
+                c_check_atomic_order(mut c, args[2].expr, args.len() >= 4, span)
+            }
+            if !shorthand && args.len() >= 4 {
+                c_require_version(mut c, .Metal4_1, "§6.16.4", span, "atomic with `mem_flags`")
+                let _ = c_check_expr(mut c, args[3].expr, .Some(c.ts.ty_mem_flags))
+            }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name, append_relaxed: shorthand }
+            et
+        }
+        .AtomicModify64 => {
+            c_require_version(mut c, .Metal2_4, "§6.16.4.6", span, "64-bit `$name`")
+            let shorthand = !name.ends_with("_explicit")
+            let msl_name = if shorthand { "${name}_explicit" } else { name.clone() }
+            if args.len() >= 2 {
+                let at = c_check_expr(mut c, args[0].expr, .None)
+                let _ = c_check_lvalue_mutable(mut c, args[0].expr)
+                if !(c.ts.nodes[at.idx] is .Atomic(.U64)) {
+                    c_err(mut c, "atomic_ulong_required", "§6.16.4.6", args[0].span, "64-bit `$name` only supports `Atomic<u64>`")
+                }
+                let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_u64))
+                if !shorthand && args.len() >= 3 {
+                    let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_mem_order))
+                    c_check_atomic_order(mut c, args[2].expr, false, span)
+                }
+            }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name, append_relaxed: shorthand }
+            c.ts.ty_void
+        }
+        .AtomicCasWeak => {
+            if args.len() < 5 { return c.ts.ty_bool }
+            let at = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_lvalue_mutable(mut c, args[0].expr)
+            let et = match c.ts.nodes[at.idx] { .Atomic(s) => c.ts.scalar(s), _ => c.ts.ty_u32 }
+            let _ = c_check_expr(mut c, args[1].expr, .Some(et))
+            let _ = c_check_expr(mut c, args[2].expr, .Some(et))
+            let _ = c_check_expr(mut c, args[3].expr, .Some(c.ts.ty_mem_order))
+            let _ = c_check_expr(mut c, args[4].expr, .Some(c.ts.ty_mem_order))
+            if args.len() >= 6 {
+                c_require_version(mut c, .Metal4_1, "§6.16.4.4", span, "6-argument atomic CAS with `mem_flags`")
+                let _ = c_check_expr(mut c, args[5].expr, .Some(c.ts.ty_mem_flags))
+            }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name: name.clone(), append_relaxed: false }
+            c.ts.ty_bool
+        }
+        .AtomicNotify => {
+            c_require_version(mut c, .Metal4_1, "§6.16", span, "`$name`")
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§6.16", span, "`$name(object)` takes 1 atomic argument")
+            } else {
+                let at = c_check_expr(mut c, args[0].expr, .None)
+                let ok = match c.ts.nodes[at.idx] {
+                    .Atomic(_) | .Error => true
+                    .Ptr { elem, .. } => c.ts.nodes[elem.idx] is .Atomic(_)
+                    _ => false
+                }
+                if !ok { c_err(mut c, "not_atomic", "§6.16", args[0].span, "`$name` requires an `Atomic<T>` operand") }
+            }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name: name.clone(), append_relaxed: false }
+            c.ts.ty_void
+        }
+        .AtomicWait | .AtomicWaitVal => {
+            c_require_version(mut c, .Metal4_1, "§6.16", span, "`$name`")
+            let is_val = kind is .AtomicWaitVal
+            let is_exp = name.contains("_explicit")
+            let want: u64 = if is_exp { 4 } else { 2 }
+            if args.len() != want {
+                c_err(mut c, "arity_mismatch", "§6.16", span, "`$name` takes $want arguments")
+            }
+            let elem_sc = Scalar.U32
+            if args.len() >= 1 {
+                let at = c_check_expr(mut c, args[0].expr, .None)
+                elem_sc = match c.ts.nodes[at.idx] {
+                    .Atomic(s) => s
+                    .Ptr { elem, .. } => match c.ts.nodes[elem.idx] { .Atomic(s) => s, _ => Scalar.U32 }
+                    .Error => Scalar.U32
+                    _ => { c_err(mut c, "not_atomic", "§6.16", args[0].span, "`$name` requires an `Atomic<T>` operand"); Scalar.U32 }
+                }
+            }
+            if args.len() >= 2 { let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.scalar(elem_sc))) }
+            if is_exp && args.len() >= 3 { let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_mem_order)) }
+            if is_exp && args.len() >= 4 { let _ = c_check_expr(mut c, args[3].expr, .Some(c.ts.ty_mem_flags)) }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name: name.clone(), append_relaxed: false }
+            if is_val { c.ts.scalar(elem_sc) } else { c.ts.ty_void }
+        }
+        .AtomicWaitPred => {
+            c_require_version(mut c, .Metal4_1, "§6.16", span, "`$name`")
+            if args.len() != 4 {
+                c_err(mut c, "arity_mismatch", "§6.16", span, "`$name(object, predicate, order, flags)` takes 4 arguments")
+            }
+            let elem_sc = Scalar.U32
+            if args.len() >= 1 {
+                let at = c_check_expr(mut c, args[0].expr, .None)
+                elem_sc = match c.ts.nodes[at.idx] {
+                    .Atomic(s) => s
+                    .Ptr { elem, .. } => match c.ts.nodes[elem.idx] { .Atomic(s) => s, _ => Scalar.U32 }
+                    .Error => Scalar.U32
+                    _ => { c_err(mut c, "not_atomic", "§6.16", args[0].span, "`$name` requires an `Atomic<T>` operand"); Scalar.U32 }
+                }
+            }
+            if args.len() >= 2 { let _ = c_check_expr(mut c, args[1].expr, .None) }
+            if args.len() >= 3 { let _ = c_check_expr(mut c, args[2].expr, .Some(c.ts.ty_mem_order)) }
+            if args.len() >= 4 { let _ = c_check_expr(mut c, args[3].expr, .Some(c.ts.ty_mem_flags)) }
+            c.expr_notes[eid.idx] = .AtomicCall { msl_name: name.clone(), append_relaxed: false }
+            c.ts.scalar(elem_sc)
+        }
+        .MakeUniform => {
+            c_require_version(mut c, .Metal2_1, "§2.14", span, "`make_uniform`")
+            if args.len() != 1 { return c.ts.ty_error }
+            let at = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            c.ts.intern(.Uniform(at))
+        }
+        .MakeArrayRef => {
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.ts.ty_auto
+        }
+        .AsConst => {
+            c_require_version(mut c, .Metal4_0, "§6", span, "`as_const`")
+            if args.len() != 1 { return c.ts.ty_error }
+            c_check_expr(mut c, args[0].expr, .None)
+        }
+        .MetalMove => {
+            if args.len() != 1 { return c.ts.ty_error }
+            let at = c_check_expr(mut c, args[0].expr, .None)
+            c.expr_notes[eid.idx] = .StaticCall { callee_msl: "metal::move", type_arg_msl: [] }
+            at
+        }
+        .TupleGet => {
+            c_require_version(mut c, .Metal4_1, "§6.13", span, "`metal::get<I>`")
+            c.headers.tuple = true
+            let idx_s = if targs.len() == 1 { c_resolve_type_arg_msl(mut c, targs[0], span) } else { "0" }
+            let ret = c.ts.ty_auto
+            if args.len() == 1 {
+                let at = c_check_expr(mut c, args[0].expr, .None)
+                if c.ts.nodes[at.idx] is .BlockColor { elem, w, h } {
+                    let iv = if targs.len() == 1 { c_type_arg_int(c, targs[0]) ?? 99 } else { 99 }
+                    if iv >= w * h {
+                        c_err(mut c, "invalid_block_read", "§6.13", span, "`get<$iv>` is out of bounds for `block_color<..., $w, $h>`")
+                    }
+                    ret = elem
+                }
+            } else {
+                c_err(mut c, "arity_mismatch", "§6.13", span, "`get<I>(x)` takes 1 argument")
+            }
+            c.expr_notes[eid.idx] = .GenericCall { callee_msl: "metal::get", type_arg_msl: [idx_s] }
+            ret
+        }
+        .AssertCall => {
+            c.headers.assert_hdr = true
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§6", span, "`assert(cond)` takes 1 boolean argument")
+            } else {
+                let _ = c_check_expr(mut c, args[0].expr, .Some(c.ts.ty_bool))
+            }
+            c.ts.ty_void
+        }
+        .CopyCmd => {
+            c_require_version(mut c, .Metal2_2, "§6.17", span, "`copy_command`")
+            c.headers.command_buffer = true
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.ts.ty_void
+        }
+        .PackedNumPack => {
+            c_require_version(mut c, .Metal4_1, "§2.21", span, "`pack<Format>`")
+            c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.21", span, "`pack<Format>`")
+            if c.options.deployment_os_version > 0 && c.options.deployment_os_version < 270000 {
+                c_err(mut c, "deployment_target_required", "§2.21", span, "`pack<Format>` requires deployment target 27.0 or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+            }
+            c.headers.packed_numeric = true
+            let ta_strs: Vec<str> = []
+            for ta in targs {
+                ta_strs.push(c_resolve_type_arg_msl(mut c, ta, span))
+            }
+            let fmt = if ta_strs.len() > 0 { ta_strs[0].clone() } else { "metal_fp8_e4m3_format" }
+            let src_len: Option<u64> = .None
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§2.21", span, "`pack<Format>(v)` expects 1 argument, found ${args.len()}")
+                for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            } else {
+                let st = c_check_expr(mut c, args[0].expr, .None)
+                if c.ts.nodes[st.idx] is .Vec { elem, len } {
+                    src_len = .Some(len.to_u64())
+                    if !(elem is .F16 | .Bf16 | .F32) {
+                        c_err(mut c, "invalid_packed_src", "§2.21", span, "`pack` input vector element type must be `f16`, `bf16`, or `f32`")
+                    }
+                    if !packed_numeric_valid_pack_count(fmt, len.to_u64()) {
+                        c_err(mut c, "invalid_packed_count", "§2.21", span, "`pack<$fmt>` does not support vector length $len (FP4/INT4/UINT4 allow 8 or 16; FP8/INT8/UINT8 allow 4 or 8)")
+                    }
+                }
+            }
+            if ta_strs.len() >= 3 {
+                if ta_strs[2].starts_with("saturation_mode::") && !packed_numeric_valid_saturation(fmt, ta_strs[2]) {
+                    c_err(mut c, "invalid_saturation_mode", "§2.21", span, "`${ta_strs[2]}` is not valid for `pack<$fmt>`")
+                }
+            }
+            c.expr_notes[eid.idx] = .GenericCall { callee_msl: "pack", type_arg_msl: ta_strs.clone() }
+            let cnt = src_len ?? 4
+            let bits = if lookup_packed_format(fmt) is .Some(pf) { pf.1.bits } else { 8 }
+            c.ts.intern(.PackedNumeric { format: fmt, count: cnt, bytes: (cnt * bits) / 8 })
+        }
+        .PackedNumUnpack => {
+            c_require_version(mut c, .Metal4_1, "§2.21", span, "`unpack<T>`")
+            c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.21", span, "`unpack<T>`")
+            if c.options.deployment_os_version > 0 && c.options.deployment_os_version < 270000 {
+                c_err(mut c, "deployment_target_required", "§2.21", span, "`unpack<T>` requires deployment target 27.0 or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+            }
+            c.headers.packed_numeric = true
+            let sc = if targs.len() >= 1 { c_resolve_type_arg_scalar(mut c, targs[0], span, "`unpack`") ?? Scalar.F32 } else { Scalar.F32 }
+            if !(sc is .F16 | .Bf16 | .F32) {
+                c_err(mut c, "invalid_packed_dst", "§2.21", span, "`unpack<T>` target type must be `f16`, `bf16`, or `f32`")
+            }
+            c.expr_notes[eid.idx] = .GenericCall { callee_msl: "unpack", type_arg_msl: [scalar_msl(sc)] }
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§2.21", span, "`unpack<T>(v)` expects 1 argument, found ${args.len()}")
+                for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            } else {
+                let at = c_check_expr(mut c, args[0].expr, .None)
+                if c.ts.get(at) is .PackedNumeric { format, count, .. } {
+                    if !packed_numeric_valid_pack_count(format, count) {
+                        c_err(mut c, "invalid_packed_count", "§2.21", span, "`unpack` does not support `$format` with count $count")
+                    }
+                    if count == 2 || count == 3 || count == 4 || count == 8 || count == 16 {
+                        return c.ts.intern(.Vec { elem: sc, len: count.to_u8() })
+                    }
+                }
+            }
+            c.ts.ty_auto
+        }
+        .QuantHelper => c_check_quant_helper(mut c, name, targs, args, eid, span)
+        .RenderHelper => c_check_render_helper(mut c, name, targs, args, eid, span)
+        .MppReduce => {
+            c_require_version(mut c, .Metal4_0, "§7.2.1", span, "`$name`")
+            c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.1", span, "`$name`")
+            c.headers.mpp = true
+            c.headers.cooperative_tensor = true
+            if args.len() < 2 || args.len() > 4 {
+                c_err(mut c, "arity_mismatch", "§7.2.1", span, "`$name` takes 2 to 4 arguments `(source, destination, op?, identity?)`")
+            }
+            let atys: Vec<TyId> = []
+            for i in 0..args.len() {
+                let h: Option<TyId> = if i == 2 { .Some(c.ts.intern(.MslEnum("reduction_operation"))) } else { .None }
+                atys.push(c_check_expr(mut c, args[i].expr, h))
+            }
+            if atys.len() >= 2 {
+                if c.ts.get(atys[0]) is .CooperativeTensor { is_linear: slin, scope_msl: sscope, .. } {
+                    if !sscope.is_empty() && sscope != "execution_simdgroup" {
+                        c_err(mut c, "mpp_invalid_coop_scope", "§7.2.1", span, "`$name` requires a single SIMD group (`execution_simdgroup`)")
+                    }
+                    if c.ts.get(atys[1]) is .CooperativeTensor { is_linear: dlin, role: drole, .. } {
+                        if slin != dlin {
+                            c_err(mut c, "mpp_linear_layout", "§7.2.1", span, "`$name` source and destination cooperative tensors must have the same layout (`automatic` or `linear`)")
+                        }
+                        if name == "reduce_rows" && !drole.is_empty() && drole != "row_red" {
+                            c_err(mut c, "mpp_invalid_reduction", "§7.2.1", span, "`reduce_rows` destination must be a row-reduction cooperative tensor")
+                        }
+                        if name == "reduce_columns" && !drole.is_empty() && drole != "col_red" {
+                            c_err(mut c, "mpp_invalid_reduction", "§7.2.1", span, "`reduce_columns` destination must be a column-reduction cooperative tensor")
+                        }
+                    }
+                }
+            }
+            c.ts.ty_void
+        }
+        .MppBoolFn => {
+            c_require_version(mut c, .Metal4_0, "§7.2.1", span, "`$name`")
+            c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.1", span, "`$name`")
+            c.headers.mpp = true
+            c.headers.cooperative_tensor = true
+            let atys: Vec<TyId> = []
+            for a in args { atys.push(c_check_expr(mut c, a.expr, .None)) }
+            if name == "is_iterator_compatible" && atys.len() == 2 {
+                if c.ts.get(atys[1]) is .CooperativeTensor { role: drole, .. } {
+                    if !drole.is_empty() && drole != "row_red" && drole != "col_red" {
+                        c_err(mut c, "mpp_invalid_reduction", "§7.2.1", span, "`is_iterator_compatible` destination must be a matmul2d reduction destination cooperative tensor")
+                    }
+                }
+            }
+            c.ts.ty_bool
+        }
+        .MatMul2dDescCtor => {
+            c_require_version(mut c, .Metal4_0, "§7.2.1", span, "`matmul2d_descriptor`")
+            c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.1", span, "`matmul2d_descriptor`")
+            c.headers.mpp = true
+            c.headers.tensor = true
+            if args.len() < 2 || args.len() > 7 {
+                c_err(mut c, "arity_mismatch", "§7.2.1", span, "`matmul2d_descriptor` takes 2 to 7 arguments")
+            }
+            for i in 0..args.len() {
+                let h: Option<TyId> = if i == 6 { .Some(c.ts.intern(.MslEnum("matmul2d_descriptor::mode"))) } else { .None }
+                let _ = c_check_expr(mut c, args[i].expr, h)
+            }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "matmul2d_descriptor" }
+            c.ts.intern(.MatMul2dDesc)
+        }
+        .Conv2dDescCtor => {
+            c_require_version(mut c, .Metal4_0, "§7.2.2", span, "`convolution2d_descriptor`")
+            c_require_gpu_cap(mut c, .Metal4AndTensors, "§7.2.2", span, "`convolution2d_descriptor`")
+            c.headers.mpp = true
+            c.headers.tensor = true
+            if args.len() < 3 || args.len() > 10 {
+                c_err(mut c, "arity_mismatch", "§7.2.2", span, "`convolution2d_descriptor` takes 3 to 10 arguments")
+            }
+            for i in 0..args.len() {
+                let h: Option<TyId> = if i == 3 {
+                    .Some(c.ts.intern(.MslEnum("convolution2d_activation_layout")))
+                } else if i == 4 {
+                    .Some(c.ts.intern(.MslEnum("convolution2d_weights_layout")))
+                } else if i == 9 {
+                    .Some(c.ts.intern(.MslEnum("convolution2d_descriptor::mode")))
+                } else {
+                    .None
+                }
+                let _ = c_check_expr(mut c, args[i].expr, h)
+            }
+            if args.len() >= 8 {
+                if c_try_static_u64(c, args[7].expr) is .Some(g) {
+                    if g != 1 {
+                        c_err(mut c, "mpp_conv_groups", "§7.2.2", args[7].span, "`convolution2d_descriptor` currently requires `groups == 1` (got $g)")
+                    }
+                }
+            }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "convolution2d_descriptor" }
+            c.ts.intern(.Conv2dDesc)
+        }
+        .RayCtor => {
+            c_require_version(mut c, .Metal2_3, "§2.17.2", span, "`ray`")
+            c.headers.raytracing = true
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "ray" }
+            c.ts.ty_ray
+        }
+        .RenderCmdCtor => {
+            c_require_version(mut c, .Metal2_1, "§6.17.1", span, "`render_command`")
+            c.headers.command_buffer = true
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "render_command" }
+            c.ts.intern(.RenderCommand)
+        }
+        .ComputeCmdCtor => {
+            c_require_version(mut c, .Metal2_2, "§6.17.2", span, "`compute_command`")
+            c.headers.command_buffer = true
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "compute_command" }
+            c.ts.intern(.ComputeCommand)
+        }
+        .VrrDecoderCtor => {
+            c_require_version(mut c, .Metal2_2, "§6.18", span, "`rasterization_rate_map_decoder`")
+            c_require_gpu_cap(mut c, .VariableRasterizationRate, "§6.18", span, "`rasterization_rate_map_decoder`")
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§6.18", span, "`rasterization_rate_map_decoder` expects 1 `Constant<RasterRateMapData>` argument")
+            }
+            for i in 0..args.len() {
+                let at = c_check_expr(mut c, args[i].expr, .None)
+                if i == 0 {
+                    let ok = match c.ts.nodes[at.idx] {
+                        .Ptr { space: .Constant, elem, .. } => match c.ts.nodes[elem.idx] {
+                            .RasterRateMapData | .Auto | .Error => true
+                            _ => false
+                        }
+                        .Auto | .Error => true
+                        _ => false
+                    }
+                    if !ok {
+                        c_err(mut c, "invalid_vrr_data", "§6.18", span, "`rasterization_rate_map_decoder` requires `Constant<RasterRateMapData>`, found `${format_msl_type(c.ts, at)}`")
+                    }
+                }
+            }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "rasterization_rate_map_decoder" }
+            c.ts.intern(.RasterRateMapDecoder)
+        }
+        .OsLogCtor => {
+            c_require_version(mut c, .Metal3_2, "§6.20", span, "`os_log`")
+            c.headers.logging = true
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.expr_notes[eid.idx] = .RawCtor { msl_type: "metal::os_log" }
+            c.ts.ty_os_log
+        }
+        .NullCheck => {
+            if name == "is_null_tensor" {
+                c_require_version(mut c, .Metal4_0, "§2.22.2", span, "`is_null_tensor`")
+                c.headers.tensor = true
+            } else if name == "is_null_function_handle" {
+                c_require_version(mut c, .Metal4_0, "§2.15", span, "`is_null_function_handle`")
+            } else if name != "is_null_texture" && name != "is_null_visible_function_table" {
+                c.headers.raytracing = true
+            }
+            if args.len() != 1 {
+                c_err(mut c, "arity_mismatch", "§6.13.18", span, "`$name` expects 1 argument, found ${args.len()}")
+            }
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.ts.ty_bool
+        }
+        .Dot | .Distance => {
+            if args.len() != 2 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            match c.ts.nodes[a.idx] { .Vec { elem, .. } | .Scalar(elem) => c.ts.scalar(elem), _ => c.ts.ty_f32 }
+        }
+        .Cross => {
+            if args.len() != 2 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            if c.ts.nodes[a.idx] is .Vec { len, .. } {
+                if len != 3 { c_err(mut c, "cross_dim", "§6.9", span, "`cross` requires 3-component vectors") }
+            }
+            a
+        }
+        .Length => {
+            if args.len() != 1 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            match c.ts.nodes[a.idx] { .Vec { elem, .. } | .Scalar(elem) => c.ts.scalar(elem), _ => c.ts.ty_f32 }
+        }
+        .Normalize => if args.len() == 1 { c_check_expr(mut c, args[0].expr, .None) } else { c.ts.ty_error }
+        .Reflect => {
+            if args.len() != 2 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            a
+        }
+        .Refract => {
+            if args.len() != 3 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            let sc = match c.ts.nodes[a.idx] { .Vec { elem, .. } | .Scalar(elem) => c.ts.scalar(elem), _ => c.ts.ty_f32 }
+            let _ = c_check_expr(mut c, args[2].expr, .Some(sc))
+            a
+        }
+        .Faceforward => {
+            if args.len() != 3 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(a))
+            let _ = c_check_expr(mut c, args[2].expr, .Some(a))
+            a
+        }
+        .Determinant => {
+            if args.len() != 1 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            match c.ts.nodes[a.idx] {
+                .Mat { elem, cols, rows } => {
+                    if cols != rows { c_err(mut c, "non_square_mat", "§6.7", span, "`determinant` requires a square matrix") }
+                    c.ts.scalar(elem)
+                }
+                _ => c.ts.ty_f32
+            }
+        }
+        .Transpose => {
+            if args.len() != 1 { return c.ts.ty_error }
+            let a = c_check_expr(mut c, args[0].expr, .None)
+            match c.ts.nodes[a.idx] { .Mat { elem, cols, rows } => c.ts.intern(.Mat { elem, cols: rows, rows: cols }), _ => a }
+        }
+        .RelAnyAll | .SimdBoolPred | .SimdIsFirst => {
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.ts.ty_bool
+        }
+        .RelVecUnary | .RelVecBinary => {
+            let first = if args.len() > 0 { c_check_expr(mut c, args[0].expr, .None) } else { c.ts.ty_f32 }
+            for i in 1..args.len() { let _ = c_check_expr(mut c, args[i].expr, .Some(first)) }
+            match c.ts.nodes[first.idx] { .Vec { len, .. } => c.ts.intern(.Vec { elem: .Bool, len }), _ => c.ts.ty_bool }
+        }
+        .Select => {
+            if args.len() != 3 { return c.ts.ty_error }
+            let a = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            c_unify_lit(mut c, args[0].expr, a)
+            let b = c_check_expr(mut c, args[1].expr, .Some(a))
+            c_check_assignable(mut c, a, b, args[1].expr, "`select`")
+            let _ = c_check_expr(mut c, args[2].expr, .None)
+            a
+        }
+        .SimdShuffle => {
+            if args.len() != 2 { return c.ts.ty_error }
+            let a = c_default_lit_ty(c.ts, c_check_expr(mut c, args[0].expr, .None))
+            c_unify_lit(mut c, args[0].expr, a)
+            let _ = c_check_expr(mut c, args[1].expr, .Some(c.ts.ty_u16))
+            a
+        }
+        .PackToU32 => { for a in args { let _ = c_check_expr(mut c, a.expr, .None) }; c.ts.ty_u32 }
+        .PackToU32V4 => { c_require_version(mut c, .Metal4_0, "§6.15.2", span, "`$name`"); for a in args { let _ = c_check_expr(mut c, a.expr, .None) }; c.ts.ty_u32 }
+        .PackToU16 => { for a in args { let _ = c_check_expr(mut c, a.expr, .None) }; c.ts.ty_u16 }
+        .UnpackToF32Vec4 => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u32)) }; c.ts.intern(.Vec { elem: .F32, len: 4 }) }
+        .UnpackToF32Vec4V4 => { c_require_version(mut c, .Metal4_0, "§6.15.1", span, "`$name`"); for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u32)) }; c.ts.intern(.Vec { elem: .F32, len: 4 }) }
+        .UnpackToF32Vec2 => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u32)) }; c.ts.intern(.Vec { elem: .F32, len: 2 }) }
+        .UnpackToF16Vec4 => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u32)) }; c.ts.intern(.Vec { elem: .F16, len: 4 }) }
+        .UnpackToF16Vec4V4 => { c_require_version(mut c, .Metal4_0, "§6.15.1", span, "`$name`"); for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u32)) }; c.ts.intern(.Vec { elem: .F16, len: 4 }) }
+        .UnpackToF16Vec2 => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u32)) }; c.ts.intern(.Vec { elem: .F16, len: 2 }) }
+        .UnpackToF32Vec3 => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u16)) }; c.ts.intern(.Vec { elem: .F32, len: 3 }) }
+        .UnpackToF16Vec3 => { for a in args { let _ = c_check_expr(mut c, a.expr, .Some(c.ts.ty_u16)) }; c.ts.intern(.Vec { elem: .F16, len: 3 }) }
+        .SampleLod => {
+            for a in args { let _ = c_check_expr(mut c, a.expr, .None) }
+            c.ts.intern(.RawMsl(name.clone()))
+        }
+        .CurveEval => {
+            c_require_version(mut c, .Metal3_1, "§6.19.7", span, "curve utility `$name`")
+            c.headers.curves = true
+            let is_cubic_only = name.starts_with("hermite") || name.starts_with("catmull_rom")
+            if is_cubic_only && args.len() != 5 {
+                c_err(mut c, "arity_mismatch", "§6.19.7", span, "`$name` expects 5 arguments `(t, p0, p1, p2, p3)`, found ${args.len()}")
+            } else if !is_cubic_only && args.len() != 4 && args.len() != 5 {
+                c_err(mut c, "arity_mismatch", "§6.19.7", span, "`$name` expects 4 or 5 arguments, found ${args.len()}")
+            }
+            let pt_ty = c.ts.ty_auto
+            for i in 0..args.len() {
+                let at = c_check_expr(mut c, args[i].expr, if i >= 2 { .Some(pt_ty) } else { .None })
+                if i == 1 { pt_ty = c_default_lit_ty(c.ts, at) }
+            }
+            pt_ty
+        }
+        _ => {
+            let expected_arity: u64 = match kind {
+                .FloatUnary | .FloatOrIntUnary | .IntUnary | .SimdReduce => 1
+                .FloatBinary | .FloatOrIntBinary | .IntBinary => 2
+                .IntQuaternary => 4
+                _ => 3
+            }
+            if args.len() != expected_arity {
+                c_err(mut c, "arity_mismatch", "§6", span, "`$name` expects $expected_arity arguments, found ${args.len()}")
+            }
+            let first_raw = if args.len() > 0 { c_check_expr(mut c, args[0].expr, .None) } else { c.ts.ty_error }
+            let concrete = if first_raw == c.ts.ty_int_lit || first_raw == c.ts.ty_float_lit { c.ts.ty_error } else { first_raw }
+            for i in 1..args.len() {
+                let hint: Option<TyId> = if is_type_error(concrete) {
+                    .None
+                } else {
+                    match c.ts.nodes[concrete.idx] { .Vec { elem, .. } => .Some(c.ts.scalar(elem)), _ => .Some(concrete) }
+                }
+                let at = c_check_expr(mut c, args[i].expr, hint)
+                if is_type_error(concrete) && at != c.ts.ty_int_lit && at != c.ts.ty_float_lit {
+                    concrete = at
+                }
+            }
+            let out_ty = if is_type_error(concrete) { c_default_lit_ty(c.ts, first_raw) } else { concrete }
+            let elem_hint = match c.ts.nodes[out_ty.idx] { .Vec { elem, .. } => c.ts.scalar(elem), _ => out_ty }
+            for a in args { c_unify_lit(mut c, a.expr, elem_hint) }
+            out_ty
+        }
+    }
+}
+
+priv fn c_quant_arg_ok(ts: TypeStore, expected: TyId, actual: TyId) -> bool {
+    let act0 = match ts.nodes[actual.idx] {
+        .Ptr { kind: .Ref, elem, .. } => elem
+        _ => actual
+    }
+    let act = match ts.nodes[act0.idx] {
+        .Uniform(elem) => elem
+        _ => act0
+    }
+    match ts.nodes[act.idx] {
+        .Auto | .TypeParam(_) | .Error | .RawMsl(_) => true
+        .IntLiteral => match ts.nodes[expected.idx] {
+            .Scalar(es) => scalar_is_int(es)
+            .SizeT | .PtrDiffT => true
+            _ => false
+        }
+        .FloatLiteral => match ts.nodes[expected.idx] {
+            .Scalar(es) => scalar_is_float(es)
+            _ => false
+        }
+        .SizeT | .PtrDiffT => match ts.nodes[expected.idx] {
+            .Scalar(es) => scalar_is_int(es) && scalar_size(es) >= 8
+            .SizeT | .PtrDiffT => true
+            _ => false
+        }
+        .Scalar(s) => match ts.nodes[expected.idx] {
+            .Scalar(es) => {
+                if es is .Bool {
+                    s is .Bool
+                } else if scalar_is_float(es) {
+                    scalar_is_float(s) && scalar_size(s) <= scalar_size(es)
+                } else if scalar_is_int(es) {
+                    scalar_is_int(s) && scalar_size(s) <= scalar_size(es)
+                } else {
+                    false
+                }
+            }
+            .SizeT | .PtrDiffT => scalar_is_int(s)
+            _ => false
+        }
+        .Vec { elem: ae, len: alen } => match ts.nodes[expected.idx] {
+            .Vec { elem: ee, len: elen } => ae == ee && alen == elen
+            _ => false
+        }
+        .PackedVec { elem: ae, len: alen } => match ts.nodes[expected.idx] {
+            .PackedVec { elem: ee, len: elen } => ae == ee && alen == elen
+            _ => false
+        }
+        _ => expected == act || (ts.nodes[expected.idx] is .Auto | .TypeParam(_) | .Error | .RawMsl(_))
+    }
+}
+
+priv fn c_check_quant_helper(mut c: Checker, name: str, targs: [TypeArg], args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    if targs.len() > 0 {
+        c_err(mut c, "arity_mismatch", "§2.21", span, "`$name` takes no type arguments")
+    }
+    let is_hw = false
+    // 1 = quant_ue8m0, 2 = quant_int2, 3 = quant_fp8_scale, 4 = quant_nvfp4, 5 = quant_mxfp
+    let hdr_kind: u8 = 0
+    let param_tys: Vec<TyId> = []
+    let ret_ty = c.ts.ty_error
+    let recognized = true
+
+    if name == "ue8m0_to_f32" {
+        hdr_kind = 1
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.ty_f32
+    } else if name == "ue8m0_to_f16" {
+        hdr_kind = 1
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.ty_f16
+    } else if name == "f32_to_ue8m0" {
+        hdr_kind = 1
+        param_tys.push(c.ts.ty_f32)
+        ret_ty = c.ts.ty_u8
+    } else if name == "mx_shared_exp_ue8m0" {
+        hdr_kind = 1
+        param_tys.push(c.ts.ty_f32)
+        param_tys.push(c.ts.ty_i32)
+        ret_ty = c.ts.ty_u8
+    } else if name == "unpack_int2x4" {
+        hdr_kind = 2
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .I8, len: 4 })
+    } else if name == "unpack_uint2x4" {
+        hdr_kind = 2
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .U8, len: 4 })
+    } else if name == "pack_int2x4" {
+        hdr_kind = 2
+        param_tys.push(c.ts.intern(.Vec { elem: .I8, len: 4 }))
+        ret_ty = c.ts.ty_u8
+    } else if name == "pack_uint2x4" {
+        hdr_kind = 2
+        param_tys.push(c.ts.intern(.Vec { elem: .U8, len: 4 }))
+        ret_ty = c.ts.ty_u8
+    } else if name == "fp8_e4m3_to_f16" {
+        is_hw = true
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.ty_f16
+    } else if name == "fp8_e4m3_to_f32" {
+        is_hw = true
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.ty_f32
+    } else if name == "f32_to_fp8_e4m3" {
+        is_hw = true
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_f32)
+        ret_ty = c.ts.ty_u8
+    } else if name == "fp8_e5m2_to_f32" {
+        is_hw = true
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.ty_f32
+    } else if name == "f32_to_fp8_e5m2" {
+        is_hw = true
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_f32)
+        ret_ty = c.ts.ty_u8
+    } else if name == "nvfp4_unpack16_f16" {
+        is_hw = true
+        hdr_kind = 4
+        param_tys.push(c.ts.intern(.PackedVec { elem: .U8, len: 8 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .F16, len: 16 })
+    } else if name == "nvfp4_unpack16_f32" {
+        is_hw = true
+        hdr_kind = 4
+        param_tys.push(c.ts.intern(.PackedVec { elem: .U8, len: 8 }))
+        param_tys.push(c.ts.ty_u8)
+        param_tys.push(c.ts.ty_f32)
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 16 })
+    } else if name == "nvfp4_pack16_f16" {
+        is_hw = true
+        hdr_kind = 4
+        param_tys.push(c.ts.intern(.Vec { elem: .F16, len: 16 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.PackedVec { elem: .U8, len: 8 })
+    } else if name == "nvfp4_pack16_f32" {
+        is_hw = true
+        hdr_kind = 4
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 16 }))
+        param_tys.push(c.ts.ty_u8)
+        param_tys.push(c.ts.ty_f32)
+        ret_ty = c.ts.intern(.PackedVec { elem: .U8, len: 8 })
+    } else if name == "nvfp4_compute_scale_e4m3" {
+        is_hw = true
+        hdr_kind = 4
+        param_tys.push(c.ts.ty_f32)
+        param_tys.push(c.ts.ty_f32)
+        ret_ty = c.ts.ty_u8
+    } else if name == "mxfp4_unpack16_f16" {
+        is_hw = true
+        hdr_kind = 5
+        param_tys.push(c.ts.intern(.PackedVec { elem: .U8, len: 8 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .F16, len: 16 })
+    } else if name == "mxfp4_unpack16_f32" {
+        is_hw = true
+        hdr_kind = 5
+        param_tys.push(c.ts.intern(.PackedVec { elem: .U8, len: 8 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 16 })
+    } else if name == "mxfp4_pack16_f16" {
+        is_hw = true
+        hdr_kind = 5
+        param_tys.push(c.ts.intern(.Vec { elem: .F16, len: 16 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.PackedVec { elem: .U8, len: 8 })
+    } else if name == "mxfp8_e4m3_unpack8_f16" {
+        is_hw = true
+        hdr_kind = 5
+        param_tys.push(c.ts.intern(.PackedVec { elem: .U8, len: 8 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .F16, len: 8 })
+    } else if name == "mxfp8_e5m2_unpack8_f16" {
+        is_hw = true
+        hdr_kind = 5
+        param_tys.push(c.ts.intern(.PackedVec { elem: .U8, len: 8 }))
+        param_tys.push(c.ts.ty_u8)
+        ret_ty = c.ts.intern(.Vec { elem: .F16, len: 8 })
+    } else {
+        recognized = false
+    }
+
+    if !recognized {
+        for a in args {
+            let _ = c_check_expr(mut c, a.expr, .None)
+        }
+        c_err(mut c, "unknown_fn", "§2.21", span, "unknown quantization helper `$name`")
+        return c.ts.ty_error
+    }
+
+    if is_hw {
+        c_require_version(mut c, .Metal4_1, "§2.21", span, "`$name`")
+        c_require_gpu_cap(mut c, .Metal4AndTensors, "§2.21", span, "`$name`")
+        if c.options.deployment_os_version > 0 && c.options.deployment_os_version < 270000 {
+            c_err(mut c, "deployment_target_required", "§2.21", span, "`$name` requires deployment target 27.0 or later (current is ${format_deployment_os_version(c.options.deployment_os_version)})")
+        }
+        c.headers.packed_numeric = true
+    } else {
+        c_require_version(mut c, .Metal2_3, "§2.21", span, "`$name`")
+    }
+
+    if hdr_kind == 1 {
+        c.headers.quant_ue8m0 = true
+    } else if hdr_kind == 2 {
+        c.headers.quant_int2 = true
+    } else if hdr_kind == 3 {
+        c.headers.quant_fp8_scale = true
+    } else if hdr_kind == 4 {
+        c.headers.quant_nvfp4 = true
+    } else if hdr_kind == 5 {
+        c.headers.quant_mxfp = true
+    }
+
+    let want = param_tys.len()
+    if args.len() != want {
+        let noun = if want == 1 { "argument" } else { "arguments" }
+        c_err(mut c, "arity_mismatch", "§2.21", span, "`$name` expects $want $noun, found ${args.len()}")
+    }
+    for i in 0..args.len() {
+        if i < want {
+            let exp = param_tys[i]
+            let act = c_check_expr(mut c, args[i].expr, .Some(exp))
+            if c_quant_arg_ok(c.ts, exp, act) {
+                if c_types_compat(c.ts, exp, act) {
+                    c_unify_lit(mut c, args[i].expr, exp)
+                }
+            } else {
+                c_err(mut c, "type_mismatch", "§2.21", args[i].span, "type mismatch in argument ${i + 1} of `$name`: expected `${format_msl_type(c.ts, exp)}`, found `${format_msl_type(c.ts, act)}`")
+            }
+        } else {
+            let _ = c_check_expr(mut c, args[i].expr, .None)
+        }
+    }
+
+    c.expr_notes[eid.idx] = .StaticCall { callee_msl: "_bm_$name", type_arg_msl: [] }
+    ret_ty
+}
+
+priv fn c_check_render_helper(mut c: Checker, name: str, targs: [TypeArg], args: [CallArg], eid: ExprId, span: Span) -> TyId {
+    if targs.len() > 0 {
+        c_err(mut c, "arity_mismatch", "§6.15", span, "`$name` takes no type arguments")
+    }
+    let needs_m23 = false
+    // 1 = render_oct, 2 = render_hdr_pack, 3 = render_visbuf, 4 = render_cull, 5 = render_locality, 6 = render_simd_compact
+    let hdr_kind: u8 = 0
+    let param_tys: Vec<TyId> = []
+    let ret_ty = c.ts.ty_error
+    let recognized = true
+
+    if name == "oct_encode_f16" {
+        hdr_kind = 1
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 3 }))
+        ret_ty = c.ts.intern(.Vec { elem: .F16, len: 2 })
+    } else if name == "oct_decode_f16" {
+        hdr_kind = 1
+        param_tys.push(c.ts.intern(.Vec { elem: .F16, len: 2 }))
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 3 })
+    } else if name == "oct_encode_snorm16x2" {
+        hdr_kind = 1
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 3 }))
+        ret_ty = c.ts.ty_u32
+    } else if name == "oct_decode_snorm16x2" {
+        hdr_kind = 1
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 3 })
+    } else if name == "oct_encode_unorm8x2" {
+        hdr_kind = 1
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 3 }))
+        ret_ty = c.ts.ty_u16
+    } else if name == "oct_decode_unorm8x2" {
+        hdr_kind = 1
+        param_tys.push(c.ts.ty_u16)
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 3 })
+    } else if name == "pack_rg11b10f" {
+        hdr_kind = 2
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 3 }))
+        ret_ty = c.ts.ty_u32
+    } else if name == "unpack_rg11b10f" {
+        hdr_kind = 2
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 3 })
+    } else if name == "pack_rgb9e5" {
+        hdr_kind = 2
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 3 }))
+        ret_ty = c.ts.ty_u32
+    } else if name == "unpack_rgb9e5" {
+        hdr_kind = 2
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 3 })
+    } else if name == "visbuf_pack" {
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_u32)
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.ty_u32
+    } else if name == "visbuf_cluster" {
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.ty_u32
+    } else if name == "visbuf_prim" {
+        hdr_kind = 3
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.ty_u32
+    } else if name == "barycentric_persp_uv" {
+        hdr_kind = 3
+        let v4 = c.ts.intern(.Vec { elem: .F32, len: 4 })
+        param_tys.push(v4)
+        param_tys.push(v4)
+        param_tys.push(v4)
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 2 }))
+        ret_ty = c.ts.intern(.Vec { elem: .F32, len: 3 })
+    } else if name == "sphere_outside_plane" {
+        hdr_kind = 4
+        let v4 = c.ts.intern(.Vec { elem: .F32, len: 4 })
+        param_tys.push(v4)
+        param_tys.push(v4)
+        ret_ty = c.ts.ty_bool
+    } else if name == "aabb_outside_plane" {
+        hdr_kind = 4
+        let v3 = c.ts.intern(.Vec { elem: .F32, len: 3 })
+        param_tys.push(v3)
+        param_tys.push(v3)
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 4 }))
+        ret_ty = c.ts.ty_bool
+    } else if name == "cone_backface_culled" {
+        hdr_kind = 4
+        let v3 = c.ts.intern(.Vec { elem: .F32, len: 3 })
+        param_tys.push(v3)
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 4 }))
+        param_tys.push(v3)
+        ret_ty = c.ts.ty_bool
+    } else if name == "hiz_mip_level" {
+        hdr_kind = 4
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 4 }))
+        param_tys.push(c.ts.intern(.Vec { elem: .F32, len: 2 }))
+        ret_ty = c.ts.ty_f32
+    } else if name == "morton2d_encode" {
+        hdr_kind = 5
+        param_tys.push(c.ts.ty_u32)
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.ty_u32
+    } else if name == "morton2d_decode" {
+        hdr_kind = 5
+        param_tys.push(c.ts.ty_u32)
+        ret_ty = c.ts.intern(.Vec { elem: .U32, len: 2 })
+    } else if name == "simd_compact_rank" {
+        hdr_kind = 6
+        needs_m23 = true
+        param_tys.push(c.ts.ty_bool)
+        ret_ty = c.ts.ty_u32
+    } else if name == "simd_compact_count" {
+        hdr_kind = 6
+        needs_m23 = true
+        param_tys.push(c.ts.ty_bool)
+        ret_ty = c.ts.ty_u32
+    } else {
+        recognized = false
+    }
+
+    if !recognized {
+        for a in args {
+            let _ = c_check_expr(mut c, a.expr, .None)
+        }
+        c_err(mut c, "unknown_fn", "§6.15", span, "unknown rendering helper `$name`")
+        return c.ts.ty_error
+    }
+
+    if needs_m23 {
+        c_require_version(mut c, .Metal2_3, "§6.15", span, "`$name`")
+    }
+
+    if hdr_kind == 1 {
+        c.headers.render_oct = true
+    } else if hdr_kind == 2 {
+        c.headers.render_hdr_pack = true
+    } else if hdr_kind == 3 {
+        c.headers.render_visbuf = true
+    } else if hdr_kind == 4 {
+        c.headers.render_cull = true
+    } else if hdr_kind == 5 {
+        c.headers.render_locality = true
+    } else if hdr_kind == 6 {
+        c.headers.render_simd_compact = true
+    }
+
+    let want = param_tys.len()
+    if args.len() != want {
+        let noun = if want == 1 { "argument" } else { "arguments" }
+        c_err(mut c, "arity_mismatch", "§6.15", span, "`$name` expects $want $noun, found ${args.len()}")
+    }
+    for i in 0..args.len() {
+        if i < want {
+            let exp = param_tys[i]
+            let act = c_check_expr(mut c, args[i].expr, .Some(exp))
+            if c_quant_arg_ok(c.ts, exp, act) {
+                if c_types_compat(c.ts, exp, act) {
+                    c_unify_lit(mut c, args[i].expr, exp)
+                }
+            } else {
+                c_err(mut c, "type_mismatch", "§6.15", args[i].span, "type mismatch in argument ${i + 1} of `$name`: expected `${format_msl_type(c.ts, exp)}`, found `${format_msl_type(c.ts, act)}`")
+            }
+        } else {
+            let _ = c_check_expr(mut c, args[i].expr, .None)
+        }
+    }
+
+    c.expr_notes[eid.idx] = .StaticCall { callee_msl: "_bm_$name", type_arg_msl: [] }
+    ret_ty
+}
+

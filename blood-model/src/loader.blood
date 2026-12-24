@@ -1,0 +1,1005 @@
+namespace blood_model
+
+/// Error type returned by `blood-model` executor, loader, autotuner, and trainer APIs.
+@derive(Eq, Show)
+pub struct ModelError {
+    pub message: str
+}
+
+/// Constructs a `ModelError` from a message string.
+pub fn model_err(msg: str) -> ModelError {
+    ModelError { message: msg.clone() }
+}
+
+/// Converts a `blood_metal_rt.MetalError` into a `ModelError` with context.
+pub fn wrap_metal_err(ctx: str, e: blood_metal_rt.MetalError) -> ModelError {
+    model_err("$ctx: ${e.message}")
+}
+
+/// Converts a `blood_metal_graph.GraphError` into a `ModelError` with context.
+pub fn wrap_graph_err(ctx: str, e: blood_metal_graph.GraphError) -> ModelError {
+    model_err("$ctx [${e.kind}]: ${e.message}")
+}
+
+/// Converts a `std.sys.IoError` into a `ModelError` with context.
+pub fn wrap_io_err(ctx: str, e: std.sys.IoError) -> ModelError {
+    if e.path.is_empty() {
+        model_err("$ctx: I/O error")
+    } else {
+        model_err("$ctx: I/O error on '${e.path}'")
+    }
+}
+
+priv const MAX_SAFETENSORS_HDR_BYTES: u64 = 100_000_000
+priv const MAX_GGUF_PREFIX_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_GGUF_PREFIX_CAP_BYTES: u64 = 256 * 1024 * 1024
+
+priv fn ld_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64()
+        | (bytes[at + 1].to_u64() << 8)
+        | (bytes[at + 2].to_u64() << 16)
+        | (bytes[at + 3].to_u64() << 24)
+        | (bytes[at + 4].to_u64() << 32)
+        | (bytes[at + 5].to_u64() << 40)
+        | (bytes[at + 6].to_u64() << 48)
+        | (bytes[at + 7].to_u64() << 56)
+}
+
+priv fn ld_format_shape(dims: [u64]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    for i in 0..dims.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_u64(dims[i])
+    }
+    b.push_str("]")
+    std.text.Builder.finish(move b)
+}
+
+priv fn ld_format_bytes(n: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let mib: u64 = 1024 * 1024
+    let kib: u64 = 1024
+    if n >= gib {
+        let whole = n / gib
+        let frac = ((n % gib) * 100) / gib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} GiB ($n B)"
+    } else if n >= mib {
+        let whole = n / mib
+        let frac = ((n % mib) * 100) / mib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} MiB ($n B)"
+    } else if n >= kib {
+        let whole = n / kib
+        let frac = ((n % kib) * 100) / kib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} KiB ($n B)"
+    } else {
+        "$n B"
+    }
+}
+
+priv fn ld_format_gguf_val(v: blood_metal_graph.GgufValue) -> str {
+    match v {
+        .U8(x) => "${x}"
+        .I8(x) => "${x}"
+        .U16(x) => "${x}"
+        .I16(x) => "${x}"
+        .U32(x) => "${x}"
+        .I32(x) => "${x}"
+        .F32(x) => "${x}"
+        .Bool(x) => if x { "true" } else { "false" }
+        .Str(s) => s.clone()
+        .U64(x) => "${x}"
+        .I64(x) => "${x}"
+        .F64(x) => "${x}"
+        .ArrayLen { elem_type, len } => "<array type=$elem_type len=$len>"
+    }
+}
+
+/// Zero-copy `mmap`s a `.safetensors` file read-only on `dev` and parses ONLY its
+/// 8-byte header length plus JSON header slice (never copying the weight payload
+/// onto the host heap). Returns `(header, mmap_buffer, logical_byte_len)`.
+pub fn inspect_safetensors_mmap(
+    dev: blood_metal_rt.Device,
+    path: str,
+) -> (blood_metal_graph.SafeTensorsHeader, blood_metal_rt.Buffer, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let (buf, logical_len) = try { blood_metal_rt.Buffer.from_mmap_ro(dev, path)? } catch {
+        e => fail wrap_metal_err("mmap safetensors '$path'", e)
+    }
+    errdefer { blood_metal_rt.Buffer.release(move buf) }
+    if logical_len < 8 {
+        fail model_err("safetensors '$path' is truncated: $logical_len bytes (< 8)")
+    }
+    let len_bytes = try { buf.read_bytes(0, 8)? } catch {
+        e => fail wrap_metal_err("read safetensors header length '$path'", e)
+    }
+    let hdr_len = ld_read_u64_le(len_bytes, 0)
+    if hdr_len == 0 || hdr_len > MAX_SAFETENSORS_HDR_BYTES {
+        fail model_err("safetensors '$path' header length $hdr_len out of range (1..=$MAX_SAFETENSORS_HDR_BYTES)")
+    }
+    if hdr_len > logical_len - 8 {
+        fail model_err("safetensors '$path' header length $hdr_len exceeds file size $logical_len")
+    }
+    let total_hdr = 8 + hdr_len
+    let hdr_bytes = try { buf.read_bytes(0, total_hdr)? } catch {
+        e => fail wrap_metal_err("read safetensors header '$path'", e)
+    }
+    let hdr = try { blood_metal_graph.parse_safetensors_header(hdr_bytes, logical_len)? } catch {
+        e => fail wrap_graph_err("parse safetensors header '$path'", e)
+    }
+    (hdr, move buf, logical_len)
+}
+
+/// Parses a GGUF v2/v3 header by reading a leading prefix (starting at up to 16 MiB and
+/// doubling up to 256 MiB on header truncation) so multi-gigabyte checkpoints inspect
+/// quickly without allocating the full file.
+pub fn inspect_gguf_file(path: str) -> blood_metal_graph.GgufHeader needs { std.sys.Fs } fails { ModelError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat gguf '$path'", e)
+    }
+    if st.len == 0 {
+        fail model_err("gguf '$path' is empty")
+    }
+    let cap = if st.len < MAX_GGUF_PREFIX_CAP_BYTES { st.len } else { MAX_GGUF_PREFIX_CAP_BYTES }
+    let to_read = if st.len < MAX_GGUF_PREFIX_BYTES { st.len } else { MAX_GGUF_PREFIX_BYTES }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        e => fail wrap_io_err("open gguf '$path'", e)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    while true {
+        let prefix = try { std.sys.Fs.read_exact_at(fd, 0, to_read)? } catch {
+            e => fail wrap_io_err("read gguf prefix '$path'", e)
+        }
+        let parsed = try blood_metal_graph.parse_gguf_header(prefix)
+        match parsed {
+            .Ok(hdr) => return hdr
+            .Err(e) => {
+                if e.message.contains("truncated") && to_read < cap {
+                    let doubled = to_read * 2
+                    to_read = if doubled > cap { cap } else { doubled }
+                } else {
+                    fail wrap_graph_err("parse gguf header '$path'", e)
+                }
+            }
+        }
+    }
+    fail model_err("parse gguf header '$path': unreachable")
+}
+
+/// Loads a Hugging Face `ModelConfig` from either a directory containing `config.json`
+/// or a direct path to a `config.json` file.
+pub fn load_model_config(path: str) -> blood_metal_graph.ModelConfig needs { std.sys.Fs } fails { ModelError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat config '$path'", e)
+    }
+    let cfg_path = if st.kind is .Dir {
+        std.path.join(path, "config.json")
+    } else {
+        path.clone()
+    }
+    let text = try { std.sys.Fs.read_text(cfg_path)? } catch {
+        std.sys.IoError { path: epath, .. } => fail model_err("read config '$cfg_path': I/O error on '$epath'")
+        std.Malformed { .. } => fail model_err("config '$cfg_path' is not valid UTF-8")
+    }
+    try { blood_metal_graph.parse_hf_config(text)? } catch {
+        e => fail wrap_graph_err("parse config '$cfg_path'", e)
+    }
+}
+
+/// Serializes `tensors` and `metadata` to a `.safetensors` file at `path`.
+pub fn save_safetensors_file(
+    path: str,
+    tensors: Vec<blood_metal_graph.SafeTensorWrite>,
+    metadata: Map<str, str>,
+) needs { std.sys.Fs } fails { ModelError } {
+    let bytes = try { blood_metal_graph.write_safetensors(tensors, metadata)? } catch {
+        e => fail wrap_graph_err("encode safetensors '$path'", e)
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        e => fail wrap_io_err("write safetensors '$path'", e)
+    }
+}
+
+/// Serializes `bundle` to a `.bmdl` artifact file at `path`.
+pub fn save_bmdl_file(path: str, bundle: blood_metal_graph.BmdlBundle) needs { std.sys.Fs } fails { ModelError } {
+    let bytes = try { blood_metal_graph.encode_bmdl(bundle)? } catch {
+        e => fail wrap_graph_err("encode bmdl '$path'", e)
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        e => fail wrap_io_err("write bmdl '$path'", e)
+    }
+}
+
+/// Reads and verifies (BLAKE3-authenticated) a `.bmdl` artifact file from `path`.
+pub fn load_bmdl_file(path: str) -> blood_metal_graph.BmdlBundle needs { std.sys.Fs } fails { ModelError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => fail wrap_io_err("read bmdl '$path'", e)
+    }
+    try { blood_metal_graph.decode_bmdl(bytes)? } catch {
+        e => fail wrap_graph_err("decode bmdl '$path'", e)
+    }
+}
+
+/// Returns a built-in `ModelConfig` preset by short name, or `.None` if unknown.
+pub fn load_preset_config(name: str) -> Option<blood_metal_graph.ModelConfig> {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "muse-glimmer" || low == "muse-glimmer-1.5" || low == "muse_glimmer" {
+        return .Some(blood_metal_graph.ModelConfig.muse_glimmer_1_5_30b())
+    }
+    if low == "muse-spark" || low == "muse-spark-open" || low == "muse_spark" {
+        return .Some(blood_metal_graph.ModelConfig.muse_spark_open())
+    }
+    if low == "qwen3-0.6b" || low == "qwen3_0_6b" {
+        return .Some(blood_metal_graph.ModelConfig.qwen3_0_6b())
+    }
+    if low == "qwen3-next" || low == "qwen3-next-80b" || low == "qwen3_next" {
+        return .Some(blood_metal_graph.ModelConfig.qwen3_next_80b())
+    }
+    if low == "gemma4-e2b" || low == "gemma4_e2b" {
+        return .Some(blood_metal_graph.ModelConfig.gemma4_e2b())
+    }
+    if low == "tiny-gpt" || low == "tiny_gpt" {
+        return .Some(blood_metal_graph.ModelConfig.tiny_gpt(2, 64, 4, 256))
+    }
+    if low == "tiny-gdn" || low == "tiny_gdn" || low == "tiny-hybrid-gdn" {
+        return .Some(blood_metal_graph.ModelConfig.tiny_hybrid_gdn(2, 64, 4, 256))
+    }
+    .None
+}
+
+priv fn ld_format_model_config_report(cfg: blood_metal_graph.ModelConfig, source_path: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("=== model config: ")
+    b.push_str(source_path)
+    b.push_str(" ===\n")
+    b.push_str("summary: ")
+    b.push_str(blood_metal_graph.format_model_summary(cfg))
+    b.push_str("\narch: ")
+    b.push_str(std.text.show(cfg.arch))
+    b.push_str(" (model_type=")
+    b.push_str(cfg.model_type)
+    b.push_str(")\nparams: ")
+    b.push_u64(blood_metal_graph.estimate_total_params(cfg))
+    b.push_str("\nactive_weight_bytes: ")
+    b.push_str(ld_format_bytes(blood_metal_graph.estimate_active_weight_bytes(cfg)))
+    b.push_str("\ndtype: ")
+    b.push_str(cfg.weight_dtype.short_name())
+    b.push_str(", quant: ")
+    b.push_str(std.text.show(cfg.quant_spec))
+    b.push_str("\nlayers: ")
+    b.push_u64(cfg.num_hidden_layers)
+    b.push_str(", hidden=")
+    b.push_u64(cfg.hidden_size)
+    b.push_str(", inter=")
+    b.push_u64(cfg.intermediate_size)
+    b.push_str(", vocab=")
+    b.push_u64(cfg.vocab_size)
+    b.push_str("\nheads: q=")
+    b.push_u64(cfg.num_attention_heads)
+    b.push_str(", kv=")
+    b.push_u64(cfg.num_key_value_heads)
+    b.push_str(", head_dim=")
+    b.push_u64(cfg.head_dim)
+    if cfg.global_head_dim > 0 {
+        b.push_str(", global_head_dim=")
+        b.push_u64(cfg.global_head_dim)
+    }
+    if cfg.num_experts > 0 {
+        b.push_str("\nmoe: experts=")
+        b.push_u64(cfg.num_experts)
+        b.push_str(", top_k=")
+        b.push_u64(cfg.num_experts_per_tok)
+        b.push_str(", shared=")
+        b.push_u64(cfg.num_shared_experts)
+        b.push_str(", router=")
+        b.push_str(std.text.show(cfg.router_score_kind))
+        if cfg.is_latent_moe {
+            b.push_str(", latent_dim=")
+            b.push_u64(cfg.latent_moe_dim)
+        }
+    }
+    let c_full: u64 = 0
+    let c_slide: u64 = 0
+    let c_chunk: u64 = 0
+    let c_mla: u64 = 0
+    let c_gdn: u64 = 0
+    let c_ssd: u64 = 0
+    let c_ret: u64 = 0
+    for i in 0..cfg.layer_mixers.len() {
+        match cfg.layer_mixers[i] {
+            .FullAttn => c_full += 1
+            .SlidingAttn => c_slide += 1
+            .ChunkedAttn => c_chunk += 1
+            .MlaAttn => c_mla += 1
+            .GatedDeltaNet => c_gdn += 1
+            .Mamba2Ssd => c_ssd += 1
+            .RetNet => c_ret += 1
+        }
+    }
+    b.push_str("\nlayer_mixers: full=")
+    b.push_u64(c_full)
+    if c_slide > 0 {
+        b.push_str(" sliding=")
+        b.push_u64(c_slide)
+    }
+    if c_chunk > 0 {
+        b.push_str(" chunked=")
+        b.push_u64(c_chunk)
+    }
+    if c_mla > 0 {
+        b.push_str(" mla=")
+        b.push_u64(c_mla)
+    }
+    if c_gdn > 0 {
+        b.push_str(" gdn=")
+        b.push_u64(c_gdn)
+    }
+    if c_ssd > 0 {
+        b.push_str(" mamba2_ssd=")
+        b.push_u64(c_ssd)
+    }
+    if c_ret > 0 {
+        b.push_str(" retnet=")
+        b.push_u64(c_ret)
+    }
+    b.push_str("\nflags: qk_norm=")
+    b.push_str(if cfg.qk_norm { "true" } else { "false" })
+    b.push_str(" v_norm=")
+    b.push_str(if cfg.v_norm { "true" } else { "false" })
+    b.push_str(" sandwich=")
+    b.push_str(if cfg.sandwich_norm { "true" } else { "false" })
+    b.push_str(" rms_1pw=")
+    b.push_str(if cfg.rms_one_plus_w { "true" } else { "false" })
+    b.push_str(" tied_emb=")
+    b.push_str(if cfg.tie_word_embeddings { "true" } else { "false" })
+    b.push_str(" glu=")
+    b.push_str(std.text.show(cfg.glu_kind))
+    b.push_str("\n")
+    std.text.Builder.finish(move b)
+}
+
+priv fn ld_format_safetensors_report(hdr: blood_metal_graph.SafeTensorsHeader, file_len: u64, path: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("=== safetensors: ")
+    b.push_str(path)
+    b.push_str(" ===\n")
+    b.push_str("file_size: ")
+    b.push_str(ld_format_bytes(file_len))
+    b.push_str("\nheader_bytes: ")
+    b.push_u64(hdr.header_bytes)
+    b.push_str(", data_base_offset: ")
+    b.push_u64(hdr.data_base_offset)
+    b.push_str("\ntensor_count: ")
+    b.push_u64(hdr.tensors.len())
+    let names: Vec<str> = Vec.with_capacity(hdr.tensors.len())
+    let total_data: u64 = 0
+    for i in 0..hdr.tensors.len() {
+        let t = hdr.tensors[i]
+        names.push(t.name.clone())
+        if t.data_end >= t.data_start {
+            total_data += t.data_end - t.data_start
+        }
+    }
+    let qconv = blood_metal_graph.detect_quant_convention(names, "")
+    b.push_str("\ntotal_payload: ")
+    b.push_str(ld_format_bytes(total_data))
+    b.push_str("\nquant_convention: ")
+    b.push_str(qconv)
+    if !hdr.metadata.is_empty() {
+        b.push_str("\nmetadata_keys: ")
+        b.push_u64(hdr.metadata.len())
+    }
+    let show_n: u64 = if hdr.tensors.len() < 10 { hdr.tensors.len() } else { 10 }
+    b.push_str("\ntop ")
+    b.push_u64(show_n)
+    b.push_str(" tensors:\n")
+    for i in 0..show_n {
+        let t = hdr.tensors[i]
+        b.push_str("  ")
+        b.push_u64(i)
+        b.push_str(". ")
+        b.push_str(t.name)
+        b.push_str("  ")
+        b.push_str(t.dtype.short_name())
+        b.push_str("  ")
+        b.push_str(ld_format_shape(t.shape))
+        b.push_str("  [")
+        b.push_u64(t.data_start)
+        b.push_str("..")
+        b.push_u64(t.data_end)
+        b.push_str(")\n")
+    }
+    if hdr.tensors.len() > show_n {
+        b.push_str("  ... (")
+        b.push_u64(hdr.tensors.len() - show_n)
+        b.push_str(" more)\n")
+    }
+    std.text.Builder.finish(move b)
+}
+
+priv fn ld_format_gguf_report(hdr: blood_metal_graph.GgufHeader, path: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("=== gguf: ")
+    b.push_str(path)
+    b.push_str(" ===\n")
+    b.push_str("version: ")
+    b.push_u64(hdr.version.to_u64())
+    b.push_str(", alignment: ")
+    b.push_u64(hdr.alignment)
+    b.push_str(", data_base_offset: ")
+    b.push_u64(hdr.data_base_offset)
+    b.push_str("\ntensor_count: ")
+    b.push_u64(hdr.tensor_count)
+    b.push_str(", kv_count: ")
+    b.push_u64(hdr.kv_count)
+    if hdr.kv.get_view("general.architecture") is .Some(av) {
+        b.push_str("\narch: ")
+        b.push_str(ld_format_gguf_val(av))
+    }
+    if hdr.kv.get_view("general.name") is .Some(nv) {
+        b.push_str("\nname: ")
+        b.push_str(ld_format_gguf_val(nv))
+    }
+    let show_n: u64 = if hdr.tensors.len() < 10 { hdr.tensors.len() } else { 10 }
+    b.push_str("\ntop ")
+    b.push_u64(show_n)
+    b.push_str(" tensors:\n")
+    for i in 0..show_n {
+        let t = hdr.tensors[i]
+        let dt_str = match t.dtype {
+            .Some(dt) => dt.short_name()
+            .None => "ggml(${t.ggml_type})"
+        }
+        b.push_str("  ")
+        b.push_u64(i)
+        b.push_str(". ")
+        b.push_str(t.name)
+        b.push_str("  ")
+        b.push_str(dt_str)
+        b.push_str("  ")
+        b.push_str(ld_format_shape(t.dims))
+        b.push_str("  off=")
+        b.push_u64(t.offset)
+        b.push_str("\n")
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Inspects a `.bmdl`, `.safetensors`, `.gguf`, `.json`, or model directory and
+/// returns a formatted human-readable report.
+pub fn inspect_path(path: str) -> str needs { std.sys.Fs, blood_metal_rt.MetalSys } fails { ModelError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat '$path'", e)
+    }
+    if st.kind is .Dir {
+        let out = std.text.Builder.new()
+        let cfg_p = std.path.join(path, "config.json")
+        let has_cfg = try { std.sys.Fs.exists(cfg_p)? } catch { std.sys.IoError { .. } => false }
+        if has_cfg {
+            let cfg = load_model_config(cfg_p)?
+            out.push_str(ld_format_model_config_report(cfg, cfg_p))
+        }
+        let st_p = std.path.join(path, "model.safetensors")
+        let has_st = try { std.sys.Fs.exists(st_p)? } catch { std.sys.IoError { .. } => false }
+        let idx_p = std.path.join(path, "model.safetensors.index.json")
+        let has_idx = try { std.sys.Fs.exists(idx_p)? } catch { std.sys.IoError { .. } => false }
+        if has_st {
+            let dev = try { blood_metal_rt.Device.default()? } catch {
+                e => fail wrap_metal_err("default Metal device", e)
+            }
+            defer { blood_metal_rt.Device.release(move dev) }
+            let (hdr, buf, flen) = inspect_safetensors_mmap(dev, st_p)?
+            defer { blood_metal_rt.Buffer.release(move buf) }
+            out.push_str(ld_format_safetensors_report(hdr, flen, st_p))
+        } else if has_idx {
+            let txt = try { std.sys.Fs.read_text(idx_p)? } catch {
+                std.sys.IoError { path: p, .. } => fail model_err("read index '$idx_p': I/O error on '$p'")
+                std.Malformed { .. } => fail model_err("index '$idx_p' is not valid UTF-8")
+            }
+            let wm = try { blood_metal_graph.parse_safetensors_index(txt)? } catch {
+                e => fail wrap_graph_err("parse index '$idx_p'", e)
+            }
+            out.push_str("=== safetensors shard index: ")
+            out.push_str(idx_p)
+            out.push_str(" ===\nmapped_tensors: ")
+            b_push_u64_helper(mut out, wm.len())
+            out.push_str("\n")
+        }
+        let s = std.text.Builder.finish(move out)
+        if s.is_empty() {
+            fail model_err("directory '$path' contains neither config.json nor model.safetensors")
+        }
+        return s
+    }
+
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".bmdl") {
+        let bundle = load_bmdl_file(path)?
+        return blood_metal_graph.bmdl_summary(bundle)
+    }
+    if low.ends_with(".safetensors") {
+        let dev = try { blood_metal_rt.Device.default()? } catch {
+            e => fail wrap_metal_err("default Metal device", e)
+        }
+        defer { blood_metal_rt.Device.release(move dev) }
+        let (hdr, buf, flen) = inspect_safetensors_mmap(dev, path)?
+        defer { blood_metal_rt.Buffer.release(move buf) }
+        return ld_format_safetensors_report(hdr, flen, path)
+    }
+    if low.ends_with(".gguf") {
+        let hdr = inspect_gguf_file(path)?
+        return ld_format_gguf_report(hdr, path)
+    }
+    if low.ends_with(".json") {
+        let cfg = load_model_config(path)?
+        return ld_format_model_config_report(cfg, path)
+    }
+    fail model_err("unrecognized file extension for '$path' (expected .bmdl, .safetensors, .gguf, .json, or directory)")
+}
+
+priv fn b_push_u64_helper(mut b: std.text.Builder, n: u64) {
+    b.push_u64(n)
+}
+
+/// Summary report returned by `load_safetensors_weights_into_session`.
+pub struct WeightLoadReport {
+    pub loaded: u64
+    pub missing: Vec<str>
+    pub unused: u64
+    pub direct_blit_count: u64
+    pub unaligned_copy_count: u64 = 0
+    pub streamed_cast_count: u64
+    pub repacked_count: u64
+    pub total_bytes_loaded: u64
+    pub shards_opened: u64
+}
+
+/// Formats a `WeightLoadReport` into a concise single-line summary.
+pub fn format_weight_load_report(r: WeightLoadReport) -> str {
+    "weights: loaded=${r.loaded} missing=${r.missing.len()} unused=${r.unused} shards=${r.shards_opened} (blit=${r.direct_blit_count}, unaligned=${r.unaligned_copy_count}, cast=${r.streamed_cast_count}, repack=${r.repacked_count}, bytes=${ld_format_bytes(r.total_bytes_loaded)})"
+}
+
+priv const LD_STREAM_CAST_CHUNK_ELEMS: u64 = 1_048_576
+priv const LD_STREAM_RAW_CHUNK_BYTES: u64 = 4 * 1024 * 1024
+
+priv fn ld_push_unique_str(mut out: Vec<str>, s: str) {
+    for i in 0..out.len() {
+        if out[i] == s { return }
+    }
+    out.push(s.clone())
+}
+
+priv fn ld_param_aliases(name: str) -> Vec<str> {
+    let bases: Vec<str> = [name.clone()]
+    if name.starts_with("model.") {
+        let rest: view str = name[6..]
+        bases.push("model.language_model.$rest")
+        bases.push("language_model.$name")
+        bases.push(rest.to_owned())
+    } else {
+        bases.push("language_model.$name")
+        bases.push("model.$name")
+    }
+    let out: Vec<str> = []
+    for i in 0..bases.len() {
+        ld_push_unique_str(mut out, bases[i])
+    }
+    for i in 0..bases.len() {
+        let b = bases[i]
+        if b.ends_with(".weight_scale") {
+            let stem: view str = b[0..(b.len() - 13)]
+            ld_push_unique_str(mut out, "$stem.scales")
+            ld_push_unique_str(mut out, "$stem.weight_scale_inv")
+        } else if b.ends_with(".weight_bias") {
+            let stem: view str = b[0..(b.len() - 12)]
+            ld_push_unique_str(mut out, "$stem.biases")
+        } else if b.ends_with(".weight") {
+            let stem: view str = b[0..(b.len() - 7)]
+            ld_push_unique_str(mut out, "$stem.weight_packed")
+        }
+    }
+    if name == "lm_head.weight" {
+        ld_push_unique_str(mut out, "model.embed_tokens.weight")
+        ld_push_unique_str(mut out, "model.language_model.embed_tokens.weight")
+        ld_push_unique_str(mut out, "language_model.model.embed_tokens.weight")
+        ld_push_unique_str(mut out, "embed_tokens.weight")
+    }
+    out
+}
+
+priv fn ld_validate_shard_filename(fname: str) fails { ModelError } {
+    if fname.is_empty() || fname == "." || fname == ".." || fname.contains("/") || fname.contains("\\") || fname.contains("..") || fname.contains("\0") {
+        fail model_err("invalid safetensors shard filename '$fname' (path traversal disallowed)")
+    }
+}
+
+priv fn ld_parse_mmap_header(
+    buf: blood_metal_rt.Buffer,
+    logical_len: u64,
+    path: str,
+) -> blood_metal_graph.SafeTensorsHeader needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if logical_len < 8 {
+        fail model_err("safetensors '$path' is truncated: $logical_len bytes (< 8)")
+    }
+    let len_bytes = try { buf.read_bytes(0, 8)? } catch {
+        e => fail wrap_metal_err("read safetensors header length '$path'", e)
+    }
+    let hdr_len = ld_read_u64_le(len_bytes, 0)
+    if hdr_len == 0 || hdr_len > MAX_SAFETENSORS_HDR_BYTES {
+        fail model_err("safetensors '$path' header length $hdr_len out of range (1..=$MAX_SAFETENSORS_HDR_BYTES)")
+    }
+    if hdr_len > logical_len - 8 {
+        fail model_err("safetensors '$path' header length $hdr_len exceeds file size $logical_len")
+    }
+    let hdr_bytes = try { buf.read_bytes(0, 8 + hdr_len)? } catch {
+        e => fail wrap_metal_err("read safetensors header '$path'", e)
+    }
+    try { blood_metal_graph.parse_safetensors_header(hdr_bytes, logical_len)? } catch {
+        e => fail wrap_graph_err("parse safetensors header '$path'", e)
+    }
+}
+
+priv fn ld_checked_shape_numel(dims: [u64], ctx: str) -> u64 fails { ModelError } {
+    let n: u64 = 1
+    for i in 0..dims.len() {
+        n = try { std.u64.checked_mul(n, dims[i])? } catch {
+            std.Overflow { .. } => fail model_err("$ctx: shape numel overflow")
+        }
+    }
+    n
+}
+
+priv fn ld_enqueue_or_copy_raw(
+    mut s: GpuSession,
+    shard_buf: blood_metal_rt.Buffer,
+    param_idx: u64,
+    src_name: str,
+    abs_off: u64,
+    byte_len: u64,
+    mut blit_copies: Vec<(u64, u64, u64)>,
+    mut report: WeightLoadReport,
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if (abs_off & 3) != 0 || (byte_len & 3) != 0 {
+        let done: u64 = 0
+        while done < byte_len {
+            let rem = byte_len - done
+            let chunk = if rem < LD_STREAM_RAW_CHUNK_BYTES { rem } else { LD_STREAM_RAW_CHUNK_BYTES }
+            let raw = try { shard_buf.read_bytes(abs_off + done, chunk)? } catch {
+                e => fail wrap_metal_err("read unaligned weight '$src_name'", e)
+            }
+            s.write_param_bytes_at(param_idx, done, raw)?
+            done += chunk
+        }
+        report.loaded += 1
+        report.unaligned_copy_count += 1
+        report.total_bytes_loaded += byte_len
+    } else {
+        blit_copies.push((param_idx, abs_off, byte_len))
+        report.loaded += 1
+        report.direct_blit_count += 1
+        report.total_bytes_loaded += byte_len
+    }
+}
+
+priv fn ld_fail_if_strict_missing(missing: [str], model_path: str, strict: bool) fails { ModelError } {
+    if !strict || missing.is_empty() { return }
+    let b = std.text.Builder.new()
+    b.push_str("missing ")
+    b.push_u64(missing.len())
+    b.push_str(" required weight tensor(s) in '")
+    b.push_str(model_path)
+    b.push_str("': ")
+    let show_n: u64 = if missing.len() < 8 { missing.len() } else { 8 }
+    for i in 0..show_n {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(missing[i])
+    }
+    if missing.len() > show_n {
+        b.push_str(" (+")
+        b.push_u64(missing.len() - show_n)
+        b.push_str(" more)")
+    }
+    fail model_err(std.text.Builder.finish(move b))
+}
+
+priv fn ld_process_shard_assignments(
+    mut s: GpuSession,
+    shard_buf: blood_metal_rt.Buffer,
+    src_logical_len: u64,
+    hdr: blood_metal_graph.SafeTensorsHeader,
+    shard_path: str,
+    assignments: [(u64, str)],
+    mut report: WeightLoadReport,
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let blit_copies: Vec<(u64, u64, u64)> = []
+    for i in 0..assignments.len() {
+        let param_idx = assignments[i].0
+        let src_name = assignments[i].1
+        let pname = s.param_name(param_idx)?
+        let dst_meta = s.param_meta(param_idx)?
+        let dst_dt = dst_meta.dtype
+        let dst_numel = dst_meta.shape.numel()
+        let dst_bytes = dst_meta.byte_size()
+        let .Some(eidx) = hdr.index.lookup(src_name) else {
+            fail model_err("shard '$shard_path' missing indexed tensor '$src_name' for param '$pname'")
+        }
+        let entry = hdr.tensors[eidx]
+        let src_dt = entry.dtype
+        let byte_len = entry.data_end - entry.data_start
+        let abs_off = hdr.data_base_offset + entry.data_start
+        let entry_numel = ld_checked_shape_numel(entry.shape, "tensor '$src_name'")?
+
+        // 1. MXFP4 AoS cannot be blitted or silently stripped of its companion UE8M0 scales.
+        if src_dt is .Mxfp4AoS {
+            fail model_err("Mxfp4AoS tensor '${entry.name}' requires repacking with repack_mxfp4_aos_to_soa and binding its companion UE8M0 weight_scale tensor")
+        }
+
+        // 2. MLX affine packed U32 weight tensor (checkpoint stores [N, ceil(K/epw)] while graph tracks logical [N, K]).
+        if (dst_meta.quant is .MlxAffine { bits, .. }) && (src_dt is .U32) && (dst_dt is .U32) && (bits == 2 || bits == 4 || bits == 8) {
+            let epw = (32 / bits.to_u32()).to_u64()
+            let last_d = dst_meta.shape.last()
+            let packed_last = if last_d > 0 { ((last_d - 1) / epw) + 1 } else { 0 }
+            let packed_numel = if dst_meta.shape.rank() >= 1 && last_d > 0 {
+                (dst_numel / last_d) * packed_last
+            } else {
+                0
+            }
+            let entry_last: u64 = if entry.shape.is_empty() { 0 } else { entry.shape[entry.shape.len() - 1] }
+            let need_bytes = packed_numel * 4
+            if entry_numel == packed_numel && entry_last == packed_last && byte_len == need_bytes && byte_len <= dst_bytes {
+                ld_enqueue_or_copy_raw(mut s, shard_buf, param_idx, src_name, abs_off, byte_len, mut blit_copies, mut report)?
+                continue
+            }
+            fail model_err("param '$pname' MLX affine packed size mismatch: checkpoint '$src_name' has shape ${ld_format_shape(entry.shape)} ($entry_numel elems, $byte_len B), expected packed last dim $packed_last ($packed_numel elems, $need_bytes B)")
+        }
+
+        // 3a. Raw U8 container -> packed sub-byte or block-quantized dtype (checked by exact byte size before numel).
+        if (src_dt is .U8) && (dst_dt is .F4E2M1 | .I4 | .U4 | .Q8_0 | .Q4_K | .Q6_K) {
+            if byte_len != dst_bytes {
+                fail model_err("param '$pname' byte size mismatch: checkpoint '$src_name' (u8 raw container) has $byte_len B, expected $dst_bytes B for ${dst_dt.short_name()}")
+            }
+            ld_enqueue_or_copy_raw(mut s, shard_buf, param_idx, src_name, abs_off, byte_len, mut blit_copies, mut report)?
+            continue
+        }
+
+        if entry_numel != dst_numel {
+            fail model_err("param '$pname' element count mismatch: checkpoint '$src_name' has $entry_numel ${ld_format_shape(entry.shape)}, expected $dst_numel ${ld_format_shape(dst_meta.shape.dims)}")
+        }
+
+        // 3b. Fast path: exact matching dtype or U8 raw container -> 8-bit FP dtype with matching numel & byte length.
+        let is_u8_to_fp8 = (src_dt is .U8) && (dst_dt is .F8E4M3 | .F8E5M2 | .F8UE8M0)
+        if src_dt == dst_dt || is_u8_to_fp8 {
+            if byte_len != dst_bytes {
+                fail model_err("param '$pname' byte size mismatch: checkpoint '$src_name' has $byte_len B, expected $dst_bytes B")
+            }
+            ld_enqueue_or_copy_raw(mut s, shard_buf, param_idx, src_name, abs_off, byte_len, mut blit_copies, mut report)?
+            continue
+        }
+
+        // 4. Streaming float cast path (`F32`/`F16`/`BF16` -> `F32`/`F16`/`BF16`) in <= 1M-element chunks.
+        if (src_dt is .F32 | .F16 | .BF16) && (dst_dt is .F32 | .F16 | .BF16) {
+            let src_eb = src_dt.storage_bytes(1)
+            let dst_eb = dst_dt.storage_bytes(1)
+            let done: u64 = 0
+            while done < dst_numel {
+                let rem = dst_numel - done
+                let chunk = if rem < LD_STREAM_CAST_CHUNK_ELEMS { rem } else { LD_STREAM_CAST_CHUNK_ELEMS }
+                let raw = try { shard_buf.read_bytes(abs_off + done * src_eb, chunk * src_eb)? } catch {
+                    e => fail wrap_metal_err("read weight chunk '$src_name'", e)
+                }
+                let f32s = try { blood_metal_graph.decode_tensor_to_f32(raw, src_dt, chunk)? } catch {
+                    e => fail wrap_graph_err("decode weight chunk '$src_name'", e)
+                }
+                let enc = try { blood_metal_graph.encode_f32_to_bytes(f32s, dst_dt)? } catch {
+                    e => fail wrap_graph_err("encode weight chunk '$pname'", e)
+                }
+                s.write_param_bytes_at(param_idx, done * dst_eb, enc)?
+                done += chunk
+            }
+            report.loaded += 1
+            report.streamed_cast_count += 1
+            report.total_bytes_loaded += dst_numel * dst_eb
+            continue
+        }
+
+        fail model_err("param '$pname' incompatible dtype: checkpoint '$src_name' is ${src_dt.short_name()}, expected ${dst_dt.short_name()}")
+    }
+    if !blit_copies.is_empty() {
+        s.blit_upload_params(shard_buf, src_logical_len, blit_copies)?
+    }
+}
+
+/// Streams `.safetensors` weights (single file, directory with `model.safetensors`, or sharded
+/// directory with `model.safetensors.index.json`) into `s` using zero-copy `mmap_ro` buffers,
+/// batched GPU blit copies for matching dtypes, and bounded-chunk streaming casts for `F32`/`F16`/`BF16`.
+pub fn load_safetensors_weights_into_session(
+    mut s: GpuSession,
+    model_path: str,
+    strict: bool,
+) -> WeightLoadReport needs { blood_metal_rt.MetalSys, std.sys.Fs } fails { ModelError } {
+    let st = try { std.sys.Fs.stat(model_path)? } catch {
+        e => fail wrap_io_err("stat weights '$model_path'", e)
+    }
+    let n_params = s.param_count()
+    let report = WeightLoadReport {
+        loaded: 0
+        missing: []
+        unused: 0
+        direct_blit_count: 0
+        streamed_cast_count: 0
+        repacked_count: 0
+        total_bytes_loaded: 0
+        shards_opened: 0
+    }
+    let used_sources: Set<str> = Set.new()
+
+    if st.kind is .Dir {
+        let idx_path = std.path.join(model_path, "model.safetensors.index.json")
+        let has_idx = try { std.sys.Fs.exists(idx_path)? } catch { std.sys.IoError { .. } => false }
+        if has_idx {
+            let txt = try { std.sys.Fs.read_text(idx_path)? } catch {
+                std.sys.IoError { path: p, .. } => fail model_err("read index '$idx_path': I/O error on '$p'")
+                std.Malformed { .. } => fail model_err("index '$idx_path' is not valid UTF-8")
+            }
+            let wm = try { blood_metal_graph.parse_safetensors_index(txt)? } catch {
+                e => fail wrap_graph_err("parse index '$idx_path'", e)
+            }
+            let shard_order: Vec<str> = []
+            let shard_seen: Set<str> = Set.new()
+            let shard_tasks: Map<str, Vec<(u64, str)>> = Map.new()
+            for pi in 0..n_params {
+                let pname = s.param_name(pi)?
+                let aliases = ld_param_aliases(pname)
+                let matched_src = ""
+                let matched_shard = ""
+                for ai in 0..aliases.len() {
+                    let cand = aliases[ai]
+                    if cand.is_empty() { continue }
+                    if wm.get_view(cand) is .Some(sf) {
+                        matched_src = cand.clone()
+                        matched_shard = sf.to_owned()
+                        break
+                    }
+                }
+                if matched_src.is_empty() {
+                    report.missing.push(pname)
+                } else {
+                    ld_validate_shard_filename(matched_shard)?
+                    let _ = used_sources.insert(matched_src.clone())
+                    if shard_seen.insert(matched_shard.clone()) {
+                        shard_order.push(matched_shard.clone())
+                        shard_tasks.insert(matched_shard.clone(), [(pi, move matched_src)])
+                    } else {
+                        let prev = shard_tasks.remove(matched_shard) ?? []
+                        prev.push((pi, move matched_src))
+                        shard_tasks.insert(matched_shard.clone(), move prev)
+                    }
+                }
+            }
+            ld_fail_if_strict_missing(report.missing, model_path, strict)?
+            for si in 0..shard_order.len() {
+                let sf = shard_order[si]
+                let full_p = std.path.join(model_path, sf)
+                let assigns = shard_tasks.remove(sf) ?? []
+                let (sbuf, flen) = s.mmap_ro_file(full_p)?
+                defer { blood_metal_rt.Buffer.release(move sbuf) }
+                let hdr = ld_parse_mmap_header(sbuf, flen, full_p)?
+                report.shards_opened += 1
+                ld_process_shard_assignments(mut s, sbuf, flen, hdr, full_p, assigns, mut report)?
+            }
+            let total_tensors = wm.len()
+            report.unused = if total_tensors >= used_sources.len() { total_tensors - used_sources.len() } else { 0 }
+            return report
+        }
+    }
+
+    let single_path = if st.kind is .Dir {
+        let p = std.path.join(model_path, "model.safetensors")
+        let ex = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if !ex {
+            fail model_err("directory '$model_path' contains neither model.safetensors.index.json nor model.safetensors")
+        }
+        p
+    } else {
+        model_path.clone()
+    }
+
+    let (buf, flen) = s.mmap_ro_file(single_path)?
+    defer { blood_metal_rt.Buffer.release(move buf) }
+    let hdr = ld_parse_mmap_header(buf, flen, single_path)?
+    report.shards_opened = 1
+    let assigns: Vec<(u64, str)> = []
+    for pi in 0..n_params {
+        let pname = s.param_name(pi)?
+        let aliases = ld_param_aliases(pname)
+        let matched = ""
+        for ai in 0..aliases.len() {
+            let cand = aliases[ai]
+            if !cand.is_empty() && hdr.index.contains(cand) {
+                matched = cand.clone()
+                break
+            }
+        }
+        if matched.is_empty() {
+            report.missing.push(pname)
+        } else {
+            let _ = used_sources.insert(matched.clone())
+            assigns.push((pi, move matched))
+        }
+    }
+    ld_fail_if_strict_missing(report.missing, model_path, strict)?
+    ld_process_shard_assignments(mut s, buf, flen, hdr, single_path, assigns, mut report)?
+    let total_t = hdr.tensors.len()
+    report.unused = if total_t >= used_sources.len() { total_t - used_sources.len() } else { 0 }
+    report
+}
+
+/// Loads a `Tokenizer` from a `.model` (SentencePiece protobuf), `.json` (Hugging Face
+/// `tokenizer.json`), or model directory (preferring `tokenizer.json` over `tokenizer.model`,
+/// and applying `tokenizer_config.json` / `generation_config.json` when present alongside).
+pub fn load_tokenizer_from_path(path: str) -> blood_metal_graph.Tokenizer needs { std.sys.Fs } fails { ModelError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => fail wrap_io_err("stat tokenizer '$path'", e)
+    }
+    if st.kind is .Dir {
+        let tj = std.path.join(path, "tokenizer.json")
+        let tm = std.path.join(path, "tokenizer.model")
+        let has_tj = try { std.sys.Fs.exists(tj)? } catch { std.sys.IoError { .. } => false }
+        let has_tm = try { std.sys.Fs.exists(tm)? } catch { std.sys.IoError { .. } => false }
+        let tok = if has_tj {
+            let raw = try { std.sys.Fs.read(tj)? } catch { e => fail wrap_io_err("read tokenizer '$tj'", e) }
+            try { blood_metal_graph.parse_hf_tokenizer_json(raw)? } catch {
+                e => fail wrap_graph_err("parse tokenizer '$tj'", e)
+            }
+        } else if has_tm {
+            let raw = try { std.sys.Fs.read(tm)? } catch { e => fail wrap_io_err("read tokenizer '$tm'", e) }
+            try { blood_metal_graph.parse_sentencepiece_model(raw)? } catch {
+                e => fail wrap_graph_err("parse tokenizer '$tm'", e)
+            }
+        } else {
+            fail model_err("directory '$path' contains neither tokenizer.json nor tokenizer.model")
+        }
+        let tc = std.path.join(path, "tokenizer_config.json")
+        let has_tc = try { std.sys.Fs.exists(tc)? } catch { std.sys.IoError { .. } => false }
+        if has_tc {
+            let txt = try { std.sys.Fs.read_text(tc)? } catch {
+                std.sys.IoError { path: p, .. } => fail model_err("read tokenizer_config '$tc': I/O error on '$p'")
+                std.Malformed { .. } => fail model_err("tokenizer_config '$tc' is not valid UTF-8")
+            }
+            try { blood_metal_graph.apply_tokenizer_config_json(mut tok, txt)? } catch {
+                e => fail wrap_graph_err("apply tokenizer_config '$tc'", e)
+            }
+        }
+        let gc = std.path.join(path, "generation_config.json")
+        let has_gc = try { std.sys.Fs.exists(gc)? } catch { std.sys.IoError { .. } => false }
+        if has_gc {
+            let txt = try { std.sys.Fs.read_text(gc)? } catch {
+                std.sys.IoError { path: p, .. } => fail model_err("read generation_config '$gc': I/O error on '$p'")
+                std.Malformed { .. } => fail model_err("generation_config '$gc' is not valid UTF-8")
+            }
+            try { blood_metal_graph.apply_generation_config_json(mut tok, txt)? } catch {
+                e => fail wrap_graph_err("apply generation_config '$gc'", e)
+            }
+        }
+        return tok
+    }
+
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".model") {
+        let raw = try { std.sys.Fs.read(path)? } catch { e => fail wrap_io_err("read tokenizer '$path'", e) }
+        return try { blood_metal_graph.parse_sentencepiece_model(raw)? } catch {
+            e => fail wrap_graph_err("parse tokenizer '$path'", e)
+        }
+    }
+    if low.ends_with(".json") {
+        let raw = try { std.sys.Fs.read(path)? } catch { e => fail wrap_io_err("read tokenizer '$path'", e) }
+        return try { blood_metal_graph.parse_hf_tokenizer_json(raw)? } catch {
+            e => fail wrap_graph_err("parse tokenizer '$path'", e)
+        }
+    }
+    fail model_err("unrecognized tokenizer path '$path' (expected .json, .model, or directory)")
+}

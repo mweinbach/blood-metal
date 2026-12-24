@@ -1,0 +1,10 @@
+Package {
+    name: "blood_model"
+    version: "0.1.0"
+    entry: "blood_model.main"
+    deps: [
+        Dep { name: "blood_metal", source: .Path { path: "../blood-metal" } }
+        Dep { name: "blood_metal_rt", source: .Path { path: "../blood-metal-rt" }, allow_ffi: true }
+        Dep { name: "blood_metal_graph", source: .Path { path: "../blood-metal-graph" } }
+    ]
+}

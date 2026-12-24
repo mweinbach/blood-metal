@@ -1,0 +1,384 @@
+namespace blood_metal
+
+/// Byte-offset span `[start, end)` inside a source string.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// 1-based line and column coordinates within a source string.
+@derive(Copy, Eq, Show)
+pub struct LineCol {
+    pub line: u64
+    pub col: u64
+}
+
+/// Severity of a compiler diagnostic.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error
+    Warning
+}
+
+/// Secondary labeled span attached to a diagnostic.
+@derive(Eq, Show)
+pub struct DiagLabel {
+    pub span: Span
+    pub message: str
+}
+
+/// Original source file and 1-based line number for a preprocessed line.
+@derive(Eq, Show)
+pub struct LineOrigin {
+    pub file: str
+    pub line: u64
+}
+
+/// 1-based line table mapping each preprocessed output line to its original file and line.
+@derive(Eq, Show)
+pub struct SourceMap {
+    pub origins: Vec<LineOrigin>
+    pub default_file: str = ""
+}
+
+pub fn SourceMap.empty() -> SourceMap {
+    SourceMap { origins: [] }
+}
+
+pub fn SourceMap.for_file(file: str) -> SourceMap {
+    SourceMap { origins: [], default_file: file.clone() }
+}
+
+pub fn SourceMap.resolve(sm: SourceMap, line: u64, fallback_file: str) -> LineOrigin {
+    if line >= 1 && line - 1 < sm.origins.len() {
+        sm.origins[line - 1].clone()
+    } else {
+        let file = if !sm.default_file.is_empty() { sm.default_file.clone() } else { fallback_file.clone() }
+        LineOrigin { file, line }
+    }
+}
+
+/// A structured diagnostic grounded in the Metal Shading Language Specification.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: str
+    pub spec_ref: str
+    pub span: Span
+    pub message: str
+    pub note: str
+    pub labels: Vec<DiagLabel> = []
+}
+
+pub fn Span.at(offset: u64) -> Span {
+    Span { start: offset, end: offset }
+}
+
+pub fn Span.range(start: u64, end: u64) -> Span {
+    let hi = if end < start { start } else { end }
+    Span { start, end: hi }
+}
+
+pub fn Span.join(a: Span, b: Span) -> Span {
+    let lo = if a.start <= b.start { a.start } else { b.start }
+    let hi = if a.end >= b.end { a.end } else { b.end }
+    Span { start: lo, end: hi }
+}
+
+pub fn line_col(src: str, offset: u64) -> LineCol {
+    let limit = if offset > src.len() { src.len() } else { offset }
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    while i < limit {
+        if src.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    LineCol { line, col }
+}
+
+pub fn diag_error(code: str, spec_ref: str, span: Span, message: str) -> Diagnostic {
+    Diagnostic {
+        severity: .Error
+        code: code.clone()
+        spec_ref: spec_ref.clone()
+        span
+        message: message.clone()
+        note: ""
+    }
+}
+
+pub fn diag_error_note(code: str, spec_ref: str, span: Span, message: str, note: str) -> Diagnostic {
+    Diagnostic {
+        severity: .Error
+        code: code.clone()
+        spec_ref: spec_ref.clone()
+        span
+        message: message.clone()
+        note: note.clone()
+    }
+}
+
+pub fn diag_error_labels(code: str, spec_ref: str, span: Span, message: str, move labels: Vec<DiagLabel>) -> Diagnostic {
+    Diagnostic {
+        severity: .Error
+        code: code.clone()
+        spec_ref: spec_ref.clone()
+        span
+        message: message.clone()
+        note: ""
+        labels
+    }
+}
+
+pub fn diag_warning(code: str, spec_ref: str, span: Span, message: str) -> Diagnostic {
+    Diagnostic {
+        severity: .Warning
+        code: code.clone()
+        spec_ref: spec_ref.clone()
+        span
+        message: message.clone()
+        note: ""
+    }
+}
+
+pub fn diag_warning_labels(code: str, spec_ref: str, span: Span, message: str, move labels: Vec<DiagLabel>) -> Diagnostic {
+    Diagnostic {
+        severity: .Warning
+        code: code.clone()
+        spec_ref: spec_ref.clone()
+        span
+        message: message.clone()
+        note: ""
+        labels
+    }
+}
+
+pub fn has_errors(diags: [Diagnostic]) -> bool {
+    for d in diags {
+        if d.severity is .Error {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_into_text(move b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+priv fn line_bounds(src: str, offset: u64) -> (u64, u64) {
+    let limit = if offset > src.len() { src.len() } else { offset }
+    let start = limit
+    while start > 0 && src.byte(start - 1) != '\n' {
+        start -= 1
+    }
+    let end = limit
+    while end < src.len() && src.byte(end) != '\n' && src.byte(end) != '\r' {
+        end += 1
+    }
+    (start, end)
+}
+
+priv fn push_snippet(mut out: std.bytes.Bytes, src: str, span: Span, col: u64, display_line: u64, marker: u8) {
+    let bounds = line_bounds(src, span.start)
+    let ls = bounds.0
+    let le = bounds.1
+    let line_text: view str = src[ls..le]
+    let line_num = std.text.show(display_line)
+    let pad_len = line_num.len()
+
+    out.push_str("  ")
+    out.push_str(line_num)
+    out.push_str(" | ")
+    out.push_bytes(line_text)
+    out.push_byte('\n')
+
+    out.push_str("  ")
+    for _ in 0..pad_len {
+        out.push_byte(' ')
+    }
+    out.push_str(" | ")
+    let caret_start = if col > 0 { col - 1 } else { 0 }
+    for _ in 0..caret_start {
+        out.push_byte(' ')
+    }
+    let span_end = if span.end > le { le } else { span.end }
+    let width = if span_end > span.start { span_end - span.start } else { 1 }
+    let capped = if width > 80 { 80 } else { width }
+    for _ in 0..capped {
+        out.push_byte(marker)
+    }
+    out.push_byte('\n')
+}
+
+priv fn diag_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn diag_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_byte(diag_hex_digit(c / 16))
+            out.push_byte(diag_hex_digit(c % 16))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Formats a single diagnostic using `sm` to map preprocessed lines back to original files and lines.
+pub fn format_diagnostic_mapped(filename: str, src: str, sm: SourceMap, d: Diagnostic) -> str {
+    let lc = line_col(src, d.span.start)
+    let orig = sm.resolve(lc.line, filename)
+    let out = std.bytes.Bytes.new()
+    if orig.file.len() > 0 {
+        out.push_str(orig.file)
+        out.push_byte(':')
+    }
+    out.push_u64(orig.line)
+    out.push_byte(':')
+    out.push_u64(lc.col)
+    out.push_str(": ")
+    match d.severity {
+        .Error => out.push_str("error")
+        .Warning => out.push_str("warning")
+    }
+    out.push_byte('[')
+    out.push_str(d.code)
+    out.push_byte(']')
+    if d.spec_ref.len() > 0 {
+        out.push_str(" (MSL ")
+        out.push_str(d.spec_ref)
+        out.push_byte(')')
+    }
+    out.push_str(": ")
+    out.push_str(d.message)
+    out.push_byte('\n')
+
+    if src.len() > 0 {
+        push_snippet(mut out, src, d.span, lc.col, orig.line, '^')
+    }
+
+    for lbl in d.labels {
+        let l_lc = line_col(src, lbl.span.start)
+        let l_orig = sm.resolve(l_lc.line, filename)
+        out.push_str("  label: ")
+        if l_orig.file.len() > 0 {
+            out.push_str(l_orig.file)
+            out.push_byte(':')
+        }
+        out.push_u64(l_orig.line)
+        out.push_byte(':')
+        out.push_u64(l_lc.col)
+        out.push_str(": ")
+        out.push_str(lbl.message)
+        out.push_byte('\n')
+        if src.len() > 0 {
+            push_snippet(mut out, src, lbl.span, l_lc.col, l_orig.line, '-')
+        }
+    }
+
+    if d.note.len() > 0 {
+        out.push_str("  note: ")
+        out.push_str(d.note)
+        out.push_byte('\n')
+    }
+    bytes_into_text(move out)
+}
+
+/// Formats a single diagnostic with file, line:col, MSL spec section, and source underline.
+pub fn format_diagnostic(filename: str, src: str, d: Diagnostic) -> str {
+    format_diagnostic_mapped(filename, src, SourceMap.empty(), d)
+}
+
+/// Formats all diagnostics in order using `sm` to map preprocessed lines back to original files and lines.
+pub fn format_diagnostics_mapped(filename: str, src: str, sm: SourceMap, diags: [Diagnostic]) -> str {
+    let out = std.bytes.Bytes.new()
+    for d in diags {
+        out.push_str(format_diagnostic_mapped(filename, src, sm, d))
+    }
+    bytes_into_text(move out)
+}
+
+/// Formats all diagnostics in order.
+pub fn format_diagnostics(filename: str, src: str, diags: [Diagnostic]) -> str {
+    format_diagnostics_mapped(filename, src, SourceMap.empty(), diags)
+}
+
+/// Formats all diagnostics as a valid RFC 8259 JSON array using `sm` for original file/line resolution.
+pub fn format_diagnostics_json(filename: str, src: str, sm: SourceMap, diags: [Diagnostic]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    for d in diags {
+        if !first { out.push_byte(',') }
+        first = false
+        let lc = line_col(src, d.span.start)
+        let orig = sm.resolve(lc.line, filename)
+        out.push_str("{\"severity\":")
+        match d.severity {
+            .Error => out.push_str("\"error\"")
+            .Warning => out.push_str("\"warning\"")
+        }
+        out.push_str(",\"code\":")
+        diag_json_str(mut out, d.code)
+        out.push_str(",\"spec_ref\":")
+        diag_json_str(mut out, d.spec_ref)
+        out.push_str(",\"file\":")
+        diag_json_str(mut out, orig.file)
+        out.push_str(",\"line\":")
+        out.push_u64(orig.line)
+        out.push_str(",\"col\":")
+        out.push_u64(lc.col)
+        out.push_str(",\"span\":{\"start\":")
+        out.push_u64(d.span.start)
+        out.push_str(",\"end\":")
+        out.push_u64(d.span.end)
+        out.push_byte('}')
+        out.push_str(",\"message\":")
+        diag_json_str(mut out, d.message)
+        out.push_str(",\"note\":")
+        diag_json_str(mut out, d.note)
+        out.push_str(",\"labels\":[")
+        let first_lbl = true
+        for lbl in d.labels {
+            if !first_lbl { out.push_byte(',') }
+            first_lbl = false
+            let l_lc = line_col(src, lbl.span.start)
+            let l_orig = sm.resolve(l_lc.line, filename)
+            out.push_str("{\"file\":")
+            diag_json_str(mut out, l_orig.file)
+            out.push_str(",\"line\":")
+            out.push_u64(l_orig.line)
+            out.push_str(",\"col\":")
+            out.push_u64(l_lc.col)
+            out.push_str(",\"message\":")
+            diag_json_str(mut out, lbl.message)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+    bytes_into_text(move out)
+}

@@ -1,0 +1,69 @@
+namespace shaders.raytracing
+
+// Ray tracing: intersector, intersection_query, intersection function table,
+// and custom bounding_box intersection function (MSL §2.17, §4.7, §5.2.3.7–8, §6.19).
+
+pub struct RayPayload {
+    pub weight: f32
+    pub hits: u32
+}
+
+pub struct BoxHit {
+    @accept_intersection pub accept: bool
+    @continue_search pub cont: bool
+    @distance pub dist: f32
+}
+
+@intersection(bounding_box, instancing, world_space_data)
+pub fn sphere_isect(
+    @origin origin: Vec3<f32>,
+    @direction dir: Vec3<f32>,
+    @min_distance min_t: f32,
+    @max_distance max_t: f32,
+    @instance_id iid: u32,
+    @world_space_origin w_org: Vec3<f32>,
+    @payload mut payload: RayData<RayPayload>,
+) -> BoxHit {
+    let _ = iid
+    let _ = w_org
+    let b = dot(origin, dir)
+    let c = dot(origin, origin) - 1.0
+    let disc = b * b - c
+    if disc < 0.0 {
+        return BoxHit { accept: false, cont: true, dist: max_t }
+    }
+    let t = -b - sqrt(disc)
+    if t >= min_t && t <= max_t {
+        payload.hits += 1
+        BoxHit { accept: true, cont: false, dist: t }
+    } else {
+        BoxHit { accept: false, cont: true, dist: max_t }
+    }
+}
+
+@kernel
+pub fn trace_primary(
+    @buffer(0) accel: InstanceAccelerationStructure,
+    @buffer(1) ift: IntersectionFnTable<triangle_data, instancing>,
+    @buffer(2) mut out_dist: Device<f32>,
+    @thread_position_in_grid tid: u32,
+) {
+    let r = Ray(Vec3<f32>(0.0, 0.0, -4.0), Vec3<f32>(0.0, 0.0, 1.0), 0.001, 100.0)
+    let payload = RayPayload { weight: 1.0, hits: 0 }
+
+    let isect: Intersector<triangle_data, instancing>
+    isect.assume_geometry_type(.Triangle)
+    isect.force_opacity(.Opaque)
+    isect.set_triangle_cull_mode(.Back)
+    let res = isect.intersect(r, accel, 0xFFu, ift, payload)
+
+    let q: IntersectionQuery<triangle_data, instancing>
+    q.reset(r, accel, 0xFFu)
+    let _ = q.next()
+
+    if res.type == .Triangle {
+        out_dist[tid] = res.distance
+    } else {
+        out_dist[tid] = -1.0
+    }
+}

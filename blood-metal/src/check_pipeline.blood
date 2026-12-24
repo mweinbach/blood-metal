@@ -1,0 +1,680 @@
+namespace blood_metal
+
+priv fn c_attr_ident_arg(attrs: [Attr], name: str) -> Option<str> {
+    if find_attr(attrs, name) is .Some(ai) {
+        if attrs[ai].args.len() == 1 {
+            return match attrs[ai].args[0] {
+                .Ident { name: n, .. } => .Some(n.clone())
+                .Str { value, .. } => .Some(value.clone())
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn c_str_contains(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+/// Validates intersection function built-in tag requirements (MSL Table 5.10, §5.2.3.7).
+priv fn c_check_intersection_builtin(mut c: Checker, bname: str, isect_args: [str], span: Span) {
+    let prim = if isect_args.len() > 0 { isect_args[0].clone() } else { "" }
+    if (bname == "instance_id" || bname == "user_instance_id") && !c_str_contains(isect_args, "instancing") {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@$bname` requires the `instancing` tag on `@intersection`")
+    }
+    if (bname == "world_space_origin" || bname == "world_space_direction") && !c_str_contains(isect_args, "world_space_data") {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@$bname` requires the `world_space_data` tag on `@intersection`")
+    }
+    if (bname == "object_to_world_transform" || bname == "world_to_object_transform") && (!c_str_contains(isect_args, "instancing") || !c_str_contains(isect_args, "world_space_data")) {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@$bname` requires both `instancing` and `world_space_data` tags")
+    }
+    if bname == "barycentric_coord" && (prim != "triangle" || !c_str_contains(isect_args, "triangle_data")) {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@barycentric_coord` requires `triangle` primitive and `triangle_data` tag")
+    }
+    if bname == "front_facing" && !c_str_contains(isect_args, "triangle_data") {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@front_facing` requires `triangle_data` tag")
+    }
+    if bname == "distance" && prim != "triangle" {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@distance` input is only available for `triangle` intersection functions")
+    }
+    if bname == "opaque" && prim != "bounding_box" {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@opaque` input is only available for `bounding_box` intersection functions")
+    }
+    if (bname == "time" || bname == "motion_start_time" || bname == "motion_end_time" || bname == "key_frame_count") && !c_str_contains(isect_args, "primitive_motion") {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@$bname` requires `primitive_motion` tag")
+    }
+    if bname == "curve_parameter" && !c_str_contains(isect_args, "curve_data") {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@curve_parameter` requires `curve_data` tag")
+    }
+    if bname == "function_id" && !c_str_contains(isect_args, "intersection_function_buffer") {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@function_id` requires `intersection_function_buffer` tag")
+    }
+    if bname == "user_data_buffer" && (!c_str_contains(isect_args, "intersection_function_buffer") || !c_str_contains(isect_args, "user_data")) {
+        c_err(mut c, "missing_isect_tag", "§5.2.3.7", span, "`@user_data_buffer` requires `intersection_function_buffer` and `user_data` tags")
+    }
+}
+
+/// Validates intersection function return types (MSL Table 5.11, §5.2.3.8).
+priv fn c_check_intersection_return(mut c: Checker, ret_ty: TyId, isect_args: [str], span: Span) {
+    let prim = if isect_args.len() > 0 { isect_args[0].clone() } else { "" }
+    if ret_ty == c.ts.ty_bool || is_type_error(ret_ty) || ret_ty.idx >= c.ts.nodes.len() {
+        if ret_ty == c.ts.ty_bool && prim == "bounding_box" {
+            c_err(mut c, "isect_return_type", "§5.2.3.8", span, "`bounding_box` intersection function should return a struct with `@accept_intersection` and `@distance`")
+        }
+        return
+    }
+    match c.ts.get(ret_ty) {
+        .Struct { decl_idx, name, .. } => {
+            let has_accept = false
+            let has_dist = false
+            for fi in 0..c.ast.structs[decl_idx].fields.len() {
+                let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                let fty = c.struct_field_tys[decl_idx][fi]
+                if has_attr(fd.attrs, "accept_intersection") {
+                    has_accept = true
+                    if fty != c.ts.ty_bool {
+                        c_err(mut c, "isect_return_type", "§5.2.3.8", fd.span, "`@accept_intersection` must be `bool`")
+                    }
+                } else if has_attr(fd.attrs, "continue_search") {
+                    if fty != c.ts.ty_bool {
+                        c_err(mut c, "isect_return_type", "§5.2.3.8", fd.span, "`@continue_search` must be `bool`")
+                    }
+                } else if has_attr(fd.attrs, "distance") {
+                    has_dist = true
+                    if fty != c.ts.ty_f32 {
+                        c_err(mut c, "isect_return_type", "§5.2.3.8", fd.span, "`@distance` must be `f32`")
+                    }
+                    if prim != "bounding_box" {
+                        c_err(mut c, "isect_return_type", "§5.2.3.8", fd.span, "`@distance` output is only available for `bounding_box` intersection functions")
+                    }
+                }
+            }
+            if !has_accept {
+                c_err(mut c, "isect_return_type", "§5.2.3.8", span, "intersection return struct `$name` must contain `@accept_intersection` (`bool`)")
+            }
+            let _ = has_dist
+        }
+        _ => c_err(mut c, "isect_return_type", "§5.2.3.8", span, "intersection function must return `bool` or an intersection result struct")
+    }
+}
+
+/// Validates `mesh<V, P, NV, NP, topo>` vertex/primitive structs (MSL §2.20.2, Tables 2.11–2.12).
+priv fn c_check_mesh_type_pair(mut c: Checker, vty: TyId, pty: TyId, span: Span) {
+    let vnames: Set<str> = Set.new()
+    if vty.idx < c.ts.nodes.len() {
+        if c.ts.get(vty) is .Struct { decl_idx, name, .. } {
+            let has_pos = false
+            for fi in 0..c.ast.structs[decl_idx].fields.len() {
+                let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                let fty = c.struct_field_tys[decl_idx][fi]
+                let _ = vnames.insert(fd.name.clone())
+                if has_attr(fd.attrs, "position") {
+                    has_pos = true
+                    if !(fty.idx < c.ts.nodes.len() && (c.ts.nodes[fty.idx] is .Vec { elem: .F32, len: 4 })) {
+                        c_err(mut c, "position_type", "§2.20.2", fd.span, "mesh vertex `@position` field `${fd.name}` must have type `Vec4<f32>`")
+                    }
+                }
+                if has_attr(fd.attrs, "point_size") && fty != c.ts.ty_f32 {
+                    c_err(mut c, "point_size_type", "§2.20.2", fd.span, "mesh vertex `@point_size` field `${fd.name}` must have type `f32`")
+                }
+            }
+            if !has_pos {
+                c_err(mut c, "mesh_missing_position", "§2.20.2", span, "mesh vertex struct `$name` must include a `@position` field")
+            }
+        }
+    }
+    if pty.idx < c.ts.nodes.len() {
+        if c.ts.get(pty) is .Struct { decl_idx, name, .. } {
+            for fi in 0..c.ast.structs[decl_idx].fields.len() {
+                let fd = c.ast.structs[decl_idx].fields[fi].clone()
+                if vnames.contains(fd.name) {
+                    c_err(mut c, "mesh_field_collision", "§2.20.2", fd.span, "mesh primitive struct `$name` field `${fd.name}` collides with a vertex struct field")
+                }
+                if has_attr(fd.attrs, "primitive_culled") {
+                    if c.struct_field_tys[decl_idx][fi] != c.ts.ty_bool {
+                        c_err(mut c, "mesh_attr_type", "§2.20.2", fd.span, "`@primitive_culled` must be `bool`")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates explicit imageblock master/view structs (MSL §5.6).
+priv fn c_check_imageblock_struct(mut c: Checker, ty: TyId, is_master: bool, is_fragment: bool, _span: Span) {
+    if ty.idx >= c.ts.nodes.len() { return }
+    if c.ts.get(ty) is .Struct { decl_idx, name, .. } {
+        for fi in 0..c.ast.structs[decl_idx].fields.len() {
+            let fd = c.ast.structs[decl_idx].fields[fi].clone()
+            if has_attr(fd.attrs, "color") {
+                c_err(mut c, "imageblock_color_attr", "§5.6.1", fd.span, "explicit imageblock struct `$name` field `${fd.name}` cannot use `@color(n)`")
+            }
+            if has_attr(fd.attrs, "function_constant") {
+                c_err(mut c, "imageblock_fn_const", "§5.6.6", fd.span, "imageblock struct `$name` field `${fd.name}` cannot use `@function_constant`")
+            }
+            if is_master && is_fragment && !has_attr(fd.attrs, "raster_order_group") {
+                c_err(mut c, "imageblock_missing_rog", "§5.6.2", fd.span, "master explicit imageblock `$name` field `${fd.name}` must specify `@raster_order_group(n)`")
+            }
+        }
+    }
+}
+
+/// Computes argument-buffer `@id(n)` slots and enforces §2.13 monotonic increase & no-union rules.
+priv fn c_finalize_arg_buffer(mut c: Checker, si: u64) {
+    let sname = c.ast.structs[si].name.clone()
+    let has_resource = for fi in 0..c.ast.structs[si].fields.len() {
+        let fty = c.struct_field_tys[si][fi]
+        let fd = c.ast.structs[si].fields[fi].clone()
+        if is_resource_type(c.ts, fty) || has_attr(fd.attrs, "id") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_resource { return }
+    c.ts.structs[si].is_arg_buffer = true
+    let next_id: u64 = 0
+    for fi in 0..c.ast.structs[si].fields.len() {
+        let fd = c.ast.structs[si].fields[fi].clone()
+        let fty = c.struct_field_tys[si][fi]
+        if fty.idx < c.ts.nodes.len() && (c.ts.nodes[fty.idx] is .Union { .. }) {
+            c_err(mut c, "arg_buffer_union", "§2.13", fd.span, "argument buffer struct `$sname` cannot contain a `union` (`${fd.name}`)")
+        }
+        let assigned = next_id
+        if find_attr(fd.attrs, "id") is .Some(ai) {
+            let a = fd.attrs[ai].clone()
+            if a.args.len() == 1 {
+                if a.args[0] is .Int { value, .. } {
+                    if value < next_id {
+                        c_err(mut c, "arg_buffer_id_order", "§2.13", a.span, "argument buffer `@id($value)` on `${fd.name}` must be strictly greater than preceding indices (expected >= $next_id)")
+                    } else {
+                        assigned = value
+                    }
+                }
+            }
+        }
+        c.ts.structs[si].fields[fi].arg_id = .Some(assigned)
+        let span_count: u64 = if fty.idx < c.ts.nodes.len() {
+            match c.ts.nodes[fty.idx] {
+                .MetalArray { len, .. } | .Array { len, .. } => len
+                _ => 1
+            }
+        } else {
+            1
+        }
+        if cc_u64_add_checked(assigned, span_count) is .Some(next) {
+            next_id = next
+        } else {
+            c_err(mut c, "arg_buffer_id_order", "§2.13", fd.span, "argument buffer `@id($assigned)` on `${fd.name}` with span $span_count overflows 64-bit slot index")
+            next_id = std.u64.MAX
+        }
+    }
+}
+
+/// Checks explicit template instantiations (`instantiate foo<i32>`, MSL §5.1.11).
+priv fn c_check_instantiations(mut c: Checker, mut seen_host_names: Set<str>) {
+    for ii in 0..c.ast.instantiations.len() {
+        let id = c.ast.instantiations[ii].clone()
+        let .Some(cands) = c.fn_map.lookup(id.fn_name) else {
+            c_err(mut c, "unknown_fn", "§5.1.11", id.span, "cannot instantiate unknown template function `${id.fn_name}`")
+            continue
+        }
+        let fi = cands[0]
+        let tparams = c.ast.fns[fi].type_params.clone()
+        if tparams.len() == 0 {
+            c_err(mut c, "not_a_template", "§5.1.11", id.span, "function `${id.fn_name}` is not a generic template")
+            continue
+        }
+        if id.type_args.len() != tparams.len() {
+            c_err(mut c, "arity_mismatch", "§5.1.11", id.span, "template `${id.fn_name}` expects ${tparams.len()} type arguments, found ${id.type_args.len()}")
+            continue
+        }
+        let arg_strs: Vec<str> = []
+        for ta in id.type_args {
+            match ta {
+                .Int { value, .. } => arg_strs.push("$value")
+                .Type(tt) => arg_strs.push(format_msl_type(c.ts, c_resolve_type(mut c, tt, false)))
+            }
+        }
+        let host = c_attr_ident_arg(id.attrs, "host_name")
+        let api_name = host ?? id.fn_name.clone()
+        if host.is_some() {
+            c_require_version(mut c, .Metal2_2, "§5.1.11", id.span, "`@host_name` on template instantiation")
+            if !seen_host_names.insert(api_name.clone()) {
+                c_err(mut c, "duplicate_host_name", "§5.1.10", id.span, "duplicate Metal API function name `$api_name`")
+            }
+        }
+        c.inst_infos.push(InstantiationInfo {
+            fn_idx: fi
+            fn_name: id.fn_name
+            type_arg_msl: arg_strs
+            host_name: host
+            user_annotation: c_attr_ident_arg(id.attrs, "user_annotation")
+            attrs: id.attrs
+        })
+    }
+}
+
+priv struct VaryingInfo {
+    key: str
+    label: str
+    ty: TyId
+    span: Span
+    interp: Option<str>
+    is_primitive: bool
+    is_fn_const: bool
+}
+
+priv fn c_is_varying_builtin(attrs: [Attr]) -> bool {
+    has_attr(attrs, "position") || has_attr(attrs, "front_facing")
+        || has_attr(attrs, "point_coord") || has_attr(attrs, "primitive_id")
+        || has_attr(attrs, "sample_id") || has_attr(attrs, "sample_mask")
+        || has_attr(attrs, "barycentric_coord") || has_attr(attrs, "color")
+        || has_attr(attrs, "render_target_array_index") || has_attr(attrs, "viewport_array_index")
+        || has_attr(attrs, "point_size") || has_attr(attrs, "clip_distance")
+        || has_attr(attrs, "primitive_culled") || has_attr(attrs, "depth")
+        || has_attr(attrs, "stencil") || has_attr(attrs, "imageblock_data")
+}
+
+priv fn c_find_interp_attr(attrs: [Attr]) -> Option<str> {
+    let found: Option<str> = .None
+    for a in attrs {
+        if is_interp_attr(a.name) {
+            found = .Some(a.name.clone())
+        }
+    }
+    found
+}
+
+priv fn c_param_span(cm: CheckedModule, fn_idx: u64, param_name: str, fallback: Span) -> Span {
+    if fn_idx < cm.ast.fns.len() {
+        for pd in cm.ast.fns[fn_idx].params {
+            if pd.name == param_name {
+                return pd.span
+            }
+        }
+    }
+    fallback
+}
+
+priv fn c_resolve_struct_ty(ts: TypeStore, ty: TyId) -> Option<TyId> {
+    let cur = ty
+    let steps: u64 = 0
+    while steps < 16 && cur.idx < ts.nodes.len() {
+        match ts.nodes[cur.idx] {
+            .Uniform(inner) => {
+                cur = inner
+                steps += 1
+            }
+            .DeclType { inner, .. } => {
+                cur = inner
+                steps += 1
+            }
+            .Struct { .. } => return .Some(cur)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn c_varying_key(fd: FieldDecl) -> (str, str) {
+    if c_attr_ident_arg(fd.attrs, "user") is .Some(u) {
+        ("user:$u", u)
+    } else {
+        ("field:${fd.name}", fd.name.clone())
+    }
+}
+
+priv fn c_push_unique_pipeline(mut out: Vec<PipelineCheck>, producer: str, fragment: str) {
+    for i in 0..out.len() {
+        if out[i].producer == producer && out[i].fragment == fragment {
+            return
+        }
+    }
+    out.push(PipelineCheck { producer: producer.clone(), fragment: fragment.clone() })
+}
+
+priv fn c_collect_varying_outputs(
+    cm: CheckedModule,
+    ty: TyId,
+    is_primitive: bool,
+    mut out_list: Vec<VaryingInfo>,
+    mut out_map: Map<str, u64>,
+) {
+    if ty.idx >= cm.ts.nodes.len() { return }
+    if cm.ts.get(ty) is .Struct { decl_idx, .. } {
+        if decl_idx >= cm.ast.structs.len() || decl_idx >= cm.struct_field_tys.len() { return }
+        for fi in 0..cm.ast.structs[decl_idx].fields.len() {
+            if fi >= cm.struct_field_tys[decl_idx].len() { continue }
+            let fd = cm.ast.structs[decl_idx].fields[fi].clone()
+            if c_is_varying_builtin(fd.attrs) { continue }
+            let vk = c_varying_key(fd)
+            let key = vk.0.clone()
+            let label = vk.1.clone()
+            let idx = out_list.len()
+            out_list.push(VaryingInfo {
+                key: key.clone()
+                label
+                ty: cm.struct_field_tys[decl_idx][fi]
+                span: fd.span
+                interp: c_find_interp_attr(fd.attrs)
+                is_primitive
+                is_fn_const: has_attr(fd.attrs, "function_constant")
+            })
+            out_map.insert(key, idx)
+        }
+    }
+}
+
+/// Discovers unambiguous pipeline pairs (`object:mesh`, `vertex:fragment`, `mesh:fragment`) in `cm`.
+pub fn discover_auto_pipelines(cm: CheckedModule) -> Vec<PipelineCheck> {
+    let verts: Vec<u64> = []
+    let meshes: Vec<u64> = []
+    let objects: Vec<u64> = []
+    let frags: Vec<u64> = []
+    for i in 0..cm.fn_infos.len() {
+        if i < cm.ast.fns.len() && cm.ast.fns[i].type_params.len() > 0 { continue }
+        match cm.fn_infos[i].stage {
+            .Vertex => if cm.fn_infos[i].ret_ty != cm.ts.ty_void { verts.push(i) }
+            .Mesh => meshes.push(i)
+            .Object => objects.push(i)
+            .Fragment => frags.push(i)
+            _ => ()
+        }
+    }
+    let out: Vec<PipelineCheck> = []
+    if objects.len() == 1 && meshes.len() == 1 {
+        c_push_unique_pipeline(mut out, cm.fn_infos[objects[0]].api_name, cm.fn_infos[meshes[0]].api_name)
+    }
+    if frags.len() == 1 {
+        if verts.len() == 1 && meshes.len() == 0 {
+            c_push_unique_pipeline(mut out, cm.fn_infos[verts[0]].api_name, cm.fn_infos[frags[0]].api_name)
+        } else if meshes.len() == 1 && verts.len() == 0 {
+            c_push_unique_pipeline(mut out, cm.fn_infos[meshes[0]].api_name, cm.fn_infos[frags[0]].api_name)
+        }
+    }
+    for vi in verts {
+        if c_resolve_struct_ty(cm.ts, cm.fn_infos[vi].ret_ty) is .Some(out_sty) {
+            for fi in frags {
+                for fp in cm.fn_infos[fi].params {
+                    if fp.binding is .StageIn {
+                        if c_resolve_struct_ty(cm.ts, fp.ty) is .Some(in_sty) {
+                            if out_sty == in_sty {
+                                c_push_unique_pipeline(mut out, cm.fn_infos[vi].api_name, cm.fn_infos[fi].api_name)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for mi in meshes {
+        for mp in cm.fn_infos[mi].params {
+            if mp.ty.idx < cm.ts.nodes.len() {
+                if cm.ts.nodes[mp.ty.idx] is .Mesh { vertex_ty, .. } {
+                    if c_resolve_struct_ty(cm.ts, vertex_ty) is .Some(v_sty) {
+                        for fi in frags {
+                            for fp in cm.fn_infos[fi].params {
+                                if fp.binding is .StageIn {
+                                    if c_resolve_struct_ty(cm.ts, fp.ty) is .Some(in_sty) {
+                                        if v_sty == in_sty {
+                                            c_push_unique_pipeline(mut out, cm.fn_infos[mi].api_name, cm.fn_infos[fi].api_name)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Verifies MSL §5.7 (Object–Mesh payload matching, Vertex–Fragment, or Mesh–Fragment signature matching).
+pub fn check_pipeline_link(cm: CheckedModule, producer_name: str, frag_name: str) -> Vec<Diagnostic> {
+    let diags: Vec<Diagnostic> = []
+    let prod_idx: Option<u64> = for i in 0..cm.fn_infos.len() {
+        if cm.fn_infos[i].name == producer_name || cm.fn_infos[i].api_name == producer_name { break .Some(i) }
+    } else {
+        .None
+    }
+    let frag_idx: Option<u64> = for i in 0..cm.fn_infos.len() {
+        if cm.fn_infos[i].name == frag_name || cm.fn_infos[i].api_name == frag_name { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(pi) = prod_idx else {
+        diags.push(diag_error("pipeline_missing_fn", "§5.7", Span.at(0), "pipeline producer function `$producer_name` not found"))
+        return diags
+    }
+    let .Some(fi) = frag_idx else {
+        diags.push(diag_error("pipeline_missing_fn", "§5.7", Span.at(0), "pipeline consumer function `$frag_name` not found"))
+        return diags
+    }
+    let prod = cm.fn_infos[pi].clone()
+    let frag = cm.fn_infos[fi].clone()
+    if prod.stage is .Object {
+        if !(frag.stage is .Mesh) {
+            let labels: Vec<DiagLabel> = [
+                DiagLabel { span: prod.span, message: "`@object` producer `$producer_name` declared here" }
+            ]
+            diags.push(diag_error_labels(
+                "pipeline_bad_stage",
+                "§5.7.2",
+                frag.span,
+                "`@object` function `$producer_name` must pair with a `@mesh` function (got `@${stage_name(frag.stage)}`)",
+                move labels,
+            ))
+            return diags
+        }
+        let obj_payload: Option<TyId> = .None
+        let obj_payload_span = prod.span
+        for p in prod.params {
+            if (p.binding is .Payload) && p.ty.idx < cm.ts.nodes.len() {
+                if cm.ts.nodes[p.ty.idx] is .Ptr { elem, .. } {
+                    obj_payload = .Some(elem)
+                    obj_payload_span = c_param_span(cm, pi, p.name, prod.span)
+                }
+            }
+        }
+        let mesh_payload: Option<TyId> = .None
+        let mesh_payload_span = frag.span
+        for p in frag.params {
+            if (p.binding is .Payload) && p.ty.idx < cm.ts.nodes.len() {
+                if cm.ts.nodes[p.ty.idx] is .Ptr { elem, .. } {
+                    mesh_payload = .Some(elem)
+                    mesh_payload_span = c_param_span(cm, fi, p.name, frag.span)
+                }
+            }
+        }
+        match (obj_payload, mesh_payload) {
+            (.Some(ot), .Some(mt)) => {
+                if ot != mt && !is_type_error(ot) && !is_type_error(mt) {
+                    let labels: Vec<DiagLabel> = [
+                        DiagLabel { span: obj_payload_span, message: "`@object` `$producer_name` declares `@payload` of type `${format_msl_type(cm.ts, ot)}` here" }
+                    ]
+                    diags.push(diag_error_labels(
+                        "pipeline_payload_mismatch",
+                        "§5.7.2",
+                        mesh_payload_span,
+                        "`@object` `$producer_name` payload type `${format_msl_type(cm.ts, ot)}` does not match `@mesh` `$frag_name` payload type `${format_msl_type(cm.ts, mt)}`",
+                        move labels,
+                    ))
+                }
+            }
+            (.None, .Some(_)) => {
+                let labels: Vec<DiagLabel> = [
+                    DiagLabel { span: prod.span, message: "`@object` `$producer_name` declared here without a `@payload` parameter" },
+                    DiagLabel { span: frag.span, message: "`@mesh` consumer `$frag_name` declared here" }
+                ]
+                diags.push(diag_error_labels(
+                    "pipeline_missing_payload",
+                    "§5.7.2",
+                    mesh_payload_span,
+                    "`@mesh` `$frag_name` expects `@payload` but `@object` `$producer_name` declares none",
+                    move labels,
+                ))
+            }
+            _ => ()
+        }
+        return diags
+    }
+    if !(prod.stage is .Vertex | .Mesh) {
+        let labels: Vec<DiagLabel> = [
+            DiagLabel { span: frag.span, message: "paired with consumer `$frag_name` here" }
+        ]
+        diags.push(diag_error_labels(
+            "pipeline_bad_stage",
+            "§5.7",
+            prod.span,
+            "`$producer_name` must be a `@vertex`, `@object`, or `@mesh` function",
+            move labels,
+        ))
+        return diags
+    }
+    if !(frag.stage is .Fragment) {
+        let labels: Vec<DiagLabel> = [
+            DiagLabel { span: prod.span, message: "paired with producer `$producer_name` here" }
+        ]
+        diags.push(diag_error_labels(
+            "pipeline_bad_stage",
+            "§5.7",
+            frag.span,
+            "`$frag_name` must be a `@fragment` function",
+            move labels,
+        ))
+        return diags
+    }
+
+    // Collect produced varyings (vertex return struct, or mesh V + P structs).
+    let out_list: Vec<VaryingInfo> = []
+    let out_map: Map<str, u64> = Map.new()
+    if prod.stage is .Vertex {
+        c_collect_varying_outputs(cm, prod.ret_ty, false, mut out_list, mut out_map)
+    } else {
+        for p in prod.params {
+            if p.ty.idx < cm.ts.nodes.len() {
+                if cm.ts.get(p.ty) is .Mesh { vertex_ty, prim_ty, .. } {
+                    c_collect_varying_outputs(cm, vertex_ty, false, mut out_list, mut out_map)
+                    c_collect_varying_outputs(cm, prim_ty, true, mut out_list, mut out_map)
+                }
+            }
+        }
+    }
+
+    // Check every user-generated field in fragment's `@stage_in` parameter.
+    let consumed_keys: Set<str> = Set.new()
+    let has_stage_in = false
+    for p in frag.params {
+        if !(p.binding is .StageIn) { continue }
+        has_stage_in = true
+        if p.ty.idx >= cm.ts.nodes.len() { continue }
+        if cm.ts.get(p.ty) is .Struct { decl_idx, .. } {
+            if decl_idx >= cm.ast.structs.len() || decl_idx >= cm.struct_field_tys.len() { continue }
+            for sfi in 0..cm.ast.structs[decl_idx].fields.len() {
+                if sfi >= cm.struct_field_tys[decl_idx].len() { continue }
+                let fd = cm.ast.structs[decl_idx].fields[sfi].clone()
+                if c_is_varying_builtin(fd.attrs) { continue }
+                let vk = c_varying_key(fd)
+                let key = vk.0.clone()
+                let label = vk.1.clone()
+                let raw_in = cm.struct_field_tys[decl_idx][sfi]
+                // Per §2.18 and §2.19, `interpolant<T, P>` and `vertex_value<T>` match `T`.
+                let in_ty = if raw_in.idx < cm.ts.nodes.len() {
+                    match cm.ts.nodes[raw_in.idx] {
+                        .Interpolant { elem, .. } => elem
+                        .VertexValue(elem) => elem
+                        _ => raw_in
+                    }
+                } else {
+                    raw_in
+                }
+                if out_map.lookup(key) is .Some(oi) {
+                    let _ = consumed_keys.insert(key.clone())
+                    let out_ty = out_list[oi].ty
+                    let out_span = out_list[oi].span
+                    let out_is_prim = out_list[oi].is_primitive
+                    if out_ty != in_ty && !is_type_error(out_ty) && !is_type_error(in_ty) {
+                        let labels: Vec<DiagLabel> = [
+                            DiagLabel { span: out_span, message: "produced here as `${format_msl_type(cm.ts, out_ty)}` by `$producer_name`" }
+                        ]
+                        diags.push(diag_error_labels(
+                            "pipeline_type_mismatch",
+                            "§5.7.1",
+                            fd.span,
+                            "varying `$label` has type `${format_msl_type(cm.ts, out_ty)}` in `$producer_name` but `${format_msl_type(cm.ts, in_ty)}` in `$frag_name`",
+                            move labels,
+                        ))
+                    }
+                    if out_is_prim && !has_attr(fd.attrs, "flat") {
+                        let labels: Vec<DiagLabel> = [
+                            DiagLabel { span: out_span, message: "per-primitive varying `$label` produced here by `$producer_name`" }
+                        ]
+                        diags.push(diag_error_labels(
+                            "mesh_prim_requires_flat",
+                            "§5.7.2",
+                            fd.span,
+                            "per-primitive mesh varying `$label` from `$producer_name` must be qualified with `@flat` in `$frag_name`",
+                            move labels,
+                        ))
+                    }
+                    let in_interp = c_find_interp_attr(fd.attrs)
+                    if out_list[oi].interp is .Some(pi_attr) {
+                        if in_interp is .Some(fi_attr) {
+                            if pi_attr != fi_attr {
+                                let labels: Vec<DiagLabel> = [
+                                    DiagLabel { span: out_span, message: "producer `$producer_name` qualifies `$label` with `@$pi_attr` here" }
+                                ]
+                                diags.push(diag_warning_labels(
+                                    "interp_qualifier_mismatch",
+                                    "§5.4",
+                                    fd.span,
+                                    "varying `$label` has interpolation `@$pi_attr` in `$producer_name` but `@$fi_attr` in `$frag_name`",
+                                    move labels,
+                                ))
+                            }
+                        }
+                    }
+                } else {
+                    let labels: Vec<DiagLabel> = [
+                        DiagLabel { span: prod.span, message: "producer `$producer_name` does not output varying `$label`" },
+                        DiagLabel { span: frag.span, message: "consumer `$frag_name` declared here" }
+                    ]
+                    diags.push(diag_error_labels(
+                        "pipeline_missing_varying",
+                        "§5.7.1",
+                        fd.span,
+                        "fragment `$frag_name` reads `@stage_in` varying `$label` which is not produced by `$producer_name`",
+                        move labels,
+                    ))
+                }
+            }
+        }
+    }
+
+    // Warn on producer user-generated varyings not consumed by the fragment shader (§5.7.1).
+    if has_stage_in {
+        for vi in 0..out_list.len() {
+            if !out_list[vi].is_fn_const && !consumed_keys.contains(out_list[vi].key) {
+                let ulabel = out_list[vi].label.clone()
+                let labels: Vec<DiagLabel> = [
+                    DiagLabel { span: frag.span, message: "fragment `$frag_name` does not read varying `$ulabel`" }
+                ]
+                diags.push(diag_warning_labels(
+                    "unused_stage_output",
+                    "§5.7.1",
+                    out_list[vi].span,
+                    "varying `$ulabel` produced by `$producer_name` is not consumed by fragment `$frag_name`",
+                    move labels,
+                ))
+            }
+        }
+    }
+    diags
+}

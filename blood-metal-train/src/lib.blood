@@ -1,0 +1,226 @@
+namespace blood_metal_train
+
+// `blood-metal-train` — general-purpose Apple Silicon Metal GPU training framework written in
+// pure Blood on top of `blood-metal`, `blood-metal-rt`, `blood-metal-graph`, and `blood-model`.
+//
+// Modules in this namespace:
+//   - `error.blood`      : `TrainError` and error-wrapping helpers
+//   - `rng.blood`        : deterministic `SeededRng` (Xoshiro256++), Poisson, antithetic/orthogonal noise
+//   - `codec.blood`      : pure-Blood DEFLATE/zlib, CRC32/Adler32, `.npy`, ZIP/`.npz`, and PNG codecs
+//   - `data.blood`       : `HostTensor`, JSONL `DatasetManifest`, `BatchSampler`, `TensorLruCache`
+//   - `schedule.blood`   : `LrSchedule` and pattern-based `ParamGroupRule` / `no_decay_for_1d`
+//   - `checkpoint.blood` : `BestTracker`, `GateRule`, JSONL metric logger, run-state JSON, tensor filtering
+//   - `nn.blood`         : hierarchical `ModelBuilder`, `InitSpec`, conv/norm/attention/residual blocks, LoRA
+//   - `loss.blood`       : `LossAccumulator`, L1/MSE/Charbonnier/BCE/CE/Dice/KL/FFT/DoG/DPO/GRPO losses
+//   - `signal.blood`     : color spaces, CIEDE2000, Sobel, Gaussian blur, Laplacian pyramid, Haar DWT, MTF, PSNR
+//   - `rl.blood`         : `GrpoConfig`, `DpoConfig`, `RolloutBuffer`, advantages, policy noise, Schulman KL
+//   - `trainer.blood`    : `Trainer`, `EvalRunner`, zero-recompile LR/WD/BC patching, EMA, chip detection
+
+/// Semantic version of `blood-metal-train`.
+pub const VERSION: str = "0.1.0"
+
+/// Builds a `TrainerConfig` using decoupled `AdamW` (`beta1=0.9, beta2=0.999, eps=1e-8`) with a
+/// `WarmupCosine` learning-rate schedule, `no_decay_1d = true`, and `skip_nonfinite = true`.
+pub fn default_adamw_config(
+    lr: f32,
+    weight_decay: f32,
+    total_steps: u32,
+    warmup_steps: u32,
+    min_lr: f32,
+    grad_clip: f32,
+) -> TrainerConfig {
+    let train_cfg = blood_metal_graph.TrainConfig {
+        optimizer: .AdamW {
+            lr
+            beta1: 0.9
+            beta2: 0.999
+            eps: 1.0e-8
+            weight_decay
+            decoupled: true
+        }
+        step: 1
+        grad_clip_norm: grad_clip
+        grad_scale: 1.0
+        enable_remat: true
+        write_back_outputs: true
+    }
+    TrainerConfig {
+        train_cfg
+        opt_cfg: blood_metal_graph.OptConfig.default_train()
+        schedule: .WarmupCosine { max_lr: lr, min_lr, warmup_steps }
+        total_steps
+        param_rules: []
+        no_decay_1d: true
+        skip_nonfinite: true
+        ema_decay: 0.0
+        seed: 0x7A14_5EED
+    }
+}
+
+/// Builds a `TrainerConfig` using decoupled `SgdW` (non-Nesterov) with a `Cosine` schedule
+/// decaying to `0.0` and `skip_nonfinite = true`.
+pub fn default_sgdw_config(
+    lr: f32,
+    momentum: f32,
+    weight_decay: f32,
+    total_steps: u32,
+    grad_clip: f32,
+) -> TrainerConfig {
+    let train_cfg = blood_metal_graph.TrainConfig {
+        optimizer: .SgdW {
+            lr
+            momentum
+            weight_decay
+            nesterov: false
+        }
+        step: 1
+        grad_clip_norm: grad_clip
+        grad_scale: 1.0
+        enable_remat: true
+        write_back_outputs: true
+    }
+    TrainerConfig {
+        train_cfg
+        opt_cfg: blood_metal_graph.OptConfig.default_train()
+        schedule: .Cosine { max_lr: lr, min_lr: 0.0 }
+        total_steps
+        param_rules: []
+        no_decay_1d: false
+        skip_nonfinite: true
+        ema_decay: 0.0
+        seed: 0x7A14_5EED
+    }
+}
+
+/// Builds a `TrainerConfig` tuned for LoRA fine-tuning (decoupled `AdamW` with zero weight decay,
+/// `WarmupCosine` decaying to `0.1 * lr`, `no_decay_1d = true`, and `skip_nonfinite = true`).
+///
+/// Pair with `apply_lora_to_graph(fwd, LoraConfig { freeze_base: true, .. })` or pass additional
+/// `ParamGroupRule` overrides in the returned config's `param_rules`.
+pub fn default_lora_trainer_config(
+    lr: f32,
+    total_steps: u32,
+    warmup_steps: u32,
+    grad_clip: f32,
+) -> TrainerConfig {
+    default_adamw_config(lr, 0.0, total_steps, warmup_steps, lr * 0.1, grad_clip)
+}
+
+priv fn bmt_sorted_keys(raw_keys: [str]) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(raw_keys.len())
+    for i in 0..raw_keys.len() {
+        keys.push(raw_keys[i].clone())
+    }
+    if keys.len() >= 2 {
+        keys.sort_by { a, b => a.cmp(b) }
+    }
+    keys
+}
+
+priv fn bmt_format_bytes(n: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let mib: u64 = 1024 * 1024
+    let kib: u64 = 1024
+    if n >= gib {
+        let whole = n / gib
+        let frac = ((n % gib) * 100) / gib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} GiB"
+    } else if n >= mib {
+        let whole = n / mib
+        let frac = ((n % mib) * 100) / mib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} MiB"
+    } else if n >= kib {
+        let whole = n / kib
+        let frac = ((n % kib) * 100) / kib
+        let pad = if frac < 10 { "0" } else { "" }
+        "${whole}.${pad}${frac} KiB"
+    } else {
+        "$n B"
+    }
+}
+
+/// Formats `r` as a concise deterministic single-line training log entry.
+pub fn format_step_report(r: StepReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("step ")
+    b.push_u64(r.step.to_u64())
+    b.push_str(" | loss=")
+    b.push_str("${r.loss}")
+    if r.grad_norm is .Some(gn) {
+        b.push_str(" grad_norm=")
+        b.push_str("$gn")
+    }
+    b.push_str(" lr=")
+    b.push_str("${r.lr}")
+    b.push_str(" gpu=")
+    b.push_u64(r.gpu_ns / 1000)
+    b.push_str(" us")
+    if r.skipped_nonfinite {
+        b.push_str(" [SKIPPED non-finite]")
+    }
+    let keys = bmt_sorted_keys(r.aux.keys_view())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if r.aux.lookup(k) is .Some(v) {
+            b.push_str(" ")
+            b.push_str(k)
+            b.push_str("=")
+            b.push_str("$v")
+        }
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Formats a compact multi-line compilation and configuration summary for `tr`.
+pub fn format_trainer_summary(tr: Trainer) -> str {
+    let trainable = tr.trainable_param_count()
+    let total = tr.total_param_count()
+    let opt_name = match tr.cfg.train_cfg.optimizer {
+        .AdamW { decoupled, .. } => if decoupled { "AdamW" } else { "Adam" }
+        .SgdW { nesterov, .. } => if nesterov { "SgdW(nesterov)" } else { "SgdW" }
+    }
+    let mname = if tr.session.plan.name.is_empty() { "<unnamed>" } else { tr.session.plan.name }
+    let arena_b = tr.session.plan.arena.total_arena_bytes
+    let b = std.text.Builder.new()
+    b.push_str("trainer: model=")
+    b.push_str(mname)
+    b.push_str(" chip=")
+    b.push_str(tr.session.plan.chip_name)
+    b.push_str(" (")
+    b.push_str(tr.session.plan.chip_id)
+    b.push_str(", gen=")
+    b.push_u64(tr.session.plan.gpu_gen.to_u64())
+    b.push_str(", metal4=")
+    b.push_str(if tr.session.use_metal4 { "true" } else { "false" })
+    b.push_str(")\n")
+    b.push_str("  params: trainable=")
+    b.push_u64(trainable)
+    b.push_str(" / total=")
+    b.push_u64(total)
+    b.push_str("  optimizer=")
+    b.push_str(opt_name)
+    b.push_str(" (patched_dispatches=")
+    b.push_u64(tr.patches.len())
+    b.push_str(")\n")
+    b.push_str("  plan: kernels=")
+    b.push_u64(tr.session.plan.codegen.kernels.len())
+    b.push_str(" dispatches=")
+    b.push_u64(tr.session.plan.codegen.dispatches.len())
+    b.push_str(" arena=")
+    b.push_str(bmt_format_bytes(arena_b))
+    b.push_str(" (")
+    b.push_u64(arena_b)
+    b.push_str(" B) aux_outputs=")
+    b.push_u64(tr.aux_names.len())
+    b.push_str("\n  options: total_steps=")
+    b.push_u64(tr.cfg.total_steps.to_u64())
+    b.push_str(" ema_decay=")
+    b.push_str("${tr.cfg.ema_decay}")
+    b.push_str(" skip_nonfinite=")
+    b.push_str(if tr.cfg.skip_nonfinite { "true" } else { "false" })
+    b.push_str(" no_decay_1d=")
+    b.push_str(if tr.cfg.no_decay_1d { "true" } else { "false" })
+    std.text.Builder.finish(move b)
+}

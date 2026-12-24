@@ -1,0 +1,724 @@
+namespace blood_metal_train
+
+// Live Metal GPU end-to-end tests for `blood-metal-train`.
+
+priv const GE_LN_TWO_PI: f64 = 1.8378770664093453
+
+priv fn ge_max_abs_f32(a: [f32], b: [f32]) -> f64 {
+    assert a.len() == b.len()
+    let m: f64 = 0.0
+    for i in 0..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > m {
+            m = ad
+        }
+    }
+    m
+}
+
+priv fn ge_assert_bits_eq_f32(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert blood_metal_graph.f32_to_bits(a[i]) == blood_metal_graph.f32_to_bits(b[i])
+    }
+}
+
+priv fn ge_assert_all_finite_f32(a: [f32]) {
+    for i in 0..a.len() {
+        assert std.f32.is_finite(a[i])
+    }
+}
+
+priv fn ge_make_srgb_pair(h: u64, w: u64, seed: u64) -> (Vec<f32>, Vec<f32>) {
+    let rng = SeededRng.new(seed)
+    let ch: u64 = 3
+    let n = ch * h * w
+    let x_vals: Vec<f32> = Vec.with_capacity(n)
+    let y_vals: Vec<f32> = Vec.with_capacity(n)
+    for c in 0..ch {
+        for r in 0..h {
+            for col in 0..w {
+                let u = col.to_f64() / w.to_f64()
+                let v = r.to_f64() / h.to_f64()
+                let phase = (c.to_f64() + 1.0) * 1.1
+                let clean = 0.5
+                    + 0.2 * std.f64.sin(6.283185307179586 * u + phase)
+                    + 0.15 * std.f64.cos(6.283185307179586 * v)
+                let noisy_raw = clean + 0.08 * rng.next_normal_f64()
+                let noisy = if noisy_raw < 0.05 { 0.05 } else if noisy_raw > 0.95 { 0.95 } else { noisy_raw }
+                x_vals.push(noisy.to_f32())
+                y_vals.push(clean.to_f32())
+            }
+        }
+    }
+    (move x_vals, move y_vals)
+}
+
+priv fn ge_build_ckpt_train_graph(
+    seed: u64,
+) -> (blood_metal_graph.Graph, blood_metal_graph.NodeId, Map<str, Vec<f32>>) {
+    let mb = ModelBuilder.new("e2e_ckpt_train", .F32)
+    let sh = blood_metal_graph.Shape.d4(1, 3, 8, 8)
+    let x = mb.input("input", sh.clone())
+    let target = mb.input("target", sh)
+    let h = mb.gelu(mb.conv2d_k3("conv1", x, 3, 4, 1, 1, 1, true))
+    let pred = mb.conv2d_k3("conv2", h, 4, 3, 1, 1, 1, true)
+    mb.push("probe")
+    let probe = mb.feature_proj_head_2d("proj", h, 4, 2)
+    mb.pop()
+    let l_mse = mse_loss(mut mb.g, pred, target)
+    let l_probe = reduce_mean_all(mut mb.g, mb.g.square(probe))
+    let loss = mb.g.add(l_mse, mb.g.scale_bias(l_probe, 0.05, 0.0))
+    let init_params = mb.init_params(seed)
+    let fwd = ModelBuilder.into_graph(move mb)
+    (fwd, loss, init_params)
+}
+
+priv fn ge_build_ckpt_eval_graph() -> blood_metal_graph.Graph {
+    let mb = ModelBuilder.new("e2e_ckpt_eval", .F32)
+    let x = mb.input("input", blood_metal_graph.Shape.d4(1, 3, 8, 8))
+    let h = mb.gelu(mb.conv2d_k3("conv1", x, 3, 4, 1, 1, 1, true))
+    let pred = mb.conv2d_k3("conv2", h, 4, 3, 1, 1, 1, true)
+    mb.mark_output(pred)
+    ModelBuilder.into_graph(move mb)
+}
+
+priv fn ge_build_policy(
+    name: str,
+    batch: u64,
+    obs_dim: u64,
+    hidden: u64,
+    act_dim: u64,
+) -> (ModelBuilder, blood_metal_graph.NodeId) {
+    let mb = ModelBuilder.new(name, .F32)
+    let obs = mb.input("obs", blood_metal_graph.Shape.d2(batch, obs_dim))
+    let h = mb.tanh(mb.linear("fc1", obs, obs_dim, hidden, true))
+    let mean = mb.linear("mean_head", h, hidden, act_dim, true)
+    (mb, mean)
+}
+
+priv fn ge_diag_gaussian_logp(
+    action: [f32],
+    mean: [f32],
+    sigma: f64,
+    log_sigma: f64,
+) -> f32 {
+    let sum: f64 = 0.0
+    for d in 0..action.len() {
+        let z = (action[d].to_f64() - mean[d].to_f64()) / sigma
+        sum += z * z + 2.0 * log_sigma + GE_LN_TWO_PI
+    }
+    (-0.5 * sum).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-scale vision trainer: aux logging, WarmupCosine, clip, freeze, EMA
+// ---------------------------------------------------------------------------
+
+test "gpu_e2e: multi-scale vision trainer with aux logging, WarmupCosine, grad clip, freeze, and EMA" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let chip = detect_chip()?
+        let sh = blood_metal_graph.Shape.d4(1, 3, 16, 16)
+        let mb = ModelBuilder.new("e2e_multiscale", .F32)
+        let x = mb.input("input", sh.clone())
+        let target = mb.input("target", sh)
+
+        let s0 = mb.conv2d_k3("stem", x, 3, 4, 1, 1, 1, true)
+        let s1 = mb.group_norm("gn", s0, 2, 1.0e-5, true)
+        let s2 = mb.gelu(s1)
+        let e0 = mb.res_block_2d("res", s2, 4, 1, 2, true)
+        let d1 = mb.downsample_2d("down", e0, 4, 8)
+        let mid = mb.transposed_channel_attention("attn", d1, 8, 2, true)
+        mb.push("probe")
+        let probe = mb.feature_proj_head_2d("proj", mid, 8, 4)
+        mb.pop()
+        let u1 = mb.upsample_conv_2d("up", mid, 8, 4)
+        let logits = mb.conv2d_k1("head", mb.g.add(u1, e0), 4, 3, true)
+        let pred = mb.sigmoid(logits)
+
+        let acc = LossAccumulator.new()
+        let l_charb = charbonnier_loss(mut mb.g, pred, target, 1.0e-3)
+        let l_fft = fft_magnitude_l1_loss(mut mb.g, pred, target, .Ortho, 1.0e-4)
+        let l_grad = gradient_matching_l1_loss(mut mb.g, pred, target)
+        let l_de00 = ciede2000_srgb(mut mb.g, pred, target, 1.0e-4)
+        let l_probe = reduce_mean_all(mut mb.g, mb.g.square(probe))
+        acc.add(mut mb.g, "charb", 1.0, l_charb)
+        acc.add(mut mb.g, "fft", 0.25, l_fft)
+        acc.add(mut mb.g, "grad", 0.5, l_grad)
+        acc.add(mut mb.g, "de00", 0.05, l_de00)
+        acc.add(mut mb.g, "probe_reg", 0.01, l_probe)
+        let loss = acc.finalize(mut mb.g)
+        let aux_nodes = acc.aux_nodes()
+        let aux_names = acc.aux_names()
+        let init_params = mb.init_params(42)
+        let fwd = ModelBuilder.into_graph(move mb)
+
+        let rules: Vec<ParamGroupRule> = [
+            ParamGroupRule { pattern: "stem", kind: .Prefix, lr_scale: .None, weight_decay: .None, trainable: .Some(false) }
+            ParamGroupRule { pattern: "head", kind: .Prefix, lr_scale: .Some(2.0), weight_decay: .None, trainable: .None }
+        ]
+        let cfg = default_adamw_config(5.0e-3, 1.0e-4, 6, 2, 5.0e-4, 1.0)
+        cfg.param_rules = rules
+        cfg.no_decay_1d = true
+        cfg.ema_decay = 0.9
+
+        let tr = Trainer.new(fwd, loss, aux_nodes.view_of(), aux_names.view_of(), cfg, chip, init_params)?
+        defer { Trainer.release(move tr) }
+        assert tr.trainable_param_count() < tr.total_param_count()
+        assert !format_trainer_summary(tr).is_empty()
+
+        let stem_w0 = tr.read_param("stem.weight")?
+        let stem_b0 = tr.read_param("stem.bias")?
+        let head_w0 = tr.read_param("head.weight")?
+
+        let (x_vals, y_vals) = ge_make_srgb_pair(16, 16, 101)
+        let f32_in: Map<str, Vec<f32>> = Map.new()
+        f32_in.insert("input", move x_vals)
+        f32_in.insert("target", move y_vals)
+        let i32_in: Map<str, Vec<i32>> = Map.new()
+
+        let lrs: Vec<f32> = []
+        let expected_aux: Vec<str> = ["charb", "fft", "grad", "de00", "probe_reg"]
+        for _ in 0u64..6 {
+            let rep = tr.step_named(f32_in, i32_in, .None)?
+            assert !rep.skipped_nonfinite
+            assert std.f32.is_finite(rep.loss)
+            let .Some(gn) = rep.grad_norm else {
+                assert false
+                return
+            }
+            assert std.f32.is_finite(gn)
+            for ai in 0..expected_aux.len() {
+                let .Some(av) = rep.aux.lookup(expected_aux[ai]) else {
+                    assert false
+                    return
+                }
+                assert std.f32.is_finite(av)
+            }
+            assert !format_step_report(rep).is_empty()
+            lrs.push(rep.lr)
+        }
+        assert lrs.len() == 6
+        assert lrs[0] < lrs[1]
+        assert lrs[5] < lrs[1]
+
+        let stem_w1 = tr.read_param("stem.weight")?
+        let stem_b1 = tr.read_param("stem.bias")?
+        let head_w1 = tr.read_param("head.weight")?
+        ge_assert_bits_eq_f32(stem_w0.view_of(), stem_w1.view_of())
+        ge_assert_bits_eq_f32(stem_b0.view_of(), stem_b1.view_of())
+        assert ge_max_abs_f32(head_w0.view_of(), head_w1.view_of()) > 0.0
+        assert tr.ema_weights.contains("head.weight")
+        assert !tr.ema_weights.contains("stem.weight")
+        let .Some(ema_hw) = tr.ema_weights.get_view("head.weight") else {
+            assert false
+            return
+        }
+        assert ge_max_abs_f32(head_w1.view_of(), ema_hw.view_of()) > 0.0
+
+        // Compact single-block residual regression convergence over 15 steps
+        let mb_c = ModelBuilder.new("e2e_res_converge", .F32)
+        let sh_c = blood_metal_graph.Shape.d4(1, 3, 8, 8)
+        let cx = mb_c.input("input", sh_c.clone())
+        let cy = mb_c.input("target", sh_c)
+        let ch0 = mb_c.conv2d_k3("stem", cx, 3, 4, 1, 1, 1, true)
+        let ch1 = mb_c.res_block_2d("res", ch0, 4, 1, 2, true)
+        let cpred = mb_c.conv2d_k1("head", ch1, 4, 3, true)
+        let closs_raw = charbonnier_loss(mut mb_c.g, cpred, cy, 1.0e-3)
+        let c_acc = LossAccumulator.new()
+        c_acc.add(mut mb_c.g, "charb", 1.0, closs_raw)
+        c_acc.add(mut mb_c.g, "charb_dup", 0.0, closs_raw)
+        let closs = c_acc.finalize(mut mb_c.g)
+        let c_aux_n = c_acc.aux_nodes()
+        let c_aux_s = c_acc.aux_names()
+        assert c_aux_n[0] == closs
+        let c_init = mb_c.init_params(77)
+        let c_fwd = ModelBuilder.into_graph(move mb_c)
+        let c_cfg = default_adamw_config(3.0e-2, 0.0, 15, 2, 3.0e-3, 1.0)
+        let ctr = Trainer.new(c_fwd, closs, c_aux_n.view_of(), c_aux_s.view_of(), c_cfg, chip, c_init)?
+        defer { Trainer.release(move ctr) }
+        assert ctr.aux_out_indices.len() == 2 && ctr.aux_out_indices[0] == 0 && ctr.aux_out_indices[1] == 0
+
+        let (cx_vals, cy_vals) = ge_make_srgb_pair(8, 8, 202)
+        let cf32: Map<str, Vec<f32>> = Map.new()
+        cf32.insert("input", move cx_vals)
+        cf32.insert("target", move cy_vals)
+        let first_loss: f32 = 0.0
+        let last_loss: f32 = 0.0
+        for s in 0u64..15 {
+            let crep = ctr.step_named(cf32, i32_in, .None)?
+            assert !crep.skipped_nonfinite
+            assert std.f32.is_finite(crep.loss)
+            let .Some(cav) = crep.aux.lookup("charb") else {
+                assert false
+                return
+            }
+            let .Some(cdv) = crep.aux.lookup("charb_dup") else {
+                assert false
+                return
+            }
+            assert blood_metal_graph.f32_to_bits(cav) == blood_metal_graph.f32_to_bits(crep.loss)
+            assert blood_metal_graph.f32_to_bits(cdv) == blood_metal_graph.f32_to_bits(crep.loss)
+            if s == 0 { first_loss = crep.loss }
+            last_loss = crep.loss
+        }
+        assert last_loss < first_loss
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Non-finite loss skips update cleanly
+// ---------------------------------------------------------------------------
+
+test "gpu_e2e: non-finite loss skips update without corrupting params or step_count" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let chip = detect_chip()?
+        let mb = ModelBuilder.new("e2e_nan_skip", .F32)
+        let sh = blood_metal_graph.Shape.d4(1, 3, 8, 8)
+        let x = mb.input("input", sh.clone())
+        let target = mb.input("target", sh)
+        let h = mb.gelu(mb.conv2d_k3("c1", x, 3, 4, 1, 1, 1, true))
+        let pred = mb.conv2d_k3("c2", h, 4, 3, 1, 1, 1, true)
+        let loss = mse_loss(mut mb.g, pred, target)
+        let init_params = mb.init_params(123)
+        let fwd = ModelBuilder.into_graph(move mb)
+
+        let no_aux_n: Vec<blood_metal_graph.NodeId> = []
+        let no_aux_s: Vec<str> = []
+        let cfg = default_adamw_config(5.0e-2, 0.0, 10, 0, 1.0e-2, 1.0)
+        cfg.skip_nonfinite = true
+        let tr = Trainer.new(fwd, loss, no_aux_n.view_of(), no_aux_s.view_of(), cfg, chip, init_params)?
+        defer { Trainer.release(move tr) }
+
+        let (x_vals, y_vals) = ge_make_srgb_pair(8, 8, 303)
+        let clean_in: Map<str, Vec<f32>> = Map.new()
+        clean_in.insert("input", x_vals.clone())
+        clean_in.insert("target", y_vals.clone())
+        let i32_in: Map<str, Vec<i32>> = Map.new()
+
+        let r1 = tr.step_named(clean_in, i32_in, .None)?
+        assert !r1.skipped_nonfinite
+        assert std.f32.is_finite(r1.loss)
+        assert tr.step_count == 1
+        assert tr.skipped_steps == 0
+
+        let snap_c1w = tr.read_param("c1.weight")?
+        let snap_c1b = tr.read_param("c1.bias")?
+        let snap_c2w = tr.read_param("c2.weight")?
+        let snap_c2b = tr.read_param("c2.bias")?
+
+        let nan_y = y_vals.clone()
+        nan_y[0] = blood_metal_graph.f32_from_bits(0x7FC0_0000)
+        let nan_in: Map<str, Vec<f32>> = Map.new()
+        nan_in.insert("input", move x_vals)
+        nan_in.insert("target", move nan_y)
+
+        let r2 = tr.step_named(nan_in, i32_in, .None)?
+        assert r2.skipped_nonfinite
+        assert tr.skipped_steps == 1
+        assert tr.step_count == 1
+
+        let after_c1w = tr.read_param("c1.weight")?
+        let after_c1b = tr.read_param("c1.bias")?
+        let after_c2w = tr.read_param("c2.weight")?
+        let after_c2b = tr.read_param("c2.bias")?
+        ge_assert_all_finite_f32(after_c1w.view_of())
+        ge_assert_all_finite_f32(after_c1b.view_of())
+        ge_assert_all_finite_f32(after_c2w.view_of())
+        ge_assert_all_finite_f32(after_c2b.view_of())
+        ge_assert_bits_eq_f32(snap_c1w.view_of(), after_c1w.view_of())
+        ge_assert_bits_eq_f32(snap_c1b.view_of(), after_c1b.view_of())
+        ge_assert_bits_eq_f32(snap_c2w.view_of(), after_c2w.view_of())
+        ge_assert_bits_eq_f32(snap_c2b.view_of(), after_c2b.view_of())
+
+        let r3 = tr.step_named(clean_in, i32_in, .None)?
+        assert !r3.skipped_nonfinite
+        assert std.f32.is_finite(r3.loss)
+        assert tr.step_count == 2
+        assert tr.skipped_steps == 1
+        let post_c2w = tr.read_param("c2.weight")?
+        ge_assert_all_finite_f32(post_c2w.view_of())
+        assert ge_max_abs_f32(snap_c2w.view_of(), post_c2w.view_of()) > 0.0
+
+        // Finite loss with non-finite gradient and grad_clip_norm == 0.0 must still skip via compute_grad_norm.
+        let mb_g = ModelBuilder.new("e2e_unclipped_nan_grad", .F32)
+        let gx = mb_g.input("x", blood_metal_graph.Shape.d1(2))
+        let gw = mb_g.param("w", blood_metal_graph.Shape.d1(2), .Zeros)
+        let gsum = mb_g.g.add(gw, gx)
+        let gsq = mb_g.g.unary(.Sqrt, gsum)
+        let gloss = reduce_mean_all(mut mb_g.g, gsq)
+        let g_init = mb_g.init_params(9)
+        let g_fwd = ModelBuilder.into_graph(move mb_g)
+        let g_cfg = default_adamw_config(1.0e-2, 0.0, 5, 0, 1.0e-3, 0.0)
+        g_cfg.skip_nonfinite = true
+        let gtr = Trainer.new(g_fwd, gloss, no_aux_n.view_of(), no_aux_s.view_of(), g_cfg, chip, g_init)?
+        defer { Trainer.release(move gtr) }
+        assert gtr.grad_norm_out_idx.is_some()
+        let g_in: Map<str, Vec<f32>> = Map.new()
+        let gz: Vec<f32> = [0.0, 0.0]
+        g_in.insert("x", move gz)
+        let gr = gtr.step_named(g_in, i32_in, .None)?
+        assert std.f32.is_finite(gr.loss)
+        assert gr.skipped_nonfinite
+        assert gtr.skipped_steps == 1
+        assert gtr.step_count == 0
+        let gw_after = gtr.read_param("w")?
+        let gw_exp: Vec<f32> = [0.0, 0.0]
+        ge_assert_bits_eq_f32(gw_exp.view_of(), gw_after.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Checkpoint save/reload (full + opt state + stripped + EMA) & EvalRunner
+// ---------------------------------------------------------------------------
+
+test "gpu_e2e: checkpoint save/reload (full + opt state + stripped export + EMA) & EvalRunner" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let chip = detect_chip()?
+        let td = std.r#test.TempDir.with_prefix("bmt_")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir = td.path()
+
+        let (fwd, loss, init_params) = ge_build_ckpt_train_graph(55)
+        let no_aux_n: Vec<blood_metal_graph.NodeId> = []
+        let no_aux_s: Vec<str> = []
+        let cfg = default_adamw_config(2.0e-2, 1.0e-4, 8, 0, 2.0e-3, 1.0)
+        cfg.ema_decay = 0.8
+        let tr = Trainer.new(fwd, loss, no_aux_n.view_of(), no_aux_s.view_of(), cfg, chip, init_params)?
+        defer { Trainer.release(move tr) }
+
+        let (x_vals, y_vals) = ge_make_srgb_pair(8, 8, 404)
+        let f32_in: Map<str, Vec<f32>> = Map.new()
+        f32_in.insert("input", x_vals.clone())
+        f32_in.insert("target", move y_vals)
+        let i32_in: Map<str, Vec<i32>> = Map.new()
+        for _ in 0u64..4 {
+            let rep = tr.step_named(f32_in, i32_in, .None)?
+            assert !rep.skipped_nonfinite
+        }
+
+        let full_path = std.path.join(dir, "full_stripped.safetensors")
+        let full_all_path = std.path.join(dir, "full_all.safetensors")
+        let model_path = std.path.join(dir, "model_only.safetensors")
+        let ema_path = std.path.join(dir, "ema_export.safetensors")
+
+        let ex_probe: Vec<str> = ["probe."]
+        let no_ex: Vec<str> = []
+        let extra: Map<str, str> = Map.new()
+        extra.insert("tag", "full")
+        tr.save_checkpoint(full_path, true, ex_probe.view_of(), false, extra)?
+
+        let full_raw = std.sys.Fs.read(full_path)?
+        let full_hdr = blood_metal_graph.parse_safetensors_header(full_raw.view_of(), full_raw.len())?
+        let has_opt_m = false
+        let has_opt_v = false
+        for ti in 0..full_hdr.tensors.len() {
+            let tname = full_hdr.tensors[ti].name
+            assert !tname.starts_with("probe.")
+            if tname.ends_with(".opt_m") { has_opt_m = true }
+            if tname.ends_with(".opt_v") { has_opt_v = true }
+        }
+        assert has_opt_m && has_opt_v
+        assert full_hdr.index.contains("conv1.weight")
+        assert full_hdr.index.contains("conv2.weight")
+        let .Some(fmt_v) = full_hdr.metadata.get_view("format") else {
+            assert false
+            return
+        }
+        assert fmt_v.clone() == "blood-metal-train"
+        let .Some(step_v) = full_hdr.metadata.get_view("step") else {
+            assert false
+            return
+        }
+        assert step_v.clone() == "4"
+
+        let empty_meta: Map<str, str> = Map.new()
+        tr.save_checkpoint(full_all_path, true, no_ex.view_of(), false, empty_meta)?
+        tr.save_checkpoint(model_path, false, no_ex.view_of(), false, empty_meta)?
+        tr.save_checkpoint(ema_path, false, ex_probe.view_of(), true, empty_meta)?
+
+        let ema_raw = std.sys.Fs.read(ema_path)?
+        let ema_hdr = blood_metal_graph.parse_safetensors_header(ema_raw.view_of(), ema_raw.len())?
+        for ti in 0..ema_hdr.tensors.len() {
+            assert !ema_hdr.tensors[ti].name.starts_with("probe.")
+        }
+        let .Some(ema_flag) = ema_hdr.metadata.get_view("ema") else {
+            assert false
+            return
+        }
+        assert ema_flag.clone() == "true"
+
+        // Reload model-only checkpoint into a fresh Trainer (strict = true)
+        let (fwd2, loss2, init2) = ge_build_ckpt_train_graph(999)
+        let cfg2 = default_adamw_config(2.0e-2, 1.0e-4, 8, 0, 2.0e-3, 1.0)
+        let tr2 = Trainer.new(fwd2, loss2, no_aux_n.view_of(), no_aux_s.view_of(), cfg2, chip, init2)?
+        defer { Trainer.release(move tr2) }
+        let load_rep = tr2.load_safetensors(model_path, true)?
+        assert load_rep.loaded >= 6
+        // Weights-only warm start must not restore base_step.
+        assert tr2.base_step == 0
+        let orig_c1w = tr.read_param("conv1.weight")?
+        let orig_c1b = tr.read_param("conv1.bias")?
+        let orig_c2w = tr.read_param("conv2.weight")?
+        let orig_c2b = tr.read_param("conv2.bias")?
+        ge_assert_bits_eq_f32(orig_c1w.view_of(), tr2.read_param("conv1.weight")?.view_of())
+        ge_assert_bits_eq_f32(orig_c1b.view_of(), tr2.read_param("conv1.bias")?.view_of())
+        ge_assert_bits_eq_f32(orig_c2w.view_of(), tr2.read_param("conv2.weight")?.view_of())
+        ge_assert_bits_eq_f32(orig_c2b.view_of(), tr2.read_param("conv2.bias")?.view_of())
+
+        // Strict load failing on missing `probe.*` must not mutate present GPU weights;
+        // full checkpoint with optimizer state restores base_step == 4 and resets step_count.
+        let (fwd3, loss3, init3) = ge_build_ckpt_train_graph(1234)
+        let cfg3 = default_adamw_config(2.0e-2, 1.0e-4, 8, 0, 2.0e-3, 1.0)
+        let tr3 = Trainer.new(fwd3, loss3, no_aux_n.view_of(), no_aux_s.view_of(), cfg3, chip, init3)?
+        defer { Trainer.release(move tr3) }
+        let w3_before = tr3.read_param("conv1.weight")?
+        assert ge_max_abs_f32(w3_before.view_of(), orig_c1w.view_of()) > 0.0
+        let strict_ok = try {
+            let _ = tr3.load_safetensors(full_path, true)?
+            true
+        } catch {
+            TrainError { .. } => false
+        }
+        assert !strict_ok
+        ge_assert_bits_eq_f32(w3_before.view_of(), tr3.read_param("conv1.weight")?.view_of())
+        assert tr3.base_step == 0
+        let _ = tr3.step_named(f32_in, i32_in, .None)?
+        assert tr3.step_count == 1
+        let _ = tr3.load_safetensors(full_all_path, true)?
+        assert tr3.base_step == 4 && tr3.step_count == 0
+
+        // Verify EvalRunner loaded from model-only checkpoint matches direct params within 1e-5
+        let out_names: Vec<str> = ["pred"]
+        let infer_opt = blood_metal_graph.OptConfig.default_infer()
+        let direct_params: Map<str, Vec<f32>> = Map.new()
+        direct_params.insert("conv1.weight", tr2.read_param("conv1.weight")?)
+        direct_params.insert("conv1.bias", tr2.read_param("conv1.bias")?)
+        direct_params.insert("conv2.weight", tr2.read_param("conv2.weight")?)
+        direct_params.insert("conv2.bias", tr2.read_param("conv2.bias")?)
+        let ev_ref = EvalRunner.new(ge_build_ckpt_eval_graph(), out_names.view_of(), chip, infer_opt.clone(), direct_params)?
+        defer { EvalRunner.release(move ev_ref) }
+
+        let empty_params: Map<str, Vec<f32>> = Map.new()
+        let ev_loaded = EvalRunner.new(ge_build_ckpt_eval_graph(), out_names.view_of(), chip, infer_opt.clone(), empty_params)?
+        defer { EvalRunner.release(move ev_loaded) }
+        let _ = ev_loaded.load_safetensors(model_path)?
+
+        let ev_in: Map<str, Vec<f32>> = Map.new()
+        ev_in.insert("input", move x_vals)
+        let (out_ref_m, _) = ev_ref.run_named(ev_in, i32_in)?
+        let (out_ld_m, _) = ev_loaded.run_named(ev_in, i32_in)?
+        let .Some(out_ref) = out_ref_m.get_view("pred") else {
+            assert false
+            return
+        }
+        let .Some(out_ld) = out_ld_m.get_view("pred") else {
+            assert false
+            return
+        }
+        assert ge_max_abs_f32(out_ref.view_of(), out_ld.view_of()) < 1.0e-5
+
+        // Verify EMA export matches EvalRunner populated from live EMA shadow weights
+        let ev_ema = EvalRunner.new(ge_build_ckpt_eval_graph(), out_names.view_of(), chip, infer_opt.clone(), empty_params)?
+        defer { EvalRunner.release(move ev_ema) }
+        let _ = ev_ema.load_safetensors(ema_path)?
+
+        let ev_ema_ref = EvalRunner.new(ge_build_ckpt_eval_graph(), out_names.view_of(), chip, infer_opt, tr.ema_weights)?
+        defer { EvalRunner.release(move ev_ema_ref) }
+        let (oe_m, _) = ev_ema.run_named(ev_in, i32_in)?
+        let (oer_m, _) = ev_ema_ref.run_named(ev_in, i32_in)?
+        let .Some(oe) = oe_m.get_view("pred") else {
+            assert false
+            return
+        }
+        let .Some(oer) = oer_m.get_view("pred") else {
+            assert false
+            return
+        }
+        ge_assert_all_finite_f32(oe.view_of())
+        assert ge_max_abs_f32(oe.view_of(), oer.view_of()) < 1.0e-5
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Distillation + GRPO rollout step + RegressionGate promotion
+// ---------------------------------------------------------------------------
+
+test "gpu_e2e: frozen EvalRunner distillation + GRPO rollout step + RegressionGate promotion" {
+    provide { blood_metal_rt.MetalSys, std.sys.Host } {
+        let chip = detect_chip()?
+        let i32_in: Map<str, Vec<i32>> = Map.new()
+        let no_aux_n: Vec<blood_metal_graph.NodeId> = []
+        let no_aux_s: Vec<str> = []
+
+        // Part A: frozen 2-layer teacher EvalRunner -> 1-layer student Trainer (5 steps)
+        let mb_t = ModelBuilder.new("e2e_teacher", .F32)
+        let tx = mb_t.input("x", blood_metal_graph.Shape.d2(2, 4))
+        let th = mb_t.gelu(mb_t.linear("t1", tx, 4, 8, true))
+        let tout = mb_t.linear("t2", th, 8, 3, true)
+        mb_t.mark_output(tout)
+        let t_init = mb_t.init_params(301)
+        let t_graph = ModelBuilder.into_graph(move mb_t)
+        let t_names: Vec<str> = ["teacher_out"]
+        let teacher = EvalRunner.new(t_graph, t_names.view_of(), chip, blood_metal_graph.OptConfig.default_infer(), t_init)?
+        defer { EvalRunner.release(move teacher) }
+
+        let mb_s = ModelBuilder.new("e2e_student", .F32)
+        let sx = mb_s.input("x", blood_metal_graph.Shape.d2(2, 4))
+        let stgt = mb_s.input("teacher_out", blood_metal_graph.Shape.d2(2, 3))
+        let spred = mb_s.linear("s1", sx, 4, 3, true)
+        let sloss = mse_loss(mut mb_s.g, spred, stgt)
+        let s_init = mb_s.init_params(302)
+        let s_graph = ModelBuilder.into_graph(move mb_s)
+        let s_cfg = default_adamw_config(5.0e-2, 0.0, 5, 0, 1.0e-2, 1.0)
+        let student = Trainer.new(s_graph, sloss, no_aux_n.view_of(), no_aux_s.view_of(), s_cfg, chip, s_init)?
+        defer { Trainer.release(move student) }
+
+        let s_w0 = student.read_param("s1.weight")?
+        let d_in: Map<str, Vec<f32>> = Map.new()
+        let dx: Vec<f32> = [0.5, -0.25, 1.0, 0.2, -0.6, 0.8, -0.1, 0.4]
+        d_in.insert("x", move dx)
+        let d_loss_first: f32 = 0.0
+        let d_loss_last: f32 = 0.0
+        for step_i in 0u64..5 {
+            let (drep, _) = student.distill_step(mut teacher, d_in, i32_in, .None)?
+            assert !drep.skipped_nonfinite
+            assert std.f32.is_finite(drep.loss)
+            if step_i == 0 { d_loss_first = drep.loss }
+            d_loss_last = drep.loss
+        }
+        assert ge_max_abs_f32(s_w0.view_of(), student.read_param("s1.weight")?.view_of()) > 0.0
+        assert d_loss_last < d_loss_first
+
+        // Part B: 3 GRPO steps on a continuous policy network ([4, 2] actions)
+        let group_size: u64 = 4
+        let obs_dim: u64 = 4
+        let hidden: u64 = 8
+        let act_dim: u64 = 2
+        let sigma: f64 = 0.25
+        let log_sigma_f64 = std.f64.ln(sigma)
+        let log_sigma_f32 = log_sigma_f64.to_f32()
+
+        let (mb_p, mean) = ge_build_policy("e2e_grpo", group_size, obs_dim, hidden, act_dim)
+        let act_in = mb_p.input("actions", blood_metal_graph.Shape.d2(group_size, act_dim))
+        let old_lp_in = mb_p.input("old_log_probs", blood_metal_graph.Shape.d1(group_size))
+        let ref_lp_in = mb_p.input("ref_log_probs", blood_metal_graph.Shape.d1(group_size))
+        let adv_in = mb_p.input("advantages", blood_metal_graph.Shape.d1(group_size))
+        let log_std = mb_p.param_opt("log_std", blood_metal_graph.Shape.d2(1, act_dim), .Constant { value: log_sigma_f32 }, false)
+
+        let new_lp = gaussian_log_prob(mut mb_p.g, act_in, mean, log_std)
+        let pg = grpo_clipped_surrogate_loss(mut mb_p.g, new_lp, old_lp_in, adv_in, 0.2)
+        let kl = reduce_mean_all(mut mb_p.g, kl_approx_schulman_graph(mut mb_p.g, new_lp, ref_lp_in))
+        let g_acc = LossAccumulator.new()
+        g_acc.add(mut mb_p.g, "pg", 1.0, pg)
+        g_acc.add(mut mb_p.g, "kl", 0.01, kl)
+        let g_loss = g_acc.finalize(mut mb_p.g)
+        let g_aux_n = g_acc.aux_nodes()
+        let g_aux_s = g_acc.aux_names()
+        let p_init = mb_p.init_params(505)
+        let p_graph = ModelBuilder.into_graph(move mb_p)
+
+        let p_cfg = default_adamw_config(2.0e-2, 0.0, 3, 0, 5.0e-3, 1.0)
+        let ptr = Trainer.new(p_graph, g_loss, g_aux_n.view_of(), g_aux_s.view_of(), p_cfg, chip, p_init)?
+        defer { Trainer.release(move ptr) }
+        let mh_w0 = ptr.read_param("mean_head.weight")?
+
+        let (mb_pe, pe_mean) = ge_build_policy("e2e_grpo_eval", 1, obs_dim, hidden, act_dim)
+        mb_pe.mark_output(pe_mean)
+        let pe_graph = ModelBuilder.into_graph(move mb_pe)
+        let mean_names: Vec<str> = ["mean"]
+        let pol_ev = EvalRunner.new(pe_graph, mean_names.view_of(), chip, blood_metal_graph.OptConfig.default_infer(), p_init)?
+        defer { EvalRunner.release(move pol_ev) }
+
+        let obs0: Vec<f32> = [0.3, -0.4, 0.7, 0.2]
+        let single_obs: Map<str, Vec<f32>> = Map.new()
+        single_obs.insert("obs", obs0.clone())
+        let group_obs_v: Vec<f32> = []
+        for _ in 0..group_size {
+            for d in 0..obs_dim {
+                group_obs_v.push(obs0[d])
+            }
+        }
+        let group_obs: Map<str, Vec<f32>> = Map.new()
+        group_obs.insert("obs", move group_obs_v)
+
+        let (ref_outs, _) = pol_ev.run_named(single_obs, i32_in)?
+        let .Some(ref_mean) = ref_outs.remove("mean") else {
+            assert false
+            return
+        }
+
+        let sync_names: Vec<str> = ["fc1.weight", "fc1.bias", "mean_head.weight", "mean_head.bias"]
+        let rng = SeededRng.new(606)
+        let last_mean_reward: f64 = 0.0
+        for _ in 0u64..3 {
+            let (po, _) = pol_ev.run_named(single_obs, i32_in)?
+            let .Some(cur_mean) = po.remove("mean") else {
+                assert false
+                return
+            }
+            let noise = sample_policy_noise(mut rng, 1, group_size, act_dim, sigma, true, false)?
+            let actions_flat: Vec<f32> = []
+            let old_lps: Vec<f32> = []
+            let ref_lps: Vec<f32> = []
+            let rewards: Vec<f64> = []
+            for gi in 0..group_size {
+                let act: Vec<f32> = []
+                for d in 0..act_dim {
+                    let av = cur_mean[d] + noise[gi][d]
+                    act.push(av)
+                    actions_flat.push(av)
+                }
+                old_lps.push(ge_diag_gaussian_logp(act.view_of(), cur_mean.view_of(), sigma, log_sigma_f64))
+                ref_lps.push(ge_diag_gaussian_logp(act.view_of(), ref_mean.view_of(), sigma, log_sigma_f64))
+                let d0 = act[0].to_f64() - 0.5
+                let d1 = act[1].to_f64() + 0.5
+                rewards.push(-(d0 * d0 + d1 * d1))
+            }
+            let astats = compute_group_advantages(rewards.view_of(), group_size, 1.0e-8, 5.0)?
+            last_mean_reward = astats.raw_mean
+            let grep = ptr.step_grpo(
+                group_obs,
+                i32_in,
+                actions_flat.view_of(),
+                old_lps.view_of(),
+                ref_lps.view_of(),
+                astats.advantages.view_of(),
+                .None,
+            )?
+            assert !grep.skipped_nonfinite
+            assert std.f32.is_finite(grep.loss)
+            let .Some(gn) = grep.grad_norm else {
+                assert false
+                return
+            }
+            assert std.f32.is_finite(gn)
+            for ni in 0..sync_names.len() {
+                let nm = sync_names[ni]
+                let wv = ptr.read_param(nm)?
+                pol_ev.write_param(nm, wv.view_of())?
+            }
+        }
+        assert ge_max_abs_f32(mh_w0.view_of(), ptr.read_param("mean_head.weight")?.view_of()) > 0.0
+
+        // Part C: RegressionGate promotion check
+        let gate_rules: Vec<GateRule> = [
+            GateRule { metric: "distill_loss", mode: .MaxIncreaseFromBaseline, threshold: 0.0 }
+            GateRule { metric: "grpo_reward", mode: .MaxDropFromBaseline, threshold: 0.5 }
+        ]
+        let base_m: Map<str, f64> = Map.new()
+        base_m.insert("distill_loss", d_loss_first.to_f64())
+        base_m.insert("grpo_reward", last_mean_reward - 0.1)
+
+        let cand_ok: Map<str, f64> = Map.new()
+        cand_ok.insert("distill_loss", d_loss_last.to_f64())
+        cand_ok.insert("grpo_reward", last_mean_reward)
+        assert evaluate_gate(gate_rules.view_of(), cand_ok, base_m).passed
+
+        let cand_bad: Map<str, f64> = Map.new()
+        cand_bad.insert("distill_loss", d_loss_first.to_f64() + 1.0)
+        cand_bad.insert("grpo_reward", last_mean_reward - 5.0)
+        assert !evaluate_gate(gate_rules.view_of(), cand_bad, base_m).passed
+    }
+}

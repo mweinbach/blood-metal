@@ -1,0 +1,57 @@
+namespace shaders.ubershader
+
+@function_constant(0) const USE_FOG: bool
+@function_constant(1) const USE_MASK: bool
+const HAS_MASK: bool = is_function_constant_defined(USE_MASK)
+
+const NEAREST: Sampler = Sampler.new(filter: .Nearest, address: .ClampToEdge)
+
+@repr(u32)
+pub enum ShadeMode {
+    Solid = 0
+    Normal = 1
+    Wire = 2
+}
+
+pub struct FragIn {
+    @position pub pos: Vec4<f32>
+    pub uv: Vec2<f32>
+    pub normal: Vec3<f32>
+    pub depth_view: f32
+    @flat pub mode: u32
+}
+
+pub struct FogParams {
+    pub color: Vec3<f32>
+    pub density: f32
+}
+
+@fragment
+@host_name("uber_frag")
+pub fn uber_fragment(
+    @stage_in input: FragIn,
+    @buffer(0) fog: Constant<FogParams>,
+    @texture(0) @function_constant(HAS_MASK) mask_tex: Texture2d<f32>,
+) -> Vec4<f32> {
+    let uv_edge = fwidth(input.uv.x) + fwidth(input.uv.y)
+    if USE_MASK {
+        let alpha = mask_tex.sample(NEAREST, input.uv).r
+        if alpha < 0.5 {
+            discard_fragment()
+        }
+    }
+
+    let base = match input.mode {
+        0 => Vec3<f32>(0.8, 0.3, 0.2)
+        1 => normalize(input.normal) * 0.5 + 0.5
+        2 => Vec3<f32>(saturate(uv_edge * 4.0))
+        _ => Vec3<f32>(1.0)
+    }
+
+    if USE_FOG {
+        let factor = 1.0 - exp(-input.depth_view * fog.density)
+        Vec4<f32>(mix(base, fog.color, saturate(factor)), 1.0)
+    } else {
+        Vec4<f32>(base, 1.0)
+    }
+}

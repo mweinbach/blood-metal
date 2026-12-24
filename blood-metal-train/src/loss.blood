@@ -1,0 +1,697 @@
+namespace blood_metal_train
+
+priv const LS_LN_TWO_PI: f32 = 1.8378770664093453
+
+/// One named scalar loss term tracked by `LossAccumulator`.
+@derive(Show)
+pub struct LossTerm {
+    pub name: str
+    pub weight: f32
+    pub raw: blood_metal_graph.NodeId
+    pub weighted: blood_metal_graph.NodeId
+}
+
+/// Accumulates weighted `F32` scalar losses while keeping unweighted `raw` nodes for telemetry.
+@derive(Show)
+pub struct LossAccumulator {
+    pub terms: Vec<LossTerm>
+    pub total: Option<blood_metal_graph.NodeId>
+}
+
+/// Creates an empty `LossAccumulator`.
+pub fn LossAccumulator.new() -> LossAccumulator {
+    LossAccumulator { terms: [], total: .None }
+}
+
+priv fn ls_as_f32(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    if g.dtype_of(x) is .F32 {
+        x
+    } else {
+        g.cast(x, .F32)
+    }
+}
+
+priv fn ls_safe_eps_sq(eps: f32) -> f32 {
+    let e = if eps > 0.0 { eps.to_f64() } else { 1.0e-12 }
+    let e2 = e * e
+    if e2 < 1.0e-24 { 1.0e-24 } else { e2.to_f32() }
+}
+
+priv fn ls_log_softmax(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    axis: i32,
+) -> blood_metal_graph.NodeId {
+    let lse = g.reduce(.LogSumExp, x, axis, true)
+    g.sub(x, lse)
+}
+
+priv fn ls_split_complex(
+    mut g: blood_metal_graph.Graph,
+    spec: blood_metal_graph.NodeId,
+) -> (blood_metal_graph.NodeId, blood_metal_graph.NodeId) {
+    let sh = g.shape_of(spec)
+    let r = sh.rank()
+    let s_re: Vec<u64> = Vec.with_capacity(r)
+    let e_re: Vec<u64> = Vec.with_capacity(r)
+    let s_im: Vec<u64> = Vec.with_capacity(r)
+    let e_im: Vec<u64> = Vec.with_capacity(r)
+    let steps: Vec<u64> = Vec.with_capacity(r)
+    for i in 0..r {
+        if i + 1 == r {
+            s_re.push(0)
+            e_re.push(1)
+            s_im.push(1)
+            e_im.push(2)
+        } else {
+            s_re.push(0)
+            e_re.push(sh.dims[i])
+            s_im.push(0)
+            e_im.push(sh.dims[i])
+        }
+        steps.push(1)
+    }
+    let re = g.slice(spec, s_re, e_re, steps)
+    let im = g.slice(spec, s_im, e_im, steps)
+    (re, im)
+}
+
+priv fn ls_dog_radius(sigma: f32) -> u32 {
+    let s = sigma.to_f64()
+    if !std.f64.is_finite(s) || s <= 0.0 {
+        return 0
+    }
+    let r = std.f64.ceil(3.0 * s)
+    if r < 1.0 { 1 } else { r.to_u32() }
+}
+
+/// Records `value` under `name` with multiplier `weight`.
+///
+/// When `weight == 0.0`, the term is still recorded in `acc.terms` (preserving `raw`) without
+/// adding a node to `acc.total`.
+pub fn LossAccumulator.add(
+    mut acc: LossAccumulator,
+    mut g: blood_metal_graph.Graph,
+    name: str,
+    weight: f32,
+    value: blood_metal_graph.NodeId,
+) {
+    let vf = ls_as_f32(mut g, value)
+    let sh = g.shape_of(vf)
+    let raw = if sh.rank() == 0 {
+        vf
+    } else if sh.numel() == 1 {
+        g.reshape(vf, blood_metal_graph.Shape.scalar())
+    } else {
+        reduce_mean_all(mut g, vf)
+    }
+    if weight == 0.0 {
+        let zero = g.const_f32(0.0)
+        acc.terms.push(LossTerm { name: name.clone(), weight, raw, weighted: zero })
+        return
+    }
+    let weighted = if weight == 1.0 { raw } else { g.scale_bias(raw, weight, 0.0) }
+    acc.terms.push(LossTerm { name: name.clone(), weight, raw, weighted })
+    if acc.total is .Some(prev) {
+        let summed = g.add(prev, weighted)
+        acc.total = .Some(summed)
+    } else {
+        acc.total = .Some(weighted)
+    }
+}
+
+/// Returns the accumulated scalar `F32` loss, or constant `0.0` if no non-zero terms were added.
+pub fn LossAccumulator.finalize(
+    acc: LossAccumulator,
+    mut g: blood_metal_graph.Graph,
+) -> blood_metal_graph.NodeId {
+    if acc.total is .Some(t) {
+        return t
+    }
+    g.const_f32(0.0)
+}
+
+/// Returns the unweighted `raw` `NodeId` for every recorded term in insertion order.
+pub fn LossAccumulator.aux_nodes(acc: LossAccumulator) -> Vec<blood_metal_graph.NodeId> {
+    let out: Vec<blood_metal_graph.NodeId> = Vec.with_capacity(acc.terms.len())
+    for i in 0..acc.terms.len() {
+        out.push(acc.terms[i].raw)
+    }
+    out
+}
+
+/// Returns the names of all recorded terms in insertion order.
+pub fn LossAccumulator.aux_names(acc: LossAccumulator) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(acc.terms.len())
+    for i in 0..acc.terms.len() {
+        out.push(acc.terms[i].name.clone())
+    }
+    out
+}
+
+// Scalar reduction helpers
+
+/// Reduces all elements of `x` to a rank-0 `F32` scalar mean (`Shape.scalar()`).
+pub fn reduce_mean_all(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let xf = ls_as_f32(mut g, x)
+    let sh = g.shape_of(xf)
+    if sh.rank() == 0 {
+        return xf
+    }
+    let n = sh.numel()
+    if n == 0 {
+        return g.const_f32(0.0)
+    }
+    if sh.rank() == 1 {
+        return g.reduce(.Mean, xf, 0, false)
+    }
+    let flat = g.reshape(xf, blood_metal_graph.Shape.d1(n))
+    g.reduce(.Mean, flat, 0, false)
+}
+
+/// Reduces all elements of `x` to a rank-0 `F32` scalar sum (`Shape.scalar()`).
+pub fn reduce_sum_all(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let xf = ls_as_f32(mut g, x)
+    let sh = g.shape_of(xf)
+    if sh.rank() == 0 {
+        return xf
+    }
+    let n = sh.numel()
+    if n == 0 {
+        return g.const_f32(0.0)
+    }
+    if sh.rank() == 1 {
+        return g.reduce(.Sum, xf, 0, false)
+    }
+    let flat = g.reshape(xf, blood_metal_graph.Shape.d1(n))
+    g.reduce(.Sum, flat, 0, false)
+}
+
+/// Computes `sum(x * mask) / max(sum(mask_broadcast), eps)` as a rank-0 `F32` scalar.
+///
+/// Broadcasts `mask` to the output shape of `x * mask` when shapes differ so channel-shared
+/// masks (e.g. `[N, 1, H, W]` over `[N, C, H, W]`) normalize by the exact active element count.
+pub fn masked_mean(
+    mut g: blood_metal_graph.Graph,
+    x: blood_metal_graph.NodeId,
+    mask: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let xf = ls_as_f32(mut g, x)
+    let mf = ls_as_f32(mut g, mask)
+    let prod = g.mul(xf, mf)
+    let sp = g.shape_of(prod)
+    let sm = g.shape_of(mf)
+    let m_full = if sm == sp { mf } else { g.broadcast_to(mf, sp) }
+    let num = reduce_sum_all(mut g, prod)
+    let den_raw = reduce_sum_all(mut g, m_full)
+    let safe_eps = if eps > 0.0 { eps } else { 1.0e-8 }
+    let eps_c = g.const_f32(safe_eps)
+    let den = g.binary(.Max, den_raw, eps_c)
+    g.div(num, den)
+}
+
+// Differentiable loss functions
+
+/// Mean absolute error `mean(|pred - target|)` (`F32` scalar).
+pub fn l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let diff = g.sub(pf, tf)
+    let ad = g.unary(.Abs, diff)
+    reduce_mean_all(mut g, ad)
+}
+
+/// Masked mean absolute error (`F32` scalar).
+pub fn masked_l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    mask: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let diff = g.sub(pf, tf)
+    let ad = g.unary(.Abs, diff)
+    masked_mean(mut g, ad, mask, eps)
+}
+
+/// Mean squared error `mean((pred - target)^2)` (`F32` scalar).
+pub fn mse_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let diff = g.sub(pf, tf)
+    let sq = g.square(diff)
+    reduce_mean_all(mut g, sq)
+}
+
+/// Masked mean squared error (`F32` scalar).
+pub fn masked_mse_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    mask: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let diff = g.sub(pf, tf)
+    let sq = g.square(diff)
+    masked_mean(mut g, sq, mask, eps)
+}
+
+/// PyTorch-exact Smooth L1 loss (`0.5 * d^2 / beta` for `|d| < beta`, else `|d| - 0.5 * beta`).
+pub fn smooth_l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    beta: f32,
+) -> blood_metal_graph.NodeId {
+    if beta <= 0.0 {
+        return l1_loss(mut g, pred, target)
+    }
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let diff = g.sub(pf, tf)
+    let ad = g.unary(.Abs, diff)
+    let beta_c = g.const_f32(beta)
+    let is_small = g.binary(.Lt, ad, beta_c)
+    let sq = g.square(ad)
+    let quad = g.scale_bias(sq, (0.5 / beta.to_f64()).to_f32(), 0.0)
+    let lin = g.scale_bias(ad, 1.0, (-0.5 * beta.to_f64()).to_f32())
+    let elem = g.where_op(is_small, quad, lin)
+    reduce_mean_all(mut g, elem)
+}
+
+/// Charbonnier loss `mean(sqrt((pred - target)^2 + eps^2))` (`F32` scalar).
+pub fn charbonnier_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let diff = g.sub(pf, tf)
+    let sq = g.square(diff)
+    let eps2 = ls_safe_eps_sq(eps)
+    let shifted = g.scale_bias(sq, 1.0, eps2)
+    let root = g.sqrt(shifted)
+    reduce_mean_all(mut g, root)
+}
+
+/// Numerically stable binary cross-entropy with logits:
+/// `-mean(y * log_sigmoid(x) + (1 - y) * log_sigmoid(-x))` (`F32` scalar).
+pub fn bce_with_logits_loss(
+    mut g: blood_metal_graph.Graph,
+    logits: blood_metal_graph.NodeId,
+    targets: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let xf = ls_as_f32(mut g, logits)
+    let yf = ls_as_f32(mut g, targets)
+    let pos = g.mul(yf, g.unary(.LogSigmoid, xf))
+    let one_minus_y = g.scale_bias(yf, -1.0, 1.0)
+    let neg = g.mul(one_minus_y, g.unary(.LogSigmoid, g.neg(xf)))
+    let m = reduce_mean_all(mut g, g.add(pos, neg))
+    g.neg(m)
+}
+
+/// Soft-target cross-entropy `mean(-sum(target_probs * log_softmax(logits, axis), axis))` (`F32` scalar).
+pub fn soft_cross_entropy_loss(
+    mut g: blood_metal_graph.Graph,
+    logits: blood_metal_graph.NodeId,
+    target_probs: blood_metal_graph.NodeId,
+    axis: i32,
+) -> blood_metal_graph.NodeId {
+    let xf = ls_as_f32(mut g, logits)
+    let pf = ls_as_f32(mut g, target_probs)
+    let log_p = ls_log_softmax(mut g, xf, axis)
+    let prod = g.mul(pf, log_p)
+    let summed = g.reduce(.Sum, prod, axis, false)
+    let neg_s = g.neg(summed)
+    reduce_mean_all(mut g, neg_s)
+}
+
+priv fn ls_soft_dice_per_slice(
+    mut g: blood_metal_graph.Graph,
+    probs: blood_metal_graph.NodeId,
+    targets: blood_metal_graph.NodeId,
+    spatial_axes_start: u64,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, probs)
+    let tf = ls_as_f32(mut g, targets)
+    let sp = g.shape_of(pf)
+    let r = sp.rank()
+    let start = if spatial_axes_start > r { r } else { spatial_axes_start }
+    let flat_dims: Vec<u64> = Vec.with_capacity(start + 1)
+    for i in 0..start {
+        flat_dims.push(sp.dims[i])
+    }
+    let spatial: u64 = 1
+    for i in start..r {
+        spatial *= sp.dims[i]
+    }
+    flat_dims.push(spatial)
+    let p_flat = g.reshape(pf, blood_metal_graph.Shape.new(flat_dims.clone()))
+    let t_flat = g.reshape(tf, blood_metal_graph.Shape.new(move flat_dims))
+    let pt = g.mul(p_flat, t_flat)
+    let inter = g.reduce(.Sum, pt, -1, false)
+    let sum_p = g.reduce(.Sum, p_flat, -1, false)
+    let sum_t = g.reduce(.Sum, t_flat, -1, false)
+    let safe_eps = if eps > 0.0 { eps } else { 1.0e-6 }
+    let num = g.scale_bias(inter, 2.0, safe_eps)
+    let sum_pt = g.add(sum_p, sum_t)
+    let den = g.scale_bias(sum_pt, 1.0, safe_eps)
+    let dice = g.div(num, den)
+    g.scale_bias(dice, -1.0, 1.0)
+}
+
+/// Mean per-class soft Dice loss `1 - (2 * sum(p * t) + eps) / (sum(p) + sum(t) + eps)`
+/// reducing over axes `spatial_axes_start..rank` and averaging remaining axes (`F32` scalar).
+pub fn soft_dice_loss(
+    mut g: blood_metal_graph.Graph,
+    probs: blood_metal_graph.NodeId,
+    targets: blood_metal_graph.NodeId,
+    spatial_axes_start: u64,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let per = ls_soft_dice_per_slice(mut g, probs, targets, spatial_axes_start, eps)
+    reduce_mean_all(mut g, per)
+}
+
+/// Soft Dice loss with optional per-class weights `[C]` broadcast over the last non-spatial axis.
+pub fn weighted_soft_dice_loss(
+    mut g: blood_metal_graph.Graph,
+    probs: blood_metal_graph.NodeId,
+    targets: blood_metal_graph.NodeId,
+    spatial_axes_start: u64,
+    class_weights: Option<blood_metal_graph.NodeId>,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let per = ls_soft_dice_per_slice(mut g, probs, targets, spatial_axes_start, eps)
+    if class_weights is .Some(cw) {
+        return masked_mean(mut g, per, cw, eps)
+    }
+    reduce_mean_all(mut g, per)
+}
+
+/// Differentiable cosine similarity between `a` and `b` reduced along `axis` (`F32`).
+pub fn cosine_similarity(
+    mut g: blood_metal_graph.Graph,
+    a: blood_metal_graph.NodeId,
+    b: blood_metal_graph.NodeId,
+    axis: i32,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let af = ls_as_f32(mut g, a)
+    let bf = ls_as_f32(mut g, b)
+    let ab = g.mul(af, bf)
+    let dot = g.reduce(.Sum, ab, axis, false)
+    let a2 = g.square(af)
+    let b2 = g.square(bf)
+    let na_sq = g.reduce(.Sum, a2, axis, false)
+    let nb_sq = g.reduce(.Sum, b2, axis, false)
+    let eps2 = ls_safe_eps_sq(eps)
+    let na = g.sqrt(g.scale_bias(na_sq, 1.0, eps2))
+    let nb = g.sqrt(g.scale_bias(nb_sq, 1.0, eps2))
+    let den = g.mul(na, nb)
+    g.div(dot, den)
+}
+
+/// Mean cosine distance `mean(1 - cosine_similarity(a, b, axis, eps))` (`F32` scalar).
+pub fn cosine_distance_loss(
+    mut g: blood_metal_graph.Graph,
+    a: blood_metal_graph.NodeId,
+    b: blood_metal_graph.NodeId,
+    axis: i32,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let sim = cosine_similarity(mut g, a, b, axis, eps)
+    let dist = g.scale_bias(sim, -1.0, 1.0)
+    reduce_mean_all(mut g, dist)
+}
+
+/// Knowledge-distillation KL divergence `temp^2 * KL(softmax(teacher/T) || softmax(student/T))`
+/// with `teacher_logits` detached (`F32` scalar).
+pub fn kl_div_logits_loss(
+    mut g: blood_metal_graph.Graph,
+    student_logits: blood_metal_graph.NodeId,
+    teacher_logits: blood_metal_graph.NodeId,
+    temp: f32,
+    axis: i32,
+) -> blood_metal_graph.NodeId {
+    let t = if temp > 0.0 { temp } else { 1.0 }
+    let inv_t = (1.0 / t.to_f64()).to_f32()
+    let sf = ls_as_f32(mut g, student_logits)
+    let tf_raw = ls_as_f32(mut g, teacher_logits)
+    let tf_det = g.detach(tf_raw)
+    let s_sc = g.scale_bias(sf, inv_t, 0.0)
+    let t_sc = g.scale_bias(tf_det, inv_t, 0.0)
+    let log_ps = ls_log_softmax(mut g, s_sc, axis)
+    let log_pt = ls_log_softmax(mut g, t_sc, axis)
+    let pt = g.softmax(t_sc, axis)
+    let diff = g.sub(log_pt, log_ps)
+    let prod = g.mul(pt, diff)
+    let kl_per = g.reduce(.Sum, prod, axis, false)
+    let mean_kl = reduce_mean_all(mut g, kl_per)
+    let t2 = (t.to_f64() * t.to_f64()).to_f32()
+    g.scale_bias(mean_kl, t2, 0.0)
+}
+
+/// Per-sample scale- and shift-invariant L1 loss using median and MAD normalization (`F32` scalar).
+pub fn scale_shift_invariant_l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf0 = ls_as_f32(mut g, pred)
+    let tf0 = ls_as_f32(mut g, target)
+    let sp = g.shape_of(pf0)
+    let total = sp.numel()
+    if total == 0 {
+        return g.const_f32(0.0)
+    }
+    let n: u64 = if sp.rank() >= 1 && sp.dims[0] > 0 { sp.dims[0] } else { 1 }
+    let m = total / n
+    let pf = g.reshape(pf0, blood_metal_graph.Shape.d2(n, m))
+    let tf = g.reshape(tf0, blood_metal_graph.Shape.d2(n, m))
+    let med_p = g.median(pf, 1, true)
+    let med_t = g.median(tf, 1, true)
+    let cp = g.sub(pf, med_p)
+    let ct = g.sub(tf, med_t)
+    let mad_p = g.median(g.unary(.Abs, cp), 1, true)
+    let mad_t = g.median(g.unary(.Abs, ct), 1, true)
+    let safe_eps = if eps > 0.0 { eps } else { 1.0e-6 }
+    let eps_c = g.const_f32(safe_eps)
+    let np = g.div(cp, g.binary(.Max, mad_p, eps_c))
+    let nt = g.div(ct, g.binary(.Max, mad_t, eps_c))
+    let diff = g.sub(np, nt)
+    let ad = g.unary(.Abs, diff)
+    reduce_mean_all(mut g, ad)
+}
+
+/// First-order spatial gradient matching L1 loss for NCHW `[N, C, H, W]` tensors (`F32` scalar).
+pub fn gradient_matching_l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let sp = g.shape_of(pf)
+    let h: u64 = if sp.rank() >= 3 { sp.dims[2] } else { 0 }
+    let w: u64 = if sp.rank() >= 4 { sp.dims[3] } else { 0 }
+    let (pdx, pdy) = image_gradients_xy(mut g, pf)
+    let (tdx, tdy) = image_gradients_xy(mut g, tf)
+    let lx = if w > 1 { l1_loss(mut g, pdx, tdx) } else { g.const_f32(0.0) }
+    let ly = if h > 1 { l1_loss(mut g, pdy, tdy) } else { g.const_f32(0.0) }
+    g.add(lx, ly)
+}
+
+/// L1 loss between 2D real FFT magnitudes `sqrt(re^2 + im^2 + eps^2)` (`F32` scalar).
+pub fn fft_magnitude_l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    norm: blood_metal_graph.FftNorm,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let fp = g.rfft2(pf, norm)
+    let ft = g.rfft2(tf, norm)
+    let (pr, pi) = ls_split_complex(mut g, fp)
+    let (tr, ti) = ls_split_complex(mut g, ft)
+    let eps2 = ls_safe_eps_sq(eps)
+    let pp = g.add(g.square(pr), g.square(pi))
+    let pt = g.add(g.square(tr), g.square(ti))
+    let mag_p = g.sqrt(g.scale_bias(pp, 1.0, eps2))
+    let mag_t = g.sqrt(g.scale_bias(pt, 1.0, eps2))
+    let diff = g.sub(mag_p, mag_t)
+    let ad = g.unary(.Abs, diff)
+    reduce_mean_all(mut g, ad)
+}
+
+/// L1 loss between log power spectral densities `ln(re^2 + im^2 + eps)` of orthonormal `rfft2` (`F32` scalar).
+pub fn log_psd_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    eps: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let fp = g.rfft2(pf, .Ortho)
+    let ft = g.rfft2(tf, .Ortho)
+    let (pr, pi) = ls_split_complex(mut g, fp)
+    let (tr, ti) = ls_split_complex(mut g, ft)
+    let safe_eps = if eps > 0.0 { eps } else { 1.0e-8 }
+    let pp = g.add(g.square(pr), g.square(pi))
+    let pt = g.add(g.square(tr), g.square(ti))
+    let lp = g.ln(g.scale_bias(pp, 1.0, safe_eps))
+    let lt = g.ln(g.scale_bias(pt, 1.0, safe_eps))
+    let diff = g.sub(lp, lt)
+    let ad = g.unary(.Abs, diff)
+    reduce_mean_all(mut g, ad)
+}
+
+/// Difference-of-Gaussians L1 loss for NCHW `[N, C, H, W]` tensors (`F32` scalar).
+pub fn dog_l1_loss(
+    mut g: blood_metal_graph.Graph,
+    pred: blood_metal_graph.NodeId,
+    target: blood_metal_graph.NodeId,
+    sigma1: f32,
+    sigma2: f32,
+) -> blood_metal_graph.NodeId {
+    let pf = ls_as_f32(mut g, pred)
+    let tf = ls_as_f32(mut g, target)
+    let r1 = ls_dog_radius(sigma1)
+    let r2 = ls_dog_radius(sigma2)
+    let p1 = gaussian_blur_2d(mut g, pf, sigma1, r1)
+    let p2 = gaussian_blur_2d(mut g, pf, sigma2, r2)
+    let t1 = gaussian_blur_2d(mut g, tf, sigma1, r1)
+    let t2 = gaussian_blur_2d(mut g, tf, sigma2, r2)
+    let dog_p = g.sub(p1, p2)
+    let dog_t = g.sub(t1, t2)
+    l1_loss(mut g, dog_p, dog_t)
+}
+
+/// Direct Preference Optimization (DPO) loss:
+/// `-mean(log_sigmoid(beta * ((pi_logp_w - ref_logp_w) - (pi_logp_l - ref_logp_l))))` (`F32` scalar).
+pub fn dpo_loss(
+    mut g: blood_metal_graph.Graph,
+    pi_logp_w: blood_metal_graph.NodeId,
+    pi_logp_l: blood_metal_graph.NodeId,
+    ref_logp_w: blood_metal_graph.NodeId,
+    ref_logp_l: blood_metal_graph.NodeId,
+    beta: f32,
+) -> blood_metal_graph.NodeId {
+    let pw = ls_as_f32(mut g, pi_logp_w)
+    let pl = ls_as_f32(mut g, pi_logp_l)
+    let rw = ls_as_f32(mut g, ref_logp_w)
+    let rl = ls_as_f32(mut g, ref_logp_l)
+    let dw = g.sub(pw, rw)
+    let dl = g.sub(pl, rl)
+    let margin = g.sub(dw, dl)
+    let scaled = g.scale_bias(margin, beta, 0.0)
+    let lsig = g.unary(.LogSigmoid, scaled)
+    let m = reduce_mean_all(mut g, lsig)
+    g.neg(m)
+}
+
+/// Label-smoothed conservative DPO (cDPO) loss (`F32` scalar).
+pub fn dpo_loss_smoothed(
+    mut g: blood_metal_graph.Graph,
+    pi_logp_w: blood_metal_graph.NodeId,
+    pi_logp_l: blood_metal_graph.NodeId,
+    ref_logp_w: blood_metal_graph.NodeId,
+    ref_logp_l: blood_metal_graph.NodeId,
+    beta: f32,
+    label_smoothing: f32,
+) -> blood_metal_graph.NodeId {
+    if label_smoothing <= 0.0 {
+        return dpo_loss(mut g, pi_logp_w, pi_logp_l, ref_logp_w, ref_logp_l, beta)
+    }
+    let eps = if label_smoothing >= 0.5 { 0.5 } else { label_smoothing }
+    let pw = ls_as_f32(mut g, pi_logp_w)
+    let pl = ls_as_f32(mut g, pi_logp_l)
+    let rw = ls_as_f32(mut g, ref_logp_w)
+    let rl = ls_as_f32(mut g, ref_logp_l)
+    let margin = g.sub(g.sub(pw, rw), g.sub(pl, rl))
+    let scaled = g.scale_bias(margin, beta, 0.0)
+    let pos = g.unary(.LogSigmoid, scaled)
+    let neg = g.unary(.LogSigmoid, g.neg(scaled))
+    let w_pos = g.scale_bias(pos, 1.0 - eps, 0.0)
+    let w_neg = g.scale_bias(neg, eps, 0.0)
+    let combined = g.add(w_pos, w_neg)
+    let m = reduce_mean_all(mut g, combined)
+    g.neg(m)
+}
+
+/// GRPO / PPO clipped policy-gradient surrogate loss:
+/// `-mean(min(r * A, clip(r, 1 - clip_eps, 1 + clip_eps) * A))` where `r = exp(clamp(new - old, -20, 20))`.
+pub fn grpo_clipped_surrogate_loss(
+    mut g: blood_metal_graph.Graph,
+    new_logp: blood_metal_graph.NodeId,
+    old_logp: blood_metal_graph.NodeId,
+    advantages: blood_metal_graph.NodeId,
+    clip_eps: f32,
+) -> blood_metal_graph.NodeId {
+    let nf = ls_as_f32(mut g, new_logp)
+    let of = ls_as_f32(mut g, old_logp)
+    let af = ls_as_f32(mut g, advantages)
+    let diff = g.sub(nf, of)
+    let clamped_diff = g.clamp(diff, -20.0, 20.0)
+    let ratio = g.exp(clamped_diff)
+    let ce = if clip_eps < 0.0 { 0.0 } else { clip_eps }
+    let clipped = g.clamp(ratio, 1.0 - ce, 1.0 + ce)
+    let surr1 = g.mul(ratio, af)
+    let surr2 = g.mul(clipped, af)
+    let obj = g.binary(.Min, surr1, surr2)
+    let m = reduce_mean_all(mut g, obj)
+    g.neg(m)
+}
+
+/// Diagonal Gaussian log-probability summed over the last axis:
+/// `-0.5 * sum(((action - mean) * exp(-log_std))^2 + 2 * log_std + ln(2 * pi), axis = -1)`.
+pub fn gaussian_log_prob(
+    mut g: blood_metal_graph.Graph,
+    action: blood_metal_graph.NodeId,
+    mean: blood_metal_graph.NodeId,
+    log_std: blood_metal_graph.NodeId,
+) -> blood_metal_graph.NodeId {
+    let af = ls_as_f32(mut g, action)
+    let mf = ls_as_f32(mut g, mean)
+    let lsf = ls_as_f32(mut g, log_std)
+    let inv_s = g.exp(g.neg(lsf))
+    let z = g.mul(g.sub(af, mf), inv_s)
+    let z2 = g.square(z)
+    let two_ls = g.scale_bias(lsf, 2.0, LS_LN_TWO_PI)
+    let term = g.add(z2, two_ls)
+    let st = g.shape_of(term)
+    if st.rank() == 0 {
+        return g.scale_bias(term, -0.5, 0.0)
+    }
+    let summed = g.reduce(.Sum, term, -1, false)
+    g.scale_bias(summed, -0.5, 0.0)
+}

@@ -1,0 +1,54 @@
+namespace shaders.argument_buffers_icb
+
+// Argument buffers (@id), metal::array, Uniform<T>, VisibleFnTable,
+// indirect command buffers, and variable rasterization rate (MSL §2.13–§2.16, §6.17–§6.18).
+
+pub struct MaterialArgs {
+    @id(0) pub textures: Array<Texture2d<f32>, 4>
+    @id(4) pub samp: Sampler
+    @id(5) pub tint: Vec4<f32>
+}
+
+pub struct IcbArgs {
+    @id(0) pub cb: CommandBuffer
+    @id(1) pub rpso: RenderPipelineState
+    @id(2) pub cpso: ComputePipelineState
+}
+
+@visible
+pub fn curve_square(x: f32) -> f32 {
+    x * x
+}
+
+@kernel
+pub fn eval_visible_and_vrr(
+    @buffer(0) mat: Constant<MaterialArgs>,
+    @buffer(1) tex_idx: Constant<Uniform<i32>>,
+    @buffer(2) tbl: VisibleFnTable<fn(f32) -> f32>,
+    @buffer(3) vrr_data: Constant<RasterRateMapData>,
+    @buffer(4) mut out: Device<Vec4<f32>>,
+    @thread_position_in_grid tid: u32,
+) {
+    let decoder = RasterRateMapDecoder(vrr_data)
+    let phys = decoder.map_screen_to_physical_coordinates(Vec2<f32>(0.5, 0.5))
+    let c = mat.textures[tex_idx].sample(mat.samp, phys, level(0.0))
+    @function_groups("math") let shaped = tbl[0](c.r)
+    out[tid] = Vec4<f32>(shaped, c.g, c.b, 1.0) * mat.tint
+}
+
+@kernel
+pub fn encode_icb(
+    @buffer(0) args: Constant<IcbArgs>,
+    @buffer(1) vbuf: Device<f32>,
+    @thread_position_in_grid tid: u32,
+) {
+    let rcmd = RenderCommand(args.cb, tid)
+    rcmd.set_render_pipeline_state(args.rpso)
+    rcmd.set_vertex_buffer(vbuf, 0)
+    rcmd.draw_primitives(.Triangle, 0, 3, 1, 0)
+
+    let ccmd = ComputeCommand(args.cb, tid)
+    ccmd.set_compute_pipeline_state(args.cpso)
+    ccmd.set_kernel_buffer(vbuf, 0)
+    ccmd.concurrent_dispatch_threads(Vec3<u32>(64, 1, 1), Vec3<u32>(64, 1, 1))
+}

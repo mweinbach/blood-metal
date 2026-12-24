@@ -1,0 +1,22 @@
+namespace shaders.vec_add
+
+@repr(C)
+@derive(Copy)
+pub struct Params {
+    pub count: u32
+    pub scale: f32
+}
+
+@kernel
+pub fn vec_add(
+    @buffer(0) a: Device<Vec4<f32>>,
+    @buffer(1) b: Device<Vec4<f32>>,
+    @buffer(2) mut out: Device<Vec4<f32>>,
+    @buffer(3) params: Constant<Params>,
+    @thread_position_in_grid gid: u32,
+) {
+    if gid >= params.count {
+        return
+    }
+    out[gid] = (a[gid] + b[gid]) * params.scale
+}

@@ -1,0 +1,3945 @@
+namespace blood_metal_graph
+
+// General-purpose `blood-metal` shader kernel emitters for vision, signal-processing
+// (mixed-radix 2/3/5 Stockham FFT + arbitrary-length direct DFT fallback), and
+// order-statistic / tensor-indexing ops.
+//
+// Conventions (matching `kernels.blood`):
+// - Flat-AST `blood-metal` source compiled standalone via `blood_metal.compile`
+//   (nesting depth well below `blood-metal`'s depth-64 optimizer cap).
+// - Tightly-packed `@repr(C)` `Params_<entry>` struct (4-byte words, zero padding) at
+//   the final buffer slot (`buffer_slots - 1`).
+// - `(grid_x, grid_y, grid_z)` are threadgroup counts; `(tg_x, tg_y, tg_z)` are threads
+//   per threadgroup with `tg_x * tg_y * tg_z <= 256`.
+// - Every `threadgroup_barrier(.Threadgroup)` and `simd_sum` is strictly uniform across
+//   the entire threadgroup.
+// - Every `Atomic<u32>` float-add CAS loop guards `add_v == 0.0`, `NaN`, and
+//   `desired == expected` to guarantee termination.
+// - `static_tg_bytes` accurately reports static threadgroup storage and never exceeds
+//   `32768` bytes.
+// - Every helper function emitted into shader source is suffixed with `entry` so it
+//   follows `CG_ENTRY_PLACEHOLDER` substitution cleanly.
+
+// ---------------------------------------------------------------------------
+// Private text-builder, dispatch, dtype, and shader-snippet helpers
+// ---------------------------------------------------------------------------
+
+priv fn kv_new(entry: str) -> std.text.Builder {
+    let b = std.text.Builder.new()
+    b.push_str("namespace shaders.")
+    b.push_str(entry)
+    b.push_str("\n\n")
+    b
+}
+
+priv fn kv_ln(mut b: std.text.Builder, s: str) {
+    b.push_str(s)
+    b.push_str("\n")
+}
+
+priv fn kv_u32(mut b: std.text.Builder, v: u32) {
+    b.push_u64(v.to_u64())
+}
+
+priv fn kv_cubic_tap_off(k: u32) -> str {
+    match k {
+        0 => " - 1"
+        1 => ""
+        2 => " + 1"
+        _ => " + 2"
+    }
+}
+
+priv fn kv_params_name(mut b: std.text.Builder, entry: str) {
+    b.push_str("Params_")
+    b.push_str(entry)
+}
+
+priv fn kv_begin_params(mut b: std.text.Builder, entry: str) {
+    kv_ln(mut b, "@repr(C)")
+    kv_ln(mut b, "@derive(Copy)")
+    b.push_str("pub struct ")
+    kv_params_name(mut b, entry)
+    kv_ln(mut b, " {")
+}
+
+priv fn kv_end_params(mut b: std.text.Builder) {
+    kv_ln(mut b, "}\n")
+}
+
+priv fn kv_param_slot(mut b: std.text.Builder, slot: u32, entry: str) {
+    b.push_str("    @buffer(")
+    kv_u32(mut b, slot)
+    b.push_str(") params: Constant<")
+    kv_params_name(mut b, entry)
+    kv_ln(mut b, ">,")
+}
+
+priv fn kv_kernel_hdr(mut b: std.text.Builder, entry: str, max_tg: u32) {
+    kv_ln(mut b, "@kernel")
+    b.push_str("@max_total_threads_per_threadgroup(")
+    kv_u32(mut b, max_tg)
+    kv_ln(mut b, ")")
+    b.push_str("pub fn ")
+    b.push_str(entry)
+    kv_ln(mut b, "(")
+}
+
+priv fn kv_make(
+    entry: str,
+    move b: std.text.Builder,
+    maj: u8,
+    min: u8,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+    tg_bytes: u32,
+    slots: u32,
+    params: u32,
+    persistent: bool,
+) -> EmittedKernel {
+    EmittedKernel {
+        name: entry.clone()
+        entry: entry.clone()
+        source: std.text.Builder.finish(move b)
+        min_metal_major: maj
+        min_metal_minor: min
+        grid_x: gx
+        grid_y: gy
+        grid_z: gz
+        tg_x: tx
+        tg_y: ty
+        tg_z: tz
+        static_tg_bytes: tg_bytes
+        buffer_slots: slots
+        param_u32_count: params
+        is_persistent: persistent
+    }
+}
+
+priv fn kv_ceil_div(a: u32, d: u32) -> u32 {
+    if a == 0 { return 0 }
+    let den: u32 = if d == 0 { 1 } else { d }
+    ((a - 1) / den) + 1
+}
+
+priv fn kv_ceil_div_u64(a: u64, d: u64) -> u64 {
+    if a == 0 { return 0 }
+    let den: u64 = if d == 0 { 1 } else { d }
+    ((a - 1) / den) + 1
+}
+
+priv fn kv_max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn kv_chunk_2d(count: u64) -> (u32, u32) {
+    if count == 0 { return (0, 1) }
+    let lim: u64 = 65535
+    let gx: u32 = if count < lim { count.to_u32() } else { 65535 }
+    let gy: u32 = kv_ceil_div_u64(count, lim).to_u32()
+    (gx, gy)
+}
+
+priv fn kv_buf_ty(dt: DType) -> str {
+    match dt {
+        .F32 => "f32"
+        .F16 => "f16"
+        .BF16 => "bf16"
+        .I8 => "i8"
+        .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 => "i32"
+        .U32 => "u32"
+        .Bool => "u8"
+        _ => "f32"
+    }
+}
+
+priv fn kv_load_f32(mut b: std.text.Builder, dt: DType, expr: str) {
+    match dt {
+        .F32 => b.push_str(expr)
+        .F16 | .BF16 => {
+            b.push_str("(")
+            b.push_str(expr)
+            b.push_str(").to_f32()")
+        }
+        .Bool => {
+            b.push_str("(if (")
+            b.push_str(expr)
+            b.push_str(") != 0u8 { 1.0 } else { 0.0 })")
+        }
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 => {
+            b.push_str("static_cast<f32>(")
+            b.push_str(expr)
+            b.push_str(")")
+        }
+        _ => b.push_str(expr)
+    }
+}
+
+priv fn kv_store_f32(mut b: std.text.Builder, dt: DType, expr: str) {
+    match dt {
+        .F32 => b.push_str(expr)
+        .F16 => {
+            b.push_str("(")
+            b.push_str(expr)
+            b.push_str(").to_f16()")
+        }
+        .BF16 => {
+            b.push_str("(")
+            b.push_str(expr)
+            b.push_str(").to_bf16()")
+        }
+        .Bool => {
+            b.push_str("(if (")
+            b.push_str(expr)
+            b.push_str(") != 0.0 { 1u8 } else { 0u8 })")
+        }
+        .I8 | .U8 | .I16 | .U16 | .I32 | .U32 => {
+            b.push_str("static_cast<")
+            b.push_str(kv_buf_ty(dt))
+            b.push_str(">(")
+            b.push_str(expr)
+            b.push_str(")")
+        }
+        _ => b.push_str(expr)
+    }
+}
+
+priv fn kv_val_from_u32_bits(mut b: std.text.Builder, dt: DType, bits_expr: str) {
+    match dt {
+        .F32 => {
+            b.push_str("as_type<f32>(")
+            b.push_str(bits_expr)
+            b.push_str(")")
+        }
+        .F16 => {
+            b.push_str("as_type<f32>(")
+            b.push_str(bits_expr)
+            b.push_str(").to_f16()")
+        }
+        .BF16 => {
+            b.push_str("as_type<f32>(")
+            b.push_str(bits_expr)
+            b.push_str(").to_bf16()")
+        }
+        .I32 => {
+            b.push_str("as_type<i32>(")
+            b.push_str(bits_expr)
+            b.push_str(")")
+        }
+        .U32 => b.push_str(bits_expr)
+        .Bool => {
+            b.push_str("(if ")
+            b.push_str(bits_expr)
+            b.push_str(" != 0u { 1u8 } else { 0u8 })")
+        }
+        .I8 | .U8 | .I16 | .U16 => {
+            b.push_str("static_cast<")
+            b.push_str(kv_buf_ty(dt))
+            b.push_str(">(")
+            b.push_str(bits_expr)
+            b.push_str(")")
+        }
+        _ => {
+            b.push_str("as_type<f32>(")
+            b.push_str(bits_expr)
+            b.push_str(")")
+        }
+    }
+}
+
+priv fn kv_emit_atomic_add_f32(mut b: std.text.Builder, entry: str) {
+    b.push_str("priv fn _kv_atomic_add_f32_")
+    b.push_str(entry)
+    kv_ln(mut b, "(mut dst: Device<Atomic<u32>>, off: u32, add_v: f32) {")
+    kv_ln(mut b, "    let ab: u32 = as_type<u32>(add_v)")
+    kv_ln(mut b, "    if (ab & 0x7FFFFFFFu) == 0u { return }")
+    kv_ln(mut b, "    let is_nan_a: bool = (ab & 0x7FFFFFFFu) > 0x7F800000u")
+    kv_ln(mut b, "    let expected: u32 = atomic_load_explicit(dst[off], .Relaxed)")
+    kv_ln(mut b, "    let done: bool = false")
+    kv_ln(mut b, "    while !done {")
+    kv_ln(mut b, "        if (expected & 0x7FFFFFFFu) > 0x7F800000u { break }")
+    kv_ln(mut b, "        let sum_v: f32 = as_type<f32>(expected) + add_v")
+    kv_ln(mut b, "        let desired: u32 = if is_nan_a { 0x7FC00000u } else { as_type<u32>(sum_v) }")
+    kv_ln(mut b, "        if desired == expected { break }")
+    kv_ln(mut b, "        if atomic_compare_exchange_weak_explicit(mut dst[off], mut expected, desired, .Relaxed, .Relaxed) {")
+    kv_ln(mut b, "            done = true")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}\n")
+}
+
+priv fn kv_call_atomic_add_f32(
+    mut b: std.text.Builder,
+    entry: str,
+    indent: str,
+    buf: str,
+    off_expr: str,
+    val_expr: str,
+) {
+    b.push_str(indent)
+    b.push_str("_kv_atomic_add_f32_")
+    b.push_str(entry)
+    b.push_str("(mut ")
+    b.push_str(buf)
+    b.push_str(", ")
+    b.push_str(off_expr)
+    b.push_str(", ")
+    b.push_str(val_expr)
+    kv_ln(mut b, ")")
+}
+
+// Uniform threadgroup-wide `f32` sum reduction across `tg_x = nsg * 32` (`nsg <= 8`).
+// Expects `tid`, `lane`, `sg`, and `@threadgroup let <s_buf>: [f32; <nsg>]` in scope.
+priv fn kv_emit_tg_sum_reduce(
+    mut b: std.text.Builder,
+    indent: str,
+    s_buf: str,
+    in_var: str,
+    out_var: str,
+    nsg: u32,
+    decl: bool,
+) {
+    b.push_str(indent)
+    b.push_str("let _r_")
+    b.push_str(out_var)
+    b.push_str("_sg: f32 = simd_sum(")
+    b.push_str(in_var)
+    kv_ln(mut b, ")")
+    b.push_str(indent)
+    b.push_str("if lane == 0u { ")
+    b.push_str(s_buf)
+    b.push_str("[sg] = _r_")
+    b.push_str(out_var)
+    kv_ln(mut b, "_sg }")
+    b.push_str(indent)
+    kv_ln(mut b, "threadgroup_barrier(.Threadgroup)")
+    b.push_str(indent)
+    b.push_str("let _r_")
+    b.push_str(out_var)
+    b.push_str("_p: f32 = if tid < ")
+    kv_u32(mut b, nsg)
+    b.push_str("u { ")
+    b.push_str(s_buf)
+    b.push_str("[tid] } else { 0.0 }")
+    b.push_str("\n")
+    b.push_str(indent)
+    b.push_str("let _r_")
+    b.push_str(out_var)
+    b.push_str("_t: f32 = simd_sum(_r_")
+    b.push_str(out_var)
+    kv_ln(mut b, "_p)")
+    b.push_str(indent)
+    b.push_str("if tid == 0u { ")
+    b.push_str(s_buf)
+    b.push_str("[0u] = _r_")
+    b.push_str(out_var)
+    kv_ln(mut b, "_t }")
+    b.push_str(indent)
+    kv_ln(mut b, "threadgroup_barrier(.Threadgroup)")
+    b.push_str(indent)
+    if decl { b.push_str("let ") }
+    b.push_str(out_var)
+    if decl { b.push_str(": f32") }
+    b.push_str(" = ")
+    b.push_str(s_buf)
+    kv_ln(mut b, "[0u]")
+    if nsg > 1 {
+        b.push_str(indent)
+        kv_ln(mut b, "threadgroup_barrier(.Threadgroup)")
+    }
+}
+
+priv fn kv_emit_conv2d_params(mut b: std.text.Builder, entry: str) {
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub n: u32")
+    kv_ln(mut b, "    pub ci: u32")
+    kv_ln(mut b, "    pub ih: u32")
+    kv_ln(mut b, "    pub iw: u32")
+    kv_ln(mut b, "    pub co: u32")
+    kv_ln(mut b, "    pub kh: u32")
+    kv_ln(mut b, "    pub kw: u32")
+    kv_ln(mut b, "    pub oh: u32")
+    kv_ln(mut b, "    pub ow: u32")
+    kv_ln(mut b, "    pub stride_h: u32")
+    kv_ln(mut b, "    pub stride_w: u32")
+    kv_ln(mut b, "    pub pad_h: u32")
+    kv_ln(mut b, "    pub pad_w: u32")
+    kv_ln(mut b, "    pub dilation_h: u32")
+    kv_ln(mut b, "    pub dilation_w: u32")
+    kv_ln(mut b, "    pub groups: u32")
+    kv_end_params(mut b)
+}
+
+priv fn kv_emit_fold_params(mut b: std.text.Builder, entry: str) {
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub n: u32")
+    kv_ln(mut b, "    pub c: u32")
+    kv_ln(mut b, "    pub ih: u32")
+    kv_ln(mut b, "    pub iw: u32")
+    kv_ln(mut b, "    pub kh: u32")
+    kv_ln(mut b, "    pub kw: u32")
+    kv_ln(mut b, "    pub oh: u32")
+    kv_ln(mut b, "    pub ow: u32")
+    kv_ln(mut b, "    pub stride_h: u32")
+    kv_ln(mut b, "    pub stride_w: u32")
+    kv_ln(mut b, "    pub pad_h: u32")
+    kv_ln(mut b, "    pub pad_w: u32")
+    kv_ln(mut b, "    pub dilation_h: u32")
+    kv_ln(mut b, "    pub dilation_w: u32")
+    kv_end_params(mut b)
+}
+
+priv fn kv_emit_pool2d_params(mut b: std.text.Builder, entry: str) {
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub n: u32")
+    kv_ln(mut b, "    pub c: u32")
+    kv_ln(mut b, "    pub ih: u32")
+    kv_ln(mut b, "    pub iw: u32")
+    kv_ln(mut b, "    pub oh: u32")
+    kv_ln(mut b, "    pub ow: u32")
+    kv_ln(mut b, "    pub kh: u32")
+    kv_ln(mut b, "    pub kw: u32")
+    kv_ln(mut b, "    pub stride_h: u32")
+    kv_ln(mut b, "    pub stride_w: u32")
+    kv_ln(mut b, "    pub pad_h: u32")
+    kv_ln(mut b, "    pub pad_w: u32")
+    kv_end_params(mut b)
+}
+
+priv fn kv_emit_spatial_params(mut b: std.text.Builder, entry: str) {
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub n: u32")
+    kv_ln(mut b, "    pub c: u32")
+    kv_ln(mut b, "    pub ih: u32")
+    kv_ln(mut b, "    pub iw: u32")
+    kv_ln(mut b, "    pub oh: u32")
+    kv_ln(mut b, "    pub ow: u32")
+    kv_end_params(mut b)
+}
+
+priv fn kv_emit_pad_params(mut b: std.text.Builder, entry: str, rlen: u32) {
+    kv_begin_params(mut b, entry)
+    b.push_str("    pub out_shape: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub in_shape: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub in_strides: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub pad_before: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    kv_ln(mut b, "    pub total: u32")
+    kv_ln(mut b, "    pub pad_val_bits: u32")
+    kv_end_params(mut b)
+}
+
+priv fn kv_emit_pad_coords(mut b: std.text.Builder, rank: u32, mode: u32) {
+    if rank > 0 { kv_ln(mut b, "    let rem: u32 = gid") }
+    kv_ln(mut b, "    let in_off: u32 = 0u")
+    kv_ln(mut b, "    let ok: bool = true")
+    let d: u32 = rank
+    while d > 0 {
+        d -= 1
+        b.push_str("    let dim_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = params.out_shape[")
+        kv_u32(mut b, d)
+        kv_ln(mut b, "u]")
+        b.push_str("    let c_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = if dim_")
+        kv_u32(mut b, d)
+        b.push_str(" > 0u { rem % dim_")
+        kv_u32(mut b, d)
+        kv_ln(mut b, " } else { 0u }")
+        if d > 0 {
+            b.push_str("    rem = if dim_")
+            kv_u32(mut b, d)
+            b.push_str(" > 0u { rem / dim_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " } else { 0u }")
+        }
+        b.push_str("    let in_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = params.in_shape[")
+        kv_u32(mut b, d)
+        kv_ln(mut b, "u]")
+        b.push_str("    let pb_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = params.pad_before[")
+        kv_u32(mut b, d)
+        kv_ln(mut b, "u]")
+        if mode == 1 {
+            // Reflect (edge-exclusive; handles multi-bounce defensively).
+            b.push_str("    if in_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " == 0u {")
+            kv_ln(mut b, "        ok = false")
+            b.push_str("    } else if in_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " > 1u {")
+            b.push_str("        let ax_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = if c_")
+            kv_u32(mut b, d)
+            b.push_str(" < pb_")
+            kv_u32(mut b, d)
+            b.push_str(" { pb_")
+            kv_u32(mut b, d)
+            b.push_str(" - c_")
+            kv_u32(mut b, d)
+            b.push_str(" } else { c_")
+            kv_u32(mut b, d)
+            b.push_str(" - pb_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " }")
+            b.push_str("        let span_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = in_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " - 1u")
+            b.push_str("        let fl_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = ax_")
+            kv_u32(mut b, d)
+            b.push_str(" / span_")
+            kv_u32(mut b, d)
+            b.push_str("\n")
+            b.push_str("        let ex_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = ax_")
+            kv_u32(mut b, d)
+            b.push_str(" - fl_")
+            kv_u32(mut b, d)
+            b.push_str(" * span_")
+            kv_u32(mut b, d)
+            b.push_str("\n")
+            b.push_str("        let rf_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = if (fl_")
+            kv_u32(mut b, d)
+            b.push_str(" & 1u) == 0u { ex_")
+            kv_u32(mut b, d)
+            b.push_str(" } else { span_")
+            kv_u32(mut b, d)
+            b.push_str(" - ex_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " }")
+            b.push_str("        let sc_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = if rf_")
+            kv_u32(mut b, d)
+            b.push_str(" >= in_")
+            kv_u32(mut b, d)
+            b.push_str(" { span_")
+            kv_u32(mut b, d)
+            b.push_str(" } else { rf_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " }")
+            b.push_str("        in_off += sc_")
+            kv_u32(mut b, d)
+            b.push_str(" * params.in_strides[")
+            kv_u32(mut b, d)
+            kv_ln(mut b, "u]")
+            kv_ln(mut b, "    }")
+        } else if mode == 2 {
+            // Replicate (edge clamp).
+            b.push_str("    if in_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " == 0u {")
+            kv_ln(mut b, "        ok = false")
+            b.push_str("    } else if c_")
+            kv_u32(mut b, d)
+            b.push_str(" > pb_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " {")
+            b.push_str("        let sh_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = c_")
+            kv_u32(mut b, d)
+            b.push_str(" - pb_")
+            kv_u32(mut b, d)
+            b.push_str("\n")
+            b.push_str("        let sc_")
+            kv_u32(mut b, d)
+            b.push_str(": u32 = if sh_")
+            kv_u32(mut b, d)
+            b.push_str(" >= in_")
+            kv_u32(mut b, d)
+            b.push_str(" { in_")
+            kv_u32(mut b, d)
+            b.push_str(" - 1u } else { sh_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " }")
+            b.push_str("        in_off += sc_")
+            kv_u32(mut b, d)
+            b.push_str(" * params.in_strides[")
+            kv_u32(mut b, d)
+            kv_ln(mut b, "u]")
+            kv_ln(mut b, "    }")
+        } else {
+            // Constant.
+            b.push_str("    if c_")
+            kv_u32(mut b, d)
+            b.push_str(" < pb_")
+            kv_u32(mut b, d)
+            b.push_str(" || (c_")
+            kv_u32(mut b, d)
+            b.push_str(" - pb_")
+            kv_u32(mut b, d)
+            b.push_str(") >= in_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " {")
+            kv_ln(mut b, "        ok = false")
+            kv_ln(mut b, "    } else {")
+            b.push_str("        in_off += (c_")
+            kv_u32(mut b, d)
+            b.push_str(" - pb_")
+            kv_u32(mut b, d)
+            b.push_str(") * params.in_strides[")
+            kv_u32(mut b, d)
+            kv_ln(mut b, "u]")
+            kv_ln(mut b, "    }")
+        }
+    }
+}
+
+priv fn kv_emit_pool2d_denom(
+    mut b: std.text.Builder,
+    indent: str,
+    count_include_pad: bool,
+    need_bounds: bool,
+    oy_expr: str,
+    ox_expr: str,
+) {
+    b.push_str(indent)
+    b.push_str("let hsr: i32 = static_cast<i32>(")
+    b.push_str(oy_expr)
+    kv_ln(mut b, ") * static_cast<i32>(params.stride_h) - static_cast<i32>(params.pad_h)")
+    b.push_str(indent)
+    b.push_str("let wsr: i32 = static_cast<i32>(")
+    b.push_str(ox_expr)
+    kv_ln(mut b, ") * static_cast<i32>(params.stride_w) - static_cast<i32>(params.pad_w)")
+    b.push_str(indent)
+    kv_ln(mut b, "let hep: i32 = hsr + static_cast<i32>(params.kh)")
+    b.push_str(indent)
+    kv_ln(mut b, "let h_lim: i32 = ih_i + static_cast<i32>(params.pad_h)")
+    b.push_str(indent)
+    kv_ln(mut b, "if hep > h_lim { hep = h_lim }")
+    b.push_str(indent)
+    kv_ln(mut b, "let wep: i32 = wsr + static_cast<i32>(params.kw)")
+    b.push_str(indent)
+    kv_ln(mut b, "let w_lim: i32 = iw_i + static_cast<i32>(params.pad_w)")
+    b.push_str(indent)
+    kv_ln(mut b, "if wep > w_lim { wep = w_lim }")
+    if need_bounds || !count_include_pad {
+        b.push_str(indent)
+        kv_ln(mut b, "let hs_i: i32 = if hsr > 0 { hsr } else { 0 }")
+        b.push_str(indent)
+        kv_ln(mut b, "let ws_i: i32 = if wsr > 0 { wsr } else { 0 }")
+        b.push_str(indent)
+        kv_ln(mut b, "let he_i: i32 = if hep < ih_i { hep } else { ih_i }")
+        b.push_str(indent)
+        kv_ln(mut b, "let we_i: i32 = if wep < iw_i { wep } else { iw_i }")
+    }
+    if count_include_pad {
+        b.push_str(indent)
+        kv_ln(mut b, "let dh_p: i32 = if hep > hsr { hep - hsr } else { 0 }")
+        b.push_str(indent)
+        kv_ln(mut b, "let dw_p: i32 = if wep > wsr { wep - wsr } else { 0 }")
+        b.push_str(indent)
+        kv_ln(mut b, "let div_i: i32 = dh_p * dw_p")
+    } else {
+        b.push_str(indent)
+        kv_ln(mut b, "let dh_v: i32 = if he_i > hs_i { he_i - hs_i } else { 0 }")
+        b.push_str(indent)
+        kv_ln(mut b, "let dw_v: i32 = if we_i > ws_i { we_i - ws_i } else { 0 }")
+        b.push_str(indent)
+        kv_ln(mut b, "let div_i: i32 = dh_v * dw_v")
+    }
+}
+
+priv fn kv_emit_float_check_helpers(mut b: std.text.Builder, entry: str, with_nonfinite: bool) {
+    b.push_str("priv fn _kv_is_nan_")
+    b.push_str(entry)
+    kv_ln(mut b, "(v: f32) -> bool {")
+    kv_ln(mut b, "    (as_type<u32>(v) & 0x7FFFFFFFu) > 0x7F800000u")
+    kv_ln(mut b, "}\n")
+    if with_nonfinite {
+        b.push_str("priv fn _kv_is_nonfinite_")
+        b.push_str(entry)
+        kv_ln(mut b, "(v: f32) -> bool {")
+        kv_ln(mut b, "    (as_type<u32>(v) & 0x7F800000u) == 0x7F800000u")
+        kv_ln(mut b, "}\n")
+    }
+}
+
+// Keys bicubic filter (`a = -0.75`, matching PyTorch `UpSample.h` / `GridSampler.h`).
+priv fn kv_emit_keys_cubic_helpers(mut b: std.text.Builder, entry: str, with_deriv: bool) {
+    b.push_str("priv fn _kv_cubic1_")
+    b.push_str(entry)
+    kv_ln(mut b, "(s: f32) -> f32 {")
+    kv_ln(mut b, "    (1.25 * s - 2.25) * s * s + 1.0")
+    kv_ln(mut b, "}\n")
+    b.push_str("priv fn _kv_cubic2_")
+    b.push_str(entry)
+    kv_ln(mut b, "(s: f32) -> f32 {")
+    kv_ln(mut b, "    ((-0.75 * s + 3.75) * s - 6.0) * s + 3.0")
+    kv_ln(mut b, "}\n")
+    if with_deriv {
+        b.push_str("priv fn _kv_dcubic1_")
+        b.push_str(entry)
+        kv_ln(mut b, "(s: f32) -> f32 {")
+        kv_ln(mut b, "    (3.75 * s - 4.5) * s")
+        kv_ln(mut b, "}\n")
+        b.push_str("priv fn _kv_dcubic2_")
+        b.push_str(entry)
+        kv_ln(mut b, "(s: f32) -> f32 {")
+        kv_ln(mut b, "    (-2.25 * s + 7.5) * s - 6.0")
+        kv_ln(mut b, "}\n")
+    }
+}
+
+priv fn kv_emit_cubic_weights(
+    mut b: std.text.Builder,
+    entry: str,
+    indent: str,
+    pfx: str,
+    t_expr: str,
+    with_deriv: bool,
+) {
+    b.push_str(indent)
+    b.push_str("let ")
+    b.push_str(pfx)
+    b.push_str("0: f32 = _kv_cubic2_")
+    b.push_str(entry)
+    b.push_str("(")
+    b.push_str(t_expr)
+    kv_ln(mut b, " + 1.0)")
+    b.push_str(indent)
+    b.push_str("let ")
+    b.push_str(pfx)
+    b.push_str("1: f32 = _kv_cubic1_")
+    b.push_str(entry)
+    b.push_str("(")
+    b.push_str(t_expr)
+    kv_ln(mut b, ")")
+    b.push_str(indent)
+    b.push_str("let ")
+    b.push_str(pfx)
+    b.push_str("2: f32 = _kv_cubic1_")
+    b.push_str(entry)
+    b.push_str("(1.0 - ")
+    b.push_str(t_expr)
+    kv_ln(mut b, ")")
+    b.push_str(indent)
+    b.push_str("let ")
+    b.push_str(pfx)
+    b.push_str("3: f32 = _kv_cubic2_")
+    b.push_str(entry)
+    b.push_str("(2.0 - ")
+    b.push_str(t_expr)
+    kv_ln(mut b, ")")
+    if with_deriv {
+        b.push_str(indent)
+        b.push_str("let d")
+        b.push_str(pfx)
+        b.push_str("0: f32 = _kv_dcubic2_")
+        b.push_str(entry)
+        b.push_str("(")
+        b.push_str(t_expr)
+        kv_ln(mut b, " + 1.0)")
+        b.push_str(indent)
+        b.push_str("let d")
+        b.push_str(pfx)
+        b.push_str("1: f32 = _kv_dcubic1_")
+        b.push_str(entry)
+        b.push_str("(")
+        b.push_str(t_expr)
+        kv_ln(mut b, ")")
+        b.push_str(indent)
+        b.push_str("let d")
+        b.push_str(pfx)
+        b.push_str("2: f32 = -_kv_dcubic1_")
+        b.push_str(entry)
+        b.push_str("(1.0 - ")
+        b.push_str(t_expr)
+        kv_ln(mut b, ")")
+        b.push_str(indent)
+        b.push_str("let d")
+        b.push_str(pfx)
+        b.push_str("3: f32 = -_kv_dcubic2_")
+        b.push_str(entry)
+        b.push_str("(2.0 - ")
+        b.push_str(t_expr)
+        kv_ln(mut b, ")")
+    }
+}
+
+priv fn kv_emit_clamp_i32_helper(mut b: std.text.Builder, entry: str) {
+    b.push_str("priv fn _kv_clamp_u_")
+    b.push_str(entry)
+    kv_ln(mut b, "(v: i32, size: u32) -> u32 {")
+    kv_ln(mut b, "    if v <= 0 || size <= 1u { return 0u }")
+    kv_ln(mut b, "    let uv: u32 = static_cast<u32>(v)")
+    kv_ln(mut b, "    if uv >= size { size - 1u } else { uv }")
+    kv_ln(mut b, "}\n")
+}
+
+priv fn kv_emit_reflect_i32_helper(mut b: std.text.Builder, entry: str, align_corners: bool) {
+    b.push_str("priv fn _kv_reflect_u_")
+    b.push_str(entry)
+    kv_ln(mut b, "(v: i32, size: u32) -> u32 {")
+    kv_ln(mut b, "    if size <= 1u { return 0u }")
+    kv_ln(mut b, "    let vi: i64 = static_cast<i64>(v)")
+    kv_ln(mut b, "    let sz: i64 = static_cast<i64>(size)")
+    if align_corners {
+        kv_ln(mut b, "    let span: i64 = sz - 1i64")
+        kv_ln(mut b, "    let ax: i64 = if vi < 0i64 { -vi } else { vi }")
+        kv_ln(mut b, "    let fl: i64 = ax / span")
+        kv_ln(mut b, "    let ex: i64 = ax - fl * span")
+        kv_ln(mut b, "    let rf: i64 = if (fl & 1i64) == 0i64 { ex } else { span - ex }")
+        kv_ln(mut b, "    static_cast<u32>(rf)")
+    } else {
+        kv_ln(mut b, "    let period: i64 = sz * 2i64")
+        kv_ln(mut b, "    let m: i64 = vi % period")
+        kv_ln(mut b, "    if m < 0i64 { m += period }")
+        kv_ln(mut b, "    let rf: i64 = if m < sz { m } else { period - 1i64 - m }")
+        kv_ln(mut b, "    static_cast<u32>(rf)")
+    }
+    kv_ln(mut b, "}\n")
+}
+
+// ---------------------------------------------------------------------------
+// 1-5. Conv2d (dilated, fast depthwise, deterministic backward dX / dW / db)
+// ---------------------------------------------------------------------------
+
+/// Emits a general NCHW dilated/grouped Conv2d forward kernel (`f32` accumulation,
+/// cast to `dtype` on store).
+///
+/// Buffer slots: `0: x: Device<T>`, `1: w: Device<T>`, `[2: bias: Device<T> if has_bias]`,
+/// `next: mut out: Device<T>`, `last: params: Constant<Params>`.
+///
+/// Params (16 `u32` words): `{ n, ci, ih, iw, co, kh, kw, oh, ow, stride_h, stride_w,
+/// pad_h, pad_w, dilation_h, dilation_w, groups }`.
+pub fn emit_conv2d_dilated_kernel(
+    entry: str,
+    has_bias: bool,
+    dtype: DType,
+    n: u32,
+    co: u32,
+    oh: u32,
+    ow: u32,
+) -> EmittedKernel {
+    let ty: str = kv_buf_ty(dtype)
+    let b = kv_new(entry)
+    kv_emit_conv2d_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    b.push_str("    @buffer(0) x: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    b.push_str("    @buffer(1) w: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    let slot: u32 = 2
+    if has_bias {
+        b.push_str("    @buffer(2) bias: Device<")
+        b.push_str(ty)
+        kv_ln(mut b, ">,")
+        slot = 3
+    }
+    b.push_str("    @buffer(")
+    kv_u32(mut b, slot)
+    b.push_str(") mut out: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    slot += 1
+    kv_param_slot(mut b, slot, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: Vec3<u32>,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let xp: u32 = gid.x")
+    kv_ln(mut b, "    let yp: u32 = gid.y")
+    kv_ln(mut b, "    let nc: u32 = gid.z")
+    kv_ln(mut b, "    if xp >= params.ow || yp >= params.oh || params.co == 0u || nc >= params.n * params.co { return }")
+    kv_ln(mut b, "    let bi: u32 = nc / params.co")
+    kv_ln(mut b, "    let oc: u32 = nc - bi * params.co")
+    kv_ln(mut b, "    let g_cnt: u32 = if params.groups > 0u { params.groups } else { 1u }")
+    kv_ln(mut b, "    let ci_g: u32 = params.ci / g_cnt")
+    kv_ln(mut b, "    let co_g: u32 = params.co / g_cnt")
+    kv_ln(mut b, "    let gi: u32 = if co_g > 0u { oc / co_g } else { 0u }")
+    kv_ln(mut b, "    let ic_base: u32 = gi * ci_g")
+    if has_bias {
+        b.push_str("    let acc: f32 = ")
+        kv_load_f32(mut b, dtype, "bias[oc]")
+        b.push_str("\n")
+    } else {
+        kv_ln(mut b, "    let acc: f32 = 0.0")
+    }
+    kv_ln(mut b, "    let ih_i: i32 = static_cast<i32>(params.ih)")
+    kv_ln(mut b, "    let iw_i: i32 = static_cast<i32>(params.iw)")
+    kv_ln(mut b, "    let dh_i: i32 = static_cast<i32>(if params.dilation_h > 0u { params.dilation_h } else { 1u })")
+    kv_ln(mut b, "    let dw_i: i32 = static_cast<i32>(if params.dilation_w > 0u { params.dilation_w } else { 1u })")
+    kv_ln(mut b, "    let y_base: i32 = static_cast<i32>(yp) * static_cast<i32>(params.stride_h) - static_cast<i32>(params.pad_h)")
+    kv_ln(mut b, "    let x_base: i32 = static_cast<i32>(xp) * static_cast<i32>(params.stride_w) - static_cast<i32>(params.pad_w)")
+    kv_ln(mut b, "    let ic: u32 = 0u")
+    kv_ln(mut b, "    while ic < ci_g {")
+    kv_ln(mut b, "        let x_ch: u32 = (bi * params.ci + (ic_base + ic)) * params.ih")
+    kv_ln(mut b, "        let w_ch: u32 = (oc * ci_g + ic) * params.kh")
+    kv_ln(mut b, "        let ky: u32 = 0u")
+    kv_ln(mut b, "        while ky < params.kh {")
+    kv_ln(mut b, "            let iy: i32 = y_base + static_cast<i32>(ky) * dh_i")
+    kv_ln(mut b, "            if iy >= 0 && iy < ih_i {")
+    kv_ln(mut b, "                let x_row: u32 = (x_ch + static_cast<u32>(iy)) * params.iw")
+    kv_ln(mut b, "                let w_row: u32 = (w_ch + ky) * params.kw")
+    kv_ln(mut b, "                let kx: u32 = 0u")
+    kv_ln(mut b, "                while kx < params.kw {")
+    kv_ln(mut b, "                    let ix: i32 = x_base + static_cast<i32>(kx) * dw_i")
+    kv_ln(mut b, "                    if ix >= 0 && ix < iw_i {")
+    b.push_str("                        let xv: f32 = ")
+    kv_load_f32(mut b, dtype, "x[x_row + static_cast<u32>(ix)]")
+    b.push_str("\n")
+    b.push_str("                        let wv: f32 = ")
+    kv_load_f32(mut b, dtype, "w[w_row + kx]")
+    b.push_str("\n")
+    kv_ln(mut b, "                        acc = fma(xv, wv, acc)")
+    kv_ln(mut b, "                    }")
+    kv_ln(mut b, "                    kx += 1u")
+    kv_ln(mut b, "                }")
+    kv_ln(mut b, "            }")
+    kv_ln(mut b, "            ky += 1u")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        ic += 1u")
+    kv_ln(mut b, "    }")
+    b.push_str("    out[(nc * params.oh + yp) * params.ow + xp] = ")
+    kv_store_f32(mut b, dtype, "acc")
+    b.push_str("\n")
+    kv_ln(mut b, "}")
+
+    let gx: u32 = kv_ceil_div(ow, 16)
+    let gy: u32 = kv_ceil_div(oh, 16)
+    kv_make(entry, move b, 3, 2, gx, gy, n * co, 16, 16, 1, 0, slot + 1, 16, false)
+}
+
+/// Emits a specialized depthwise/grouped-channel Conv2d forward kernel for
+/// `ci == groups && co % groups == 0` (including `1C->1C` and `1C->kC`).
+///
+/// When `1 <= kh <= 7 && 1 <= kw <= 7`, caches the `kh * kw` filter weights once per
+/// `16x16` threadgroup in threadgroup memory (`kh * kw * 4` bytes, broadcast-loaded)
+/// and compile-time unrolls the `ky`/`kx` loops. Larger kernels fall back to dynamic loops.
+///
+/// Same buffer slots and 16-word `params` layout as `emit_conv2d_dilated_kernel`.
+pub fn emit_conv2d_dw_fast_kernel(
+    entry: str,
+    has_bias: bool,
+    dtype: DType,
+    n: u32,
+    co: u32,
+    oh: u32,
+    ow: u32,
+    kh: u32,
+    kw: u32,
+) -> EmittedKernel {
+    let ty: str = kv_buf_ty(dtype)
+    let unroll: bool = kh >= 1 && kh <= 7 && kw >= 1 && kw <= 7
+    let k_sz: u32 = if unroll { kh * kw } else { 0 }
+    let tg_bytes: u32 = k_sz * 4
+    let b = kv_new(entry)
+    kv_emit_conv2d_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    b.push_str("    @buffer(0) x: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    b.push_str("    @buffer(1) w: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    let slot: u32 = 2
+    if has_bias {
+        b.push_str("    @buffer(2) bias: Device<")
+        b.push_str(ty)
+        kv_ln(mut b, ">,")
+        slot = 3
+    }
+    b.push_str("    @buffer(")
+    kv_u32(mut b, slot)
+    b.push_str(") mut out: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    slot += 1
+    kv_param_slot(mut b, slot, entry)
+    kv_ln(mut b, "    @threadgroup_position_in_grid tgid: Vec3<u32>,")
+    kv_ln(mut b, "    @thread_position_in_threadgroup lid: Vec3<u32>,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let nc: u32 = tgid.z")
+    kv_ln(mut b, "    if params.co == 0u || nc >= params.n * params.co { return }")
+    kv_ln(mut b, "    let bi: u32 = nc / params.co")
+    kv_ln(mut b, "    let oc: u32 = nc - bi * params.co")
+    if unroll {
+        b.push_str("    @threadgroup let sw: [f32; ")
+        kv_u32(mut b, k_sz)
+        kv_ln(mut b, "]")
+        kv_ln(mut b, "    let tid: u32 = lid.y * 16u + lid.x")
+        kv_ln(mut b, "    let kk_p: u32 = params.kh * params.kw")
+        b.push_str("    if tid < ")
+        kv_u32(mut b, k_sz)
+        kv_ln(mut b, "u {")
+        kv_ln(mut b, "        if tid < kk_p {")
+        b.push_str("            sw[tid] = ")
+        kv_load_f32(mut b, dtype, "w[oc * kk_p + tid]")
+        b.push_str("\n")
+        kv_ln(mut b, "        } else {")
+        kv_ln(mut b, "            sw[tid] = 0.0")
+        kv_ln(mut b, "        }")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    threadgroup_barrier(.Threadgroup)")
+    }
+    kv_ln(mut b, "    let xp: u32 = tgid.x * 16u + lid.x")
+    kv_ln(mut b, "    let yp: u32 = tgid.y * 16u + lid.y")
+    kv_ln(mut b, "    if xp >= params.ow || yp >= params.oh { return }")
+    kv_ln(mut b, "    let g_cnt: u32 = if params.groups > 0u { params.groups } else { 1u }")
+    kv_ln(mut b, "    let co_g: u32 = params.co / g_cnt")
+    kv_ln(mut b, "    let ic: u32 = if co_g > 0u { oc / co_g } else { 0u }")
+    if has_bias {
+        b.push_str("    let acc: f32 = ")
+        kv_load_f32(mut b, dtype, "bias[oc]")
+        b.push_str("\n")
+    } else {
+        kv_ln(mut b, "    let acc: f32 = 0.0")
+    }
+    kv_ln(mut b, "    if ic < params.ci {")
+    kv_ln(mut b, "        let x_ch: u32 = (bi * params.ci + ic) * params.ih")
+    kv_ln(mut b, "        let ih_i: i32 = static_cast<i32>(params.ih)")
+    kv_ln(mut b, "        let iw_i: i32 = static_cast<i32>(params.iw)")
+    kv_ln(mut b, "        let dh_i: i32 = static_cast<i32>(if params.dilation_h > 0u { params.dilation_h } else { 1u })")
+    kv_ln(mut b, "        let dw_i: i32 = static_cast<i32>(if params.dilation_w > 0u { params.dilation_w } else { 1u })")
+    kv_ln(mut b, "        let y_base: i32 = static_cast<i32>(yp) * static_cast<i32>(params.stride_h) - static_cast<i32>(params.pad_h)")
+    kv_ln(mut b, "        let x_base: i32 = static_cast<i32>(xp) * static_cast<i32>(params.stride_w) - static_cast<i32>(params.pad_w)")
+    if unroll {
+        let ky: u32 = 0
+        while ky < kh {
+            b.push_str("        let iy_")
+            kv_u32(mut b, ky)
+            b.push_str(": i32 = y_base")
+            if ky > 0 {
+                b.push_str(" + ")
+                kv_u32(mut b, ky)
+                b.push_str(" * dh_i")
+            }
+            b.push_str("\n")
+            b.push_str("        if iy_")
+            kv_u32(mut b, ky)
+            b.push_str(" >= 0 && iy_")
+            kv_u32(mut b, ky)
+            kv_ln(mut b, " < ih_i {")
+            b.push_str("            let xr_")
+            kv_u32(mut b, ky)
+            b.push_str(": u32 = (x_ch + static_cast<u32>(iy_")
+            kv_u32(mut b, ky)
+            kv_ln(mut b, ")) * params.iw")
+            let kx: u32 = 0
+            while kx < kw {
+                let wi: u32 = ky * kw + kx
+                b.push_str("            let ix_")
+                kv_u32(mut b, wi)
+                b.push_str(": i32 = x_base")
+                if kx > 0 {
+                    b.push_str(" + ")
+                    kv_u32(mut b, kx)
+                    b.push_str(" * dw_i")
+                }
+                b.push_str("\n")
+                b.push_str("            if ix_")
+                kv_u32(mut b, wi)
+                b.push_str(" >= 0 && ix_")
+                kv_u32(mut b, wi)
+                kv_ln(mut b, " < iw_i {")
+                b.push_str("                let xv_")
+                kv_u32(mut b, wi)
+                b.push_str(": f32 = ")
+                kv_load_f32(mut b, dtype, "x[xr_${ky} + static_cast<u32>(ix_${wi})]")
+                b.push_str("\n")
+                b.push_str("                acc = fma(xv_")
+                kv_u32(mut b, wi)
+                b.push_str(", sw[")
+                kv_u32(mut b, wi)
+                kv_ln(mut b, "u], acc)")
+                kv_ln(mut b, "            }")
+                kx += 1
+            }
+            kv_ln(mut b, "        }")
+            ky += 1
+        }
+    } else {
+        kv_ln(mut b, "        let w_base: u32 = oc * params.kh * params.kw")
+        kv_ln(mut b, "        let ky: u32 = 0u")
+        kv_ln(mut b, "        while ky < params.kh {")
+        kv_ln(mut b, "            let iy: i32 = y_base + static_cast<i32>(ky) * dh_i")
+        kv_ln(mut b, "            if iy >= 0 && iy < ih_i {")
+        kv_ln(mut b, "                let x_row: u32 = (x_ch + static_cast<u32>(iy)) * params.iw")
+        kv_ln(mut b, "                let w_row: u32 = w_base + ky * params.kw")
+        kv_ln(mut b, "                let kx: u32 = 0u")
+        kv_ln(mut b, "                while kx < params.kw {")
+        kv_ln(mut b, "                    let ix: i32 = x_base + static_cast<i32>(kx) * dw_i")
+        kv_ln(mut b, "                    if ix >= 0 && ix < iw_i {")
+        b.push_str("                        let xv: f32 = ")
+        kv_load_f32(mut b, dtype, "x[x_row + static_cast<u32>(ix)]")
+        b.push_str("\n")
+        b.push_str("                        let wv: f32 = ")
+        kv_load_f32(mut b, dtype, "w[w_row + kx]")
+        b.push_str("\n")
+        kv_ln(mut b, "                        acc = fma(xv, wv, acc)")
+        kv_ln(mut b, "                    }")
+        kv_ln(mut b, "                    kx += 1u")
+        kv_ln(mut b, "                }")
+        kv_ln(mut b, "            }")
+        kv_ln(mut b, "            ky += 1u")
+        kv_ln(mut b, "        }")
+    }
+    kv_ln(mut b, "    }")
+    b.push_str("    out[(nc * params.oh + yp) * params.ow + xp] = ")
+    kv_store_f32(mut b, dtype, "acc")
+    b.push_str("\n")
+    kv_ln(mut b, "}")
+
+    let gx: u32 = kv_ceil_div(ow, 16)
+    let gy: u32 = kv_ceil_div(oh, 16)
+    kv_make(entry, move b, 3, 2, gx, gy, n * co, 16, 16, 1, tg_bytes, slot + 1, 16, false)
+}
+
+/// Emits a deterministic Conv2d backward input-gradient (`dX`) kernel (no atomics).
+/// One thread per `(n, ic, iy, ix)`.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: w: Device<f32>`, `2: mut dx: Device<f32>`,
+/// `3: params: Constant<Params>` (same 16 `u32` words as `emit_conv2d_dilated_kernel`).
+pub fn emit_conv2d_bwd_dx_kernel(
+    entry: str,
+    n: u32,
+    ci: u32,
+    ih: u32,
+    iw: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_conv2d_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) w: Device<f32>,")
+    kv_ln(mut b, "    @buffer(2) mut dx: Device<f32>,")
+    kv_param_slot(mut b, 3, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: Vec3<u32>,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let ix: u32 = gid.x")
+    kv_ln(mut b, "    let iy: u32 = gid.y")
+    kv_ln(mut b, "    let nc: u32 = gid.z")
+    kv_ln(mut b, "    if ix >= params.iw || iy >= params.ih || params.ci == 0u || nc >= params.n * params.ci { return }")
+    kv_ln(mut b, "    let bi: u32 = nc / params.ci")
+    kv_ln(mut b, "    let ic: u32 = nc - bi * params.ci")
+    kv_ln(mut b, "    let g_cnt: u32 = if params.groups > 0u { params.groups } else { 1u }")
+    kv_ln(mut b, "    let ci_g: u32 = params.ci / g_cnt")
+    kv_ln(mut b, "    let co_g: u32 = params.co / g_cnt")
+    kv_ln(mut b, "    let gi: u32 = if ci_g > 0u { ic / ci_g } else { 0u }")
+    kv_ln(mut b, "    let ic_l: u32 = ic - gi * ci_g")
+    kv_ln(mut b, "    let oc_base: u32 = gi * co_g")
+    kv_ln(mut b, "    let sh_i: i32 = static_cast<i32>(if params.stride_h > 0u { params.stride_h } else { 1u })")
+    kv_ln(mut b, "    let sw_i: i32 = static_cast<i32>(if params.stride_w > 0u { params.stride_w } else { 1u })")
+    kv_ln(mut b, "    let dh_i: i32 = static_cast<i32>(if params.dilation_h > 0u { params.dilation_h } else { 1u })")
+    kv_ln(mut b, "    let dw_i: i32 = static_cast<i32>(if params.dilation_w > 0u { params.dilation_w } else { 1u })")
+    kv_ln(mut b, "    let yp_i: i32 = static_cast<i32>(iy) + static_cast<i32>(params.pad_h)")
+    kv_ln(mut b, "    let xp_i: i32 = static_cast<i32>(ix) + static_cast<i32>(params.pad_w)")
+    kv_ln(mut b, "    let acc: f32 = 0.0")
+    kv_ln(mut b, "    let ky: u32 = 0u")
+    kv_ln(mut b, "    while ky < params.kh {")
+    kv_ln(mut b, "        let hy: i32 = yp_i - static_cast<i32>(ky) * dh_i")
+    kv_ln(mut b, "        if hy >= 0 && (hy % sh_i) == 0 {")
+    kv_ln(mut b, "            let oy: u32 = static_cast<u32>(hy / sh_i)")
+    kv_ln(mut b, "            if oy < params.oh {")
+    kv_ln(mut b, "                let kx: u32 = 0u")
+    kv_ln(mut b, "                while kx < params.kw {")
+    kv_ln(mut b, "                    let hx: i32 = xp_i - static_cast<i32>(kx) * dw_i")
+    kv_ln(mut b, "                    if hx >= 0 && (hx % sw_i) == 0 {")
+    kv_ln(mut b, "                        let ox: u32 = static_cast<u32>(hx / sw_i)")
+    kv_ln(mut b, "                        if ox < params.ow {")
+    kv_ln(mut b, "                            let dy_sp: u32 = oy * params.ow + ox")
+    kv_ln(mut b, "                            let hw_out: u32 = params.oh * params.ow")
+    kv_ln(mut b, "                            let oci: u32 = 0u")
+    kv_ln(mut b, "                            while oci < co_g {")
+    kv_ln(mut b, "                                let oc: u32 = oc_base + oci")
+    kv_ln(mut b, "                                let dv: f32 = dy[(bi * params.co + oc) * hw_out + dy_sp]")
+    kv_ln(mut b, "                                let wv: f32 = w[((oc * ci_g + ic_l) * params.kh + ky) * params.kw + kx]")
+    kv_ln(mut b, "                                acc = fma(dv, wv, acc)")
+    kv_ln(mut b, "                                oci += 1u")
+    kv_ln(mut b, "                            }")
+    kv_ln(mut b, "                        }")
+    kv_ln(mut b, "                    }")
+    kv_ln(mut b, "                    kx += 1u")
+    kv_ln(mut b, "                }")
+    kv_ln(mut b, "            }")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        ky += 1u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    dx[(nc * params.ih + iy) * params.iw + ix] = acc")
+    kv_ln(mut b, "}")
+
+    let gx: u32 = kv_ceil_div(iw, 16)
+    let gy: u32 = kv_ceil_div(ih, 16)
+    kv_make(entry, move b, 3, 2, gx, gy, n * ci, 16, 16, 1, 0, 4, 16, false)
+}
+
+/// Emits a deterministic Conv2d backward weight-gradient (`dW`) kernel (no atomics).
+/// One threadgroup (`tg_x = 256`) per weight element, chunked into 2D grid
+/// `grid_x = min(total_w, 65535)`, `grid_y = ceil_div(total_w, 65535)`.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: x: Device<f32>`, `2: mut dw: Device<f32>`,
+/// `3: params: Constant<Params>` (same 16 `u32` words as `emit_conv2d_dilated_kernel`).
+pub fn emit_conv2d_bwd_dw_kernel(
+    entry: str,
+    co: u32,
+    ci_g: u32,
+    kh: u32,
+    kw: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_conv2d_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(2) mut dw: Device<f32>,")
+    kv_param_slot(mut b, 3, entry)
+    kv_ln(mut b, "    @threadgroup_position_in_grid tgid: Vec2<u32>,")
+    kv_ln(mut b, "    @thread_index_in_threadgroup tid: u32,")
+    kv_ln(mut b, "    @thread_index_in_simdgroup lane: u32,")
+    kv_ln(mut b, "    @simdgroup_index_in_threadgroup sg: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let g_cnt: u32 = if params.groups > 0u { params.groups } else { 1u }")
+    kv_ln(mut b, "    let ci_gp: u32 = params.ci / g_cnt")
+    kv_ln(mut b, "    let co_gp: u32 = params.co / g_cnt")
+    kv_ln(mut b, "    if ci_gp == 0u || params.kh == 0u || params.kw == 0u { return }")
+    kv_ln(mut b, "    let total_w: u32 = params.co * ci_gp * params.kh * params.kw")
+    kv_ln(mut b, "    let w_idx: u32 = tgid.y * 65535u + tgid.x")
+    kv_ln(mut b, "    if w_idx >= total_w { return }")
+    kv_ln(mut b, "    @threadgroup let s_red: [f32; 8]")
+    kv_ln(mut b, "    let kx: u32 = w_idx % params.kw")
+    kv_ln(mut b, "    let r1: u32 = w_idx / params.kw")
+    kv_ln(mut b, "    let ky: u32 = r1 % params.kh")
+    kv_ln(mut b, "    let r2: u32 = r1 / params.kh")
+    kv_ln(mut b, "    let ic_l: u32 = r2 % ci_gp")
+    kv_ln(mut b, "    let oc: u32 = r2 / ci_gp")
+    kv_ln(mut b, "    let gi: u32 = if co_gp > 0u { oc / co_gp } else { 0u }")
+    kv_ln(mut b, "    let ic: u32 = gi * ci_gp + ic_l")
+    kv_ln(mut b, "    let ih_i: i32 = static_cast<i32>(params.ih)")
+    kv_ln(mut b, "    let iw_i: i32 = static_cast<i32>(params.iw)")
+    kv_ln(mut b, "    let dh_u: u32 = if params.dilation_h > 0u { params.dilation_h } else { 1u }")
+    kv_ln(mut b, "    let dw_u: u32 = if params.dilation_w > 0u { params.dilation_w } else { 1u }")
+    kv_ln(mut b, "    let ky_off: i32 = static_cast<i32>(ky * dh_u) - static_cast<i32>(params.pad_h)")
+    kv_ln(mut b, "    let kx_off: i32 = static_cast<i32>(kx * dw_u) - static_cast<i32>(params.pad_w)")
+    kv_ln(mut b, "    let hw_out: u32 = params.oh * params.ow")
+    kv_ln(mut b, "    let total_pos: u32 = params.n * hw_out")
+    kv_ln(mut b, "    let acc: f32 = 0.0")
+    kv_ln(mut b, "    if ic < params.ci && hw_out > 0u && params.ow > 0u {")
+    kv_ln(mut b, "        let pos: u32 = tid")
+    kv_ln(mut b, "        while pos < total_pos {")
+    kv_ln(mut b, "            let bi: u32 = pos / hw_out")
+    kv_ln(mut b, "            let sp: u32 = pos - bi * hw_out")
+    kv_ln(mut b, "            let oy: u32 = sp / params.ow")
+    kv_ln(mut b, "            let ox: u32 = sp - oy * params.ow")
+    kv_ln(mut b, "            let iy: i32 = static_cast<i32>(oy * params.stride_h) + ky_off")
+    kv_ln(mut b, "            let ix: i32 = static_cast<i32>(ox * params.stride_w) + kx_off")
+    kv_ln(mut b, "            if iy >= 0 && iy < ih_i && ix >= 0 && ix < iw_i {")
+    kv_ln(mut b, "                let dv: f32 = dy[(bi * params.co + oc) * hw_out + sp]")
+    kv_ln(mut b, "                let xv: f32 = x[((bi * params.ci + ic) * params.ih + static_cast<u32>(iy)) * params.iw + static_cast<u32>(ix)]")
+    kv_ln(mut b, "                acc = fma(dv, xv, acc)")
+    kv_ln(mut b, "            }")
+    kv_ln(mut b, "            if total_pos - pos <= 256u { break }")
+    kv_ln(mut b, "            pos += 256u")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "    }")
+    kv_emit_tg_sum_reduce(mut b, "    ", "s_red", "acc", "tot", 8, true)
+    kv_ln(mut b, "    if tid == 0u { dw[w_idx] = tot }")
+    kv_ln(mut b, "}")
+
+    let total_w: u64 = co.to_u64() * ci_g.to_u64() * kh.to_u64() * kw.to_u64()
+    let (gx, gy) = kv_chunk_2d(total_w)
+    kv_make(entry, move b, 3, 2, gx, gy, 1, 256, 1, 1, 32, 4, 16, false)
+}
+
+/// Emits a deterministic Conv2d backward bias-gradient (`db`) kernel (no atomics).
+/// One threadgroup (`tg_x = 256`) per output channel `oc in 0..co`.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: mut db: Device<f32>`,
+/// `2: params: Constant<Params>` (same 16 `u32` words as `emit_conv2d_dilated_kernel`).
+pub fn emit_conv2d_bwd_db_kernel(entry: str, co: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_conv2d_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut db: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @threadgroup_position_in_grid tgid: Vec2<u32>,")
+    kv_ln(mut b, "    @thread_index_in_threadgroup tid: u32,")
+    kv_ln(mut b, "    @thread_index_in_simdgroup lane: u32,")
+    kv_ln(mut b, "    @simdgroup_index_in_threadgroup sg: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let oc: u32 = tgid.y * 65535u + tgid.x")
+    kv_ln(mut b, "    if oc >= params.co { return }")
+    kv_ln(mut b, "    @threadgroup let s_red: [f32; 8]")
+    kv_ln(mut b, "    let hw_out: u32 = params.oh * params.ow")
+    kv_ln(mut b, "    let total_pos: u32 = params.n * hw_out")
+    kv_ln(mut b, "    let acc: f32 = 0.0")
+    kv_ln(mut b, "    if hw_out > 0u {")
+    kv_ln(mut b, "        let pos: u32 = tid")
+    kv_ln(mut b, "        while pos < total_pos {")
+    kv_ln(mut b, "            let bi: u32 = pos / hw_out")
+    kv_ln(mut b, "            let sp: u32 = pos - bi * hw_out")
+    kv_ln(mut b, "            acc += dy[(bi * params.co + oc) * hw_out + sp]")
+    kv_ln(mut b, "            if total_pos - pos <= 256u { break }")
+    kv_ln(mut b, "            pos += 256u")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "    }")
+    kv_emit_tg_sum_reduce(mut b, "    ", "s_red", "acc", "tot", 8, true)
+    kv_ln(mut b, "    if tid == 0u { db[oc] = tot }")
+    kv_ln(mut b, "}")
+
+    let (gx, gy) = kv_chunk_2d(co.to_u64())
+    kv_make(entry, move b, 3, 2, gx, gy, 1, 256, 1, 1, 32, 3, 16, false)
+}
+
+// ---------------------------------------------------------------------------
+// 6-7. Unfold2d (im2col) and Fold2d (deterministic col2im)
+// ---------------------------------------------------------------------------
+
+/// Emits an `im2col` / `unfold2d` kernel: `[N, C, H, W] -> [N, C * kh * kw, Oh * Ow]`.
+///
+/// Buffer slots: `0: x: Device<f32>`, `1: mut col: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ n, c, ih, iw, kh, kw, oh, ow, stride_h, stride_w,
+/// pad_h, pad_w, dilation_h, dilation_w }`, 14 `u32` words).
+pub fn emit_unfold2d_kernel(entry: str, total_out: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_fold_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut col: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let kk: u32 = params.kh * params.kw")
+    kv_ln(mut b, "    let col_c: u32 = params.c * kk")
+    kv_ln(mut b, "    let col_l: u32 = params.oh * params.ow")
+    kv_ln(mut b, "    if col_c == 0u || col_l == 0u || params.ow == 0u || params.kh == 0u || params.kw == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * col_c * col_l")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let sp: u32 = gid % col_l")
+    kv_ln(mut b, "    let r1: u32 = gid / col_l")
+    kv_ln(mut b, "    let cc: u32 = r1 % col_c")
+    kv_ln(mut b, "    let bi: u32 = r1 / col_c")
+    kv_ln(mut b, "    let ox: u32 = sp % params.ow")
+    kv_ln(mut b, "    let oy: u32 = sp / params.ow")
+    kv_ln(mut b, "    let kx: u32 = cc % params.kw")
+    kv_ln(mut b, "    let r2: u32 = cc / params.kw")
+    kv_ln(mut b, "    let ky: u32 = r2 % params.kh")
+    kv_ln(mut b, "    let ci: u32 = r2 / params.kh")
+    kv_ln(mut b, "    let dh_u: u32 = if params.dilation_h > 0u { params.dilation_h } else { 1u }")
+    kv_ln(mut b, "    let dw_u: u32 = if params.dilation_w > 0u { params.dilation_w } else { 1u }")
+    kv_ln(mut b, "    let iy: i32 = static_cast<i32>(oy * params.stride_h + ky * dh_u) - static_cast<i32>(params.pad_h)")
+    kv_ln(mut b, "    let ix: i32 = static_cast<i32>(ox * params.stride_w + kx * dw_u) - static_cast<i32>(params.pad_w)")
+    kv_ln(mut b, "    let ih_i: i32 = static_cast<i32>(params.ih)")
+    kv_ln(mut b, "    let iw_i: i32 = static_cast<i32>(params.iw)")
+    kv_ln(mut b, "    if iy >= 0 && iy < ih_i && ix >= 0 && ix < iw_i {")
+    kv_ln(mut b, "        col[gid] = x[((bi * params.c + ci) * params.ih + static_cast<u32>(iy)) * params.iw + static_cast<u32>(ix)]")
+    kv_ln(mut b, "    } else {")
+    kv_ln(mut b, "        col[gid] = 0.0")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 3, 14, false)
+}
+
+/// Emits a deterministic `col2im` / `fold2d` kernel (no atomics): one thread per
+/// `(n, c, iy, ix)` in `[N, C, ih, iw]` (`total_in = n * c * ih * iw`).
+///
+/// Buffer slots: `0: col: Device<f32>`, `1: mut x: Device<f32>`,
+/// `2: params: Constant<Params>` (same 14 `u32` words as `emit_unfold2d_kernel`).
+pub fn emit_fold2d_kernel(entry: str, total_in: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_fold_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) col: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut x: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.iw == 0u || params.ih == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.ih * params.iw")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let ix: u32 = gid % params.iw")
+    kv_ln(mut b, "    let r1: u32 = gid / params.iw")
+    kv_ln(mut b, "    let iy: u32 = r1 % params.ih")
+    kv_ln(mut b, "    let r2: u32 = r1 / params.ih")
+    kv_ln(mut b, "    let ci: u32 = r2 % params.c")
+    kv_ln(mut b, "    let bi: u32 = r2 / params.c")
+    kv_ln(mut b, "    let sh_i: i32 = static_cast<i32>(if params.stride_h > 0u { params.stride_h } else { 1u })")
+    kv_ln(mut b, "    let sw_i: i32 = static_cast<i32>(if params.stride_w > 0u { params.stride_w } else { 1u })")
+    kv_ln(mut b, "    let dh_i: i32 = static_cast<i32>(if params.dilation_h > 0u { params.dilation_h } else { 1u })")
+    kv_ln(mut b, "    let dw_i: i32 = static_cast<i32>(if params.dilation_w > 0u { params.dilation_w } else { 1u })")
+    kv_ln(mut b, "    let yp_i: i32 = static_cast<i32>(iy) + static_cast<i32>(params.pad_h)")
+    kv_ln(mut b, "    let xp_i: i32 = static_cast<i32>(ix) + static_cast<i32>(params.pad_w)")
+    kv_ln(mut b, "    let col_c: u32 = params.c * params.kh * params.kw")
+    kv_ln(mut b, "    let col_l: u32 = params.oh * params.ow")
+    kv_ln(mut b, "    let acc: f32 = 0.0")
+    kv_ln(mut b, "    let ky: u32 = 0u")
+    kv_ln(mut b, "    while ky < params.kh {")
+    kv_ln(mut b, "        let hy: i32 = yp_i - static_cast<i32>(ky) * dh_i")
+    kv_ln(mut b, "        if hy >= 0 && (hy % sh_i) == 0 {")
+    kv_ln(mut b, "            let oy: u32 = static_cast<u32>(hy / sh_i)")
+    kv_ln(mut b, "            if oy < params.oh {")
+    kv_ln(mut b, "                let kx: u32 = 0u")
+    kv_ln(mut b, "                while kx < params.kw {")
+    kv_ln(mut b, "                    let hx: i32 = xp_i - static_cast<i32>(kx) * dw_i")
+    kv_ln(mut b, "                    if hx >= 0 && (hx % sw_i) == 0 {")
+    kv_ln(mut b, "                        let ox: u32 = static_cast<u32>(hx / sw_i)")
+    kv_ln(mut b, "                        if ox < params.ow {")
+    kv_ln(mut b, "                            let cc: u32 = (ci * params.kh + ky) * params.kw + kx")
+    kv_ln(mut b, "                            acc += col[(bi * col_c + cc) * col_l + oy * params.ow + ox]")
+    kv_ln(mut b, "                        }")
+    kv_ln(mut b, "                    }")
+    kv_ln(mut b, "                    kx += 1u")
+    kv_ln(mut b, "                }")
+    kv_ln(mut b, "            }")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        ky += 1u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    x[gid] = acc")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_in, 256), 1, 1, 256, 1, 1, 0, 3, 14, false)
+}
+
+// ---------------------------------------------------------------------------
+// 8-9. Pad (Constant / Reflect / Replicate) forward and backward
+// ---------------------------------------------------------------------------
+
+/// Emits an N-D padding kernel supporting `mode`:
+/// `0 = Constant`, `1 = Reflect`, `2 = Replicate` (unknown values default to `Constant`).
+///
+/// Buffer slots: `0: input: Device<T>`, `1: mut out: Device<T>`,
+/// `2: params: Constant<Params>` (`{ out_shape: [u32; R], in_shape: [u32; R],
+/// in_strides: [u32; R], pad_before: [u32; R], total: u32, pad_val_bits: u32 }`,
+/// `R = max(rank, 8)`, `4 * R + 2` words; matches `emit_pad_kernel`).
+pub fn emit_pad_mode_kernel(
+    entry: str,
+    rank: u32,
+    mode: u32,
+    dtype: DType,
+    total_elems: u32,
+) -> EmittedKernel {
+    let rlen: u32 = kv_max_u32(rank, 8)
+    let ty: str = kv_buf_ty(dtype)
+    let b = kv_new(entry)
+    kv_emit_pad_params(mut b, entry, rlen)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    b.push_str("    @buffer(0) input: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    b.push_str("    @buffer(1) mut out: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if gid >= params.total { return }")
+    kv_emit_pad_coords(mut b, rank, mode)
+    kv_ln(mut b, "    if ok {")
+    kv_ln(mut b, "        out[gid] = input[in_off]")
+    kv_ln(mut b, "    } else {")
+    b.push_str("        out[gid] = ")
+    kv_val_from_u32_bits(mut b, dtype, "params.pad_val_bits")
+    b.push_str("\n")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_elems, 256), 1, 1, 256, 1, 1, 0, 3, 4 * rlen + 2, false)
+}
+
+/// Emits an N-D padding backward kernel (`mode`: `0 = Constant`, `1 = Reflect`,
+/// `2 = Replicate`) using one thread per output element (`total_out`) and NaN-safe
+/// CAS scatter-add into `dx`.
+///
+/// **IMPORTANT:** Callers (`codegen`) MUST set `zero_outputs_before = true` on `dx`
+/// before dispatching this kernel.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: mut dx: Device<Atomic<u32>>`,
+/// `2: params: Constant<Params>` (same `4 * R + 2` words as `emit_pad_mode_kernel`,
+/// with `total = total_out`).
+pub fn emit_pad_backward_kernel(
+    entry: str,
+    rank: u32,
+    mode: u32,
+    total_out: u32,
+) -> EmittedKernel {
+    let rlen: u32 = kv_max_u32(rank, 8)
+    let b = kv_new(entry)
+    kv_emit_pad_params(mut b, entry, rlen)
+    kv_emit_atomic_add_f32(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dx: Device<Atomic<u32>>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if gid >= params.total { return }")
+    kv_ln(mut b, "    let gv: f32 = dy[gid]")
+    kv_ln(mut b, "    if (as_type<u32>(gv) & 0x7FFFFFFFu) == 0u { return }")
+    kv_emit_pad_coords(mut b, rank, mode)
+    kv_ln(mut b, "    if ok {")
+    kv_call_atomic_add_f32(mut b, entry, "        ", "dx", "in_off", "gv")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 3, 4 * rlen + 2, false)
+}
+
+// ---------------------------------------------------------------------------
+// 10-11. Pool2d (Avg / Max) forward and deterministic backward
+// ---------------------------------------------------------------------------
+
+/// Emits an NCHW `AvgPool2d` (`is_max = false`) or `MaxPool2d` (`is_max = true`)
+/// forward kernel.
+///
+/// - `Max`: deterministic first-max (`v > best`; first `NaN` wins deterministically),
+///   handles `-Inf` via an explicit `has_val` flag, stores flat spatial index
+///   `iy * iw + ix` (`-1` if empty window).
+/// - `Avg`: matches PyTorch `count_include_pad` (`min(hstart + kh, ih + pad_h)` vs
+///   valid pixel count inside `[0, ih) x [0, iw)`).
+///
+/// Buffer slots: `0: x: Device<f32>`, `1: mut out: Device<f32>`,
+/// `[2: mut indices: Device<i32> if is_max]`, `last: params: Constant<Params>`
+/// (`{ n, c, ih, iw, oh, ow, kh, kw, stride_h, stride_w, pad_h, pad_w }`, 12 words).
+pub fn emit_pool2d_fwd_kernel(
+    entry: str,
+    is_max: bool,
+    count_include_pad: bool,
+    total_out: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_pool2d_params(mut b, entry)
+    if is_max {
+        kv_emit_float_check_helpers(mut b, entry, false)
+    }
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut out: Device<f32>,")
+    let slot: u32 = 2
+    if is_max {
+        kv_ln(mut b, "    @buffer(2) mut indices: Device<i32>,")
+        slot = 3
+    }
+    kv_param_slot(mut b, slot, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.ow == 0u || params.oh == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.oh * params.ow")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let ox: u32 = gid % params.ow")
+    kv_ln(mut b, "    let r1: u32 = gid / params.ow")
+    kv_ln(mut b, "    let oy: u32 = r1 % params.oh")
+    kv_ln(mut b, "    let nc: u32 = r1 / params.oh")
+    kv_ln(mut b, "    let ih_i: i32 = static_cast<i32>(params.ih)")
+    kv_ln(mut b, "    let iw_i: i32 = static_cast<i32>(params.iw)")
+    kv_ln(mut b, "    let base: u32 = nc * params.ih * params.iw")
+    if is_max {
+        kv_ln(mut b, "    let hsr: i32 = static_cast<i32>(oy) * static_cast<i32>(params.stride_h) - static_cast<i32>(params.pad_h)")
+        kv_ln(mut b, "    let wsr: i32 = static_cast<i32>(ox) * static_cast<i32>(params.stride_w) - static_cast<i32>(params.pad_w)")
+        kv_ln(mut b, "    let her: i32 = hsr + static_cast<i32>(params.kh)")
+        kv_ln(mut b, "    let wer: i32 = wsr + static_cast<i32>(params.kw)")
+        kv_ln(mut b, "    let hs_i: i32 = if hsr > 0 { hsr } else { 0 }")
+        kv_ln(mut b, "    let ws_i: i32 = if wsr > 0 { wsr } else { 0 }")
+        kv_ln(mut b, "    let he_i: i32 = if her < ih_i { her } else { ih_i }")
+        kv_ln(mut b, "    let we_i: i32 = if wer < iw_i { wer } else { iw_i }")
+        kv_ln(mut b, "    let has_val: bool = false")
+        kv_ln(mut b, "    let best_is_nan: bool = false")
+        kv_ln(mut b, "    let best_v: f32 = 0.0")
+        kv_ln(mut b, "    let best_idx: i32 = -1")
+        kv_ln(mut b, "    let hs: u32 = static_cast<u32>(hs_i)")
+        kv_ln(mut b, "    let he: u32 = if he_i > hs_i { static_cast<u32>(he_i) } else { hs }")
+        kv_ln(mut b, "    let ws: u32 = static_cast<u32>(ws_i)")
+        kv_ln(mut b, "    let we: u32 = if we_i > ws_i { static_cast<u32>(we_i) } else { ws }")
+        kv_ln(mut b, "    let iy: u32 = hs")
+        kv_ln(mut b, "    while iy < he {")
+        kv_ln(mut b, "        let ix: u32 = ws")
+        kv_ln(mut b, "        while ix < we {")
+        kv_ln(mut b, "            let sp: u32 = iy * params.iw + ix")
+        kv_ln(mut b, "            let v: f32 = x[base + sp]")
+        b.push_str("            let v_is_nan: bool = _kv_is_nan_")
+        b.push_str(entry)
+        kv_ln(mut b, "(v)")
+        kv_ln(mut b, "            if !has_val || (!best_is_nan && (v_is_nan || v > best_v)) {")
+        kv_ln(mut b, "                best_v = v")
+        kv_ln(mut b, "                best_idx = static_cast<i32>(sp)")
+        kv_ln(mut b, "                has_val = true")
+        kv_ln(mut b, "                best_is_nan = v_is_nan")
+        kv_ln(mut b, "            }")
+        kv_ln(mut b, "            ix += 1u")
+        kv_ln(mut b, "        }")
+        kv_ln(mut b, "        iy += 1u")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    out[gid] = best_v")
+        kv_ln(mut b, "    indices[gid] = best_idx")
+    } else {
+        kv_emit_pool2d_denom(mut b, "    ", count_include_pad, true, "oy", "ox")
+        kv_ln(mut b, "    let hs: u32 = static_cast<u32>(hs_i)")
+        kv_ln(mut b, "    let he: u32 = if he_i > hs_i { static_cast<u32>(he_i) } else { hs }")
+        kv_ln(mut b, "    let ws: u32 = static_cast<u32>(ws_i)")
+        kv_ln(mut b, "    let we: u32 = if we_i > ws_i { static_cast<u32>(we_i) } else { ws }")
+        kv_ln(mut b, "    let acc: f32 = 0.0")
+        kv_ln(mut b, "    let iy: u32 = hs")
+        kv_ln(mut b, "    while iy < he {")
+        kv_ln(mut b, "        let ix: u32 = ws")
+        kv_ln(mut b, "        while ix < we {")
+        kv_ln(mut b, "            acc += x[base + iy * params.iw + ix]")
+        kv_ln(mut b, "            ix += 1u")
+        kv_ln(mut b, "        }")
+        kv_ln(mut b, "        iy += 1u")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    out[gid] = if div_i > 0 { acc / static_cast<f32>(div_i) } else { 0.0 }")
+    }
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, slot + 1, 12, false)
+}
+
+/// Emits a deterministic `Pool2d` backward kernel (no atomics): one thread per input
+/// element `(n, c, iy, ix)`.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `[1: indices: Device<i32> if is_max]`,
+/// `next: mut dx: Device<f32>`, `last: params: Constant<Params>` (same 12 `u32` words
+/// as `emit_pool2d_fwd_kernel`).
+pub fn emit_pool2d_bwd_kernel(
+    entry: str,
+    is_max: bool,
+    count_include_pad: bool,
+    total_in: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_pool2d_params(mut b, entry)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    let slot: u32 = 1
+    if is_max {
+        kv_ln(mut b, "    @buffer(1) indices: Device<i32>,")
+        slot = 2
+    }
+    b.push_str("    @buffer(")
+    kv_u32(mut b, slot)
+    kv_ln(mut b, ") mut dx: Device<f32>,")
+    slot += 1
+    kv_param_slot(mut b, slot, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.iw == 0u || params.ih == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.ih * params.iw")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    if params.kh == 0u || params.kw == 0u || params.oh == 0u || params.ow == 0u {")
+    kv_ln(mut b, "        dx[gid] = 0.0")
+    kv_ln(mut b, "        return")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    let ix: u32 = gid % params.iw")
+    kv_ln(mut b, "    let r1: u32 = gid / params.iw")
+    kv_ln(mut b, "    let iy: u32 = r1 % params.ih")
+    kv_ln(mut b, "    let nc: u32 = r1 / params.ih")
+    kv_ln(mut b, "    let sh: u32 = if params.stride_h > 0u { params.stride_h } else { 1u }")
+    kv_ln(mut b, "    let sw: u32 = if params.stride_w > 0u { params.stride_w } else { 1u }")
+    kv_ln(mut b, "    let yp: u32 = iy + params.pad_h")
+    kv_ln(mut b, "    let xp: u32 = ix + params.pad_w")
+    kv_ln(mut b, "    let oy_lo: u32 = if yp < params.kh { 0u } else { (yp - params.kh) / sh + 1u }")
+    kv_ln(mut b, "    let ox_lo: u32 = if xp < params.kw { 0u } else { (xp - params.kw) / sw + 1u }")
+    kv_ln(mut b, "    let oy_hi: u32 = yp / sh + 1u")
+    kv_ln(mut b, "    if oy_hi > params.oh { oy_hi = params.oh }")
+    kv_ln(mut b, "    let ox_hi: u32 = xp / sw + 1u")
+    kv_ln(mut b, "    if ox_hi > params.ow { ox_hi = params.ow }")
+    kv_ln(mut b, "    let dy_base: u32 = nc * params.oh * params.ow")
+    if is_max {
+        kv_ln(mut b, "    let target_idx: i32 = static_cast<i32>(iy * params.iw + ix)")
+    } else {
+        kv_ln(mut b, "    let ih_i: i32 = static_cast<i32>(params.ih)")
+        kv_ln(mut b, "    let iw_i: i32 = static_cast<i32>(params.iw)")
+    }
+    kv_ln(mut b, "    let acc: f32 = 0.0")
+    kv_ln(mut b, "    let oy: u32 = oy_lo")
+    kv_ln(mut b, "    while oy < oy_hi {")
+    kv_ln(mut b, "        let ox: u32 = ox_lo")
+    kv_ln(mut b, "        while ox < ox_hi {")
+    kv_ln(mut b, "            let o_off: u32 = dy_base + oy * params.ow + ox")
+    if is_max {
+        kv_ln(mut b, "            let idx_v: i32 = indices[o_off]")
+        kv_ln(mut b, "            if idx_v >= 0 && idx_v == target_idx {")
+        kv_ln(mut b, "                acc += dy[o_off]")
+        kv_ln(mut b, "            }")
+    } else {
+        kv_emit_pool2d_denom(mut b, "            ", count_include_pad, false, "oy", "ox")
+        kv_ln(mut b, "            if div_i > 0 {")
+        kv_ln(mut b, "                acc += dy[o_off] / static_cast<f32>(div_i)")
+        kv_ln(mut b, "            }")
+    }
+    kv_ln(mut b, "            ox += 1u")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        oy += 1u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    dx[gid] = acc")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_in, 256), 1, 1, 256, 1, 1, 0, slot + 1, 12, false)
+}
+
+// ---------------------------------------------------------------------------
+// 12-13. Resize2d (Nearest / Bilinear / Bicubic) forward and backward
+// ---------------------------------------------------------------------------
+
+priv fn kv_emit_resize_coord(
+    mut b: std.text.Builder,
+    ax: str,
+    mode: u32,
+    align_corners: bool,
+    oi_var: str,
+    isz_var: str,
+    osz_var: str,
+) {
+    if mode == 1 || mode == 2 {
+        if align_corners {
+            b.push_str("    let s")
+            b.push_str(ax)
+            b.push_str(": f32 = if ")
+            b.push_str(osz_var)
+            b.push_str(" > 1u { static_cast<f32>(")
+            b.push_str(oi_var)
+            b.push_str(") * (static_cast<f32>(")
+            b.push_str(isz_var)
+            b.push_str(" - 1u) / static_cast<f32>(")
+            b.push_str(osz_var)
+            kv_ln(mut b, " - 1u)) } else { 0.0 }")
+        } else {
+            b.push_str("    let s")
+            b.push_str(ax)
+            b.push_str(": f32 = (static_cast<f32>(")
+            b.push_str(oi_var)
+            b.push_str(") + 0.5) * (static_cast<f32>(")
+            b.push_str(isz_var)
+            b.push_str(") / static_cast<f32>(")
+            b.push_str(osz_var)
+            kv_ln(mut b, ")) - 0.5")
+        }
+        if mode == 1 {
+            b.push_str("    let max_")
+            b.push_str(ax)
+            b.push_str(": f32 = static_cast<f32>(")
+            b.push_str(isz_var)
+            kv_ln(mut b, " - 1u)")
+            b.push_str("    if s")
+            b.push_str(ax)
+            b.push_str(" < 0.0 { s")
+            b.push_str(ax)
+            kv_ln(mut b, " = 0.0 }")
+            b.push_str("    if s")
+            b.push_str(ax)
+            b.push_str(" > max_")
+            b.push_str(ax)
+            b.push_str(" { s")
+            b.push_str(ax)
+            b.push_str(" = max_")
+            b.push_str(ax)
+            kv_ln(mut b, " }")
+            b.push_str("    let ")
+            b.push_str(ax)
+            b.push_str("0_f: f32 = floor(s")
+            b.push_str(ax)
+            kv_ln(mut b, ")")
+            b.push_str("    let ")
+            b.push_str(ax)
+            b.push_str("0: u32 = static_cast<u32>(")
+            b.push_str(ax)
+            kv_ln(mut b, "0_f)")
+            b.push_str("    if ")
+            b.push_str(ax)
+            b.push_str("0 >= ")
+            b.push_str(isz_var)
+            b.push_str(" { ")
+            b.push_str(ax)
+            b.push_str("0 = ")
+            b.push_str(isz_var)
+            kv_ln(mut b, " - 1u }")
+            b.push_str("    let ")
+            b.push_str(ax)
+            b.push_str("1: u32 = if ")
+            b.push_str(ax)
+            b.push_str("0 + 1u < ")
+            b.push_str(isz_var)
+            b.push_str(" { ")
+            b.push_str(ax)
+            b.push_str("0 + 1u } else { ")
+            b.push_str(ax)
+            kv_ln(mut b, "0 }")
+            b.push_str("    let w")
+            b.push_str(ax)
+            b.push_str("1: f32 = s")
+            b.push_str(ax)
+            b.push_str(" - static_cast<f32>(")
+            b.push_str(ax)
+            kv_ln(mut b, "0)")
+            b.push_str("    let w")
+            b.push_str(ax)
+            b.push_str("0: f32 = 1.0 - w")
+            b.push_str(ax)
+            kv_ln(mut b, "1")
+        }
+    }
+}
+
+/// Emits an NCHW `Resize2d` forward kernel matching PyTorch `F.interpolate`.
+///
+/// `mode`: `0 = Nearest`, `1 = Bilinear`, `2 = Bicubic` (Keys `a = -0.75`).
+///
+/// Buffer slots: `0: x: Device<f32>`, `1: mut out: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ n, c, ih, iw, oh, ow }`, 6 `u32` words).
+pub fn emit_resize2d_fwd_kernel(
+    entry: str,
+    mode: u32,
+    align_corners: bool,
+    total_out: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_spatial_params(mut b, entry)
+    if mode == 2 {
+        kv_emit_keys_cubic_helpers(mut b, entry, false)
+        kv_emit_clamp_i32_helper(mut b, entry)
+    }
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut out: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.ih == 0u || params.iw == 0u || params.oh == 0u || params.ow == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.oh * params.ow")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let ox: u32 = gid % params.ow")
+    kv_ln(mut b, "    let r1: u32 = gid / params.ow")
+    kv_ln(mut b, "    let oy: u32 = r1 % params.oh")
+    kv_ln(mut b, "    let nc: u32 = r1 / params.oh")
+    kv_ln(mut b, "    let base: u32 = nc * params.ih * params.iw")
+    if mode == 1 {
+        kv_emit_resize_coord(mut b, "y", 1, align_corners, "oy", "params.ih", "params.oh")
+        kv_emit_resize_coord(mut b, "x", 1, align_corners, "ox", "params.iw", "params.ow")
+        kv_ln(mut b, "    let r0: u32 = base + y0 * params.iw")
+        kv_ln(mut b, "    let r1_off: u32 = base + y1 * params.iw")
+        kv_ln(mut b, "    let top: f32 = wx0 * x[r0 + x0] + wx1 * x[r0 + x1]")
+        kv_ln(mut b, "    let bot: f32 = wx0 * x[r1_off + x0] + wx1 * x[r1_off + x1]")
+        kv_ln(mut b, "    out[gid] = wy0 * top + wy1 * bot")
+    } else if mode == 2 {
+        kv_emit_resize_coord(mut b, "y", 2, align_corners, "oy", "params.ih", "params.oh")
+        kv_emit_resize_coord(mut b, "x", 2, align_corners, "ox", "params.iw", "params.ow")
+        kv_ln(mut b, "    let yf: f32 = floor(sy)")
+        kv_ln(mut b, "    let ty: f32 = sy - yf")
+        kv_ln(mut b, "    let iy0: i32 = static_cast<i32>(yf)")
+        kv_ln(mut b, "    let xf: f32 = floor(sx)")
+        kv_ln(mut b, "    let tx: f32 = sx - xf")
+        kv_ln(mut b, "    let ix0: i32 = static_cast<i32>(xf)")
+        kv_emit_cubic_weights(mut b, entry, "    ", "wy", "ty", false)
+        kv_emit_cubic_weights(mut b, entry, "    ", "wx", "tx", false)
+        let k: u32 = 0
+        while k < 4 {
+            let off_s: str = kv_cubic_tap_off(k)
+            b.push_str("    let rx")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = _kv_clamp_u_")
+            b.push_str(entry)
+            b.push_str("(ix0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.iw)")
+            b.push_str("    let ry")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = base + _kv_clamp_u_")
+            b.push_str(entry)
+            b.push_str("(iy0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.ih) * params.iw")
+            k += 1
+        }
+        let j: u32 = 0
+        while j < 4 {
+            b.push_str("    let rv")
+            kv_u32(mut b, j)
+            b.push_str(": f32 = wx0 * x[ry")
+            kv_u32(mut b, j)
+            b.push_str(" + rx0] + wx1 * x[ry")
+            kv_u32(mut b, j)
+            b.push_str(" + rx1] + wx2 * x[ry")
+            kv_u32(mut b, j)
+            b.push_str(" + rx2] + wx3 * x[ry")
+            kv_u32(mut b, j)
+            kv_ln(mut b, " + rx3]")
+            j += 1
+        }
+        kv_ln(mut b, "    out[gid] = wy0 * rv0 + wy1 * rv1 + wy2 * rv2 + wy3 * rv3")
+    } else {
+        // Nearest.
+        kv_ln(mut b, "    let iy: u32 = static_cast<u32>((static_cast<u64>(oy) * static_cast<u64>(params.ih)) / static_cast<u64>(params.oh))")
+        kv_ln(mut b, "    let ix: u32 = static_cast<u32>((static_cast<u64>(ox) * static_cast<u64>(params.iw)) / static_cast<u64>(params.ow))")
+        kv_ln(mut b, "    let sy_i: u32 = if iy < params.ih { iy } else { params.ih - 1u }")
+        kv_ln(mut b, "    let sx_i: u32 = if ix < params.iw { ix } else { params.iw - 1u }")
+        kv_ln(mut b, "    out[gid] = x[base + sy_i * params.iw + sx_i]")
+    }
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 3, 6, false)
+}
+
+/// Emits an NCHW `Resize2d` backward kernel (`mode`: `0 = Nearest`, `1 = Bilinear`,
+/// `2 = Bicubic`) using one thread per output pixel (`total_out = n * c * oh * ow`)
+/// and NaN-safe CAS scatter-add into `dx`.
+///
+/// **IMPORTANT:** Callers (`codegen`) MUST set `zero_outputs_before = true` on `dx`
+/// before dispatching this kernel.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: mut dx: Device<Atomic<u32>>`,
+/// `2: params: Constant<Params>` (`{ n, c, ih, iw, oh, ow }`, 6 `u32` words).
+pub fn emit_resize2d_bwd_kernel(
+    entry: str,
+    mode: u32,
+    align_corners: bool,
+    total_out: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_spatial_params(mut b, entry)
+    kv_emit_atomic_add_f32(mut b, entry)
+    if mode == 2 {
+        kv_emit_keys_cubic_helpers(mut b, entry, false)
+        kv_emit_clamp_i32_helper(mut b, entry)
+    }
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dx: Device<Atomic<u32>>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.ih == 0u || params.iw == 0u || params.oh == 0u || params.ow == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.oh * params.ow")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let gv: f32 = dy[gid]")
+    kv_ln(mut b, "    if (as_type<u32>(gv) & 0x7FFFFFFFu) == 0u { return }")
+    kv_ln(mut b, "    let ox: u32 = gid % params.ow")
+    kv_ln(mut b, "    let r1: u32 = gid / params.ow")
+    kv_ln(mut b, "    let oy: u32 = r1 % params.oh")
+    kv_ln(mut b, "    let nc: u32 = r1 / params.oh")
+    kv_ln(mut b, "    let base: u32 = nc * params.ih * params.iw")
+    if mode == 1 {
+        kv_emit_resize_coord(mut b, "y", 1, align_corners, "oy", "params.ih", "params.oh")
+        kv_emit_resize_coord(mut b, "x", 1, align_corners, "ox", "params.iw", "params.ow")
+        kv_ln(mut b, "    let r0: u32 = base + y0 * params.iw")
+        kv_ln(mut b, "    let r1_off: u32 = base + y1 * params.iw")
+        kv_ln(mut b, "    let gy0: f32 = gv * wy0")
+        kv_ln(mut b, "    let gy1: f32 = gv * wy1")
+        kv_call_atomic_add_f32(mut b, entry, "    ", "dx", "r0 + x0", "gy0 * wx0")
+        kv_call_atomic_add_f32(mut b, entry, "    ", "dx", "r0 + x1", "gy0 * wx1")
+        kv_call_atomic_add_f32(mut b, entry, "    ", "dx", "r1_off + x0", "gy1 * wx0")
+        kv_call_atomic_add_f32(mut b, entry, "    ", "dx", "r1_off + x1", "gy1 * wx1")
+    } else if mode == 2 {
+        kv_emit_resize_coord(mut b, "y", 2, align_corners, "oy", "params.ih", "params.oh")
+        kv_emit_resize_coord(mut b, "x", 2, align_corners, "ox", "params.iw", "params.ow")
+        kv_ln(mut b, "    let yf: f32 = floor(sy)")
+        kv_ln(mut b, "    let ty: f32 = sy - yf")
+        kv_ln(mut b, "    let iy0: i32 = static_cast<i32>(yf)")
+        kv_ln(mut b, "    let xf: f32 = floor(sx)")
+        kv_ln(mut b, "    let tx: f32 = sx - xf")
+        kv_ln(mut b, "    let ix0: i32 = static_cast<i32>(xf)")
+        kv_emit_cubic_weights(mut b, entry, "    ", "wy", "ty", false)
+        kv_emit_cubic_weights(mut b, entry, "    ", "wx", "tx", false)
+        let k: u32 = 0
+        while k < 4 {
+            let off_s: str = kv_cubic_tap_off(k)
+            b.push_str("    let rx")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = _kv_clamp_u_")
+            b.push_str(entry)
+            b.push_str("(ix0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.iw)")
+            b.push_str("    let ry")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = base + _kv_clamp_u_")
+            b.push_str(entry)
+            b.push_str("(iy0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.ih) * params.iw")
+            k += 1
+        }
+        let j: u32 = 0
+        while j < 4 {
+            b.push_str("    let gy")
+            kv_u32(mut b, j)
+            b.push_str(": f32 = gv * wy")
+            kv_u32(mut b, j)
+            b.push_str("\n")
+            let m: u32 = 0
+            while m < 4 {
+                kv_call_atomic_add_f32(mut b, entry, "    ", "dx", "ry${j} + rx${m}", "gy${j} * wx${m}")
+                m += 1
+            }
+            j += 1
+        }
+    } else {
+        kv_ln(mut b, "    let iy: u32 = static_cast<u32>((static_cast<u64>(oy) * static_cast<u64>(params.ih)) / static_cast<u64>(params.oh))")
+        kv_ln(mut b, "    let ix: u32 = static_cast<u32>((static_cast<u64>(ox) * static_cast<u64>(params.iw)) / static_cast<u64>(params.ow))")
+        kv_ln(mut b, "    let sy_i: u32 = if iy < params.ih { iy } else { params.ih - 1u }")
+        kv_ln(mut b, "    let sx_i: u32 = if ix < params.iw { ix } else { params.iw - 1u }")
+        kv_call_atomic_add_f32(mut b, entry, "    ", "dx", "base + sy_i * params.iw + sx_i", "gv")
+    }
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 3, 6, false)
+}
+
+// ---------------------------------------------------------------------------
+// 14-16. GridSample2d (Nearest/Bilinear/Bicubic x Zeros/Border/Reflection)
+// ---------------------------------------------------------------------------
+
+priv fn kv_emit_gs_helpers(
+    mut b: std.text.Builder,
+    entry: str,
+    mode: u32,
+    padding: u32,
+    align_corners: bool,
+    with_deriv: bool,
+) {
+    kv_emit_float_check_helpers(mut b, entry, true)
+    if mode == 2 {
+        kv_emit_keys_cubic_helpers(mut b, entry, with_deriv)
+        if padding == 1 {
+            kv_emit_clamp_i32_helper(mut b, entry)
+        } else if padding == 2 {
+            kv_emit_reflect_i32_helper(mut b, entry, align_corners)
+        }
+    }
+}
+
+// Emits `s_<ax>: f32`, `ds_<ax>: f32`, and `in_rng_<ax>: bool` matching PyTorch
+// `GridSamplerUtils.h` / `GridSampler.cu` semantics. Assumes `coord` is not NaN.
+priv fn kv_emit_gs_axis(
+    mut b: std.text.Builder,
+    entry: str,
+    ax: str,
+    mode: u32,
+    padding: u32,
+    align_corners: bool,
+    coord: str,
+    size: str,
+    need_grad: bool,
+) {
+    if align_corners {
+        b.push_str("    let sc_")
+        b.push_str(ax)
+        b.push_str(": f32 = if ")
+        b.push_str(size)
+        b.push_str(" > 1u { static_cast<f32>(")
+        b.push_str(size)
+        kv_ln(mut b, " - 1u) } else { 0.0 }")
+        b.push_str("    let u_")
+        b.push_str(ax)
+        b.push_str(": f32 = if ")
+        b.push_str(size)
+        b.push_str(" > 1u { ((")
+        b.push_str(coord)
+        b.push_str(" + 1.0) * 0.5) * sc_")
+        b.push_str(ax)
+        kv_ln(mut b, " } else { 0.0 }")
+        if need_grad {
+            b.push_str("    let du_")
+            b.push_str(ax)
+            b.push_str(": f32 = if ")
+            b.push_str(size)
+            b.push_str(" > 1u { 0.5 * sc_")
+            b.push_str(ax)
+            kv_ln(mut b, " } else { 0.0 }")
+        }
+    } else {
+        b.push_str("    let sc_")
+        b.push_str(ax)
+        b.push_str(": f32 = static_cast<f32>(")
+        b.push_str(size)
+        kv_ln(mut b, ")")
+        b.push_str("    let u_")
+        b.push_str(ax)
+        b.push_str(": f32 = ((")
+        b.push_str(coord)
+        b.push_str(" + 1.0) * sc_")
+        b.push_str(ax)
+        kv_ln(mut b, " - 1.0) * 0.5")
+        if need_grad {
+            b.push_str("    let du_")
+            b.push_str(ax)
+            b.push_str(": f32 = 0.5 * sc_")
+            b.push_str(ax)
+            b.push_str("\n")
+        }
+    }
+    b.push_str("    let s_")
+    b.push_str(ax)
+    kv_ln(mut b, ": f32 = 0.0")
+    if need_grad {
+        b.push_str("    let ds_")
+        b.push_str(ax)
+        kv_ln(mut b, ": f32 = 0.0")
+    }
+    b.push_str("    let in_rng_")
+    b.push_str(ax)
+    kv_ln(mut b, ": bool = true")
+    if mode == 2 {
+        // PyTorch Bicubic unnormalizes first, then applies padding per integer tap.
+        if padding == 1 {
+            b.push_str("    let hi_")
+            b.push_str(ax)
+            b.push_str(": f32 = static_cast<f32>(")
+            b.push_str(size)
+            kv_ln(mut b, ") + 4.0")
+            b.push_str("    if _kv_is_nan_")
+            b.push_str(entry)
+            b.push_str("(u_")
+            b.push_str(ax)
+            kv_ln(mut b, ") {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            kv_ln(mut b, " = 0.0")
+            b.push_str("    } else if _kv_is_nonfinite_")
+            b.push_str(entry)
+            b.push_str("(u_")
+            b.push_str(ax)
+            kv_ln(mut b, ") {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            b.push_str(" = if (as_type<u32>(u_")
+            b.push_str(ax)
+            b.push_str(") & 0x80000000u) != 0u { -4.0 } else { hi_")
+            b.push_str(ax)
+            kv_ln(mut b, " }")
+            b.push_str("    } else if u_")
+            b.push_str(ax)
+            kv_ln(mut b, " < -4.0 {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            kv_ln(mut b, " = -4.0")
+            b.push_str("    } else if u_")
+            b.push_str(ax)
+            b.push_str(" > hi_")
+            b.push_str(ax)
+            kv_ln(mut b, " {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            b.push_str(" = hi_")
+            b.push_str(ax)
+            b.push_str("\n")
+            kv_ln(mut b, "    } else {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            b.push_str(" = u_")
+            b.push_str(ax)
+            b.push_str("\n")
+            if need_grad {
+                b.push_str("        ds_")
+                b.push_str(ax)
+                b.push_str(" = du_")
+                b.push_str(ax)
+                b.push_str("\n")
+            }
+            kv_ln(mut b, "    }")
+        } else if padding == 2 {
+            b.push_str("    if !_kv_is_nonfinite_")
+            b.push_str(entry)
+            b.push_str("(u_")
+            b.push_str(ax)
+            b.push_str(") && fabs(u_")
+            b.push_str(ax)
+            kv_ln(mut b, ") < 2147483392.0 {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            b.push_str(" = u_")
+            b.push_str(ax)
+            b.push_str("\n")
+            if need_grad {
+                b.push_str("        ds_")
+                b.push_str(ax)
+                b.push_str(" = du_")
+                b.push_str(ax)
+                b.push_str("\n")
+            }
+            kv_ln(mut b, "    }")
+        } else {
+            b.push_str("    in_rng_")
+            b.push_str(ax)
+            b.push_str(" = !_kv_is_nonfinite_")
+            b.push_str(entry)
+            b.push_str("(u_")
+            b.push_str(ax)
+            b.push_str(") && u_")
+            b.push_str(ax)
+            b.push_str(" >= -4.0 && u_")
+            b.push_str(ax)
+            b.push_str(" <= static_cast<f32>(")
+            b.push_str(size)
+            kv_ln(mut b, ") + 4.0")
+            b.push_str("    if in_rng_")
+            b.push_str(ax)
+            kv_ln(mut b, " {")
+            b.push_str("        s_")
+            b.push_str(ax)
+            b.push_str(" = u_")
+            b.push_str(ax)
+            b.push_str("\n")
+            if need_grad {
+                b.push_str("        ds_")
+                b.push_str(ax)
+                b.push_str(" = du_")
+                b.push_str(ax)
+                b.push_str("\n")
+            }
+            kv_ln(mut b, "    }")
+        }
+    } else if padding == 1 {
+        // Border.
+        b.push_str("    let max_")
+        b.push_str(ax)
+        b.push_str(": f32 = static_cast<f32>(")
+        b.push_str(size)
+        kv_ln(mut b, " - 1u)")
+        b.push_str("    if _kv_is_nan_")
+        b.push_str(entry)
+        b.push_str("(u_")
+        b.push_str(ax)
+        kv_ln(mut b, ") {")
+        b.push_str("        s_")
+        b.push_str(ax)
+        kv_ln(mut b, " = 0.0")
+        b.push_str("    } else if _kv_is_nonfinite_")
+        b.push_str(entry)
+        b.push_str("(u_")
+        b.push_str(ax)
+        kv_ln(mut b, ") {")
+        b.push_str("        s_")
+        b.push_str(ax)
+        b.push_str(" = if (as_type<u32>(u_")
+        b.push_str(ax)
+        b.push_str(") & 0x80000000u) != 0u { 0.0 } else { max_")
+        b.push_str(ax)
+        kv_ln(mut b, " }")
+        b.push_str("    } else if u_")
+        b.push_str(ax)
+        kv_ln(mut b, " <= 0.0 {")
+        b.push_str("        s_")
+        b.push_str(ax)
+        kv_ln(mut b, " = 0.0")
+        b.push_str("    } else if u_")
+        b.push_str(ax)
+        b.push_str(" >= max_")
+        b.push_str(ax)
+        kv_ln(mut b, " {")
+        b.push_str("        s_")
+        b.push_str(ax)
+        b.push_str(" = max_")
+        b.push_str(ax)
+        b.push_str("\n")
+        kv_ln(mut b, "    } else {")
+        b.push_str("        s_")
+        b.push_str(ax)
+        b.push_str(" = u_")
+        b.push_str(ax)
+        b.push_str("\n")
+        if need_grad {
+            b.push_str("        ds_")
+            b.push_str(ax)
+            b.push_str(" = du_")
+            b.push_str(ax)
+            b.push_str("\n")
+        }
+        kv_ln(mut b, "    }")
+    } else if padding == 2 {
+        // Reflection (then clip to [0, size - 1]).
+        let min_lit: str = if align_corners { "0.0" } else { "-0.5" }
+        b.push_str("    let min_")
+        b.push_str(ax)
+        b.push_str(": f32 = ")
+        kv_ln(mut b, min_lit)
+        b.push_str("    let span_")
+        b.push_str(ax)
+        if align_corners {
+            b.push_str(": f32 = static_cast<f32>(")
+            b.push_str(size)
+            kv_ln(mut b, " - 1u)")
+        } else {
+            b.push_str(": f32 = static_cast<f32>(")
+            b.push_str(size)
+            kv_ln(mut b, ")")
+        }
+        b.push_str("    if span_")
+        b.push_str(ax)
+        b.push_str(" > 0.0 && !_kv_is_nonfinite_")
+        b.push_str(entry)
+        b.push_str("(u_")
+        b.push_str(ax)
+        kv_ln(mut b, ") {")
+        b.push_str("        let diff_")
+        b.push_str(ax)
+        b.push_str(": f32 = u_")
+        b.push_str(ax)
+        b.push_str(" - min_")
+        b.push_str(ax)
+        b.push_str("\n")
+        if need_grad {
+            b.push_str("        let sgn_")
+            b.push_str(ax)
+            kv_ln(mut b, ": f32 = 1.0")
+        }
+        b.push_str("        let mag_")
+        b.push_str(ax)
+        b.push_str(": f32 = diff_")
+        b.push_str(ax)
+        b.push_str("\n")
+        b.push_str("        if diff_")
+        b.push_str(ax)
+        kv_ln(mut b, " < 0.0 {")
+        b.push_str("            mag_")
+        b.push_str(ax)
+        b.push_str(" = -diff_")
+        b.push_str(ax)
+        b.push_str("\n")
+        if need_grad {
+            b.push_str("            sgn_")
+            b.push_str(ax)
+            kv_ln(mut b, " = -1.0")
+        }
+        kv_ln(mut b, "        }")
+        b.push_str("        let q_")
+        b.push_str(ax)
+        b.push_str(": f32 = mag_")
+        b.push_str(ax)
+        b.push_str(" / span_")
+        b.push_str(ax)
+        b.push_str("\n")
+        b.push_str("        if q_")
+        b.push_str(ax)
+        kv_ln(mut b, " < 16777216.0 {")
+        b.push_str("            let fl_")
+        b.push_str(ax)
+        b.push_str(": f32 = floor(q_")
+        b.push_str(ax)
+        kv_ln(mut b, ")")
+        b.push_str("            let ex_")
+        b.push_str(ax)
+        b.push_str(": f32 = mag_")
+        b.push_str(ax)
+        b.push_str(" - fl_")
+        b.push_str(ax)
+        b.push_str(" * span_")
+        b.push_str(ax)
+        b.push_str("\n")
+        b.push_str("            if ex_")
+        b.push_str(ax)
+        b.push_str(" < 0.0 { ex_")
+        b.push_str(ax)
+        kv_ln(mut b, " = 0.0 }")
+        b.push_str("            if ex_")
+        b.push_str(ax)
+        b.push_str(" > span_")
+        b.push_str(ax)
+        b.push_str(" { ex_")
+        b.push_str(ax)
+        b.push_str(" = span_")
+        b.push_str(ax)
+        kv_ln(mut b, " }")
+        b.push_str("            if (static_cast<u32>(fl_")
+        b.push_str(ax)
+        kv_ln(mut b, ") & 1u) != 0u {")
+        b.push_str("                s_")
+        b.push_str(ax)
+        b.push_str(" = span_")
+        b.push_str(ax)
+        b.push_str(" - ex_")
+        b.push_str(ax)
+        b.push_str(" + min_")
+        b.push_str(ax)
+        b.push_str("\n")
+        if need_grad {
+            b.push_str("                sgn_")
+            b.push_str(ax)
+            b.push_str(" = -sgn_")
+            b.push_str(ax)
+            b.push_str("\n")
+        }
+        kv_ln(mut b, "            } else {")
+        b.push_str("                s_")
+        b.push_str(ax)
+        b.push_str(" = ex_")
+        b.push_str(ax)
+        b.push_str(" + min_")
+        b.push_str(ax)
+        b.push_str("\n")
+        kv_ln(mut b, "            }")
+        b.push_str("            let max_")
+        b.push_str(ax)
+        b.push_str(": f32 = static_cast<f32>(")
+        b.push_str(size)
+        kv_ln(mut b, " - 1u)")
+        b.push_str("            if s_")
+        b.push_str(ax)
+        kv_ln(mut b, " <= 0.0 {")
+        b.push_str("                s_")
+        b.push_str(ax)
+        kv_ln(mut b, " = 0.0")
+        b.push_str("            } else if s_")
+        b.push_str(ax)
+        b.push_str(" >= max_")
+        b.push_str(ax)
+        kv_ln(mut b, " {")
+        b.push_str("                s_")
+        b.push_str(ax)
+        b.push_str(" = max_")
+        b.push_str(ax)
+        b.push_str("\n")
+        if need_grad {
+            kv_ln(mut b, "            } else {")
+            b.push_str("                ds_")
+            b.push_str(ax)
+            b.push_str(" = du_")
+            b.push_str(ax)
+            b.push_str(" * sgn_")
+            b.push_str(ax)
+            b.push_str("\n")
+            kv_ln(mut b, "            }")
+        } else {
+            kv_ln(mut b, "            }")
+        }
+        kv_ln(mut b, "        }")
+        kv_ln(mut b, "    }")
+    } else {
+        // Zeros.
+        b.push_str("    in_rng_")
+        b.push_str(ax)
+        b.push_str(" = !_kv_is_nonfinite_")
+        b.push_str(entry)
+        b.push_str("(u_")
+        b.push_str(ax)
+        b.push_str(") && u_")
+        b.push_str(ax)
+        b.push_str(" >= -2.0 && u_")
+        b.push_str(ax)
+        b.push_str(" <= static_cast<f32>(")
+        b.push_str(size)
+        kv_ln(mut b, ") + 2.0")
+        b.push_str("    if in_rng_")
+        b.push_str(ax)
+        kv_ln(mut b, " {")
+        b.push_str("        s_")
+        b.push_str(ax)
+        b.push_str(" = u_")
+        b.push_str(ax)
+        b.push_str("\n")
+        if need_grad {
+            b.push_str("        ds_")
+            b.push_str(ax)
+            b.push_str(" = du_")
+            b.push_str(ax)
+            b.push_str("\n")
+        }
+        kv_ln(mut b, "    }")
+    }
+}
+
+priv fn kv_emit_gs_bicubic_taps(
+    mut b: std.text.Builder,
+    entry: str,
+    padding: u32,
+    with_deriv: bool,
+) {
+    kv_ln(mut b, "    let xf: f32 = floor(s_x)")
+    kv_ln(mut b, "    let tx: f32 = s_x - xf")
+    kv_ln(mut b, "    let ix0: i32 = static_cast<i32>(xf)")
+    kv_ln(mut b, "    let yf: f32 = floor(s_y)")
+    kv_ln(mut b, "    let ty: f32 = s_y - yf")
+    kv_ln(mut b, "    let iy0: i32 = static_cast<i32>(yf)")
+    kv_emit_cubic_weights(mut b, entry, "    ", "wx", "tx", with_deriv)
+    kv_emit_cubic_weights(mut b, entry, "    ", "wy", "ty", with_deriv)
+    let k: u32 = 0
+    while k < 4 {
+        let off_s: str = kv_cubic_tap_off(k)
+        if padding == 1 {
+            b.push_str("    let rx")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = _kv_clamp_u_")
+            b.push_str(entry)
+            b.push_str("(ix0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.iw)")
+            b.push_str("    let vx")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ": bool = true")
+            b.push_str("    let ry")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = _kv_clamp_u_")
+            b.push_str(entry)
+            b.push_str("(iy0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.ih)")
+            b.push_str("    let vy")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ": bool = true")
+        } else if padding == 2 {
+            b.push_str("    let rx")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = _kv_reflect_u_")
+            b.push_str(entry)
+            b.push_str("(ix0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.iw)")
+            b.push_str("    let vx")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ": bool = true")
+            b.push_str("    let ry")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = _kv_reflect_u_")
+            b.push_str(entry)
+            b.push_str("(iy0")
+            b.push_str(off_s)
+            kv_ln(mut b, ", params.ih)")
+            b.push_str("    let vy")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ": bool = true")
+        } else {
+            b.push_str("    let px")
+            kv_u32(mut b, k)
+            b.push_str(": i32 = ix0")
+            kv_ln(mut b, off_s)
+            b.push_str("    let vx")
+            kv_u32(mut b, k)
+            b.push_str(": bool = in_rng_x && px")
+            kv_u32(mut b, k)
+            b.push_str(" >= 0 && static_cast<u32>(px")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ") < params.iw")
+            b.push_str("    let rx")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = if vx")
+            kv_u32(mut b, k)
+            b.push_str(" { static_cast<u32>(px")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ") } else { 0u }")
+            b.push_str("    let py")
+            kv_u32(mut b, k)
+            b.push_str(": i32 = iy0")
+            kv_ln(mut b, off_s)
+            b.push_str("    let vy")
+            kv_u32(mut b, k)
+            b.push_str(": bool = in_rng_y && py")
+            kv_u32(mut b, k)
+            b.push_str(" >= 0 && static_cast<u32>(py")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ") < params.ih")
+            b.push_str("    let ry")
+            kv_u32(mut b, k)
+            b.push_str(": u32 = if vy")
+            kv_u32(mut b, k)
+            b.push_str(" { static_cast<u32>(py")
+            kv_u32(mut b, k)
+            kv_ln(mut b, ") } else { 0u }")
+        }
+        k += 1
+    }
+}
+
+/// Emits an NCHW `GridSample2d` forward kernel matching PyTorch `F.grid_sample`.
+///
+/// - `mode`: `0 = Nearest`, `1 = Bilinear`, `2 = Bicubic` (Keys `a = -0.75`).
+/// - `padding`: `0 = Zeros`, `1 = Border`, `2 = Reflection`.
+/// - `grid` layout: `[N, Oh, Ow, 2]` with `(x, y)` normalized coordinates in `[-1, 1]`.
+///
+/// Buffer slots: `0: x: Device<f32>`, `1: grid: Device<f32>`, `2: mut out: Device<f32>`,
+/// `3: params: Constant<Params>` (`{ n, c, ih, iw, oh, ow }`, 6 `u32` words).
+pub fn emit_grid_sample2d_fwd_kernel(
+    entry: str,
+    mode: u32,
+    padding: u32,
+    align_corners: bool,
+    total_out: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_spatial_params(mut b, entry)
+    kv_emit_gs_helpers(mut b, entry, mode, padding, align_corners, false)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) grid: Device<f32>,")
+    kv_ln(mut b, "    @buffer(2) mut out: Device<f32>,")
+    kv_param_slot(mut b, 3, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.oh == 0u || params.ow == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.oh * params.ow")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    if params.ih == 0u || params.iw == 0u {")
+    kv_ln(mut b, "        out[gid] = 0.0")
+    kv_ln(mut b, "        return")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    let ox: u32 = gid % params.ow")
+    kv_ln(mut b, "    let r1: u32 = gid / params.ow")
+    kv_ln(mut b, "    let oy: u32 = r1 % params.oh")
+    kv_ln(mut b, "    let nc: u32 = r1 / params.oh")
+    kv_ln(mut b, "    let bi: u32 = nc / params.c")
+    kv_ln(mut b, "    let g_off: u32 = ((bi * params.oh + oy) * params.ow + ox) * 2u")
+    kv_ln(mut b, "    let gx: f32 = grid[g_off]")
+    kv_ln(mut b, "    let gy: f32 = grid[g_off + 1u]")
+    b.push_str("    if _kv_is_nan_")
+    b.push_str(entry)
+    b.push_str("(gx) || _kv_is_nan_")
+    b.push_str(entry)
+    kv_ln(mut b, "(gy) {")
+    kv_ln(mut b, "        out[gid] = 0.0")
+    kv_ln(mut b, "        return")
+    kv_ln(mut b, "    }")
+    kv_emit_gs_axis(mut b, entry, "x", mode, padding, align_corners, "gx", "params.iw", false)
+    kv_emit_gs_axis(mut b, entry, "y", mode, padding, align_corners, "gy", "params.ih", false)
+    kv_ln(mut b, "    let base: u32 = nc * params.ih * params.iw")
+    if mode == 1 {
+        kv_ln(mut b, "    let xf: f32 = floor(s_x)")
+        kv_ln(mut b, "    let yf: f32 = floor(s_y)")
+        kv_ln(mut b, "    let ix0: i32 = static_cast<i32>(xf)")
+        kv_ln(mut b, "    let iy0: i32 = static_cast<i32>(yf)")
+        kv_ln(mut b, "    let ix1: i32 = ix0 + 1")
+        kv_ln(mut b, "    let iy1: i32 = iy0 + 1")
+        kv_ln(mut b, "    let tx: f32 = s_x - xf")
+        kv_ln(mut b, "    let ty: f32 = s_y - yf")
+        kv_ln(mut b, "    let vx0: bool = in_rng_x && ix0 >= 0 && static_cast<u32>(ix0) < params.iw")
+        kv_ln(mut b, "    let vx1: bool = in_rng_x && ix1 >= 0 && static_cast<u32>(ix1) < params.iw")
+        kv_ln(mut b, "    let vy0: bool = in_rng_y && iy0 >= 0 && static_cast<u32>(iy0) < params.ih")
+        kv_ln(mut b, "    let vy1: bool = in_rng_y && iy1 >= 0 && static_cast<u32>(iy1) < params.ih")
+        kv_ln(mut b, "    let ux0: u32 = if vx0 { static_cast<u32>(ix0) } else { 0u }")
+        kv_ln(mut b, "    let ux1: u32 = if vx1 { static_cast<u32>(ix1) } else { 0u }")
+        kv_ln(mut b, "    let uy0: u32 = if vy0 { static_cast<u32>(iy0) } else { 0u }")
+        kv_ln(mut b, "    let uy1: u32 = if vy1 { static_cast<u32>(iy1) } else { 0u }")
+        kv_ln(mut b, "    let acc: f32 = 0.0")
+        kv_ln(mut b, "    if vy0 && vx0 { acc = fma(x[base + uy0 * params.iw + ux0], (1.0 - tx) * (1.0 - ty), acc) }")
+        kv_ln(mut b, "    if vy0 && vx1 { acc = fma(x[base + uy0 * params.iw + ux1], tx * (1.0 - ty), acc) }")
+        kv_ln(mut b, "    if vy1 && vx0 { acc = fma(x[base + uy1 * params.iw + ux0], (1.0 - tx) * ty, acc) }")
+        kv_ln(mut b, "    if vy1 && vx1 { acc = fma(x[base + uy1 * params.iw + ux1], tx * ty, acc) }")
+        kv_ln(mut b, "    out[gid] = acc")
+    } else if mode == 2 {
+        kv_emit_gs_bicubic_taps(mut b, entry, padding, false)
+        kv_ln(mut b, "    let acc: f32 = 0.0")
+        let j: u32 = 0
+        while j < 4 {
+            b.push_str("    if vy")
+            kv_u32(mut b, j)
+            kv_ln(mut b, " {")
+            b.push_str("        let row_")
+            kv_u32(mut b, j)
+            b.push_str(": u32 = base + ry")
+            kv_u32(mut b, j)
+            kv_ln(mut b, " * params.iw")
+            b.push_str("        let rsum_")
+            kv_u32(mut b, j)
+            kv_ln(mut b, ": f32 = 0.0")
+            let m: u32 = 0
+            while m < 4 {
+                b.push_str("        if vx")
+                kv_u32(mut b, m)
+                b.push_str(" { rsum_")
+                kv_u32(mut b, j)
+                b.push_str(" = fma(x[row_")
+                kv_u32(mut b, j)
+                b.push_str(" + rx")
+                kv_u32(mut b, m)
+                b.push_str("], wx")
+                kv_u32(mut b, m)
+                b.push_str(", rsum_")
+                kv_u32(mut b, j)
+                kv_ln(mut b, ") }")
+                m += 1
+            }
+            b.push_str("        acc = fma(rsum_")
+            kv_u32(mut b, j)
+            b.push_str(", wy")
+            kv_u32(mut b, j)
+            kv_ln(mut b, ", acc)")
+            kv_ln(mut b, "    }")
+            j += 1
+        }
+        kv_ln(mut b, "    out[gid] = acc")
+    } else {
+        // Nearest (round-to-nearest-even via `rint`, matching PyTorch `nearbyint`).
+        kv_ln(mut b, "    let ixn: i32 = static_cast<i32>(rint(s_x))")
+        kv_ln(mut b, "    let iyn: i32 = static_cast<i32>(rint(s_y))")
+        kv_ln(mut b, "    if in_rng_x && in_rng_y && ixn >= 0 && iyn >= 0 && static_cast<u32>(ixn) < params.iw && static_cast<u32>(iyn) < params.ih {")
+        kv_ln(mut b, "        out[gid] = x[base + static_cast<u32>(iyn) * params.iw + static_cast<u32>(ixn)]")
+        kv_ln(mut b, "    } else {")
+        kv_ln(mut b, "        out[gid] = 0.0")
+        kv_ln(mut b, "    }")
+    }
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 4, 6, false)
+}
+
+/// Emits an NCHW `GridSample2d` backward input-gradient (`dX`) kernel using one thread
+/// per `(n, c, oy, ox)` (`total_out = n * c * oh * ow`) and NaN-safe CAS scatter-add
+/// into `dx`.
+///
+/// **IMPORTANT:** Callers (`codegen`) MUST set `zero_outputs_before = true` on `dx`
+/// before dispatching this kernel.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: grid: Device<f32>`,
+/// `2: mut dx: Device<Atomic<u32>>`, `3: params: Constant<Params>`
+/// (`{ n, c, ih, iw, oh, ow }`, 6 `u32` words).
+pub fn emit_grid_sample2d_bwd_dx_kernel(
+    entry: str,
+    mode: u32,
+    padding: u32,
+    align_corners: bool,
+    total_out: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_spatial_params(mut b, entry)
+    kv_emit_atomic_add_f32(mut b, entry)
+    kv_emit_gs_helpers(mut b, entry, mode, padding, align_corners, false)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) grid: Device<f32>,")
+    kv_ln(mut b, "    @buffer(2) mut dx: Device<Atomic<u32>>,")
+    kv_param_slot(mut b, 3, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.ih == 0u || params.iw == 0u || params.oh == 0u || params.ow == 0u || params.c == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.c * params.oh * params.ow")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let gv: f32 = dy[gid]")
+    kv_ln(mut b, "    if (as_type<u32>(gv) & 0x7FFFFFFFu) == 0u { return }")
+    kv_ln(mut b, "    let ox: u32 = gid % params.ow")
+    kv_ln(mut b, "    let r1: u32 = gid / params.ow")
+    kv_ln(mut b, "    let oy: u32 = r1 % params.oh")
+    kv_ln(mut b, "    let nc: u32 = r1 / params.oh")
+    kv_ln(mut b, "    let bi: u32 = nc / params.c")
+    kv_ln(mut b, "    let g_off: u32 = ((bi * params.oh + oy) * params.ow + ox) * 2u")
+    kv_ln(mut b, "    let gx: f32 = grid[g_off]")
+    kv_ln(mut b, "    let gy: f32 = grid[g_off + 1u]")
+    b.push_str("    if _kv_is_nan_")
+    b.push_str(entry)
+    b.push_str("(gx) || _kv_is_nan_")
+    b.push_str(entry)
+    kv_ln(mut b, "(gy) { return }")
+    kv_emit_gs_axis(mut b, entry, "x", mode, padding, align_corners, "gx", "params.iw", false)
+    kv_emit_gs_axis(mut b, entry, "y", mode, padding, align_corners, "gy", "params.ih", false)
+    kv_ln(mut b, "    let base: u32 = nc * params.ih * params.iw")
+    if mode == 1 {
+        kv_ln(mut b, "    let xf: f32 = floor(s_x)")
+        kv_ln(mut b, "    let yf: f32 = floor(s_y)")
+        kv_ln(mut b, "    let ix0: i32 = static_cast<i32>(xf)")
+        kv_ln(mut b, "    let iy0: i32 = static_cast<i32>(yf)")
+        kv_ln(mut b, "    let ix1: i32 = ix0 + 1")
+        kv_ln(mut b, "    let iy1: i32 = iy0 + 1")
+        kv_ln(mut b, "    let tx: f32 = s_x - xf")
+        kv_ln(mut b, "    let ty: f32 = s_y - yf")
+        kv_ln(mut b, "    let vx0: bool = in_rng_x && ix0 >= 0 && static_cast<u32>(ix0) < params.iw")
+        kv_ln(mut b, "    let vx1: bool = in_rng_x && ix1 >= 0 && static_cast<u32>(ix1) < params.iw")
+        kv_ln(mut b, "    let vy0: bool = in_rng_y && iy0 >= 0 && static_cast<u32>(iy0) < params.ih")
+        kv_ln(mut b, "    let vy1: bool = in_rng_y && iy1 >= 0 && static_cast<u32>(iy1) < params.ih")
+        kv_ln(mut b, "    let ux0: u32 = if vx0 { static_cast<u32>(ix0) } else { 0u }")
+        kv_ln(mut b, "    let ux1: u32 = if vx1 { static_cast<u32>(ix1) } else { 0u }")
+        kv_ln(mut b, "    let uy0: u32 = if vy0 { static_cast<u32>(iy0) } else { 0u }")
+        kv_ln(mut b, "    let uy1: u32 = if vy1 { static_cast<u32>(iy1) } else { 0u }")
+        kv_ln(mut b, "    if vy0 && vx0 {")
+        kv_call_atomic_add_f32(mut b, entry, "        ", "dx", "base + uy0 * params.iw + ux0", "gv * (1.0 - tx) * (1.0 - ty)")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    if vy0 && vx1 {")
+        kv_call_atomic_add_f32(mut b, entry, "        ", "dx", "base + uy0 * params.iw + ux1", "gv * tx * (1.0 - ty)")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    if vy1 && vx0 {")
+        kv_call_atomic_add_f32(mut b, entry, "        ", "dx", "base + uy1 * params.iw + ux0", "gv * (1.0 - tx) * ty")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    if vy1 && vx1 {")
+        kv_call_atomic_add_f32(mut b, entry, "        ", "dx", "base + uy1 * params.iw + ux1", "gv * tx * ty")
+        kv_ln(mut b, "    }")
+    } else if mode == 2 {
+        kv_emit_gs_bicubic_taps(mut b, entry, padding, false)
+        let j: u32 = 0
+        while j < 4 {
+            b.push_str("    if vy")
+            kv_u32(mut b, j)
+            kv_ln(mut b, " {")
+            b.push_str("        let row_")
+            kv_u32(mut b, j)
+            b.push_str(": u32 = base + ry")
+            kv_u32(mut b, j)
+            kv_ln(mut b, " * params.iw")
+            b.push_str("        let gy_")
+            kv_u32(mut b, j)
+            b.push_str(": f32 = gv * wy")
+            kv_u32(mut b, j)
+            b.push_str("\n")
+            let m: u32 = 0
+            while m < 4 {
+                b.push_str("        if vx")
+                kv_u32(mut b, m)
+                kv_ln(mut b, " {")
+                kv_call_atomic_add_f32(mut b, entry, "            ", "dx", "row_${j} + rx${m}", "gy_${j} * wx${m}")
+                kv_ln(mut b, "        }")
+                m += 1
+            }
+            kv_ln(mut b, "    }")
+            j += 1
+        }
+    } else {
+        kv_ln(mut b, "    let ixn: i32 = static_cast<i32>(rint(s_x))")
+        kv_ln(mut b, "    let iyn: i32 = static_cast<i32>(rint(s_y))")
+        kv_ln(mut b, "    if in_rng_x && in_rng_y && ixn >= 0 && iyn >= 0 && static_cast<u32>(ixn) < params.iw && static_cast<u32>(iyn) < params.ih {")
+        kv_call_atomic_add_f32(mut b, entry, "        ", "dx", "base + static_cast<u32>(iyn) * params.iw + static_cast<u32>(ixn)", "gv")
+        kv_ln(mut b, "    }")
+    }
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 4, 6, false)
+}
+
+/// Emits a deterministic NCHW `GridSample2d` backward grid-gradient (`dgrid`) kernel
+/// (no atomics): one thread per `(n, oy, ox)` (`total_grid = n * oh * ow`).
+///
+/// Accumulates `(dgx, dgy)` across channels `0..c`, including exact unnormalize
+/// derivatives, `Border`/`Reflection` sign and zeroing, and Keys cubic derivatives
+/// for `Bicubic` (`0.0` for `Nearest`).
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: x: Device<f32>`, `2: grid: Device<f32>`,
+/// `3: mut dgrid: Device<f32>`, `4: params: Constant<Params>`
+/// (`{ n, c, ih, iw, oh, ow }`, 6 `u32` words).
+pub fn emit_grid_sample2d_bwd_dgrid_kernel(
+    entry: str,
+    mode: u32,
+    padding: u32,
+    align_corners: bool,
+    total_grid: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_emit_spatial_params(mut b, entry)
+    if mode == 1 || mode == 2 {
+        kv_emit_gs_helpers(mut b, entry, mode, padding, align_corners, mode == 2)
+    }
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(2) grid: Device<f32>,")
+    kv_ln(mut b, "    @buffer(3) mut dgrid: Device<f32>,")
+    kv_param_slot(mut b, 4, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.oh == 0u || params.ow == 0u { return }")
+    kv_ln(mut b, "    let total: u32 = params.n * params.oh * params.ow")
+    kv_ln(mut b, "    if gid >= total { return }")
+    kv_ln(mut b, "    let g_off: u32 = gid * 2u")
+    if mode != 1 && mode != 2 {
+        kv_ln(mut b, "    dgrid[g_off] = 0.0")
+        kv_ln(mut b, "    dgrid[g_off + 1u] = 0.0")
+    } else {
+        kv_ln(mut b, "    if params.ih == 0u || params.iw == 0u || params.c == 0u {")
+        kv_ln(mut b, "        dgrid[g_off] = 0.0")
+        kv_ln(mut b, "        dgrid[g_off + 1u] = 0.0")
+        kv_ln(mut b, "        return")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    let gx: f32 = grid[g_off]")
+        kv_ln(mut b, "    let gy: f32 = grid[g_off + 1u]")
+        b.push_str("    if _kv_is_nan_")
+        b.push_str(entry)
+        b.push_str("(gx) || _kv_is_nan_")
+        b.push_str(entry)
+        kv_ln(mut b, "(gy) {")
+        kv_ln(mut b, "        dgrid[g_off] = 0.0")
+        kv_ln(mut b, "        dgrid[g_off + 1u] = 0.0")
+        kv_ln(mut b, "        return")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    let ox: u32 = gid % params.ow")
+        kv_ln(mut b, "    let r1: u32 = gid / params.ow")
+        kv_ln(mut b, "    let oy: u32 = r1 % params.oh")
+        kv_ln(mut b, "    let bi: u32 = r1 / params.oh")
+        kv_emit_gs_axis(mut b, entry, "x", mode, padding, align_corners, "gx", "params.iw", true)
+        kv_emit_gs_axis(mut b, entry, "y", mode, padding, align_corners, "gy", "params.ih", true)
+        kv_ln(mut b, "    let hw_in: u32 = params.ih * params.iw")
+        kv_ln(mut b, "    let hw_out: u32 = params.oh * params.ow")
+        kv_ln(mut b, "    let out_sp: u32 = oy * params.ow + ox")
+        kv_ln(mut b, "    let dgx: f32 = 0.0")
+        kv_ln(mut b, "    let dgy: f32 = 0.0")
+        if mode == 1 {
+            kv_ln(mut b, "    let xf: f32 = floor(s_x)")
+            kv_ln(mut b, "    let yf: f32 = floor(s_y)")
+            kv_ln(mut b, "    let ix0: i32 = static_cast<i32>(xf)")
+            kv_ln(mut b, "    let iy0: i32 = static_cast<i32>(yf)")
+            kv_ln(mut b, "    let ix1: i32 = ix0 + 1")
+            kv_ln(mut b, "    let iy1: i32 = iy0 + 1")
+            kv_ln(mut b, "    let tx: f32 = s_x - xf")
+            kv_ln(mut b, "    let ty: f32 = s_y - yf")
+            kv_ln(mut b, "    let omx: f32 = 1.0 - tx")
+            kv_ln(mut b, "    let omy: f32 = 1.0 - ty")
+            kv_ln(mut b, "    let vx0: bool = in_rng_x && ix0 >= 0 && static_cast<u32>(ix0) < params.iw")
+            kv_ln(mut b, "    let vx1: bool = in_rng_x && ix1 >= 0 && static_cast<u32>(ix1) < params.iw")
+            kv_ln(mut b, "    let vy0: bool = in_rng_y && iy0 >= 0 && static_cast<u32>(iy0) < params.ih")
+            kv_ln(mut b, "    let vy1: bool = in_rng_y && iy1 >= 0 && static_cast<u32>(iy1) < params.ih")
+            kv_ln(mut b, "    let ux0: u32 = if vx0 { static_cast<u32>(ix0) } else { 0u }")
+            kv_ln(mut b, "    let ux1: u32 = if vx1 { static_cast<u32>(ix1) } else { 0u }")
+            kv_ln(mut b, "    let uy0: u32 = if vy0 { static_cast<u32>(iy0) } else { 0u }")
+            kv_ln(mut b, "    let uy1: u32 = if vy1 { static_cast<u32>(iy1) } else { 0u }")
+            kv_ln(mut b, "    let ci: u32 = 0u")
+            kv_ln(mut b, "    while ci < params.c {")
+            kv_ln(mut b, "        let nc: u32 = bi * params.c + ci")
+            kv_ln(mut b, "        let gv: f32 = dy[nc * hw_out + out_sp]")
+            kv_ln(mut b, "        let base: u32 = nc * hw_in")
+            kv_ln(mut b, "        let v_nw: f32 = if vy0 && vx0 { x[base + uy0 * params.iw + ux0] } else { 0.0 }")
+            kv_ln(mut b, "        let v_ne: f32 = if vy0 && vx1 { x[base + uy0 * params.iw + ux1] } else { 0.0 }")
+            kv_ln(mut b, "        let v_sw: f32 = if vy1 && vx0 { x[base + uy1 * params.iw + ux0] } else { 0.0 }")
+            kv_ln(mut b, "        let v_se: f32 = if vy1 && vx1 { x[base + uy1 * params.iw + ux1] } else { 0.0 }")
+            kv_ln(mut b, "        dgx = fma(gv, omy * (v_ne - v_nw) + ty * (v_se - v_sw), dgx)")
+            kv_ln(mut b, "        dgy = fma(gv, omx * (v_sw - v_nw) + tx * (v_se - v_ne), dgy)")
+            kv_ln(mut b, "        ci += 1u")
+            kv_ln(mut b, "    }")
+        } else {
+            kv_emit_gs_bicubic_taps(mut b, entry, padding, true)
+            kv_ln(mut b, "    let ci: u32 = 0u")
+            kv_ln(mut b, "    while ci < params.c {")
+            kv_ln(mut b, "        let nc: u32 = bi * params.c + ci")
+            kv_ln(mut b, "        let gv: f32 = dy[nc * hw_out + out_sp]")
+            kv_ln(mut b, "        let base: u32 = nc * hw_in")
+            kv_ln(mut b, "        let sum_dx: f32 = 0.0")
+            kv_ln(mut b, "        let sum_dy: f32 = 0.0")
+            let j: u32 = 0
+            while j < 4 {
+                b.push_str("        if vy")
+                kv_u32(mut b, j)
+                kv_ln(mut b, " {")
+                b.push_str("            let row_")
+                kv_u32(mut b, j)
+                b.push_str(": u32 = base + ry")
+                kv_u32(mut b, j)
+                kv_ln(mut b, " * params.iw")
+                b.push_str("            let rv_")
+                kv_u32(mut b, j)
+                kv_ln(mut b, ": f32 = 0.0")
+                b.push_str("            let rdx_")
+                kv_u32(mut b, j)
+                kv_ln(mut b, ": f32 = 0.0")
+                let m: u32 = 0
+                while m < 4 {
+                    b.push_str("            if vx")
+                    kv_u32(mut b, m)
+                    kv_ln(mut b, " {")
+                    b.push_str("                let pv: f32 = x[row_")
+                    kv_u32(mut b, j)
+                    b.push_str(" + rx")
+                    kv_u32(mut b, m)
+                    kv_ln(mut b, "]")
+                    b.push_str("                rv_")
+                    kv_u32(mut b, j)
+                    b.push_str(" = fma(pv, wx")
+                    kv_u32(mut b, m)
+                    b.push_str(", rv_")
+                    kv_u32(mut b, j)
+                    kv_ln(mut b, ")")
+                    b.push_str("                rdx_")
+                    kv_u32(mut b, j)
+                    b.push_str(" = fma(pv, dwx")
+                    kv_u32(mut b, m)
+                    b.push_str(", rdx_")
+                    kv_u32(mut b, j)
+                    kv_ln(mut b, ")")
+                    kv_ln(mut b, "            }")
+                    m += 1
+                }
+                b.push_str("            sum_dx = fma(rdx_")
+                kv_u32(mut b, j)
+                b.push_str(", wy")
+                kv_u32(mut b, j)
+                kv_ln(mut b, ", sum_dx)")
+                b.push_str("            sum_dy = fma(rv_")
+                kv_u32(mut b, j)
+                b.push_str(", dwy")
+                kv_u32(mut b, j)
+                kv_ln(mut b, ", sum_dy)")
+                kv_ln(mut b, "        }")
+                j += 1
+            }
+            kv_ln(mut b, "        dgx = fma(gv, sum_dx, dgx)")
+            kv_ln(mut b, "        dgy = fma(gv, sum_dy, dgy)")
+            kv_ln(mut b, "        ci += 1u")
+            kv_ln(mut b, "    }")
+        }
+        kv_ln(mut b, "    dgrid[g_off] = dgx * ds_x")
+        kv_ln(mut b, "    dgrid[g_off + 1u] = dgy * ds_y")
+    }
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_grid, 256), 1, 1, 256, 1, 1, 0, 5, 6, false)
+}
+
+// ---------------------------------------------------------------------------
+// 17. Mixed-radix 2/3/5 Stockham 1D FFT, direct DFT fallback, and RFFT helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `n >= 1` and all prime factors of `n` are in `{2, 3, 5}`.
+pub fn kv_is_smooth_235(n: u32) -> bool {
+    if n == 0 { return false }
+    let v: u32 = n
+    while v % 2 == 0 { v /= 2 }
+    while v % 3 == 0 { v /= 3 }
+    while v % 5 == 0 { v /= 5 }
+    v == 1
+}
+
+priv fn kv_emit_stockham_stage(
+    mut b: std.text.Builder,
+    stage_idx: u32,
+    tg: u32,
+    sub_len: u32,
+    radix: u32,
+    len: u32,
+    src_buf: str,
+    dst_buf: str,
+    inverse: bool,
+) {
+    let rs: u32 = radix * sub_len
+    let q: u32 = len / rs
+    let n_bf: u32 = q * sub_len
+    let sgn_2: str = if inverse { "2.0" } else { "-2.0" }
+
+    b.push_str("    let bi_")
+    kv_u32(mut b, stage_idx)
+    kv_ln(mut b, ": u32 = tid")
+    b.push_str("    while bi_")
+    kv_u32(mut b, stage_idx)
+    b.push_str(" < ")
+    kv_u32(mut b, n_bf)
+    kv_ln(mut b, "u {")
+    if sub_len == 1 {
+        b.push_str("        let p: u32 = bi_")
+        kv_u32(mut b, stage_idx)
+        b.push_str("\n")
+    } else {
+        b.push_str("        let p: u32 = bi_")
+        kv_u32(mut b, stage_idx)
+        b.push_str(" / ")
+        kv_u32(mut b, sub_len)
+        kv_ln(mut b, "u")
+        b.push_str("        let j: u32 = bi_")
+        kv_u32(mut b, stage_idx)
+        b.push_str(" - p * ")
+        kv_u32(mut b, sub_len)
+        kv_ln(mut b, "u")
+    }
+    let m: u32 = 0
+    while m < radix {
+        b.push_str("        let ik")
+        kv_u32(mut b, m)
+        if sub_len == 1 {
+            b.push_str(": u32 = 2u * (p + ")
+            kv_u32(mut b, m * q)
+            kv_ln(mut b, "u)")
+        } else {
+            b.push_str(": u32 = 2u * ((p + ")
+            kv_u32(mut b, m * q)
+            b.push_str("u) * ")
+            kv_u32(mut b, sub_len)
+            kv_ln(mut b, "u + j)")
+        }
+        b.push_str("        let xr")
+        kv_u32(mut b, m)
+        b.push_str(": f32 = ")
+        b.push_str(src_buf)
+        b.push_str("[ik")
+        kv_u32(mut b, m)
+        kv_ln(mut b, "]")
+        b.push_str("        let xi")
+        kv_u32(mut b, m)
+        b.push_str(": f32 = ")
+        b.push_str(src_buf)
+        b.push_str("[ik")
+        kv_u32(mut b, m)
+        kv_ln(mut b, " + 1u]")
+        m += 1
+    }
+    if sub_len > 1 {
+        b.push_str("        let tb: f32 = ")
+        b.push_str(sgn_2)
+        b.push_str(" * static_cast<f32>(j) / ")
+        kv_u32(mut b, rs)
+        kv_ln(mut b, ".0")
+    }
+    kv_ln(mut b, "        let ar0: f32 = xr0")
+    kv_ln(mut b, "        let ai0: f32 = xi0")
+    let tw: u32 = 1
+    while tw < radix {
+        if sub_len == 1 {
+            b.push_str("        let ar")
+            kv_u32(mut b, tw)
+            b.push_str(": f32 = xr")
+            kv_u32(mut b, tw)
+            b.push_str("\n")
+            b.push_str("        let ai")
+            kv_u32(mut b, tw)
+            b.push_str(": f32 = xi")
+            kv_u32(mut b, tw)
+            b.push_str("\n")
+        } else {
+            b.push_str("        let ang")
+            kv_u32(mut b, tw)
+            if tw == 1 {
+                kv_ln(mut b, ": f32 = tb")
+            } else {
+                b.push_str(": f32 = tb * ")
+                kv_u32(mut b, tw)
+                kv_ln(mut b, ".0")
+            }
+            b.push_str("        let wr")
+            kv_u32(mut b, tw)
+            b.push_str(": f32 = cospi(ang")
+            kv_u32(mut b, tw)
+            kv_ln(mut b, ")")
+            b.push_str("        let wi")
+            kv_u32(mut b, tw)
+            b.push_str(": f32 = sinpi(ang")
+            kv_u32(mut b, tw)
+            kv_ln(mut b, ")")
+            b.push_str("        let ar")
+            kv_u32(mut b, tw)
+            b.push_str(": f32 = xr")
+            kv_u32(mut b, tw)
+            b.push_str(" * wr")
+            kv_u32(mut b, tw)
+            b.push_str(" - xi")
+            kv_u32(mut b, tw)
+            b.push_str(" * wi")
+            kv_u32(mut b, tw)
+            b.push_str("\n")
+            b.push_str("        let ai")
+            kv_u32(mut b, tw)
+            b.push_str(": f32 = xr")
+            kv_u32(mut b, tw)
+            b.push_str(" * wi")
+            kv_u32(mut b, tw)
+            b.push_str(" + xi")
+            kv_u32(mut b, tw)
+            b.push_str(" * wr")
+            kv_u32(mut b, tw)
+            b.push_str("\n")
+        }
+        tw += 1
+    }
+    if radix == 2 {
+        kv_ln(mut b, "        let yr0: f32 = ar0 + ar1")
+        kv_ln(mut b, "        let yi0: f32 = ai0 + ai1")
+        kv_ln(mut b, "        let yr1: f32 = ar0 - ar1")
+        kv_ln(mut b, "        let yi1: f32 = ai0 - ai1")
+    } else if radix == 3 {
+        let s3: str = if inverse { "0.8660254037844386" } else { "-0.8660254037844386" }
+        kv_ln(mut b, "        let t1r: f32 = ar1 + ar2")
+        kv_ln(mut b, "        let t1i: f32 = ai1 + ai2")
+        kv_ln(mut b, "        let t2r: f32 = ar1 - ar2")
+        kv_ln(mut b, "        let t2i: f32 = ai1 - ai2")
+        kv_ln(mut b, "        let yr0: f32 = ar0 + t1r")
+        kv_ln(mut b, "        let yi0: f32 = ai0 + t1i")
+        kv_ln(mut b, "        let m1r: f32 = ar0 - 0.5 * t1r")
+        kv_ln(mut b, "        let m1i: f32 = ai0 - 0.5 * t1i")
+        b.push_str("        let n1r: f32 = ")
+        b.push_str(s3)
+        kv_ln(mut b, " * t2r")
+        b.push_str("        let n1i: f32 = ")
+        b.push_str(s3)
+        kv_ln(mut b, " * t2i")
+        kv_ln(mut b, "        let yr1: f32 = m1r - n1i")
+        kv_ln(mut b, "        let yi1: f32 = m1i + n1r")
+        kv_ln(mut b, "        let yr2: f32 = m1r + n1i")
+        kv_ln(mut b, "        let yi2: f32 = m1i - n1r")
+    } else {
+        // Radix 5.
+        let s5a: str = if inverse { "0.9510565162951535" } else { "-0.9510565162951535" }
+        let s5b: str = if inverse { "0.5877852522924731" } else { "-0.5877852522924731" }
+        kv_ln(mut b, "        let t1r: f32 = ar1 + ar4")
+        kv_ln(mut b, "        let t1i: f32 = ai1 + ai4")
+        kv_ln(mut b, "        let t2r: f32 = ar1 - ar4")
+        kv_ln(mut b, "        let t2i: f32 = ai1 - ai4")
+        kv_ln(mut b, "        let t3r: f32 = ar2 + ar3")
+        kv_ln(mut b, "        let t3i: f32 = ai2 + ai3")
+        kv_ln(mut b, "        let t4r: f32 = ar2 - ar3")
+        kv_ln(mut b, "        let t4i: f32 = ai2 - ai3")
+        kv_ln(mut b, "        let yr0: f32 = ar0 + t1r + t3r")
+        kv_ln(mut b, "        let yi0: f32 = ai0 + t1i + t3i")
+        kv_ln(mut b, "        let m1r: f32 = ar0 + 0.30901699437494745 * t1r - 0.8090169943749475 * t3r")
+        kv_ln(mut b, "        let m1i: f32 = ai0 + 0.30901699437494745 * t1i - 0.8090169943749475 * t3i")
+        b.push_str("        let n1r: f32 = ")
+        b.push_str(s5a)
+        b.push_str(" * t2r + ")
+        b.push_str(s5b)
+        kv_ln(mut b, " * t4r")
+        b.push_str("        let n1i: f32 = ")
+        b.push_str(s5a)
+        b.push_str(" * t2i + ")
+        b.push_str(s5b)
+        kv_ln(mut b, " * t4i")
+        kv_ln(mut b, "        let yr1: f32 = m1r - n1i")
+        kv_ln(mut b, "        let yi1: f32 = m1i + n1r")
+        kv_ln(mut b, "        let yr4: f32 = m1r + n1i")
+        kv_ln(mut b, "        let yi4: f32 = m1i - n1r")
+        kv_ln(mut b, "        let m2r: f32 = ar0 - 0.8090169943749475 * t1r + 0.30901699437494745 * t3r")
+        kv_ln(mut b, "        let m2i: f32 = ai0 - 0.8090169943749475 * t1i + 0.30901699437494745 * t3i")
+        b.push_str("        let n2r: f32 = ")
+        b.push_str(s5b)
+        b.push_str(" * t2r - ")
+        b.push_str(s5a)
+        kv_ln(mut b, " * t4r")
+        b.push_str("        let n2i: f32 = ")
+        b.push_str(s5b)
+        b.push_str(" * t2i - ")
+        b.push_str(s5a)
+        kv_ln(mut b, " * t4i")
+        kv_ln(mut b, "        let yr2: f32 = m2r - n2i")
+        kv_ln(mut b, "        let yi2: f32 = m2i + n2r")
+        kv_ln(mut b, "        let yr3: f32 = m2r + n2i")
+        kv_ln(mut b, "        let yi3: f32 = m2i - n2r")
+    }
+    if sub_len == 1 {
+        b.push_str("        let ob: u32 = 2u * (p * ")
+        kv_u32(mut b, rs)
+        kv_ln(mut b, "u)")
+    } else {
+        b.push_str("        let ob: u32 = 2u * (p * ")
+        kv_u32(mut b, rs)
+        kv_ln(mut b, "u + j)")
+    }
+    let a: u32 = 0
+    while a < radix {
+        let doff: u32 = 2 * a * sub_len
+        b.push_str("        ")
+        b.push_str(dst_buf)
+        b.push_str("[ob + ")
+        kv_u32(mut b, doff)
+        b.push_str("u] = yr")
+        kv_u32(mut b, a)
+        b.push_str("\n")
+        b.push_str("        ")
+        b.push_str(dst_buf)
+        b.push_str("[ob + ")
+        kv_u32(mut b, doff + 1)
+        b.push_str("u] = yi")
+        kv_u32(mut b, a)
+        b.push_str("\n")
+        a += 1
+    }
+    b.push_str("        bi_")
+    kv_u32(mut b, stage_idx)
+    b.push_str(" += ")
+    kv_u32(mut b, tg)
+    kv_ln(mut b, "u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    threadgroup_barrier(.Threadgroup)")
+}
+
+/// Emits a general 1D batched strided complex DFT/IDFT kernel on interleaved `[re, im]`
+/// `f32` pairs. Element `(o, k, inn)` sits at float offset `2 * ((o * len + k) * inner + inn)`.
+///
+/// - When `is_tg_stockham && 1 <= len <= 1024 && kv_is_smooth_235(len)`, emits an
+///   in-threadgroup mixed-radix 2/3/5 Stockham autosort FFT (`16 * len <= 16384` bytes
+///   static TG memory, `8` bytes for `len == 1`), one threadgroup per `(o, inn)` line
+///   (`batch_count = outer * inner`, chunked across 2D grid `(min(B, 65535), ceil(B/65535))`).
+/// - Otherwise emits an exact `O(len^2)` direct DFT fallback (one thread per output bin),
+///   so arbitrary lengths and primes are always supported.
+/// - Forward (`inverse = false`) uses `-2*pi`; inverse (`inverse = true`) uses `+2*pi`.
+///   Outputs are multiplied by `as_type<f32>(params.scale_bits)` on store.
+///
+/// Buffer slots: `0: src: Device<f32>`, `1: mut dst: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ outer, len, inner, scale_bits }`, 4 `u32` words).
+pub fn emit_fft1d_complex_kernel(
+    entry: str,
+    len: u32,
+    inverse: bool,
+    is_tg_stockham: bool,
+    batch_count: u32,
+) -> EmittedKernel {
+    let use_tg: bool = is_tg_stockham && len >= 1 && len <= 1024 && kv_is_smooth_235(len)
+    let b = kv_new(entry)
+
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub outer: u32")
+    kv_ln(mut b, "    pub len: u32")
+    kv_ln(mut b, "    pub inner: u32")
+    kv_ln(mut b, "    pub scale_bits: u32")
+    kv_end_params(mut b)
+
+    if use_tg {
+        let tg: u32 = if len <= 128 { 128 } else { 256 }
+        let need_ping: bool = len > 1
+        let tg_bytes: u32 = if need_ping { 16 * len } else { 8 }
+
+        kv_kernel_hdr(mut b, entry, tg)
+        kv_ln(mut b, "    @buffer(0) src: Device<f32>,")
+        kv_ln(mut b, "    @buffer(1) mut dst: Device<f32>,")
+        kv_param_slot(mut b, 2, entry)
+        kv_ln(mut b, "    @threadgroup_position_in_grid tgid: Vec2<u32>,")
+        kv_ln(mut b, "    @thread_index_in_threadgroup tid: u32,")
+        kv_ln(mut b, ") {")
+        kv_ln(mut b, "    let b_line: u32 = tgid.y * 65535u + tgid.x")
+        b.push_str("    if params.inner == 0u || params.len != ")
+        kv_u32(mut b, len)
+        kv_ln(mut b, "u || b_line >= params.outer * params.inner { return }")
+        kv_ln(mut b, "    let o: u32 = b_line / params.inner")
+        kv_ln(mut b, "    let inn: u32 = b_line - o * params.inner")
+        kv_ln(mut b, "    let line_base: u32 = o * params.len * params.inner + inn")
+        b.push_str("    @threadgroup let buf0: [f32; ")
+        kv_u32(mut b, 2 * len)
+        kv_ln(mut b, "]")
+        if need_ping {
+            b.push_str("    @threadgroup let buf1: [f32; ")
+            kv_u32(mut b, 2 * len)
+            kv_ln(mut b, "]")
+        }
+        kv_ln(mut b, "    let li: u32 = tid")
+        b.push_str("    while li < ")
+        kv_u32(mut b, len)
+        kv_ln(mut b, "u {")
+        kv_ln(mut b, "        let soff: u32 = 2u * (line_base + li * params.inner)")
+        kv_ln(mut b, "        buf0[2u * li] = src[soff]")
+        kv_ln(mut b, "        buf0[2u * li + 1u] = src[soff + 1u]")
+        b.push_str("        li += ")
+        kv_u32(mut b, tg)
+        kv_ln(mut b, "u")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    threadgroup_barrier(.Threadgroup)")
+
+        let sub_len: u32 = 1
+        let rem: u32 = len
+        let stage_idx: u32 = 0
+        while rem > 1 {
+            let radix: u32 = if rem % 5 == 0 {
+                5
+            } else if rem % 3 == 0 {
+                3
+            } else {
+                2
+            }
+            let src_buf: str = if (stage_idx & 1) == 0 { "buf0" } else { "buf1" }
+            let dst_buf: str = if (stage_idx & 1) == 0 { "buf1" } else { "buf0" }
+            kv_emit_stockham_stage(mut b, stage_idx, tg, sub_len, radix, len, src_buf, dst_buf, inverse)
+            sub_len *= radix
+            rem /= radix
+            stage_idx += 1
+        }
+        let final_buf: str = if (stage_idx & 1) == 0 { "buf0" } else { "buf1" }
+        kv_ln(mut b, "    let scale: f32 = as_type<f32>(params.scale_bits)")
+        kv_ln(mut b, "    let si: u32 = tid")
+        b.push_str("    while si < ")
+        kv_u32(mut b, len)
+        kv_ln(mut b, "u {")
+        kv_ln(mut b, "        let doff: u32 = 2u * (line_base + si * params.inner)")
+        b.push_str("        dst[doff] = ")
+        b.push_str(final_buf)
+        kv_ln(mut b, "[2u * si] * scale")
+        b.push_str("        dst[doff + 1u] = ")
+        b.push_str(final_buf)
+        kv_ln(mut b, "[2u * si + 1u] * scale")
+        b.push_str("        si += ")
+        kv_u32(mut b, tg)
+        kv_ln(mut b, "u")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "}")
+
+        let (gx, gy) = kv_chunk_2d(batch_count.to_u64())
+        kv_make(entry, move b, 3, 2, gx, gy, 1, tg, 1, 1, tg_bytes, 3, 4, false)
+    } else {
+        let sgn_2: str = if inverse { "2.0" } else { "-2.0" }
+        kv_kernel_hdr(mut b, entry, 256)
+        kv_ln(mut b, "    @buffer(0) src: Device<f32>,")
+        kv_ln(mut b, "    @buffer(1) mut dst: Device<f32>,")
+        kv_param_slot(mut b, 2, entry)
+        kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+        kv_ln(mut b, ") {")
+        kv_ln(mut b, "    if params.len == 0u || params.inner == 0u { return }")
+        kv_ln(mut b, "    let total: u32 = params.outer * params.len * params.inner")
+        kv_ln(mut b, "    if gid >= total { return }")
+        kv_ln(mut b, "    let inn: u32 = gid % params.inner")
+        kv_ln(mut b, "    let r1: u32 = gid / params.inner")
+        kv_ln(mut b, "    let k: u32 = r1 % params.len")
+        kv_ln(mut b, "    let o: u32 = r1 / params.len")
+        kv_ln(mut b, "    let base: u32 = o * params.len * params.inner + inn")
+        kv_ln(mut b, "    let len_f: f32 = static_cast<f32>(params.len)")
+        kv_ln(mut b, "    let acc_r: f32 = 0.0")
+        kv_ln(mut b, "    let acc_i: f32 = 0.0")
+        kv_ln(mut b, "    let km: u32 = 0u")
+        kv_ln(mut b, "    let m: u32 = 0u")
+        kv_ln(mut b, "    while m < params.len {")
+        kv_ln(mut b, "        let soff: u32 = 2u * (base + m * params.inner)")
+        kv_ln(mut b, "        let xr: f32 = src[soff]")
+        kv_ln(mut b, "        let xi: f32 = src[soff + 1u]")
+        b.push_str("        let ang: f32 = ")
+        b.push_str(sgn_2)
+        kv_ln(mut b, " * static_cast<f32>(km) / len_f")
+        kv_ln(mut b, "        let wr: f32 = cospi(ang)")
+        kv_ln(mut b, "        let wi: f32 = sinpi(ang)")
+        kv_ln(mut b, "        acc_r += xr * wr - xi * wi")
+        kv_ln(mut b, "        acc_i += xr * wi + xi * wr")
+        kv_ln(mut b, "        km += k")
+        kv_ln(mut b, "        if km >= params.len { km -= params.len }")
+        kv_ln(mut b, "        m += 1u")
+        kv_ln(mut b, "    }")
+        kv_ln(mut b, "    let scale: f32 = as_type<f32>(params.scale_bits)")
+        kv_ln(mut b, "    let doff: u32 = 2u * gid")
+        kv_ln(mut b, "    dst[doff] = acc_r * scale")
+        kv_ln(mut b, "    dst[doff + 1u] = acc_i * scale")
+        kv_ln(mut b, "}")
+
+        let total_u64: u64 = batch_count.to_u64() * len.to_u64()
+        let gx: u32 = kv_ceil_div_u64(total_u64, 256).to_u32()
+        kv_make(entry, move b, 3, 2, gx, 1, 1, 256, 1, 1, 0, 3, 4, false)
+    }
+}
+
+/// Packs a real `f32` buffer into interleaved complex pairs:
+/// `dst[2 * i] = src[i]`, `dst[2 * i + 1] = 0.0`.
+///
+/// Buffer slots: `0: src: Device<f32>`, `1: mut dst: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ total }`, 1 `u32` word).
+pub fn emit_rfft_pack_real_kernel(entry: str, total: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub total: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) src: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dst: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if gid >= params.total { return }")
+    kv_ln(mut b, "    dst[2u * gid] = src[gid]")
+    kv_ln(mut b, "    dst[2u * gid + 1u] = 0.0")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total, 256), 1, 1, 256, 1, 1, 0, 3, 1, false)
+}
+
+/// Extracts the first `w_spec` complex pairs from each row of `w` complex pairs
+/// (`total_out = rows * w_spec` complex pairs).
+///
+/// Buffer slots: `0: src: Device<f32>`, `1: mut dst: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ rows, w, w_spec }`, 3 `u32` words).
+pub fn emit_rfft_slice_half_kernel(entry: str, total_out: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub rows: u32")
+    kv_ln(mut b, "    pub w: u32")
+    kv_ln(mut b, "    pub w_spec: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) src: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dst: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.w_spec == 0u || gid >= params.rows * params.w_spec { return }")
+    kv_ln(mut b, "    let r: u32 = gid / params.w_spec")
+    kv_ln(mut b, "    let k: u32 = gid - r * params.w_spec")
+    kv_ln(mut b, "    let doff: u32 = 2u * gid")
+    kv_ln(mut b, "    if k < params.w {")
+    kv_ln(mut b, "        let soff: u32 = 2u * (r * params.w + k)")
+    kv_ln(mut b, "        dst[doff] = src[soff]")
+    kv_ln(mut b, "        dst[doff + 1u] = src[soff + 1u]")
+    kv_ln(mut b, "    } else {")
+    kv_ln(mut b, "        dst[doff] = 0.0")
+    kv_ln(mut b, "        dst[doff + 1u] = 0.0")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 3, 3, false)
+}
+
+/// Expands `[rows, w_spec, 2]` -> `[rows, w, 2]` via Hermitian symmetry
+/// (`dst[r, k] = conj(src[r, w - k])` for `k >= w_spec`; zero-pads if `w - k >= w_spec`),
+/// zeroing the imaginary part of DC (`k == 0`) and even Nyquist (`w % 2 == 0 && k == w / 2`)
+/// bins to match PyTorch `irfft2`. `total_out = rows * w` complex pairs.
+///
+/// Buffer slots: `0: src: Device<f32>`, `1: mut dst: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ rows, w, w_spec }`, 3 `u32` words).
+pub fn emit_irfft_expand_herm_kernel(entry: str, total_out: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub rows: u32")
+    kv_ln(mut b, "    pub w: u32")
+    kv_ln(mut b, "    pub w_spec: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) src: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dst: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if params.w == 0u || gid >= params.rows * params.w { return }")
+    kv_ln(mut b, "    let r: u32 = gid / params.w")
+    kv_ln(mut b, "    let k: u32 = gid - r * params.w")
+    kv_ln(mut b, "    let doff: u32 = 2u * gid")
+    kv_ln(mut b, "    if k < params.w_spec {")
+    kv_ln(mut b, "        let soff: u32 = 2u * (r * params.w_spec + k)")
+    kv_ln(mut b, "        dst[doff] = src[soff]")
+    kv_ln(mut b, "        if k == 0u || ((params.w & 1u) == 0u && k == (params.w >> 1u)) {")
+    kv_ln(mut b, "            dst[doff + 1u] = 0.0")
+    kv_ln(mut b, "        } else {")
+    kv_ln(mut b, "            dst[doff + 1u] = src[soff + 1u]")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "    } else {")
+    kv_ln(mut b, "        let mk: u32 = params.w - k")
+    kv_ln(mut b, "        if mk < params.w_spec {")
+    kv_ln(mut b, "            let soff: u32 = 2u * (r * params.w_spec + mk)")
+    kv_ln(mut b, "            dst[doff] = src[soff]")
+    kv_ln(mut b, "            dst[doff + 1u] = -src[soff + 1u]")
+    kv_ln(mut b, "        } else {")
+    kv_ln(mut b, "            dst[doff] = 0.0")
+    kv_ln(mut b, "            dst[doff + 1u] = 0.0")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_out, 256), 1, 1, 256, 1, 1, 0, 3, 3, false)
+}
+
+/// Unpacks the real component of interleaved complex pairs: `dst[i] = src[2 * i]`.
+///
+/// Buffer slots: `0: src: Device<f32>`, `1: mut dst: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ total }`, 1 `u32` word).
+pub fn emit_irfft_unpack_real_kernel(entry: str, total: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub total: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) src: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dst: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if gid >= params.total { return }")
+    kv_ln(mut b, "    dst[gid] = src[2u * gid]")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total, 256), 1, 1, 256, 1, 1, 0, 3, 1, false)
+}
+
+// ---------------------------------------------------------------------------
+// 18. Order statistic (4-pass 8-bit IEEE-754 float-ordered radix select)
+// ---------------------------------------------------------------------------
+
+/// Emits an exact `k`-th smallest (0-indexed) selection kernel along `axis` via
+/// 4-pass 8-bit IEEE-754 float-ordered radix select in threadgroup memory.
+///
+/// - One threadgroup (`tg_x = 256`) per `(o, inn)` slice (`outer_inner = outer * inner`).
+/// - `-0.0` and `+0.0` normalize to the same key (`0x80000000u`); all `NaN` payloads
+///   order strictly last (`0xFFFFFFFFu`), using pure integer bitops (fast-math safe).
+/// - Ties deterministically return the minimum index `i` matching the selected key.
+/// - `static_tg_bytes = 1044` (`hist: [Atomic<u32>; 256]` + `shared_meta: [u32; 4]` +
+///   `best_idx: [Atomic<u32>; 1]`).
+///
+/// Buffer slots: `0: x: Device<f32>`, `1: mut out_val: Device<f32>`,
+/// `2: mut out_idx: Device<i32>`, `3: params: Constant<Params>`
+/// (`{ outer, axis_len, inner, k }`, 4 `u32` words).
+pub fn emit_order_stat_kernel(entry: str, outer_inner: u32) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub outer: u32")
+    kv_ln(mut b, "    pub axis_len: u32")
+    kv_ln(mut b, "    pub inner: u32")
+    kv_ln(mut b, "    pub k: u32")
+    kv_end_params(mut b)
+
+    b.push_str("priv fn _kv_f32_to_ord_")
+    b.push_str(entry)
+    kv_ln(mut b, "(v: f32) -> u32 {")
+    kv_ln(mut b, "    let bits: u32 = as_type<u32>(v)")
+    kv_ln(mut b, "    let mag: u32 = bits & 0x7FFFFFFFu")
+    kv_ln(mut b, "    if mag > 0x7F800000u { return 0xFFFFFFFFu }")
+    kv_ln(mut b, "    if mag == 0u { return 0x80000000u }")
+    kv_ln(mut b, "    if (bits & 0x80000000u) != 0u { return bits ^ 0xFFFFFFFFu }")
+    kv_ln(mut b, "    bits ^ 0x80000000u")
+    kv_ln(mut b, "}\n")
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut out_val: Device<f32>,")
+    kv_ln(mut b, "    @buffer(2) mut out_idx: Device<i32>,")
+    kv_param_slot(mut b, 3, entry)
+    kv_ln(mut b, "    @threadgroup_position_in_grid tgid: Vec2<u32>,")
+    kv_ln(mut b, "    @thread_index_in_threadgroup tid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let slice_idx: u32 = tgid.y * 65535u + tgid.x")
+    kv_ln(mut b, "    if params.inner == 0u || slice_idx >= params.outer * params.inner { return }")
+    kv_ln(mut b, "    if params.axis_len == 0u {")
+    kv_ln(mut b, "        if tid == 0u {")
+    kv_ln(mut b, "            out_val[slice_idx] = 0.0")
+    kv_ln(mut b, "            out_idx[slice_idx] = 0")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        return")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    @threadgroup let hist: [Atomic<u32>; 256]")
+    kv_ln(mut b, "    @threadgroup let shared_meta: [u32; 4]")
+    kv_ln(mut b, "    @threadgroup let best_idx: [Atomic<u32>; 1]")
+    kv_ln(mut b, "    let o: u32 = slice_idx / params.inner")
+    kv_ln(mut b, "    let inn: u32 = slice_idx - o * params.inner")
+    kv_ln(mut b, "    let base: u32 = o * params.axis_len * params.inner + inn")
+    kv_ln(mut b, "    let prefix: u32 = 0u")
+    kv_ln(mut b, "    let mask: u32 = 0u")
+    kv_ln(mut b, "    let rem_k: u32 = if params.k < params.axis_len { params.k } else { params.axis_len - 1u }")
+    kv_ln(mut b, "    let pass: u32 = 0u")
+    kv_ln(mut b, "    while pass < 4u {")
+    kv_ln(mut b, "        let shift: u32 = (3u - pass) * 8u")
+    kv_ln(mut b, "        atomic_store_explicit(mut hist[tid], 0u, .Relaxed)")
+    kv_ln(mut b, "        threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "        let i: u32 = tid")
+    kv_ln(mut b, "        while i < params.axis_len {")
+    b.push_str("            let ord: u32 = _kv_f32_to_ord_")
+    b.push_str(entry)
+    kv_ln(mut b, "(x[base + i * params.inner])")
+    kv_ln(mut b, "            if (ord & mask) == prefix {")
+    kv_ln(mut b, "                let bin: u32 = (ord >> shift) & 0xFFu")
+    kv_ln(mut b, "                let _ = atomic_fetch_add_explicit(mut hist[bin], 1u, .Relaxed)")
+    kv_ln(mut b, "            }")
+    kv_ln(mut b, "            if params.axis_len - i <= 256u { break }")
+    kv_ln(mut b, "            i += 256u")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "        if tid == 0u {")
+    kv_ln(mut b, "            let acc: u32 = 0u")
+    kv_ln(mut b, "            let chosen: u32 = 255u")
+    kv_ln(mut b, "            let chosen_rem: u32 = 0u")
+    kv_ln(mut b, "            let bi: u32 = 0u")
+    kv_ln(mut b, "            let found: bool = false")
+    kv_ln(mut b, "            while bi < 256u && !found {")
+    kv_ln(mut b, "                let cnt: u32 = atomic_load_explicit(hist[bi], .Relaxed)")
+    kv_ln(mut b, "                if acc + cnt > rem_k {")
+    kv_ln(mut b, "                    chosen = bi")
+    kv_ln(mut b, "                    chosen_rem = rem_k - acc")
+    kv_ln(mut b, "                    found = true")
+    kv_ln(mut b, "                } else {")
+    kv_ln(mut b, "                    acc += cnt")
+    kv_ln(mut b, "                    bi += 1u")
+    kv_ln(mut b, "                }")
+    kv_ln(mut b, "            }")
+    kv_ln(mut b, "            shared_meta[0u] = prefix | (chosen << shift)")
+    kv_ln(mut b, "            shared_meta[1u] = chosen_rem")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "        prefix = shared_meta[0u]")
+    kv_ln(mut b, "        rem_k = shared_meta[1u]")
+    kv_ln(mut b, "        mask = mask | (0xFFu << shift)")
+    kv_ln(mut b, "        pass += 1u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    if tid == 0u { atomic_store_explicit(mut best_idx[0u], 0xFFFFFFFFu, .Relaxed) }")
+    kv_ln(mut b, "    threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "    let fi: u32 = tid")
+    kv_ln(mut b, "    while fi < params.axis_len {")
+    b.push_str("        let ord_f: u32 = _kv_f32_to_ord_")
+    b.push_str(entry)
+    kv_ln(mut b, "(x[base + fi * params.inner])")
+    kv_ln(mut b, "        if ord_f == prefix {")
+    kv_ln(mut b, "            let _ = atomic_fetch_min_explicit(mut best_idx[0u], fi, .Relaxed)")
+    kv_ln(mut b, "            break")
+    kv_ln(mut b, "        }")
+    kv_ln(mut b, "        if params.axis_len - fi <= 256u { break }")
+    kv_ln(mut b, "        fi += 256u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "    threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "    if tid == 0u {")
+    kv_ln(mut b, "        let best_i: u32 = atomic_load_explicit(best_idx[0u], .Relaxed)")
+    kv_ln(mut b, "        let safe_i: u32 = if best_i < params.axis_len { best_i } else { 0u }")
+    kv_ln(mut b, "        out_val[slice_idx] = x[base + safe_i * params.inner]")
+    kv_ln(mut b, "        out_idx[slice_idx] = static_cast<i32>(safe_i)")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    let (gx, gy) = kv_chunk_2d(outer_inner.to_u64())
+    kv_make(entry, move b, 3, 2, gx, gy, 1, 256, 1, 1, 1044, 4, 4, false)
+}
+
+// ---------------------------------------------------------------------------
+// 19. Flip
+// ---------------------------------------------------------------------------
+
+/// Emits an N-D axis-flip kernel (`flip_flags[d] != 0` reverses axis `d`).
+///
+/// Buffer slots: `0: input: Device<T>`, `1: mut out: Device<T>`,
+/// `2: params: Constant<Params>` (`{ shape: [u32; R], flip_flags: [u32; R], total: u32 }`,
+/// `R = max(rank, 8)`, `2 * R + 1` words).
+pub fn emit_flip_kernel(
+    entry: str,
+    rank: u32,
+    dtype: DType,
+    total_elems: u32,
+) -> EmittedKernel {
+    let rlen: u32 = kv_max_u32(rank, 8)
+    let ty: str = kv_buf_ty(dtype)
+    let b = kv_new(entry)
+
+    kv_begin_params(mut b, entry)
+    b.push_str("    pub shape: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub flip_flags: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    kv_ln(mut b, "    pub total: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    b.push_str("    @buffer(0) input: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    b.push_str("    @buffer(1) mut out: Device<")
+    b.push_str(ty)
+    kv_ln(mut b, ">,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if gid >= params.total { return }")
+    if rank > 0 {
+        kv_ln(mut b, "    let rem: u32 = gid")
+        kv_ln(mut b, "    let stride: u32 = 1u")
+    }
+    kv_ln(mut b, "    let in_off: u32 = 0u")
+    let d: u32 = rank
+    while d > 0 {
+        d -= 1
+        b.push_str("    let dim_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = params.shape[")
+        kv_u32(mut b, d)
+        kv_ln(mut b, "u]")
+        b.push_str("    let c_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = if dim_")
+        kv_u32(mut b, d)
+        b.push_str(" > 0u { rem % dim_")
+        kv_u32(mut b, d)
+        kv_ln(mut b, " } else { 0u }")
+        if d > 0 {
+            b.push_str("    rem = if dim_")
+            kv_u32(mut b, d)
+            b.push_str(" > 0u { rem / dim_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " } else { 0u }")
+        }
+        b.push_str("    let sc_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = if params.flip_flags[")
+        kv_u32(mut b, d)
+        b.push_str("u] != 0u && dim_")
+        kv_u32(mut b, d)
+        b.push_str(" > 0u { dim_")
+        kv_u32(mut b, d)
+        b.push_str(" - 1u - c_")
+        kv_u32(mut b, d)
+        b.push_str(" } else { c_")
+        kv_u32(mut b, d)
+        kv_ln(mut b, " }")
+        b.push_str("    in_off += sc_")
+        kv_u32(mut b, d)
+        kv_ln(mut b, " * stride")
+        if d > 0 {
+            b.push_str("    stride *= dim_")
+            kv_u32(mut b, d)
+            b.push_str("\n")
+        }
+    }
+    kv_ln(mut b, "    out[gid] = input[in_off]")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_elems, 256), 1, 1, 256, 1, 1, 0, 3, 2 * rlen + 1, false)
+}
+
+// ---------------------------------------------------------------------------
+// 20. Cumsum (tiled 256-wide Hillis-Steele block scan)
+// ---------------------------------------------------------------------------
+
+/// Emits an inclusive or exclusive cumulative sum kernel along `axis` (forward or
+/// reversed) using a 256-wide tiled Hillis-Steele scan in threadgroup memory
+/// (`1024` bytes static TG memory, carrying `carry` across arbitrary `axis_len >= 1`).
+///
+/// One threadgroup (`tg_x = 256`) per `(o, inn)` line (`outer_inner = outer * inner`).
+/// Exclusive mode reads the predecessor slot (`tid == 0 ? carry : carry + s_scan[tid - 1]`)
+/// rather than subtracting `val`, avoiding catastrophic cancellation and `Inf - Inf`.
+///
+/// Buffer slots: `0: x: Device<f32>`, `1: mut out: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ outer, axis_len, inner }`, 3 `u32` words).
+pub fn emit_cumsum_kernel(
+    entry: str,
+    exclusive: bool,
+    reverse: bool,
+    outer_inner: u32,
+) -> EmittedKernel {
+    let b = kv_new(entry)
+    kv_begin_params(mut b, entry)
+    kv_ln(mut b, "    pub outer: u32")
+    kv_ln(mut b, "    pub axis_len: u32")
+    kv_ln(mut b, "    pub inner: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) x: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut out: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @threadgroup_position_in_grid tgid: Vec2<u32>,")
+    kv_ln(mut b, "    @thread_index_in_threadgroup tid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    let slice_idx: u32 = tgid.y * 65535u + tgid.x")
+    kv_ln(mut b, "    if params.inner == 0u || slice_idx >= params.outer * params.inner { return }")
+    kv_ln(mut b, "    @threadgroup let s_scan: [f32; 256]")
+    kv_ln(mut b, "    let o: u32 = slice_idx / params.inner")
+    kv_ln(mut b, "    let inn: u32 = slice_idx - o * params.inner")
+    kv_ln(mut b, "    let base: u32 = o * params.axis_len * params.inner + inn")
+    kv_ln(mut b, "    let carry: f32 = 0.0")
+    kv_ln(mut b, "    let tile: u32 = 0u")
+    kv_ln(mut b, "    while tile < params.axis_len {")
+    kv_ln(mut b, "        let in_b: bool = tid < params.axis_len - tile")
+    kv_ln(mut b, "        let j: u32 = if in_b { tile + tid } else { 0u }")
+    if reverse {
+        kv_ln(mut b, "        let phys: u32 = if in_b { params.axis_len - 1u - j } else { 0u }")
+    } else {
+        kv_ln(mut b, "        let phys: u32 = if in_b { j } else { 0u }")
+    }
+    kv_ln(mut b, "        let off: u32 = base + phys * params.inner")
+    kv_ln(mut b, "        s_scan[tid] = if in_b { x[off] } else { 0.0 }")
+    kv_ln(mut b, "        threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "        let offset: u32 = 1u")
+    kv_ln(mut b, "        while offset < 256u {")
+    kv_ln(mut b, "            let add_v: f32 = if tid >= offset { s_scan[tid - offset] } else { 0.0 }")
+    kv_ln(mut b, "            threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "            s_scan[tid] += add_v")
+    kv_ln(mut b, "            threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "            offset *= 2u")
+    kv_ln(mut b, "        }")
+    if exclusive {
+        kv_ln(mut b, "        let out_v: f32 = if tid == 0u { carry } else { carry + s_scan[tid - 1u] }")
+    } else {
+        kv_ln(mut b, "        let out_v: f32 = carry + s_scan[tid]")
+    }
+    kv_ln(mut b, "        if in_b { out[off] = out_v }")
+    kv_ln(mut b, "        carry += s_scan[255u]")
+    kv_ln(mut b, "        threadgroup_barrier(.Threadgroup)")
+    kv_ln(mut b, "        if params.axis_len - tile <= 256u { break }")
+    kv_ln(mut b, "        tile += 256u")
+    kv_ln(mut b, "    }")
+    kv_ln(mut b, "}")
+
+    let (gx, gy) = kv_chunk_2d(outer_inner.to_u64())
+    kv_make(entry, move b, 3, 2, gx, gy, 1, 256, 1, 1, 1024, 3, 3, false)
+}
+
+// ---------------------------------------------------------------------------
+// 21. Slice backward (deterministic scatter-write, steps[d] >= 1)
+// ---------------------------------------------------------------------------
+
+/// Emits a deterministic strided N-D slice backward kernel (no atomics, assuming
+/// `steps[d] >= 1` so output indices are distinct): writes
+/// `dx[sum_d (starts[d] + c_d * steps[d]) * dx_strides[d]] = dy[gid]`.
+///
+/// **IMPORTANT:** Callers (`codegen`) MUST set `zero_outputs_before = true` on `dx`
+/// before dispatching this kernel.
+///
+/// Buffer slots: `0: dy: Device<f32>`, `1: mut dx: Device<f32>`,
+/// `2: params: Constant<Params>` (`{ dy_shape: [u32; R], dx_strides: [u32; R],
+/// starts: [u32; R], steps: [u32; R], total_dy: u32 }`, `R = max(rank, 8)`,
+/// `4 * R + 1` words).
+pub fn emit_slice_backward_kernel(
+    entry: str,
+    rank: u32,
+    total_dy: u32,
+) -> EmittedKernel {
+    let rlen: u32 = kv_max_u32(rank, 8)
+    let b = kv_new(entry)
+
+    kv_begin_params(mut b, entry)
+    b.push_str("    pub dy_shape: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub dx_strides: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub starts: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    b.push_str("    pub steps: [u32; ")
+    kv_u32(mut b, rlen)
+    kv_ln(mut b, "]")
+    kv_ln(mut b, "    pub total_dy: u32")
+    kv_end_params(mut b)
+
+    kv_kernel_hdr(mut b, entry, 256)
+    kv_ln(mut b, "    @buffer(0) dy: Device<f32>,")
+    kv_ln(mut b, "    @buffer(1) mut dx: Device<f32>,")
+    kv_param_slot(mut b, 2, entry)
+    kv_ln(mut b, "    @thread_position_in_grid gid: u32,")
+    kv_ln(mut b, ") {")
+    kv_ln(mut b, "    if gid >= params.total_dy { return }")
+    if rank > 0 { kv_ln(mut b, "    let rem: u32 = gid") }
+    kv_ln(mut b, "    let dx_off: u32 = 0u")
+    let d: u32 = rank
+    while d > 0 {
+        d -= 1
+        b.push_str("    let dim_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = params.dy_shape[")
+        kv_u32(mut b, d)
+        kv_ln(mut b, "u]")
+        b.push_str("    let c_")
+        kv_u32(mut b, d)
+        b.push_str(": u32 = if dim_")
+        kv_u32(mut b, d)
+        b.push_str(" > 0u { rem % dim_")
+        kv_u32(mut b, d)
+        kv_ln(mut b, " } else { 0u }")
+        if d > 0 {
+            b.push_str("    rem = if dim_")
+            kv_u32(mut b, d)
+            b.push_str(" > 0u { rem / dim_")
+            kv_u32(mut b, d)
+            kv_ln(mut b, " } else { 0u }")
+        }
+        b.push_str("    dx_off += (params.starts[")
+        kv_u32(mut b, d)
+        b.push_str("u] + c_")
+        kv_u32(mut b, d)
+        b.push_str(" * params.steps[")
+        kv_u32(mut b, d)
+        b.push_str("u]) * params.dx_strides[")
+        kv_u32(mut b, d)
+        kv_ln(mut b, "u]")
+    }
+    kv_ln(mut b, "    dx[dx_off] = dy[gid]")
+    kv_ln(mut b, "}")
+
+    kv_make(entry, move b, 3, 2, kv_ceil_div(total_dy, 256), 1, 1, 256, 1, 1, 0, 3, 4 * rlen + 1, false)
+}

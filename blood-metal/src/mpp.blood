@@ -1,0 +1,477 @@
+namespace blood_metal
+
+/// Static descriptor metadata captured from `matmul2d_descriptor(...)` (`MPPTensorOpsMatMul2d.h:483`).
+@derive(Copy, Eq, Show)
+pub struct MatMulDescInfo {
+    pub m: Option<i64>
+    pub n: Option<i64>
+    pub k: Option<i64>
+    pub k_is_dynamic: bool
+    pub transpose_left: bool
+    pub transpose_right: bool
+    pub relaxed_precision: bool
+    pub is_accumulate: bool
+}
+
+/// Normalizes an MSL/Blood element type spelling to the canonical name used in `MPPTensorOpsMatMul2d.h`.
+pub fn mpp_canonical_elem(raw: str) -> Option<str> {
+    let s = strip_msl_qualifiers(raw)
+    if s == "half" || s == "f16" { return .Some("half") }
+    if s == "float" || s == "f32" { return .Some("float") }
+    if s == "bfloat" || s == "bf16" { return .Some("bfloat") }
+    if s == "char" || s == "signed char" || s == "int8_t" || s == "i8" || s == "Int8b" { return .Some("int8_t") }
+    if s == "uchar" || s == "uint8_t" || s == "u8" || s == "UInt8b" || s == "Uint8b" { return .Some("uint8_t") }
+    if s == "int" || s == "int32_t" || s == "i32" { return .Some("int32_t") }
+    if s == "int4b_format" || s == "Int4b" { return .Some("int4b_format") }
+    if s == "uint4b_format" || s == "Uint4b" || s == "UInt4b" { return .Some("uint4b_format") }
+    if s == "int2b_format" || s == "Int2b" { return .Some("int2b_format") }
+    if s == "uint2b_format" || s == "Uint2b" || s == "UInt2b" { return .Some("uint2b_format") }
+    if s == "metal_fp4_e2m1_format" || s == "Fp4E2m1" || s == "Fp4" { return .Some("metal_fp4_e2m1_format") }
+    if s == "metal_fp8_e4m3_format" || s == "Fp8E4m3" || s == "Fp8" { return .Some("metal_fp8_e4m3_format") }
+    if s == "metal_fp8_e5m2_format" || s == "Fp8E5m2" { return .Some("metal_fp8_e5m2_format") }
+    if s == "metal_fp8_ue8m0_format" || s == "Fp8Ue8m0" || s == "Ue8m0" || s == "E8m0" { return .Some("metal_fp8_ue8m0_format") }
+    .None
+}
+
+/// True for the 8 MSL packed numeric format types (`is_numeric_format_v<T>`).
+pub fn mpp_is_format_elem(canon: str) -> bool {
+    canon == "int4b_format" || canon == "uint4b_format"
+        || canon == "int2b_format" || canon == "uint2b_format"
+        || canon == "metal_fp4_e2m1_format" || canon == "metal_fp8_e4m3_format"
+        || canon == "metal_fp8_e5m2_format" || canon == "metal_fp8_ue8m0_format"
+}
+
+/// True for sub-byte format types (`int2/uint2/int4/uint4/fp4`).
+pub fn mpp_is_subbyte_elem(canon: str) -> bool {
+    canon == "int4b_format" || canon == "uint4b_format"
+        || canon == "int2b_format" || canon == "uint2b_format"
+        || canon == "metal_fp4_e2m1_format"
+}
+
+pub fn mpp_is_integer_elem(canon: str) -> bool {
+    canon == "int8_t" || canon == "uint8_t"
+        || canon == "int4b_format" || canon == "uint4b_format"
+        || canon == "int2b_format" || canon == "uint2b_format"
+}
+
+pub fn mpp_is_float_elem(canon: str) -> bool {
+    canon == "half" || canon == "float" || canon == "bfloat"
+}
+
+/// Exact 78-row `(Left, Right, Destination)` datatype compatibility matrix from
+/// `MetalPerformancePrimitives.framework/Headers/MPPTensorOpsMatMul2d.h:16-93` (macOS 27.3 SDK).
+pub fn mpp_matmul2d_dtypes_valid(l: str, r: str, d: str) -> bool {
+    // Rows 1-19: half / float / int8 / uint8
+    if l == "half" && r == "half" && (d == "half" || d == "float") { return true }
+    if l == "half" && (r == "int8_t" || r == "uint8_t") && (d == "half" || d == "float") { return true }
+    if (l == "int8_t" || l == "uint8_t") && r == "half" && (d == "half" || d == "float") { return true }
+    if l == "half" && r == "float" && d == "float" { return true }
+    if l == "float" && (r == "half" || r == "float" || r == "int8_t" || r == "uint8_t") && d == "float" { return true }
+    if (l == "int8_t" || l == "uint8_t") && r == "float" && d == "float" { return true }
+    if l == "int8_t" && r == "int8_t" && d == "int32_t" { return true }
+    if l == "uint8_t" && r == "uint8_t" && d == "int32_t" { return true }
+    // Rows 20-37: bfloat combinations
+    if l == "bfloat" && r == "bfloat" && (d == "bfloat" || d == "float") { return true }
+    if l == "bfloat" && r == "float" && d == "float" { return true }
+    if l == "bfloat" && (r == "int8_t" || r == "uint8_t") && (d == "bfloat" || d == "float") { return true }
+    if l == "float" && r == "bfloat" && d == "float" { return true }
+    if (l == "int8_t" || l == "uint8_t") && r == "bfloat" && (d == "bfloat" || d == "float") { return true }
+    if l == "bfloat" && r == "half" && (d == "bfloat" || d == "half" || d == "float") { return true }
+    if l == "half" && r == "bfloat" && (d == "bfloat" || d == "half" || d == "float") { return true }
+    // Rows 38-47: int4 / uint4
+    if l == "half" && (r == "int4b_format" || r == "uint4b_format") && (d == "half" || d == "float") { return true }
+    if l == "int8_t" && r == "int4b_format" && d == "int32_t" { return true }
+    if l == "uint8_t" && r == "uint4b_format" && d == "int32_t" { return true }
+    if l == "bfloat" && (r == "int4b_format" || r == "uint4b_format") && (d == "bfloat" || d == "float") { return true }
+    // Rows 48-57: int2 / uint2
+    if l == "int8_t" && r == "int2b_format" && d == "int32_t" { return true }
+    if l == "uint8_t" && r == "uint2b_format" && d == "int32_t" { return true }
+    if l == "half" && (r == "int2b_format" || r == "uint2b_format") && (d == "half" || d == "float") { return true }
+    if l == "bfloat" && (r == "int2b_format" || r == "uint2b_format") && (d == "bfloat" || d == "float") { return true }
+    // Rows 58-63: half x FP4/FP8
+    if l == "half" && (r == "metal_fp4_e2m1_format" || r == "metal_fp8_e4m3_format" || r == "metal_fp8_e5m2_format") && (d == "half" || d == "float") { return true }
+    // Rows 64-69: FP4 x FP4, FP8 x FP8
+    if l == "metal_fp4_e2m1_format" && r == "metal_fp4_e2m1_format" && (d == "half" || d == "float") { return true }
+    if l == "metal_fp8_e4m3_format" && r == "metal_fp8_e4m3_format" && (d == "half" || d == "float") { return true }
+    if l == "metal_fp8_e5m2_format" && r == "metal_fp8_e5m2_format" && (d == "half" || d == "float") { return true }
+    // Rows 70-78: scaled int8 x (int8 | int4 | int2) -> half | float | bfloat (deployment target 27.3+ with scales)
+    if l == "int8_t" && (r == "int8_t" || r == "int4b_format" || r == "int2b_format") && (d == "half" || d == "float" || d == "bfloat") { return true }
+    false
+}
+
+/// Exact 17-entry `(Activation, Weights, Destination)` datatype compatibility matrix from
+/// `MPPTensorOpsConvolution2dImpl.h`.
+pub fn mpp_conv2d_dtypes_valid(a: str, w: str, d: str) -> bool {
+    if a == "bfloat" && w == "bfloat" && (d == "bfloat" || d == "float") { return true }
+    if a == "half" && w == "half" && (d == "half" || d == "float") { return true }
+    if a == "float" && w == "float" && d == "float" { return true }
+    if (a == "int8_t" || a == "uint8_t") && (w == "int8_t" || w == "uint8_t")
+        && (d == "half" || d == "float" || d == "int32_t")
+    {
+        return true
+    }
+    false
+}
+
+priv fn mpp_is_270_format(canon: str) -> bool {
+    canon == "int2b_format" || canon == "uint2b_format"
+        || canon == "metal_fp4_e2m1_format" || canon == "metal_fp8_e4m3_format"
+        || canon == "metal_fp8_e5m2_format" || canon == "metal_fp8_ue8m0_format"
+}
+
+priv fn mpp_is_264_format(canon: str) -> bool {
+    canon == "int4b_format" || canon == "uint4b_format"
+}
+
+/// Minimum macOS deployment target version (`XXYYZZ`) required for a `matmul2d` operand combination.
+pub fn mpp_matmul2d_min_os(l: str, r: str, d: str, has_scales: bool) -> u32 {
+    if has_scales && mpp_is_integer_elem(l) && mpp_is_integer_elem(r) && mpp_is_float_elem(d) {
+        return 270300
+    }
+    if has_scales || mpp_is_270_format(l) || mpp_is_270_format(r) || mpp_is_270_format(d) {
+        return 270000
+    }
+    if mpp_is_264_format(l) || mpp_is_264_format(r) || mpp_is_264_format(d) {
+        return 260400
+    }
+    260000
+}
+
+/// Validates `matmul2d_descriptor` dimensions against `MPPTensorOpsMatMul2dImpl.h` `static_assert`s.
+pub fn mpp_validate_matmul2d_dims(
+    desc: MatMulDescInfo,
+    scope_msl: str,
+    has_subbyte: bool,
+    has_scales: bool,
+    left_coop: bool,
+    right_coop: bool,
+    has_coop: bool,
+) -> Vec<(str, str)> {
+    let errs: Vec<(str, str)> = []
+    if !desc.k_is_dynamic {
+        if desc.k is .Some(k) {
+            if k <= 0 || k % 16 != 0 {
+                errs.push(("mpp_invalid_dim", "`matmul2d` K must be dynamic or a multiple of 16 (got $k)"))
+            }
+            if scope_msl != "execution_thread" && has_subbyte && k % 32 != 0 {
+                errs.push(("mpp_invalid_dim", "`matmul2d` K must be dynamic or a multiple of 32 with sub-byte element types (got $k)"))
+            }
+            if has_scales && k % 32 != 0 {
+                errs.push(("mpp_invalid_dim", "with scale factors, static `matmul2d` K must be a multiple of the scale block size 32 (got $k)"))
+            }
+        }
+    }
+    if scope_msl == "execution_thread" {
+        if has_coop {
+            errs.push(("mpp_invalid_coop_scope", "operands cannot be cooperative tensors with `execution_thread`"))
+        }
+        if desc.m is .Some(m) {
+            if !(m == 1 || m == 2 || m == 4 || (m >= 8 && m % 8 == 0)) {
+                errs.push(("mpp_invalid_dim", "`matmul2d` M must be 1, 2, 4, or a multiple of 8 with `execution_thread` (got $m)"))
+            }
+        }
+        if desc.n is .Some(n) {
+            if !(n == 1 || n == 2 || n == 4 || (n >= 8 && n % 8 == 0)) {
+                errs.push(("mpp_invalid_dim", "`matmul2d` N must be 1, 2, 4, or a multiple of 8 with `execution_thread` (got $n)"))
+            }
+        }
+    } else {
+        if desc.m is .Some(m) {
+            if m <= 0 || m % 8 != 0 {
+                errs.push(("mpp_invalid_dim", "`matmul2d` M must be a multiple of 8 or 16 (got $m)"))
+            }
+        }
+        if desc.n is .Some(n) {
+            if n <= 0 || n % 8 != 0 {
+                errs.push(("mpp_invalid_dim", "`matmul2d` N must be a multiple of 8 or 16 (got $n)"))
+            }
+        }
+        if desc.m is .Some(m) && desc.n is .Some(n) {
+            if m % 16 != 0 && n % 16 != 0 {
+                errs.push(("mpp_invalid_dim", "`matmul2d` requires at least one of M or N to be a multiple of 16 (got M=$m, N=$n)"))
+            }
+        }
+        if left_coop || right_coop {
+            if scope_msl != "execution_simdgroup" {
+                errs.push(("mpp_invalid_coop_scope", "input cooperative tensors require a single SIMD group (`execution_simdgroup`)"))
+            }
+            if desc.k_is_dynamic {
+                errs.push(("mpp_invalid_dim", "inner dimension K cannot be dynamic with input cooperative tensors"))
+            }
+            if left_coop && desc.transpose_left {
+                errs.push(("mpp_invalid_transpose", "left input cooperative tensor cannot be transposed"))
+            }
+            if right_coop && desc.transpose_right {
+                errs.push(("mpp_invalid_transpose", "right input cooperative tensor cannot be transposed"))
+            }
+        }
+        if left_coop && right_coop {
+            if desc.m is .Some(m) {
+                if m != 16 && m != 32 {
+                    errs.push(("mpp_invalid_dim", "`matmul2d` M must be 16 or 32 when both inputs are cooperative tensors (got $m)"))
+                }
+            }
+            if desc.n is .Some(n) {
+                if n != 16 && n != 32 {
+                    errs.push(("mpp_invalid_dim", "`matmul2d` N must be 16 or 32 when both inputs are cooperative tensors (got $n)"))
+                }
+            }
+            if desc.k is .Some(k) {
+                if k != 16 && k != 32 {
+                    errs.push(("mpp_invalid_dim", "`matmul2d` K must be 16 or 32 when both inputs are cooperative tensors (got $k)"))
+                }
+            }
+            if desc.m is .Some(m) && desc.n is .Some(n) && desc.k is .Some(k) {
+                if m != 32 && n != 32 && k != 32 {
+                    errs.push(("mpp_invalid_dim", "at least one of M, N, or K must be 32 when both inputs are cooperative tensors"))
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Validates `matmul2d::run(left, right, dest)` operand rules (`MPPTensorOpsMatMul2d.h` & `Impl.h`).
+pub fn mpp_validate_matmul2d_run(
+    desc_opt: Option<MatMulDescInfo>,
+    scope_msl: str,
+    deployment_os: u32,
+    left_elem: Option<str>,
+    right_elem: Option<str>,
+    dst_elem: Option<str>,
+    left_space: Option<AddressSpace>,
+    right_space: Option<AddressSpace>,
+    dst_space: Option<AddressSpace>,
+    left_scales: bool,
+    right_scales: bool,
+    dst_scales: bool,
+    left_rank: Option<u64>,
+    right_rank: Option<u64>,
+    dst_rank: Option<u64>,
+    left_coop: bool,
+    right_coop: bool,
+    dst_coop: bool,
+) -> Vec<(str, str)> {
+    let errs: Vec<(str, str)> = []
+    if dst_space is .Some(.Constant) {
+        errs.push(("mpp_constant_dest", "`matmul2d` destination tensor cannot be in the `constant` address space"))
+    }
+    if ((left_space is .Some(.Constant)) || (right_space is .Some(.Constant))) && deployment_os > 0 && deployment_os < 270300 {
+        errs.push(("deployment_target_required", "`matmul2d` tensors in the `constant` address space require deployment target 27.3 or later (current is ${format_deployment_os_version(deployment_os)})"))
+    }
+    if dst_scales {
+        errs.push(("mpp_scaled_dest", "`matmul2d` destination tensor cannot have blockwise scale factors"))
+    }
+    if desc_opt is .Some(desc) {
+        if left_scales && desc.transpose_left {
+            errs.push(("mpp_invalid_transpose", "`matmul2d` left tensor must not be transposed when it has scale factors"))
+        }
+        if right_scales && !desc.transpose_right {
+            errs.push(("mpp_invalid_transpose", "`matmul2d` right tensor must be transposed when it has scale factors"))
+        }
+    }
+    if left_rank is .Some(r) {
+        if r != 2 { errs.push(("mpp_invalid_rank", "`matmul2d` left operand must have rank 2 (got $r)")) }
+    }
+    if right_rank is .Some(r) {
+        if r != 2 { errs.push(("mpp_invalid_rank", "`matmul2d` right operand must have rank 2 (got $r)")) }
+    }
+    if dst_rank is .Some(r) {
+        if r != 2 { errs.push(("mpp_invalid_rank", "`matmul2d` destination operand must have rank 2 (got $r)")) }
+    }
+
+    let has_subbyte = false
+    if left_elem is .Some(le) {
+        if mpp_is_subbyte_elem(le) { has_subbyte = true }
+        if left_coop && mpp_is_format_elem(le) {
+            errs.push(("mpp_invalid_coop_dtype", "`matmul2d` left input cooperative tensor cannot use packed format element type `$le`"))
+        }
+    }
+    if right_elem is .Some(re) {
+        if mpp_is_subbyte_elem(re) { has_subbyte = true }
+        if right_coop && mpp_is_format_elem(re) {
+            errs.push(("mpp_invalid_coop_dtype", "`matmul2d` right input cooperative tensor cannot use packed format element type `$re`"))
+        }
+    }
+    let has_scales = left_scales || right_scales
+
+    let thread_has_fmt = false
+    if scope_msl == "execution_thread" {
+        let bad_fmt: Option<str> = .None
+        if left_elem is .Some(le) {
+            if mpp_is_format_elem(le) { bad_fmt = .Some(le.clone()) }
+        }
+        if bad_fmt.is_none() {
+            if right_elem is .Some(re) {
+                if mpp_is_format_elem(re) { bad_fmt = .Some(re.clone()) }
+            }
+        }
+        if bad_fmt.is_none() {
+            if dst_elem is .Some(de) {
+                if mpp_is_format_elem(de) { bad_fmt = .Some(de.clone()) }
+            }
+        }
+        if bad_fmt is .Some(bf) {
+            errs.push(("mpp_unsupported_dtypes", "`matmul2d` with `execution_thread` scope does not support packed format element type `$bf`"))
+            thread_has_fmt = true
+        }
+    }
+
+    if !thread_has_fmt {
+        if left_elem is .Some(le) && right_elem is .Some(re) && dst_elem is .Some(de) {
+        if !mpp_matmul2d_dtypes_valid(le, re, de) {
+            let is_fp48_r = re == "metal_fp4_e2m1_format" || re == "metal_fp8_e4m3_format" || re == "metal_fp8_e5m2_format"
+            let has_unsigned_int = le == "uint8_t" || re == "uint8_t" || re == "uint4b_format" || re == "uint2b_format"
+            let hint = if le == "bfloat" && is_fp48_r {
+                "; MPP does not pair `bf16` with FP4/FP8 — use `f16` or symmetric FP4/FP8"
+            } else if (le == "metal_fp8_e4m3_format" && re == "metal_fp8_e5m2_format")
+                || (le == "metal_fp8_e5m2_format" && re == "metal_fp8_e4m3_format")
+            {
+                "; mixed FP8 E4M3 x E5M2 is unsupported — use homogeneous FP8 or unpack one operand to `f16`"
+            } else if mpp_is_integer_elem(le) && mpp_is_integer_elem(re) && mpp_is_float_elem(de) && has_unsigned_int {
+                if has_scales {
+                    "; only signed `i8` x `i8`/`int4b`/`int2b` -> `f16`/`f32`/`bf16` is supported on deployment target 27.3+; there is no `u8` x `uint*` -> float row and scaled `int x int -> i32` is rejected on 27.3+, so `mxuint*` only pairs with floating-point peers"
+                } else {
+                    "; only signed `i8` scaled integer-to-float `matmul2d` is supported on deployment target 27.3+; unscaled `u8` x `uint*` only outputs `i32` (and scaled `mxuint*` only pairs with floating-point peers)"
+                }
+            } else {
+                ""
+            }
+            errs.push(("mpp_unsupported_dtypes", "unsupported `matmul2d` data type combination `($le, $re) -> $de` (not in MPPTensorOpsMatMul2d.h 78-entry matrix)$hint"))
+        } else {
+            let skip_os_check = false
+            let is_27_3 = deployment_os == 0 || deployment_os >= 270300
+            if mpp_is_integer_elem(le) && mpp_is_integer_elem(re) {
+                if has_scales {
+                    if de == "int32_t" {
+                        if is_27_3 {
+                            errs.push(("mpp_scaled_int_dest", "integer `matmul2d` operands with scale factors require a floating-point destination on deployment target 27.3 or later (only signed `i8` x `i8`/`int4b`/`int2b` -> `f16`/`f32`/`bf16` is supported; `mxuint*` only pairs with floating-point peers)"))
+                            skip_os_check = true
+                        }
+                    } else if mpp_is_float_elem(de) {
+                        if !is_27_3 {
+                            errs.push(("mpp_scaled_int_dest", "scaled integer-to-float `matmul2d` (`($le, $re) -> $de`) requires deployment target 27.3 or later (current is ${format_deployment_os_version(deployment_os)}; on 27.0-27.2 only `i32` destinations are accepted)"))
+                            skip_os_check = true
+                        }
+                    } else {
+                        errs.push(("mpp_scaled_int_dest", "integer `matmul2d` operands with scale factors require a floating-point destination on deployment target 27.3 or later"))
+                        skip_os_check = true
+                    }
+                } else if de != "int32_t" {
+                    errs.push(("mpp_unscaled_int_dest", "integer `matmul2d` operands without scale factors require an `int32_t` (`i32`) destination (got `$de`)"))
+                    skip_os_check = true
+                }
+            }
+            if !skip_os_check && deployment_os > 0 {
+                let min_os = mpp_matmul2d_min_os(le, re, de, has_scales)
+                if deployment_os < min_os {
+                    errs.push(("deployment_target_required", "`matmul2d` data type combination `($le, $re) -> $de` requires deployment target ${format_deployment_os_version(min_os)} or later (current is ${format_deployment_os_version(deployment_os)})"))
+                }
+            }
+        }
+        }
+    }
+
+    if desc_opt is .Some(desc) {
+        let derrs = mpp_validate_matmul2d_dims(desc, scope_msl, has_subbyte, has_scales, left_coop, right_coop, left_coop || right_coop || dst_coop)
+        for de in derrs { errs.push(de.clone()) }
+    }
+    errs
+}
+
+/// Validates `matmul2d_cooperative_tensor_layout::linear` (`MPPTensorOpsMatMul2dImpl.h:7465-7483`).
+pub fn mpp_validate_linear_layout(
+    role: str,
+    desc_opt: Option<MatMulDescInfo>,
+    scope_msl: str,
+    deployment_os: u32,
+    elem_canon: Option<str>,
+) -> Vec<(str, str)> {
+    let errs: Vec<(str, str)> = []
+    if deployment_os > 0 && deployment_os < 270300 {
+        errs.push(("deployment_target_required", "`matmul2d_cooperative_tensor_layout::linear` requires deployment target 27.3 or later (current is ${format_deployment_os_version(deployment_os)})"))
+    }
+    if role == "right" {
+        errs.push(("mpp_linear_layout", "`matmul2d_cooperative_tensor_layout::linear` is not supported for the right input"))
+    }
+    if scope_msl != "execution_simdgroup" {
+        errs.push(("mpp_linear_layout", "linear cooperative tensors require `execution_simdgroup` (got `$scope_msl`)"))
+    }
+    if desc_opt is .Some(desc) {
+        if desc.m is .Some(m) {
+            if m <= 0 || m % 32 != 0 {
+                errs.push(("mpp_linear_layout", "linear cooperative tensors require M to be a positive multiple of 32 (got $m)"))
+            }
+        }
+        if role == "left" {
+            if desc.k_is_dynamic {
+                errs.push(("mpp_linear_layout", "linear left input cooperative tensors require K to be a static multiple of 16"))
+            } else if desc.k is .Some(k) {
+                if k <= 0 || k % 16 != 0 {
+                    errs.push(("mpp_linear_layout", "linear left input cooperative tensors require K to be a positive static multiple of 16 (got $k)"))
+                }
+            }
+            if desc.transpose_left {
+                errs.push(("mpp_linear_layout", "linear left input cooperative tensors cannot be transposed"))
+            }
+        }
+        if role == "dest" || role == "row_red" || role == "col_red" {
+            if desc.n is .Some(n) {
+                if n <= 0 || n % 16 != 0 {
+                    errs.push(("mpp_linear_layout", "linear destination cooperative tensors require N to be a positive multiple of 16 (got $n)"))
+                }
+            }
+        }
+    }
+    if elem_canon is .Some(ec) {
+        if mpp_is_format_elem(ec) {
+            errs.push(("mpp_linear_layout", "linear cooperative tensors do not support format element types (`$ec`)"))
+        }
+    }
+    errs
+}
+
+/// Maps `metal_packed_numeric` shorthand type aliases (`packed_metal_fp4_e2m1<N>`, etc.) to their format & spec.
+pub fn lookup_packed_numeric_alias(name: str) -> Option<(str, PackedFormatSpec)> {
+    if name == "packed_metal_fp4_e2m1" || name == "PackedFp4E2m1" { return lookup_packed_format("metal_fp4_e2m1_format") }
+    if name == "packed_metal_fp8_e4m3" || name == "PackedFp8E4m3" { return lookup_packed_format("metal_fp8_e4m3_format") }
+    if name == "packed_metal_fp8_e5m2" || name == "PackedFp8E5m2" { return lookup_packed_format("metal_fp8_e5m2_format") }
+    if name == "packed_metal_fp8_ue8m0" || name == "PackedFp8Ue8m0" { return lookup_packed_format("metal_fp8_ue8m0_format") }
+    if name == "packed_int2b" || name == "PackedInt2b" { return lookup_packed_format("int2b_format") }
+    if name == "packed_uint2b" || name == "PackedUint2b" || name == "PackedUInt2b" { return lookup_packed_format("uint2b_format") }
+    if name == "packed_int4b" || name == "PackedInt4b" { return lookup_packed_format("int4b_format") }
+    if name == "packed_uint4b" || name == "PackedUint4b" || name == "PackedUInt4b" { return lookup_packed_format("uint4b_format") }
+    if name == "packed_int8b" || name == "PackedInt8b" { return lookup_packed_format("char") }
+    if name == "packed_uint8b" || name == "PackedUint8b" || name == "PackedUInt8b" { return lookup_packed_format("uchar") }
+    .None
+}
+
+/// Exact `_valid_packed_numeric_pack_unpack_v<Format, N>` predicate (`metal_packed_numeric:161-169`).
+pub fn packed_numeric_valid_pack_count(fmt: str, n: u64) -> bool {
+    if fmt == "metal_fp4_e2m1_format" || fmt == "int4b_format" || fmt == "uint4b_format" {
+        return n == 8 || n == 16
+    }
+    if fmt == "metal_fp8_e4m3_format" || fmt == "metal_fp8_e5m2_format"
+        || fmt == "char" || fmt == "signed char" || fmt == "int8_t"
+        || fmt == "uchar" || fmt == "uint8_t"
+    {
+        return n == 4 || n == 8
+    }
+    false
+}
+
+/// Exact `_valid_saturation_mode_v<Format, Sm>` predicate (`metal_packed_numeric:253-263`).
+pub fn packed_numeric_valid_saturation(fmt: str, sat_msl: str) -> bool {
+    if fmt == "metal_fp4_e2m1_format" || fmt == "metal_fp8_e4m3_format"
+        || fmt == "uint4b_format" || fmt == "uchar" || fmt == "uint8_t"
+    {
+        return sat_msl == "saturation_mode::saturate"
+    }
+    if fmt == "metal_fp8_e5m2_format" {
+        return sat_msl == "saturation_mode::none" || sat_msl == "saturation_mode::saturate"
+    }
+    if fmt == "int4b_format" || fmt == "char" || fmt == "signed char" || fmt == "int8_t" {
+        return sat_msl == "saturation_mode::saturate" || sat_msl == "saturation_mode::symmetric_saturate"
+    }
+    false
+}
