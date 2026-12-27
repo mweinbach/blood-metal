@@ -14,8 +14,8 @@ A [Blood](https://github.com/anomalyco/blood) workspace implementing an end-to-e
 
 ## Requirements
 
-- macOS on Apple Silicon with Xcode Command Line Tools (`xcrun metal`, `metallib`, Clang 16+)
-- Blood `0.0.21`
+- macOS on Apple Silicon with Xcode and the Metal Toolchain (`xcrun metal`, `metallib`, Clang 16+)
+- Blood `0.0.25`
 
 ## Quick start
 
@@ -24,13 +24,13 @@ A [Blood](https://github.com/anomalyco/blood) workspace implementing an end-to-e
 blood check
 blood lint
 
-# Run all tests (auto-selects VM for std.Tape fuzz tests and native for Metal FFI)
-MTL_DEBUG_LAYER=1 blood test
-
-# Build the CLIs
+# Build the CLIs (build blood-metal first; blood-metal-rt tests invoke it)
 blood build blood_metal.main -o ./blood-metal/blood-metal
 blood build blood_model.main -o ./blood-model/blood-model
 blood build blood_metal_train.main -o ./blood-metal-train/blood-metal-train
+
+# Run all tests (auto-selects VM for std.Tape fuzz tests and native for Metal FFI)
+MTL_DEBUG_LAYER=1 blood test
 
 # Smoke-test device detection and training demos
 ./blood-metal-train/blood-metal-train device
