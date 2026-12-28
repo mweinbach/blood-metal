@@ -1,0 +1,424 @@
+namespace blood_metal_graph
+
+// Detect the whole Sequence, including the byte mapper's disabled regex.
+// Applying the generic ByteLevel regex a second time changes the token IDs.
+priv fn tk_is_o200k_sequence(pre: JsonVal) -> bool {
+    if pre.get_str("type") != .Some("Sequence") { return false }
+    let .Some(parts) = pre.get("pretokenizers") else { return false }
+    let .Arr(xs) = parts else { return false }
+    if xs.len() != 2 || xs[0].get_str("type") != .Some("Split")
+        || xs[0].get_str("behavior") != .Some("Isolated") || (xs[0].get_bool("invert") ?? false)
+        || xs[1].get_str("type") != .Some("ByteLevel") || (xs[1].get_bool("use_regex") ?? true)
+    { return false }
+    let .Some(pat) = xs[0].get("pattern") else { return false }
+    tk_o200k_pattern(pat.get_str("Regex") ?? "")
+}
+
+priv fn tk_init_byte_bpe(mut tok: Tokenizer) {
+    if !tok.byte_level || !(tok.kind is .Bpe) { return }
+    if tok.o200k && tok.byte_to_cp.len() == 256 && tok.end_of_word_suffix.is_empty()
+        && tok.continuing_subword_prefix.is_empty()
+    {
+        let temp = std.bytes.Bytes.with_capacity(4)
+        for b in 0..256 {
+            temp.clear()
+            tk_push_utf8_cp(mut temp, tok.byte_to_cp[b])
+            let .Some(id) = tok.token_to_id.lookup_bytes(temp.view_of()) else {
+                tok.byte_ids.clear()
+                break
+            }
+            if id < 0 || tok.added_by_id.contains(id) || id == tok.unk_id {
+                tok.byte_ids.clear()
+                break
+            }
+            tok.byte_ids.push(id)
+        }
+    }
+
+    // Thousands of reserved tokens share one delimiter. For these unambiguous
+    // tables, look up the exact candidate once rather than probing every ID.
+    // lstrip/rstrip, single-word, nested delimiters etc. keep the generic matcher.
+    tok.special_limit = 0
+    let longest: u64 = 0
+    for i in 0..tok.added_tokens.len() {
+        let t = tok.added_tokens[i]
+        if t.lstrip || t.rstrip || t.single_word || t.content.len() < 4 || t.content.len() > 128
+            || !t.content.starts_with("<|") || !t.content.ends_with("|>")
+            || tok.token_to_id.lookup_str(t.content) != .Some(t.id)
+        { return }
+        for k in 1..t.content.len() - 2 {
+            if t.content.byte(k) == '>' || t.content.byte(k) == '<' { return }
+        }
+        if t.content.len() > longest { longest = t.content.len() }
+    }
+    tok.special_limit = longest
+}
+
+priv fn tk_encode_delimited(tok: Tokenizer, s: str, mut out: Vec<i32>) {
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos + 3 < s.len() {
+        if s.byte(pos) != '<' || s.byte(pos + 1) != '|' { pos += 1; continue }
+        let end = pos + 2
+        while end < s.len() && end - pos < tok.special_limit && s.byte(end) != '>' && s.byte(end) != '<' {
+            end += 1
+        }
+        if end < s.len() && s.byte(end) == '>' && s.byte(end - 1) == '|' {
+            let candidate: view str = s[pos..end + 1]
+            if tok.token_to_id.lookup_str(candidate) is .Some(id) && tok.verbatim_by_id.contains(id) {
+                if pos > start {
+                    let seg: view str = s[start..pos]
+                    tk_encode_segment(tok, seg, start == 0, mut out)
+                }
+                out.push(id)
+                start = end + 1
+                pos = start
+                continue
+            }
+        }
+        pos += 2
+    }
+    if start < s.len() {
+        let tail: view str = s[start..]
+        tk_encode_segment(tok, tail, start == 0, mut out)
+    }
+}
+
+/// Encode a plain user-text field, never interpreting an added control token.
+/// Callers build trusted chat structure separately and append its IDs.
+pub fn Tokenizer.encode_ordinary(tok: Tokenizer, text: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if !text.is_empty() { tk_encode_segment(tok, text, true, mut out) }
+    out
+}
+
+// The fast path starts with one symbol per raw byte. Reuse the heap and
+// links across all pieces in a segment, including arbitrarily long pieces.
+priv struct TkByteWork {
+    ids: Vec<i32> = []
+    prev: Vec<u32> = []
+    next: Vec<u32> = []
+    heap: Vec<TkBpePair> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// The optional BTKC inference reader stores (left ID, right ID, rank)
+// together in one 64-bit word. No map nodes or sentinels are serialized.
+// The file's limits guarantee 20 bits per ID and 22 bits per rank.
+// Store pair + 1 above the rank so the (0,0) merge also has a nonzero key.
+priv fn tk_compact_hash(pair:u64) -> u64 {
+    pair.wrapping_mul(0x9e3779b97f4a7c15u64)>>32
+}
+
+priv fn tk_raw_rank(tok:Tokenizer,x:i32,y:i32) -> Option<u32> {
+    if tok.compact_ranks.is_empty() { return tok.merges.lookup(tk_pack_pair(x,y)) }
+    if x<0 || y<0 || x>=1048576 || y>=1048576 {return .None}
+    let pair=((x.to_u64()<<20)|y.to_u64())+1
+    let mask=tok.compact_ranks.len()-1
+    let slot=tk_compact_hash(pair)&mask
+    loop {
+        let entry=tok.compact_ranks[slot]
+        if entry==0 { return .None }
+        if entry>>22==pair { return .Some((entry&0x3fffff).to_u32()) }
+        slot=(slot+1)&mask
+    }
+}
+
+priv fn tk_byte_candidate(tok: Tokenizer, mut w: TkByteWork, l: u32, r: u32) {
+    let left_id = w.ids[l.to_u64()]
+    let right_id = w.ids[r.to_u64()]
+    tk_bpe_try_push(tok, false, l, r, left_id, right_id, mut w.bytes, mut w.heap)
+}
+
+// An isolated run starts with a single repeated pair. The rank heap
+// resolves ties left to right. Fold disjoint pairs in bulk only if neither
+// new pair can take priority over the remaining input. Odd tails, custom
+// rank orders and mixed pieces go back through the ordinary heap.
+priv fn tk_byte_run(tok: Tokenizer, s: str, lo: u64, hi: u64, mut ids: Vec<i32>) -> bool {
+    let first = s.byte(lo)
+    for j in lo+1..hi { if s.byte(j) != first { return false } }
+    let x = tok.byte_ids[first.to_u64()]
+    let n = hi - lo
+    let tail: i32 = -1
+    while n >= 2 && x >= 0 && x != tok.unk_id && x.to_u64() < tok.vocab_size() {
+        let .Some(rank) = tk_raw_rank(tok,x,x) else { break }
+        if rank.to_u64() >= tok.merged_ids.len() { break }
+        let y = tok.merged_ids[rank.to_u64()]
+        if y < 0 || y == tok.unk_id { break }
+        if tk_raw_rank(tok,y,x) is .Some(a) && a <= rank { break }
+        if tk_raw_rank(tok,y,y) is .Some(b) && b <= rank { break }
+        if (n & 1) != 0 { tail = x }
+        n = n >> 1
+        x = y
+        if tail >= 0 { break }
+    }
+    for i in 0..n { ids.push(x) }
+    if tail >= 0 { ids.push(tail) }
+    true
+}
+
+priv fn tk_rank_of(tok:Tokenizer,x:i32,y:i32) -> u32 {
+    if x<0 || y<0 || x==tok.unk_id || y==tok.unk_id { return TK_NONE_U32 }
+    let rank=if x<256 && y<256 && !tok.initial_ranks.is_empty() {
+        tok.initial_ranks[(x.to_u64()<<8)|y.to_u64()]
+    } else { tk_raw_rank(tok,x,y) ?? TK_NONE_U32 }
+    if rank.to_u64()>=tok.merged_ids.len() { return TK_NONE_U32 }
+    let z=tok.merged_ids[rank.to_u64()]
+    if z<0 || z==tok.unk_id { TK_NONE_U32 } else { rank }
+}
+
+// For short pieces, keeping up to eleven adjacent ranks on the stack
+// avoids building a heap and removing stale nodes. The lowest rank and
+// then the leftmost position win. Only two neighboring pairs change.
+priv fn tk_few_bytes(tok:Tokenizer,s:str,lo:u64,n:u64,mut out:Vec<i32>) {
+    let ids:[i32;12]=[0;12]
+    let pairs:[u32;12]=[TK_NONE_U32;12]
+    let len=n
+    for j in 0..n { ids[j]=tok.byte_ids[s.byte(lo+j).to_u64()] }
+    for j in 1..n { pairs[j-1]=tk_rank_of(tok,ids[j-1],ids[j]) }
+    while len>1 {
+        let pick=0u64
+        for i in 1..len-1 { if pairs[i]<pairs[pick] {pick=i} }
+        if pairs[pick]==TK_NONE_U32 { break }
+        ids[pick]=tok.merged_ids[pairs[pick].to_u64()]
+        len-=1
+        for i in pick+1..len {
+            ids[i]=ids[i+1]
+            pairs[i]=pairs[i+1]
+        }
+        if pick>0 { pairs[pick-1]=tk_rank_of(tok,ids[pick-1],ids[pick]) }
+        if pick+1<len { pairs[pick]=tk_rank_of(tok,ids[pick],ids[pick+1]) }
+    }
+    for i in 0..len { out.push(ids[i]) }
+}
+
+// A long identifier, unspaced text or repeated punctuation can contain
+// thousands of the same minimum-rank pair. Compact a dense wave in place
+// before allocating heap nodes. Ties take the lowest remaining position.
+// A newly exposed pair that could preempt the rest ends the wave right
+// after this single legal merge. The ordinary heap resumes at that point.
+// A constant scan budget also bounds the extra work on uncommon rank orders.
+priv fn tk_byte_waves(tok:Tokenizer, mut w:TkByteWork) -> bool {
+    for _ in 0..12 {
+        let n=w.ids.len()
+        if n<96 { return false }
+        let best=TK_NONE_U32
+        let hits=0u64
+        w.prev.clear()
+        for j in 1..n {
+            let score=tk_rank_of(tok,w.ids[j-1],w.ids[j])
+            w.prev.push(score)
+            if score<best { best=score; hits=1 }
+            else if score==best { hits+=1 }
+        }
+        if best==TK_NONE_U32 { return true }
+        if hits<3 || hits*32<n { return false }
+        let combined=tok.merged_ids[best.to_u64()]
+        let src=0u64
+        let dst=0u64
+        let stop=false
+        while src<n {
+            if !stop && src+1<n && w.prev[src]==best {
+                src+=2
+                stop=(dst>0 && tk_rank_of(tok,w.ids[dst-1],combined)<=best) ||
+                     (src<n && tk_rank_of(tok,combined,w.ids[src])<=best)
+                w.ids[dst]=combined
+            } else {
+                w.ids[dst]=w.ids[src]
+                src+=1
+            }
+            dst+=1
+        }
+        w.ids.truncate(dst)
+        if stop { return false }
+    }
+    false
+}
+
+priv fn tk_byte_merge(tok: Tokenizer, s: str, lo: u64, hi: u64, mut w: TkByteWork, mut out: Vec<i32>) {
+    let n = hi - lo
+    if n == 1 { out.push(tok.byte_ids[s.byte(lo).to_u64()]); return }
+    if n >= TK_NONE_U32.to_u64() || tok.byte_ids.len() != 256 {
+        let mapped = tk_bytes_to_gpt2_str(s, lo, hi, tok.byte_to_cp)
+        tk_bpe_encode(tok, mapped, mut out)
+        return
+    }
+    if n<=12 && (!tok.compact_ranks.is_empty() || tok.merged_ids.len()==tok.merges.len()) {
+        tk_few_bytes(tok,s,lo,n,mut out)
+        return
+    }
+    w.ids.clear()
+    w.prev.clear()
+    w.next.clear()
+    w.heap.clear()
+    if n < 24 || !tk_byte_run(tok, s, lo, hi, mut w.ids) {
+        for j in 0..n { w.ids.push(tok.byte_ids[s.byte(lo + j).to_u64()]) }
+    } else {
+        n = w.ids.len()
+        if n == 1 { out.push(w.ids[0]); return }
+    }
+    if n>=256 && (!tok.compact_ranks.is_empty() || tok.merged_ids.len()==tok.merges.len()) {
+        let finished=tk_byte_waves(tok,mut w)
+        w.prev.clear()
+        if finished { for id in w.ids { out.push(id) }; return }
+        n=w.ids.len()
+    }
+    for i in 0..n {
+        w.prev.push(if i == 0 { TK_NONE_U32 } else { (i - 1).to_u32() })
+        w.next.push(if i + 1 == n { TK_NONE_U32 } else { (i + 1).to_u32() })
+    }
+    for i in 1..n { tk_byte_candidate(tok, mut w, (i - 1).to_u32(), i.to_u32()) }
+    while !w.heap.is_empty() {
+        let top = tk_heap_pop(mut w.heap)
+        let l = top.left.to_u64()
+        let r = top.right.to_u64()
+        if w.ids[l] != top.left_id || w.ids[r] != top.right_id || w.next[l] != top.right { continue }
+        w.ids[l] = top.merged_id
+        w.ids[r] = -1
+        let next = w.next[r]
+        w.next[l] = next
+        if next != TK_NONE_U32 { w.prev[next.to_u64()] = top.left }
+        let prev = w.prev[l]
+        if prev != TK_NONE_U32 { tk_byte_candidate(tok, mut w, prev, top.left) }
+        if next != TK_NONE_U32 { tk_byte_candidate(tok, mut w, top.left, next) }
+    }
+    let i: u32 = 0
+    while i != TK_NONE_U32 {
+        out.push(w.ids[i.to_u64()])
+        i = w.next[i.to_u64()]
+    }
+}
+
+priv fn tk_word_slot(h:u64) -> u64 {
+    (h ^ (h>>32)).wrapping_mul(0x9e3779b97f4a7c15u64)>>32
+}
+
+priv fn tk_word_hash(piece:[u8]) -> u64 {
+    let h=piece.len()+0x9e3779b9
+    for b in piece {h=(h ^ b.to_u64()).wrapping_mul(0x100000001b3)}
+    tk_word_slot(h)
+}
+
+/// Probe the decoded vocabulary bytes in place. U+0120 and the other
+/// GPT-2 byte escapes never need to be materialized at encode time. Empty
+/// slots terminate a miss. Every candidate is checked byte-for-byte.
+priv fn tk_word_id(tok:Tokenizer,piece:str) -> Option<i32> {
+    let mask=tok.byte_words.len()-1
+    let h=piece.len()+0x9e3779b9
+    for i in 0..piece.len() {h=(h ^ piece.byte(i).to_u64()).wrapping_mul(0x100000001b3)}
+    let slot=tk_word_slot(h)&mask
+    loop {
+        let entry=tok.byte_words[slot]
+        if entry==0 {return .None}
+        let id=entry.to_u64()-1
+        let a=(tok.decoded_offsets[id]&0x7fffffff).to_u64()
+        let b=(tok.decoded_offsets[id+1]&0x7fffffff).to_u64()
+        if b-a==piece.len() {
+            let j=0u64
+            while j<piece.len() && piece.byte(j)==tok.decoded_text[a+j] { j+=1 }
+            if j==piece.len() {return .Some(id.to_i32())}
+        }
+        slot=(slot+1)&mask
+    }
+}
+
+priv fn tk_byte_lookup(tok: Tokenizer, s: str, lo: u64, hi: u64, mut buf: std.bytes.Bytes) -> Option<i32> {
+    if hi - lo > tok.max_piece_bytes { return .None }
+    if !tok.byte_words.is_empty() {
+        let span:view str=s[lo..hi]
+        return tk_word_id(tok,span)
+    }
+    let p = lo
+    while p < hi && s.byte(p) >= 33 && s.byte(p) <= 126 { p += 1 }
+    if p == hi {
+        let part: view str = s[lo..hi]
+        return tok.token_to_id.lookup_str(part)
+    }
+    buf.clear()
+    // The leading space in normal prose maps to U+0120 (C4 A0).
+    // Copy the remaining printable ASCII run directly.
+    if p == lo && s.byte(lo) == ' ' {
+        buf.push_byte(0xc4)
+        buf.push_byte(0xa0)
+        p += 1
+        while p < hi && s.byte(p) >= 33 && s.byte(p) <= 126 { p += 1 }
+        if p > lo + 1 { buf.push_str_range(s, lo + 1, p - lo - 1) }
+    } else if p > lo {
+        buf.push_str_range(s, lo, p - lo)
+    }
+    for i in p..hi {
+        let cp = tok.byte_to_cp[s.byte(i).to_u64()]
+        if cp < 128 { buf.push_byte(cp.to_u8()) } else { tk_push_utf8_cp(mut buf, cp) }
+    }
+    tok.token_to_id.lookup_bytes(buf.view_of())
+}
+
+// Local to a single ordinary segment. Store offsets into existing input and
+// output instead of user text. Hash collisions only evict previous entries.
+@derive(Copy)
+priv struct TkPieceMemo {
+    start: u32 = 0
+    len: u32 = 0
+    base: u32 = 0
+    count: u32 = 0
+}
+
+priv fn tk_piece_slot(s: str, lo: u64, hi: u64) -> u64 {
+    // Called for pieces with at least two bytes.
+    let sample = s.byte(lo).to_u64() + (s.byte(lo+1).to_u64()<<8) +
+        (s.byte(hi-2).to_u64()<<16) + (s.byte(hi-1).to_u64()<<24)
+    // Including the middle distinguishes equally sized identifiers with
+    // a common prefix and suffix. Check the complete span on every hit.
+    let mid=s.byte((lo+hi)>>1).to_u64()
+    (((sample ^ (hi-lo) ^ (mid*65537))*2654435761) >> 20) & 4095
+}
+
+priv fn tk_encode_o200k(tok: Tokenizer, s: str, mut out: Vec<i32>) {
+    let w = TkByteWork {}
+    let memoize = s.len() >= 2048 && s.len() < 0xffffffff && out.len() < 0xffffffff - s.len()
+    let cache: Vec<TkPieceMemo> = if memoize { Vec.filled(4096, TkPieceMemo {}) } else { [] }
+    let p: u64 = 0
+    while p < s.len() {
+        let end = tk_o200k_next(s, p)
+        let count = end - p
+        let save = memoize && count >= 2 && count <= 256
+        let slot = if save { tk_piece_slot(s, p, end) } else { 0 }
+        if save {
+            let m = cache[slot]
+            if m.len.to_u64() == count {
+                let a = m.start.to_u64()
+                let prior: view str = s[a..a+count]
+                let current: view str = s[p..end]
+                if prior == current {
+                    for i in m.base.to_u64()..m.base.to_u64()+m.count.to_u64() {
+                        let id = out[i]
+                        out.push(id)
+                    }
+                    p = end
+                    continue
+                }
+            }
+        }
+        let before = out.len()
+        if tok.byte_ids.len() != 256 {
+            let mapped = tk_bytes_to_gpt2_str(s, p, end, tok.byte_to_cp)
+            tk_encode_chunk(tok, mapped, mut out)
+        } else if end == p + 1 {
+            out.push(tok.byte_ids[s.byte(p).to_u64()])
+        } else if tok.ignore_merges && tk_byte_lookup(tok, s, p, end, mut w.bytes) is .Some(id)
+            && id >= 0 && ((!tok.byte_words.is_empty() && tok.verbatim_by_id.len()==tok.decoded_verbatim)
+                            || !tok.verbatim_by_id.contains(id))
+        {
+            out.push(id)
+        } else {
+            tk_byte_merge(tok, s, p, end, mut w, mut out)
+        }
+        if save {
+            cache[slot] = TkPieceMemo {
+                start: p.to_u32(), len: count.to_u32()
+                base: before.to_u32(), count: (out.len()-before).to_u32()
+            }
+        }
+        p = end
+    }
+}

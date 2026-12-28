@@ -1,0 +1,37 @@
+namespace blood_metal_graph
+
+test "DFlash-2 dense fragments agree with the per-channel grid contract" {
+    for block in [2u32,4,8,16] {
+        let p=glimmer_dflash_program(GlimmerOptions {capture:true},5,block,false)?
+        let seen:u64=0
+        for i in 0..p.ops.len() {
+            if p.ops[i].kernel!="dflash_coeff_mpp" { continue }
+            seen+=1
+            assert p.ops[i].groups_x==52 && p.ops[i].groups_y==1 && p.ops[i].threads==256
+            assert p.ops[i].inputs[0].rows==1664 && p.ops[i].inputs[0].cols==6656
+            assert p.ops[i].constants==[block]
+            p.ops[i].groups_x=53
+            assert (try p.check_glimmer_kernels()).is_err()
+            p.ops[i].groups_x=52
+            p.ops[i].constants[0]=block+1
+            assert (try p.check_glimmer_kernels()).is_err()
+            p.ops[i].constants[0]=block
+        }
+        assert seen==10
+        p.check_glimmer_kernels()?
+    }
+}
+
+test "strict target and untuned graphs keep the original loads and assistant" {
+    for opt in [GlimmerOptions {capture:true,strict_verify:true},GlimmerOptions {capture:true,tuned_fragments:false}] {
+        let p=glimmer_dflash_program(opt,1,8,true)?
+        let norms:u64=0
+        let coeff:u64=0
+        for op in p.ops {
+            if op.kernel=="glimmer_norm_reference" { norms+=1 }
+            if op.kernel=="dflash_coeff" { coeff+=1 }
+            assert op.kernel!="dflash_coeff_mpp"
+        }
+        assert norms==105 && coeff==10
+    }
+}

@@ -1,0 +1,57 @@
+namespace blood_model
+
+/// Muse text-only chat prefix. Control markers come from the trusted
+/// template. A user's literal marker remains ordinary, displayable text.
+pub fn glimmer_escape(text: str) -> str {
+    let b = std.text.Builder.new()
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '<' || i+1 >= text.len() { continue }
+        if text.byte(i+1) == '|' || text[i..].starts_with("<image>") || text[i..].starts_with("<video>") {
+            b.push_str(text[start..i+1])
+            b.push_str(" ")
+            start=i+1
+        }
+    }
+    b.push_str(text[start..])
+    std.text.Builder.finish(move b)
+}
+
+pub fn glimmer_chat_text(user: str, effort: str) -> str fails { ModelError } {
+    glimmer_dated_chat_text(user, effort, "")?
+}
+
+/// Supply an ISO date for reproducible comparisons with chat_template.jinja.
+/// An empty date omits the optional line instead of freezing it at build time.
+pub fn glimmer_dated_chat_text(user: str, effort: str, date: str) -> str fails { ModelError } {
+    if !date.is_empty() {
+        if date.len()!=10 { fail model_err("expected ISO date YYYY-MM-DD") }
+        for i in 0..10 {
+            if i==4 || i==7 {
+                if date.byte(i)!='-' { fail model_err("expected ISO date YYYY-MM-DD") }
+            } else if date.byte(i)<'0' || date.byte(i)>'9' { fail model_err("expected ISO date YYYY-MM-DD") }
+        }
+    }
+    let strength = match effort {
+        "low" => "8"
+        "medium" => "32"
+        "high" => "256"
+        "xhigh" => "512"
+        _ => fail model_err("unknown reasoning strength '$effort'")
+    }
+    let b = std.text.Builder.new()
+    b.push_str("<|begin_of_text|><|start|>system<|message|>")
+    b.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\n")
+    b.push_str("Knowledge cutoff: 2026-02-28.\n\n")
+    if !date.is_empty() { b.push_str("Current date: $date.\n\n") }
+    b.push_str("Reasoning strength: $strength.\n\n")
+    b.push_str("Use the appropriate recipient for each message:\n\n")
+    b.push_str("- \"self\": private reasoning and tool planning.\n")
+    b.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+    b.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n")
+    b.push_str("# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>")
+    b.push_str("<|start|>user<|message|>")
+    b.push_str(glimmer_escape(user))
+    b.push_str("<|eot|><|start|>assistant")
+    std.text.Builder.finish(move b)
+}

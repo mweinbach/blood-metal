@@ -1,0 +1,96 @@
+namespace blood_inference
+
+/// No model execution or prompt logging. The fixtures can include individual
+/// vocabulary bytes, broken UTF-8 sequences and actual emitted IDs that cannot
+/// be reproduced by re-encoding a string (BPE may merge two adjacent IDs).
+@derive(std.Json)
+pub struct DecoderFixture {
+    pub ids:Vec<i32>
+    pub raw:str
+    pub clean:str
+}
+
+pub fn verify_decoder(tok:blood_metal_graph.InferenceTokenizer,fixture:DecoderFixture,skip:bool) -> bool {
+    let expected=if skip { fixture.clean } else { fixture.raw }
+    if tok.decode(fixture.ids,skip)!=expected { return false }
+    let bytes:Vec<u8> = []
+    let stream=std.text.Builder.new()
+    for id in fixture.ids {
+        stream.push_str(tok.decode_stream(id,mut bytes,skip))
+        if bytes.len()>3 { return false }
+    }
+    stream.push_str(blood_metal_graph.finish_token_stream(mut bytes))
+    bytes.is_empty() && std.text.Builder.finish(move stream)==expected
+}
+
+priv fn check_stream(args:[str]) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=2 { say("usage: blood-inference check-stream MODEL_DIR FIXTURES.json"); return 2 }
+    let tok=try { blood_model.load_inference_tokenizer(args[0])? } catch { e=>{say(e.message);return 1} }
+    let cases=try {
+        let data=std.sys.Fs.read(args[1])?
+        std.json.decode_bytes<Vec<DecoderFixture>>(data)?
+    } catch { _ => { say("cannot read decoder fixtures"); return 2 } }
+    let n:u64=0
+    if cases.is_empty() { say("no cases"); return 2 }
+    for i in 0..cases.len() {
+        for skip in [false,true] {
+            if !verify_decoder(tok,cases[i],skip) {
+                say("decoder mismatch in fixture $i with skip_special=$skip")
+                return 1
+            }
+        }
+        n+=cases[i].ids.len()
+    }
+    say("passed=${cases.len()} ids=$n")
+    0
+}
+
+@derive(std.Json)
+pub struct EditProbe {
+    pub text:str
+    pub ids:Vec<i32>
+    pub share:bool
+}
+
+/// Check both cold and incrementally edited prompts against externally supplied
+/// token IDs. Deliberately exclude fixture generation, decoding and IO from
+/// both timers. The warm timer includes building the first (cold) entry.
+priv fn check_edits(args:[str]) -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
+    if args.len()!=2 {say("usage: blood-inference check-edits MODEL_DIR FIXTURES.json");return 2}
+    let tok=try { blood_model.load_inference_tokenizer(args[0])? } catch { e=>{say(e.message);return 1} }
+    let cases=try {
+        let data=std.sys.Fs.read(args[1])?
+        std.json.decode_bytes<Vec<EditProbe>>(data)?
+    } catch { _=>{say("unable to read prompt edits");return 2} }
+    if cases.is_empty() {say("no request fixtures");return 2}
+    let regular:u64=0
+    let warm:u64=0
+    let bytes:u64=0
+    let total:u64=0
+    let reused:u64=0
+    let complete:u64=0
+    let partial:u64=0
+    let clock=std.time.Timer.start()
+    for i in 0..cases.len() {
+        let s=cases[i].text
+        let begin=clock.elapsed_ns()
+        let ref=tok.encode(s,false,false)
+        let mid=clock.elapsed_ns()
+        let rec=tok.encode_prompt(s,cases[i].share)
+        let end=clock.elapsed_ns()
+        if ref!=cases[i].ids || rec.ids!=ref || rec.reused>rec.ids.len() || (!cases[i].share && rec.reused!=0) {
+            say("token mismatch in edit $i")
+            return 1
+        }
+        bytes+=s.len()
+        total+=ref.len()
+        regular+=mid-begin
+        warm+=end-mid
+        reused+=rec.reused
+        if rec.reused>0 {
+            if rec.reused==rec.ids.len() {complete+=1} else {partial+=1}
+        }
+    }
+    say("{\"edits\":${cases.len()},\"bytes\":$bytes,\"tokens\":$total,\"reused\":$reused,\"exact\":$complete,\"partial\":$partial,\"fresh_ns\":$regular,\"cached_ns\":$warm}")
+    0
+}

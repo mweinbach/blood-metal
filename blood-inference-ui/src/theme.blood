@@ -1,0 +1,139 @@
+namespace blood_inference_ui
+
+pub const BASE:u32=0x111215
+pub const SIDE:u32=0x18191d
+pub const PANEL:u32=0x1a1b20
+pub const WELL:u32=0x141519
+pub const EDGE:u32=0x303137
+pub const ELEVATED:u32=0x24252b
+pub const INK:u32=0xf3f3f5
+pub const SUB:u32=0xb5b6c1
+pub const DIM:u32=0x90919e
+pub const ACCENT:u32=0xff615f
+pub const MINT:u32=0x64d7b0
+pub const SKY:u32=0x84baff
+pub const INDIGO:u32=0xb0a1fe
+
+priv fn color(rgb:u32) -> ui.Color { ui.Color.from_rgb(rgb,1.0) }
+priv fn size(w:f32) -> ui.Sizing { .Fixed { pt:w } }
+priv fn pane(mut v:ui.View<Action>,bg:u32,edge:bool=false,r:f32=0.0) -> ui.StyleId {
+    v.style(ui.Style {
+        bg:.Some(color(bg)),radius:r,border:.Some(color(EDGE))
+        border_w:if edge { 1.0 } else { 0.0 }
+    })
+}
+priv fn face(sz:f32,weight:u8) -> ui.Font {
+    ui.Font {face:weight,size_pt:sz,explicit_face:true}
+}
+priv fn ink(mut v:ui.View<Action>,sz:f32,tint:u32,weight:u8=ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style { color:.Some(color(tint)),font:face(sz,weight) })
+}
+priv fn word(mut v:ui.View<Action>,key:str,value:str,sz:f32,tint:u32,weight:u8=ui.FACE_REGULAR) {
+    v.text(key,value,ink(mut v,sz,tint,weight))
+}
+priv fn fixed_text(mut v:ui.View<Action>,k:str,t:str,w:f32,sz:f32=12.0,tint:u32=SUB,weight:u8=ui.FACE_REGULAR) {
+    v.text_box(k,t,size(w),.Hug,ink(mut v,sz,tint,weight))
+}
+priv fn title(mut v:ui.View<Action>,key:str,label:str) {
+    word(mut v,key,label,15.0,INK,ui.FACE_SEMIBOLD)
+    v.describe_heading()
+}
+priv fn faint(mut v:ui.View<Action>,key:str,label:str) { word(mut v,key,label,12.0,DIM) }
+priv fn spacer(mut v:ui.View<Action>) { v.spacer("space",.Fill,size(1.0)) }
+priv fn rule(mut v:ui.View<Action>,key:str) {
+    v.rect(key,ui.Box { h:size(1.0),style:pane(mut v,EDGE) })
+}
+priv fn bar(mut v:ui.View<Action>,key:str,width:f32,height:f32,tint:u32,rounding:f32=0.0) {
+    v.rect(key,ui.Box { w:size(width),h:size(height),style:pane(mut v,tint,false,rounding) })
+}
+
+priv fn click_style(mut v:ui.View<Action>,bg:u32,fg:u32,strong:bool,bordered:bool,sz:f32=13.0,h:f32=36.0,inset:f32=8.0) -> ui.StyleId {
+    v.style(ui.Style {
+        bg:.Some(color(bg)),color:.Some(color(fg))
+        hover_bg:.Some(color(if strong { 0xf05253 } else { 0x303138 }))
+        pressed_bg:.Some(color(if strong { 0xc6353d } else { 0x3d3e46 }))
+        hover_color:.Some(color(0xffffff))
+        border:.Some(color(0x3c3d44)),border_w:if bordered {1.0} else {0.0}
+        radius:7.0,font:ui.Font { align:.Center,..face(sz,ui.FACE_SEMIBOLD) }
+        pad:ui.Insets.xy(inset,(h-sz*1.28)/2.0)
+    })
+}
+priv fn button(mut v:ui.View<Action>,key:str,title:str,w:ui.Sizing,h:f32,primary:bool,enabled:bool,move action:Action) {
+    if enabled {
+        let st=click_style(mut v,if primary {0xe04447} else { ELEVATED },INK,primary,!primary,13.0,h)
+        v.button_box(key,title,w,size(h),st,move action)
+    } else {
+        let st=v.style(ui.Style {
+            bg:.Some(color(ELEVATED)),color:.Some(color(DIM)),radius:7.0,pad:ui.Insets.xy(5.0,(h-17.0)/2.0)
+            font:ui.Font { align:.Center,..face(13.0,ui.FACE_MEDIUM) }
+        })
+        v.text_box(key,title,w,size(h),st)
+        v.describe(ui.DISABLED,"")
+    }
+}
+priv fn link(mut v:ui.View<Action>,key:str,label:str,move action:Action,accent:bool=false) {
+    let st=click_style(mut v,PANEL,if accent {ACCENT} else {SUB},false,false,12.0,25.0)
+    v.button_box(key,label,.Hug,size(25.0),st,move action)
+}
+priv fn segment(mut v:ui.View<Action>,key:str,label:str,chosen:bool,move action:Action) {
+    let st=click_style(mut v,if chosen {0x3b3c44} else {WELL},if chosen {INK} else {SUB},false,false,12.0,28.0,3.0)
+    v.button_box(key,label,.Fill,size(28.0),st,move action)
+    v.describe_radio(chosen)
+}
+priv fn switch_line(mut v:ui.View<Action>,key:str,label:str,on:bool,enabled:bool,move action:Action) {
+    let bg=if !enabled {0x37383f} else if on {0xe04447} else {0x45464d}
+    let style=v.style(ui.Style {
+        bg:.Some(color(bg)),radius:12.0
+        hover_bg:if enabled { .Some(color(if on {0xf15858} else {0x54555f})) } else { .None }
+    })
+    v.row(key,ui.Box { align:.Center,h:size(25.0) }) { mut v =>
+        word(mut v,"key",label,13.0,if enabled {INK} else {SUB},ui.FACE_MEDIUM)
+        spacer(mut v)
+        v.row("toggle",ui.Box { w:size(36.0),h:size(21.0),style,pad:ui.Insets.all(3.0) }) { mut v =>
+            if on { spacer(mut v) }
+            bar(mut v,"knob",15.0,15.0,if enabled {0xffffff} else {DIM},8.0)
+        }
+    }
+    if enabled { v.on_click(move action) }
+    v.describe_click_label(label)
+    v.describe_switch(on)
+}
+priv fn pill_dot(mut v:ui.View<Action>,key:str,rgb:u32) { bar(mut v,key,7.0,7.0,rgb,4.0) }
+priv fn field_style(mut v:ui.View<Action>,tint:u32,sz:f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg:.Some(color(WELL)),color:.Some(color(tint))
+        hover_border:.Some(color(0x585a62)),border:.Some(color(0x3c3d44))
+        pressed_border:.Some(color(ACCENT)),caret_ink:.Some(color(ACCENT))
+        border_w:1.0,radius:7.0,pad:ui.Insets.xy(11.0,6.0),font:face(sz,ui.FACE_REGULAR)
+    })
+}
+priv fn trim_name(path:str) -> str {
+    let begin:u64=0
+    for i in 0..path.len() { if path.byte(i)=='/' && i+1<path.len() { begin=i+1 } }
+    path[begin..].clone()
+}
+priv fn decimal1(units:u64) -> str { "${units/10}.${units%10}" }
+priv fn rate(units:u64,ns:u64) -> str {
+    if ns==0 { return "—" }
+    decimal1((units.to_f64()*1e10/ns.to_f64()+0.5).to_u64())
+}
+priv fn size_gb(bytes:u64) -> str { decimal1((bytes+50000000)/100000000) }
+priv fn ms(ns:u64) -> str { if ns==0 { return "—" }; if ns<100000 { return "<0.1" }; decimal1((ns+50000)/100000) }
+priv fn pct(num:u64,den:u64) -> str {
+    if den==0 { return "—" }
+    "${decimal1((num*1000+den/2)/den)}%"
+}
+priv fn stroke(mut c:ui.canvas.Ctx,x:f32,y:f32,x1:f32,y1:f32,weight:f32,tint:u32) {
+    c.line(ui.canvas.Pt {x,y},ui.canvas.Pt { x:x1,y:y1 },ui.canvas.StrokeStyle { ink:color(tint),width:weight })
+}
+priv fn brand(mut v:ui.View<Action>) {
+    v.canvas_static("pulse",ui.Size {w:31.0,h:28.0}) { mut c =>
+        stroke(mut c,0.0,14.0,6.0,14.0,2.6,ACCENT)
+        stroke(mut c,5.5,14.5,10.5,4.0,2.6,ACCENT)
+        stroke(mut c,10.0,3.6,15.5,24.4,2.6,ACCENT)
+        stroke(mut c,15.0,24.0,20.5,9.0,2.6,ACCENT)
+        stroke(mut c,20.0,8.7,23.5,14.5,2.6,ACCENT)
+        stroke(mut c,23.0,14.0,30.5,14.0,2.6,ACCENT)
+    }
+    word(mut v,"brand","Blood Inference",18.0,INK,ui.FACE_BOLD)
+}

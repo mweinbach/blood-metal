@@ -1,0 +1,155 @@
+namespace blood_model
+
+@derive(std.Json)
+pub struct GlimmerKernelAudit {
+    pub kernel:str
+    pub buffers:u64
+    pub needs_control:bool
+    pub max_threads:u64
+    pub simd_width:u64
+    pub shared_bytes:u64
+    pub gpu_writes:u64
+}
+
+priv fn gl_audit_shape(
+    name:str, dev:blood_metal_rt.Device, library:blood_metal_rt.Library, spec:blood_metal_graph.DecodeKernel,
+    allowed_writes:u64
+) -> GlimmerKernelAudit needs {blood_metal_rt.MetalSys} fails {ModelError} {
+    let fn_handle=try { library.function(name)? } catch { e=>fail wrap_metal_err("unresolved graph kernel $name",e) }
+    defer { blood_metal_rt.Function.release(move fn_handle) }
+    let layout=try { dev.compute_layout(fn_handle)? } catch { e=>fail wrap_metal_err("inspecting $name",e) }
+    let buffers=spec.buffer_count()
+    let writes=spec.write_mask()
+    if spec.words>0 { buffers+=1 }
+    if buffers>7 { fail model_err("$name overlaps reserved control slot 7") }
+    let expected=(1u64<<buffers)-1
+    let control=(layout.active&128)!=0
+    if control!=spec.control {
+        fail model_err("$name expects control at slot 7 = ${spec.control}, Metal reports $control")
+    }
+    if layout.other_bindings!=0 || (layout.active&~128u64)!=expected || (layout.writable&128)!=0 {
+        fail model_err("$name expects $buffers buffer bindings and declared read-only control at 7. Metal reports active mask ${layout.active}, other bindings ${layout.other_bindings}")
+    }
+    if (writes&layout.readonly)!=0 {
+        fail model_err("$name requires a write in a read-only Metal binding. Write mask $writes, read-only mask ${layout.readonly}")
+    }
+    if (layout.writable&~allowed_writes)!=0 {
+        fail model_err("$name permits a GPU write outside any registered output. Expected mask $allowed_writes, Metal reports ${layout.writable}")
+    }
+    if layout.simd_width!=32 || (spec.threads>0 && spec.threads>layout.max_threads) {
+        fail model_err("$name needs SIMD 32 and ${spec.threads} threads, got ${layout.simd_width} and limit ${layout.max_threads}")
+    }
+    GlimmerKernelAudit {
+        kernel:name.clone(),buffers,needs_control:control,max_threads:layout.max_threads
+        simd_width:layout.simd_width,shared_bytes:layout.threadgroup_bytes,gpu_writes:layout.writable
+    }
+}
+
+/// Offline gate for new graph operations. Check compiled names, live physical
+/// slots, the affine two-buffer expansion, write permissions and group limits.
+/// No checkpoint is mapped and no command buffer or counter is submitted.
+pub fn audit_glimmer_kernels(path:str) -> Vec<GlimmerKernelAudit> needs {std.sys.Fs,blood_metal_rt.MetalSys} fails {ModelError} {
+    let registry=blood_metal_graph.glimmer_decode_kernels()
+    try { blood_metal_graph.validate_decode_kernels(registry)? } catch {
+        e => fail wrap_graph_err("checking Metal signatures",e)
+    }
+    let dev=try { blood_metal_rt.Device.default()? } catch { e=>fail wrap_metal_err("compute reflection",e) }
+    defer { blood_metal_rt.Device.release(move dev) }
+    let lib=glimmer_library(dev,path)?
+    defer { blood_metal_rt.Library.release(move lib) }
+    let data:Vec<GlimmerKernelAudit> = []
+    for spec in registry {
+        // A tap can be disabled on some graph nodes. The compiled function
+        // may write only where at least one signature permits an output.
+        let allowed:u64=0
+        for variant in registry {
+            if variant.name==spec.name { allowed|=variant.write_mask() }
+        }
+        let row=gl_audit_shape(spec.name,dev,lib,spec,allowed)?
+        let seen=false
+        for prior in data { if prior.kernel==spec.name { seen=true; break } }
+        if seen { continue }
+        data.push(move row)
+    }
+    gl_check_draft_top16(dev,lib)?
+    move data
+}
+
+
+/// Exercise both top-16 passes with synthetic BF16 logits. One SIMD group
+/// owns each 512-ID strip, and 256 workers merge the 395 resulting lists.
+/// Some workers own two lists. Deliberately force repeated wins outside the
+/// first SIMD group and include equal logits and the last incomplete strip.
+/// The independent CPU ranking scans the original dense scores.
+priv fn gl_check_draft_top16(
+    dev:blood_metal_rt.Device,lib:blood_metal_rt.Library
+) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let queue=try { dev.new_command_queue()? } catch { e=>fail wrap_metal_err("shortlist queue",e) }
+    defer { blood_metal_rt.CommandQueue.release(move queue) }
+    let local=glimmer_pipeline(dev,lib,"dflash_shortlist")?
+    defer { blood_metal_rt.ComputePipeline.release(move local) }
+    let merge=glimmer_pipeline(dev,lib,"dflash_merge")?
+    defer { blood_metal_rt.ComputePipeline.release(move merge) }
+    let vocab=blood_metal_graph.GLIMMER_VOCAB.to_u64()
+    let lists=(vocab+511)/512
+    let cases=32u64
+    let (x,_)=ex_alloc_zero_buf(dev,cases*vocab*2,"draft probe")?
+    defer { blood_metal_rt.Buffer.release(move x) }
+    let (partial,_)=ex_alloc_zero_buf(dev,cases*lists*16*8,"lists")?
+    defer { blood_metal_rt.Buffer.release(move partial) }
+    let (y,_)=ex_alloc_zero_buf(dev,cases*16*8,"candidates")?
+    defer { blood_metal_rt.Buffer.release(move y) }
+    let input:Vec<u16>=[]
+    let expected:Vec<u32>=[]
+    for row in 0..cases {
+        let start=row*vocab
+        for j in 0..vocab { input.push(0) }
+        if row!=31 {
+            for k in 0..32u64 {
+                let strip=if row<8 { row*32+3 }
+                    else if row<13 { 256+(row-8)*32+1 }
+                    else if row==13 { lists-1 }
+                    else if row<22 { (row-14)*32+if k%2==0 || row>=18 { 3 } else { 259 } }
+                    else { (k*53+row*173)%lists }
+                let pos=(k*71+row*113)%256
+                let at=start+strip*512+pos
+                let points=if row>=22 { 108u64-k/4 } else { 175u64-k }
+                input[at]=(points.to_f32().to_bits()>>16).to_u16()
+            }
+        }
+        // Positive BF16 words are ordered exactly as unsigned integers.
+        // Scan IDs in ascending order so ties select the smallest ID.
+        let ids:Vec<u64>=[]
+        for rank in 0..16u64 {
+            let winner=vocab
+            let val=0u16
+            for j in 0..vocab {
+                let code=input[start+j]
+                if winner!=vocab && code<=val { continue }
+                if !ids.contains(j) { winner=j;val=code }
+            }
+            ids.push(winner)
+            expected.push(winner.to_u32())
+            expected.push(val.to_u32()<<16)
+        }
+    }
+    try { x.write_u16s(0,input)? } catch { e=>fail wrap_metal_err("upload shortlist fixtures",e) }
+    let pass=blood_metal_rt.ComputePass.new()
+    pass.set_pipeline(local)
+    pass.set_buffer(0,x,0)
+    pass.set_buffer(1,partial,0)
+    pass.dispatch_grid(lists,cases,1,32,1,1)
+    pass.set_pipeline(merge)
+    pass.set_buffer(0,partial,0)
+    pass.set_buffer(1,y,0)
+    pass.dispatch_grid(cases,1,1,256,1,1)
+    let _=glimmer_submit(queue,pass)?
+    let actual=try { y.read_u32s(0,expected.len())? } catch {
+        e=>fail wrap_metal_err("read candidate table",e)
+    }
+    for i in 0..expected.len() {
+        if actual[i]!=expected[i] {
+            fail model_err("DFlash-2 shortlist row ${i/32}, rank ${(i%32)/2+1}, field ${i%2}: expected ${expected[i]}, got ${actual[i]}")
+        }
+    }
+}

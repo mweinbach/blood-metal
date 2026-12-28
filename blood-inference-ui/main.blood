@@ -1,0 +1,286 @@
+namespace blood_inference_ui
+
+priv fn shell(s:Lab,mut sh:ui.app.Shell<ui.app.Main,Action>) {
+    sh.window(ui.app.MAIN,"Blood Inference",1240.0,862.0)
+    if s.busy is .Converting { sh.every("convert",std.time.Duration { ns:250000000 },.Tick) }
+    else if !s.idle() || s.qa { sh.every("updates",std.time.Duration { ns:16666667 },.Tick) }
+}
+
+priv fn pump(mut s:Lab, preload:bool, qa_gate:bool, long_sweep:bool, requests:std.sync.Channel<Request>,results:std.sync.Channel<Notice>,stop:std.sync.Atomic<bool>) -> u8 needs { ui.WindowHost, Desktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let r=if s.headless { ui.app.Runner.open_headless<ui.app.Main,Action>() }
+        else { ui.app.Runner.open<ui.app.Main,Action>() }
+    let stage:u64=0
+    let checked_count=false
+    let checked_output=false
+    let viewed_path=false
+    let changed_schedule=false
+    let checked_chat=false
+    let settle:u64=0
+    let time=std.time.Timer.start()
+    // Send only after the window is registered with the runner.
+    let opening=preload && !s.qa
+    defer r.close()
+    defer Desktop.stop_conversion()
+    loop {
+        if !r.next(mut s,shell,draw,on) { break }
+        if r.open_error_count()>0 { return 2 }
+        if opening {
+            opening=false
+            let _=r.send(mut s,ui.app.MAIN,.Open,on)
+            r.invalidate_all()
+        }
+        if !(s.outside is .Nothing) { use_desktop(mut s); r.invalidate_all() }
+        if s.qa {
+            if time.elapsed_ns()>if long_sweep {690000000000u64} else {120000000000u64} { say_check("Timed out"); return 7 }
+            if !s.issue.is_empty() { say_check(s.issue); return 8 }
+            if s.idle() {
+                settle+=1
+                if settle>=3 {
+                    settle=0
+                    if !s.shots.is_empty() {
+                        let file="${s.shots}/frame-$stage.png"
+                        let ok=ui.WindowHost.screenshot(r.window_handle(ui.app.MAIN),file)
+                        if ok!=1 { say_check("Could not save frame $stage"); return 13 }
+                    }
+                    if stage==0 {
+                        say_check("Window ${Desktop.main_window()}")
+                        if s.headless { return 0 }
+                        let _=r.send(mut s,ui.app.MAIN,.Open,on)
+                    } else if stage==1 {
+                        if !s.loaded { return 9 }
+                        say_check("Loaded ${s.device} ${s.weights}")
+                        s.prompt="What is 3 + 8? Reply with only the number."
+                        s.limit="128"
+                        let _=r.send(mut s,ui.app.MAIN,if s.draft { Action.Compare } else { .Run },on)
+                    } else if stage==2 {
+                        if s.runs.len()!=(if s.paths_active() {5} else if s.draft { 4 } else { 1 }) || s.runs[0].stats.tokens==0 { return 10 }
+                        for i in 1..s.runs.len() {
+                            if !(s.runs[i].parity is .Some(true)) { return 13 }
+                            say_check("Verified run $i at ${s.runs[i].stats.decode_speed()} t/s")
+                        }
+                        say_check("Generated ${s.runs[0].stats.tokens} tokens at ${s.runs[0].stats.decode_speed()} t/s")
+                        s.tab=.Graph
+                        let _=r.send(mut s,ui.app.MAIN,.Audit,on)
+                    } else if stage==3 {
+                        if s.kernels.len()<30 { return 15 }
+                        say_check("Metal layout verified for ${s.kernels.len()} distinct kernels")
+                        let _=r.send(mut s,ui.app.MAIN,.ProfilePrefix { count:1024 },on)
+                        let _=r.send(mut s,ui.app.MAIN,.Profile,on)
+                    } else if stage==4 {
+                        if s.json.is_empty() || s.prior!=1024 { return 11 }
+                        let .Some(sample)=s.sample else { return 11 }
+                        if sample.program.prior_tokens!=s.prior { return 11 }
+                        if s.paths_active() {
+                            if sample.program.branch_rows==0 || sample.program.ops[sample.program.ops.len()-1].kernel!="glimmer_move_branch" { return 17 }
+                            say_check("Verified fork profile and KV compaction")
+                        }
+                        say_check("Captured ${s.json.len()} bytes")
+                        let _=r.send(mut s,ui.app.MAIN,.FlowChart,on)
+                    } else if stage==5 {
+                        let .Some(sample)=s.sample else { return 11 }
+                        let data=sample.program
+                        if !s.flow || s.chosen>=data.ops.len() { return 18 }
+                        let ids=data.successors(s.chosen,false)
+                        let prev=data.ops[s.chosen].dependencies
+                        if ids.is_empty() && prev.is_empty() { return 19 }
+                        let next=if !ids.is_empty() { ids[0] } else { prev[0] }
+                        let _=r.send(mut s,ui.app.MAIN,.SelectOp {id:next},on)
+                        let _=r.send(mut s,ui.app.MAIN,.OrderingEdges,on)
+                        say_check("Followed graph edge to #$next")
+                    } else if stage==6 {
+                        if !s.ordering { return 18 }
+                        let _=r.send(mut s,ui.app.MAIN,.ProfileMode {rows:s.tile_size,block:0,ingest:true},on)
+                        let _=r.send(mut s,ui.app.MAIN,.Profile,on)
+                    } else if stage==7 {
+                        let .Some(sample)=s.sample else { return 21 }
+                        let graph=sample.program
+                        if s.fused_gate {
+                            let fused=0u64
+                            for op in graph.ops { if op.kernel.starts_with("blood_swiglu") {fused+=1} }
+                            if fused!=51 {return 26}
+                            say_check("Folded $fused gate edges in ${graph.ops.len()} dispatches")
+                        }
+                        if graph.name!="Glimmer ingest" || graph.rows!=s.tile_size || graph.ops[graph.ops.len()-1].kernel!="glimmer_qk" {return 22}
+                        let _=r.send(mut s,ui.app.MAIN,.ChartBy {metric:.Prompt},on)
+                        say_check("Profiled an interior tile at ${graph.prior_tokens} cached tokens")
+                        let _=r.send(mut s,ui.app.MAIN,.Page { tab:.Runs },on)
+                    } else if stage==8 {
+                        // Profiling cleared the session. Run twice to check
+                        // both the new prefill and complete replay states.
+                        s.reuse=true
+                        let _=r.send(mut s,ui.app.MAIN,.Run,on)
+                    } else if stage==9 && !checked_count {
+                        // Counting must leave the model and tokenizer prefix warm.
+                        s.drop_estimate()
+                        let _=r.send(mut s,ui.app.MAIN,.CountTokens,on)
+                        checked_count=true
+                        stage-=1
+                    } else if stage==9 {
+                        if s.prompt_tokens==0 || s.runs[s.selected].stats.prompt!=s.prompt_tokens { return 27 }
+                        say_check("Counted ${s.prompt_tokens} input IDs before replay in ${s.count_ns} ns")
+                        let _=r.send(mut s,ui.app.MAIN,.Run,on)
+                        let _=r.send(mut s,ui.app.MAIN,.InputChart {enabled:true},on)
+                    } else if stage==10 {
+                        let a=s.runs[s.selected]
+                        let b=s.runs[s.selected-1]
+                        let .Some(first)=a.fingerprint else {return 23}
+                        let .Some(previous)=b.fingerprint else {return 23}
+                        if a.stats.reused==0 || a.stats.reused!=a.stats.prompt || a.stats.prefilled!=0 ||
+                           a.stats.gpu_prefill_ns!=0 || first!=previous || a.stats.tokens==0 {return 23}
+                        say_check("Replayed ${a.stats.reused} prompt IDs in ${a.stats.first_ns} ns with matching output")
+                        let _=r.send(mut s,ui.app.MAIN,.SweepLength {count:if long_sweep {8191} else {1024}},on)
+                        let _=r.send(mut s,ui.app.MAIN,.Trials {count:if long_sweep {3} else {1}},on)
+                        if s.tensor && !s.strict && (s.attention is .Reference || s.attention is .Prefill) {
+                            let _=r.send(mut s,ui.app.MAIN,.PairKernels {kind:if qa_gate {.Activation} else {.Attention}},on)
+                        }
+                        let _=r.send(mut s,ui.app.MAIN,.StartSweep,on)
+                    } else if stage==11 && !checked_output && !(s.study.pair is .Single) {
+                        let _=r.send(mut s,ui.app.MAIN,.CheckContinuation,on)
+                        checked_output=true
+                        stage-=1
+                    } else if stage==11 && !viewed_path {
+                        let _=r.send(mut s,ui.app.MAIN,.InspectTiles,on)
+                        viewed_path=true
+                        stage-=1
+                    } else if stage==11 {
+                        if !s.focus_tiles {return 31}
+                        if checked_output {
+                            let .Some(check)=s.study.check else {return 28}
+                            if check.prompt!=s.prompt_tokens || check.left<2 || check.right<2 {return 28}
+                            say_check("Compared ${check.left} and ${check.right} greedy IDs with ${check.common} in common")
+                        }
+                        let sides=if s.study.pair is .Single {1u64} else {2u64}
+                        let count=sides*(s.study.trials+1)*s.study.lengths.len()
+                        if s.study.lengths!=prefill_lengths(if long_sweep {8191} else {1024}) ||
+                           s.study.trials!=if long_sweep {3u64} else {1u64} {return 24}
+                        if !s.study.done || s.study.samples.len()!=count || !s.prefill_tab || !s.idle() {return 24}
+                        let sampled=0u64
+                        for z in s.study.samples {
+                            if z.parts.is_empty() || !prefill_part_totals(z.parts,z.length,z.stats.gpu_prefill_ns) {return 30}
+                            sampled+=z.parts.len()
+                        }
+                        if sampled<=s.study.samples.len() || !prefill_parts_csv(s.study).contains("end_exclusive") {return 30}
+                        say_check("Validated $sampled individual prefill chunks against the replay counters")
+                        for n in s.study.lengths {
+                            let timing=prefill_median(s.study,n)
+                            if !timing.ready || timing.first==0 || timing.gpu==0 {return 24}
+                            if !(s.study.pair is .Single) {
+                                let b=prefill_median(s.study,n,true)
+                                if !b.ready || b.gpu==0 { return 24 }
+                                say_check("Paired first ID match ${prefill_agreement(s.study,n)} with ${b.first} ns alternative")
+                            }
+                            say_check("Measured $n tokens to the first ID in ${timing.first} ns")
+                        }
+                        let _=r.send(mut s,ui.app.MAIN,.SweepMetric {first:true},on)
+                        if !(s.study.pair is .Single) {
+                            let matched=true
+                            for n in s.study.lengths { if !prefill_agreement(s.study,n) {matched=false} }
+                            if matched && !s.study.drift {
+                                let _=r.send(mut s,ui.app.MAIN,.UseSchedule {other:true},on)
+                                changed_schedule=true
+                            }
+                        }
+                    } else if stage==12 && !checked_chat {
+                        if prefill_csv(s.study).is_empty() || !s.prefill_first || s.focus_tiles {return 25}
+                        if changed_schedule {
+                            if s.attention!=s.study.pair.alternative(s.study.attention) ||
+                               s.fused_gate!=s.study.pair.gate(s.study.fused_gate) || !(s.sample is .None) {return 26}
+                            say_check("Applied the alternate graph in the resident session")
+                        }
+                        let _=r.send(mut s,ui.app.MAIN,.MeasureChat,on)
+                        let _=r.send(mut s,ui.app.MAIN,.StartSweep,on)
+                        checked_chat=true
+                        stage-=1
+                    } else if stage==12 {
+                        let n=s.prompt_tokens
+                        if n==0 || !s.study.chat || !s.study.done || s.study.revision!=s.prompt_revision ||
+                           s.study.lengths!=[n] || !prefill_median(s.study,n).ready || !prefill_csv(s.study).contains(",playground,") { return 29 }
+                        if !(s.study.pair is .Single) && !prefill_median(s.study,n,true).ready {return 29}
+                        say_check("Timed $n formatted Playground tokens with zero prefix hits")
+                        let _=r.send(mut s,ui.app.MAIN,.PrefillPage {show:false},on)
+                        let _=r.send(mut s,ui.app.MAIN,.Unload,on)
+                    } else if stage==13 {
+                        let _=r.send(mut s,ui.app.MAIN,.Page {tab:.Models},on)
+                    } else if stage==14 {
+                        if timed_packs(s).len()>1 { let _=r.send(mut s,ui.app.MAIN,.TimingChart,on) }
+                    } else if stage==15 {
+                        if s.runs.is_empty() || s.runs[0].tiles.is_empty() || s.runs[0].stats.gpu_prefill_ns==0 { return 20 }
+                        s.selected=0
+                        let _=r.send(mut s,ui.app.MAIN,.Page {tab:.Playground},on)
+                        let _=r.send(mut s,ui.app.MAIN,.InputChart {enabled:true},on)
+                    } else { return if s.loaded { 12u8 } else { 0u8 } }
+                    r.invalidate_all()
+                    stage+=1
+                }
+            }
+        }
+        if s.cancelling { stop.store(true,.Release); s.cancelling=false }
+        let future=move s.pending
+        s.pending=.None
+        if move future is .Some(req) {
+            stop.store(false,.Release)
+            if requests.send(move req) is .Err(_) { return 3 }
+        }
+        loop {
+            let polled=results.try_recv()
+            if move polled is .Ok(info) { receive(mut s,move info); r.invalidate_all() }
+            else { break }
+        }
+    }
+    0
+}
+
+priv fn say_check(label:str) needs { std.sys.Stdio } {
+    let _=try { std.sys.Stdio.write_out("$label\n")?; true } catch { _ => false }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let requests=std.sync.Channel.new<Request>(1)
+    let results=std.sync.Channel.new<Notice>(0)
+    let stop=std.sync.Atomic.new<bool>(false)
+    defer { std.sync.Channel.release(move requests) }
+    defer { std.sync.Channel.release(move results) }
+    let code:u8=0
+    provide { Desktop, ui.WindowHost, std.tasks.PoolTasks } {
+        scope {
+            let task=fork {
+                provide { blood_metal_rt.MetalSys } { inference_worker(requests,results,stop) }
+            }
+            let s=Lab {}
+            bundled(mut s)
+            let preload=false
+            let qa_gate=false
+            let long_sweep=false
+            let keep_target=false
+            let keep_draft=false
+            let args=std.os.args()
+            for a in args {
+                if a.starts_with("--shots=") { s.shots=a[8..].clone() }
+                if a=="--headless" { s.headless=true; s.qa=true }
+                if a.starts_with("--target=") { keep_target=true; s.folder=a[9..].clone() }
+                if a.starts_with("--draft=") { keep_draft=true; s.assistant=a[8..].clone(); s.draft=true }
+                if a=="--no-draft" { s.draft=false }
+                if a.starts_with("--models=") { s.home=a[9..].clone() }
+                if a=="--smoke" { s.qa=true }
+                if a=="--load" { preload=true }
+                if a=="--stage-weights" {s.staged=true}
+                if a=="--fuse-mlp" {s.fused_gate=true}
+                if a=="--tile-prefill" {s.attention=.Prefill}
+                if a=="--smoke-gate" {qa_gate=true}
+                if a=="--smoke-long" {long_sweep=true}
+                if a=="--fork" {s.alternate=true;s.width=16}
+                for cap in [8192u32,16384,32768,65536,131072] {
+                    if a=="--capacity=$cap" { s.select_context(cap) }
+                }
+            }
+            scan_models(mut s)
+            pick_defaults(mut s,keep_target,keep_draft)
+            code=pump(mut s,preload,qa_gate,long_sweep,requests,results,stop)
+            stop.store(true,.Release)
+            std.sync.Channel.close(requests)
+            std.sync.Channel.close(results)
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    code
+}

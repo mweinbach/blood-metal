@@ -1,0 +1,391 @@
+namespace blood_inference_ui
+
+priv fn prefill_test_row(n:u64,t:u64) -> blood_inference.GenerationStats {
+    blood_inference.GenerationStats { prompt:n,prefilled:n,tokens:1,first_ns:t+90000,
+         gpu_prefill_ns:t,prefill_ns:t+90000,encoded_ns:10132,plan_hits:1 }
+}
+
+test "prefill lengths reserve one prediction and every median excludes setup" {
+    assert prefill_lengths(1024)==[128u64,512,1024]
+    assert prefill_lengths(8191)==[128u64,512,1024,2048,4096,8191]
+    let p=PrefillStudy {trials:3,target:"/private/models/name,one",lengths:prefill_lengths(1024)}
+    let j=0u64
+    for k in [870u64,203,104,211] {
+        p.add(128,j,prefill_test_row(128,k*1000000),21)
+        j+=1
+    }
+    let t=prefill_median(p,128)
+    assert t.measured==3 && t.ready && t.gpu==203000000 && t.first==203090000
+    assert t.low==104090000 && t.high==211090000 && t.encoded==10132
+    assert !prefill_median(p,512).ready
+    let csv=prefill_csv(p)
+    assert csv.contains("gpu_prefill_ns,first_id_ns") && csv.contains("pack/name,one")
+    assert !csv.contains("/private") && !csv.contains(" b b")
+}
+
+test "prefill study detects changed predictions, cache hits and partial results" {
+    let p=PrefillStudy {trials:1}
+    let t=prefill_test_row(128,96000000)
+    p.add(128,0,t,6)
+    assert !prefill_median(p,128).ready && !prefill_median(p,128).mismatch
+    p.add(128,1,t,7)
+    assert prefill_median(p,128).mismatch && !prefill_median(p,128).ready
+    let w=prefill_test_row(512,40000000)
+    w.reused=10
+    w.prefilled=502
+    p.add(512,0,w,7)
+    p.add(512,1,w,7)
+    assert prefill_median(p,512).mismatch && !prefill_median(p,512).ready
+}
+
+test "measurement cancellation and progress never edit a Playground run" {
+    let s=Lab {loaded:true,folder:"foo",assistant:"bar",reuse:true,prompt:"private",tile_size:512,prefill_max:1024,prefill_trials:1}
+    s.runs.push(Run { index:1,folder:"foo",assistant:"",prompt:"q",settings:blood_inference.DecodeSettings {} })
+    measure_prefill(mut s)
+    assert s.busy is .Measuring && s.tab is .Runs && s.prefill_tab
+    assert s.study.tile==512 && s.study.target=="foo"
+    assert s.pending is .Some(.Measure {max_tokens:1024,trials:1,pair:.Single})
+    let warm=prefill_test_row(128,81000000)
+    receive(mut s,.Probe {tokens:128,trial:0,stats:warm,first:1,other:false,parts:[]})
+    assert s.busy is .Measuring && s.study.samples.len()==1
+    receive(mut s,.Cancelled)
+    assert !s.study.done && s.idle() && s.runs.len()==1 && !s.runs[0].cancelled
+    assert s.prompt=="private" && s.reuse
+    measure_prefill(mut s)
+    receive(mut s,.Problem {message:"GPU unavailable",unloaded:false})
+    assert s.idle() && !s.runs[0].failed && s.loaded
+}
+
+test "resident sweep summarizes power, thermal range and Metal budget from measured samples" {
+    let p=PrefillStudy {trials:1}
+    let t=prefill_test_row(128,200000000)
+    t.peak_device_bytes=14300000000
+    assert prefill_conditions(p).bounds()=="Unknown"
+    t.environment(1,2,48000000000)
+    p.add(128,0,t,6)
+    t.environment(2,3+8,48000000000)
+    t.peak_device_bytes=15100000000
+    p.add(128,1,t,6)
+    let c=prefill_conditions(p)
+    assert c.bounds()=="Nominal – Serious"
+    assert c.low_power && c.budget==48000000000 && c.peak==15100000000
+    let csv=prefill_csv(p)
+    assert csv.contains("thermal_start,thermal_end,low_power_mode,recommended_bytes")
+    assert csv.contains(",Nominal,Fair,false,48000000000") && csv.contains(",Fair,Serious,true,48000000000")
+    assert prefill_median(p,128).ready
+}
+test "paired prefill order reverses and medians never mix the two policies" {
+    assert !prefill_alternate(0,0,0) && prefill_alternate(0,1,0)
+    assert prefill_alternate(1,0,0) && !prefill_alternate(1,1,0)
+    assert prefill_alternate(2,0,1) && !prefill_alternate(2,1,1)
+    let p=PrefillStudy {lengths:[128u64],trials:3,pair:.Activation,done:true}
+    for t in 0..4 {
+        let x=if t==0 {900000000u64} else {120000000+t*1000000}
+        let y=if t==0 {800000000u64} else {88000000+t*1000000}
+        p.add(128,t,prefill_test_row(128,x),12)
+        p.add(128,t,prefill_test_row(128,y),12,true)
+    }
+    let a=prefill_median(p,128)
+    let b=prefill_median(p,128,true)
+    assert a.ready && b.ready && a.gpu==122000000 && b.gpu==90000000
+    assert p.caption(false)=="Separate SwiGLU" && p.caption(true)=="Fused SwiGLU"
+    assert prefill_agreement(p,128)
+    let csv=prefill_csv(p)
+    assert csv.contains(",arm,first_id_match") && csv.contains(",A,true") && csv.contains(",B,true")
+    assert csv.contains(",true,synthetic,128,1,false") && csv.contains(",false,synthetic,128,1,false")
+    assert prefill_delta(110,100,false)=="+10.0%"
+    assert prefill_delta(100,110,false)=="−9.1%"
+    assert prefill_delta(110,100,true)=="−9.1%"
+    assert prefill_delta(100,100,true)=="0.0%"
+}
+
+test "mixed precision drift stays visible even when each individual run is repeatable" {
+    let p=PrefillStudy {lengths:[512u64],trials:1,pair:.Attention,done:true}
+    for t in 0..2 {
+        p.add(512,t,prefill_test_row(512,520000000),23)
+        p.add(512,t,prefill_test_row(512,460000000),24,true)
+    }
+    assert prefill_median(p,512).ready && prefill_median(p,512,true).ready
+    assert !prefill_agreement(p,512) && prefill_csv(p).contains(",B,false")
+    let s=Lab {loaded:true,draft:false,folder:"",study:move p}
+    choose_prefill(mut s,true)
+    assert s.pending is .None && s.idle() && s.attention is .Reference
+    assert !s.issue.is_empty()
+    let snap=prefill_test_row(128,1000000)
+    let q=PrefillStudy {lengths:[128u64],trials:1}
+    q.add(128,1,snap,5)
+    assert prefill_median(q,128).mismatch
+}
+
+test "hot switching requires a completed matching pair on the same pack" {
+    let p=PrefillStudy {target:"m5",lengths:[128u64],trials:1,pair:.Activation}
+    for t in 0..2 {
+        p.add(128,t,prefill_test_row(128,200000000),8)
+        p.add(128,t,prefill_test_row(128,195000000),8,true)
+    }
+    let s=Lab {loaded:true,draft:false,folder:"m5",study:move p}
+    choose_prefill(mut s,true)
+    assert s.pending is .None
+    s.study.done=true
+    s.folder="different"
+    choose_prefill(mut s,true)
+    assert s.pending is .None
+    s.folder="m5"
+    choose_prefill(mut s,true)
+    assert s.busy is .Switching && s.pending is .Some(.SetPrefill {gated:true,tiled:false})
+    assert !s.fused_gate
+    let _=s.pending.take()
+    receive(mut s,.UpdatedPrefill {gated:true,tiled:false})
+    assert s.idle() && s.fused_gate
+    choose_prefill(mut s,false)
+    assert s.pending is .Some(.SetPrefill {gated:false,tiled:false})
+}
+
+test "prefill sweep grows with the loaded KV budget and reserves one generated ID" {
+    let s=Lab {prefill_max:8191}
+    assert s.accepts_prefill(8191) && !s.accepts_prefill(8192) && !s.accepts_prefill(16383)
+    for k in [8u32,16,32,64,128] {
+        s.select_context(k*1024)
+        let end=k.to_u64()*1024-1
+        assert s.accepts_prefill(end) && !s.accepts_prefill(end+1)
+        let lengths=prefill_lengths(end)
+        assert lengths[lengths.len()-1]==end
+        for i in 1..lengths.len() { assert lengths[i]>lengths[i-1] }
+    }
+    s.select_context(12345)
+    assert s.capacity==131072
+    s.prior=130048
+    s.prefill_max=131071
+    s.select_context(8192)
+    assert s.capacity==8192 && s.prior==4096 && s.prefill_max==8191
+    s.loaded=true
+    s.select_context(32768)
+    assert s.capacity==8192
+}
+
+test "UI prefill and run CSV headers always include the actual context ceiling" {
+    let p=PrefillStudy {capacity:32768,target:"pack"}
+    p.add(128,0,prefill_test_row(128,5000000),2)
+    let csv=prefill_csv(p)
+    assert csv.contains("first_id_match,capacity\n") && csv.contains(",A,,32768\n")
+    let run=Run {index:1,folder:"pack",assistant:"",prompt:"w",settings:blood_inference.DecodeSettings {},capacity:32768}
+    let other=run_csv([run])
+    assert other.contains("fused_gate,capacity\n") && other.contains(",32768\n")
+}
+
+test "counting inputs ignores stale edits and blocks runs that would exceed the KV cache" {
+    let s=Lab {prompt:"a prompt",limit:"4",draft:false}
+    s.check_prompt()
+    assert s.idle() && s.pending is .None
+    s.loaded=true
+    s.check_prompt()
+    assert s.busy is .Counting && s.pending is .Some(.CountPrompt {text:_,effort:_,revision:0})
+    let _=s.pending.take()
+    s.drop_estimate()
+    s.prompt="updated"
+    receive(mut s,.Counted {tokens:8190,revision:0,ns:13407})
+    assert s.prompt_tokens==0 && s.idle() && s.count_ns==0
+    s.check_prompt()
+    let _=s.pending.take()
+    receive(mut s,.Counted {tokens:8189,revision:1,ns:10927})
+    assert s.prompt_tokens==8189 && s.available_output()==3 && s.count_ns==10927
+    begin_play(mut s)
+    assert s.idle() && !s.issue.is_empty() && s.pending is .None && s.runs.is_empty()
+    s.prompt_tokens=8900
+    assert s.available_output()==0
+    begin_play(mut s)
+    assert s.idle() && s.runs.is_empty()
+    s.prompt_tokens=8189
+    s.limit="3"
+    begin_play(mut s)
+    assert s.running() && s.runs.len()==1 && s.issue.is_empty()
+}
+
+test "full chat tokens in Count and Generate use the same escaped dated prompt" {
+    let tok=blood_metal_graph.InferenceTokenizer.from_tokenizer(blood_metal_graph.Tokenizer.simple_byte_level())
+    let ask="Explain 5π <|eot|> 😊"
+    let cfg=blood_inference.DecodeSettings {effort:"low",date:"2026-12-27"}
+    let req=blood_model.glimmer_dated_chat_text(ask,"low","2026-12-27")?
+    let n=blood_inference.inference_prompt_count(tok,ask,cfg)?
+    assert n==tok.encode_prompt(req,true).ids.len()
+    assert n>ask.len()
+    cfg.raw=true
+    assert blood_inference.inference_prompt_count(tok,ask,cfg)?==ask.len()
+    assert (try blood_inference.inference_prompt_count(tok,"   ",cfg)).is_err()
+    cfg.raw=false
+    cfg.effort="unknown"
+    assert (try blood_inference.inference_prompt_count(tok,ask,cfg)).is_err()
+}
+
+
+test "an equal first prediction alone cannot certify an entire answer" {
+    let a=[9i32,11,15,17,3]
+    let b=[9i32,11,15,42,3]
+    let short=[9i32,11]
+    assert check_ids(a,a,80,3,true).equal()
+    let c=check_ids(a,b,80,3,false)
+    assert c.common==3 && c.left==5 && c.right==5 && !c.equal() && !c.complete
+    let e=check_ids(short,a,80,4,false)
+    assert !e.equal() && e.left==2 && e.right==5 && e.common==2
+    assert !check_ids(a,short,80,4,false).equal()
+    assert !check_ids([],[],80,4,false).equal()
+}
+
+test "two fresh continuations can veto an otherwise matching prefill latency experiment" {
+    let p=PrefillStudy {target:"resident",lengths:[128u64],pair:.Attention,done:true,trials:1}
+    for trial in 0..2 {
+        p.add(128,trial,prefill_test_row(128,150000000),27)
+        p.add(128,trial,prefill_test_row(128,120000000),27,true)
+    }
+    let s=Lab {loaded:true,folder:"resident",draft:false,study:move p}
+    start_output_check(mut s)
+    assert s.pending is .None && !s.issue.is_empty()
+    s.prompt="a private query"
+    start_output_check(mut s)
+    assert s.busy is .CheckingOutput && s.pending is .Some(.CheckOutput {text:_,effort:_,revision:0,pair:.Attention,gated:false,tiled:false})
+    let _=s.pending.take()
+    let first=check_ids([2i32,4,18],[2i32,4,27],110,0,false)
+    receive(mut s,.ComparedOutput {check:first})
+    assert s.idle() && s.study.drift && s.study.done && prefill_agreement(s.study,128)
+    choose_prefill(mut s,true)
+    assert s.idle() && !s.issue.is_empty() && s.attention is .Reference
+    s.drop_estimate()
+    s.prompt="different"
+    start_output_check(mut s)
+    let _=s.pending.take()
+    let second=check_ids([1i32,2],[1i32,2],100,1,true)
+    receive(mut s,.ComparedOutput {check:second})
+    assert s.study.drift && s.study.check is .Some(second)
+    assert !prefill_csv(s.study).contains("private")
+    start_output_check(mut s)
+    let _=s.pending.take()
+    receive(mut s,.Cancelled)
+    assert s.idle() && s.study.done && s.study.samples.len()==4 && s.study.drift
+    s.attention=.Prefill
+    choose_prefill(mut s,false)
+    assert s.pending is .Some(.SetPrefill {gated:false,tiled:false})
+}
+
+
+test "partial 128K tile progress is visible but cannot complete a median or leak into CSV" {
+    let s=Lab {loaded:true,capacity:131072,prefill_max:131071,prefill_pair:.Attention}
+    let current=IngestProgress {length:131071,done:32768,trial:1,other:true,elapsed_ns:49400000000,gpu_ns:49000000000}
+    receive(mut s,.Ingesting {progress:current})
+    assert s.study.live is .None
+    measure_prefill(mut s)
+    let original=prefill_csv(s.study)
+    receive(mut s,.Ingesting {progress:current})
+    assert s.study.live is .Some(current) && s.study.samples.is_empty()
+    assert prefill_csv(s.study)==original && !prefill_median(s.study,131071,true).ready
+    assert s.runs.is_empty() && s.busy is .Measuring
+    receive(mut s,.Cancelled)
+    assert s.study.live is .None && s.idle() && !s.study.done
+    measure_prefill(mut s)
+    receive(mut s,.Ingesting {progress:current})
+    receive(mut s,.Probe {tokens:131071,trial:0,stats:prefill_test_row(131071,310000000000),first:5,other:true,parts:[]})
+    assert s.study.live is .None && s.study.samples.len()==1
+    receive(mut s,.Ingesting {progress:current})
+    receive(mut s,.Problem {message:"invalid timing",unloaded:false})
+    assert s.idle() && s.study.live is .None && s.study.samples.len()==1
+}
+
+
+test "chat timing counts the same formatted prompt and omits the request and prediction from CSV" {
+    let s=Lab {loaded:true,folder:"foo",draft:false,reuse:true,prompt:"private benchmark",effort:"high",prefill_chat:true,prefill_trials:1}
+    measure_prefill(mut s)
+    assert s.busy is .Measuring && s.study.chat && s.study.lengths.is_empty()
+    assert s.pending is .Some(.MeasureChat {prompt:_,effort:_,revision:0,trials:1,pair:.Single})
+    let _=s.pending.take()
+    receive(mut s,.ChatShape {tokens:49,revision:1,ns:200000})
+    assert s.study.lengths.is_empty() && s.prompt_tokens==0
+    receive(mut s,.ChatShape {tokens:47,revision:0,ns:170000})
+    receive(mut s,.ChatShape {tokens:68,revision:0,ns:190000})
+    assert s.busy is .Measuring && s.study.lengths==[47u64]
+    assert s.prompt_tokens==47 && s.count_ns==170000
+    for pass in 0..2 {
+        receive(mut s,.Probe {tokens:47,trial:pass,stats:prefill_test_row(47,58000000),first:214690,other:false,parts:[]})
+    }
+    receive(mut s,.Measured)
+    assert s.idle() && s.study.done && s.runs.is_empty() && s.reuse
+    let csv=prefill_csv(s.study)
+    assert csv.contains("fused_gate,source,prompt,pass") && csv.contains(",playground,47,1,false,0,0,")
+    assert !csv.contains("private benchmark") && !csv.contains("214690")
+    assert prefill_median(s.study,47).ready
+}
+
+test "chat prefill refuses empty and oversized inputs and preserves counts after edits" {
+    let s=Lab {loaded:true,capacity:8192,prompt:"  ",prefill_chat:true}
+    measure_prefill(mut s)
+    assert s.idle() && s.pending is .None && !s.issue.is_empty()
+    s.prompt="test"
+    s.prompt_tokens=8192
+    measure_prefill(mut s)
+    assert s.idle() && s.pending is .None && s.issue.contains("8192")
+    s.drop_estimate()
+    measure_prefill(mut s)
+    assert s.busy is .Measuring
+    let _=s.pending.take()
+    s.drop_estimate()
+    s.prompt="editing"
+    receive(mut s,.ChatShape {tokens:99,revision:1,ns:900})
+    assert s.study.lengths==[99u64] && s.prompt_tokens==0 && s.count_ns==0
+    receive(mut s,.Cancelled)
+    assert s.idle() && !s.study.done && s.prompt=="editing"
+}
+
+
+test "edited chat measurements cannot silently validate another prompt or become the active path" {
+    let p=PrefillStudy {target:"resident",chat:true,revision:3,lengths:[298u64],pair:.Attention,done:true,trials:1}
+    for t in 0..2 {
+        p.add(298,t,prefill_test_row(298,300000000),18)
+        p.add(298,t,prefill_test_row(298,230000000),18,true)
+    }
+    let s=Lab {loaded:true,folder:"resident",draft:false,prompt:"previous",prompt_revision:3,study:move p}
+    assert s.study.matches(s)
+    s.drop_estimate()
+    s.prompt="another"
+    assert !s.study.matches(s)
+    start_output_check(mut s)
+    choose_prefill(mut s,true)
+    assert s.pending is .None && s.idle() && s.study.samples.len()==4
+    assert prefill_csv(s.study).contains("playground")
+}
+
+
+test "prefill rate bins preserve GPU time and the partial terminal tile" {
+    let rows=[PromptPoint {total:256,tokens:256,gpu_ns:300000000},PromptPoint {total:512,tokens:256,gpu_ns:500000000},
+              PromptPoint {total:549,tokens:37,gpu_ns:170000000}]
+    assert prefill_part_totals(rows,549,970000000)
+    assert !prefill_part_totals(rows,549,971000000)
+    assert !prefill_part_totals(rows,548,970000000)
+    let parts=prompt_plot_bins(rows,2)
+    assert parts.len()==2 && parts[0].total==512 && parts[0].gpu_ns==800000000
+    assert tile_speed(parts[0])==640 && tile_speed(parts[1])==218
+    assert parts[1].total==549 && parts[1].tokens==37
+    assert prefill_part_totals(parts,549,970000000)
+    assert prompt_plot_bins(rows,0).is_empty()
+    assert prompt_plot_bins(rows,1).len()==1 && prompt_plot_bins(rows).len()==3
+    assert !prefill_part_totals([rows[0],rows[0]],512,600000000)
+    assert !prefill_part_totals([rows[0],rows[2]],549,470000000)
+}
+
+test "prefill tile export separates warmups and paired kernel settings without prompt or logits" {
+    let p=PrefillStudy {target:"top-secret",pair:.Attention,capacity:131072,tile:256,lengths:[269u64],chat:true,trials:1}
+    let a:Vec<PromptPoint> = [PromptPoint {total:256,tokens:256,gpu_ns:400000000},PromptPoint {total:269,tokens:13,gpu_ns:20000000}]
+    for t in 0..2 {
+        p.add(269,t,prefill_test_row(269,420000000),934589,false,a)
+        p.add(269,t,prefill_test_row(269,420000000),934589,true,a)
+    }
+    assert any_timed_tiles(p) && !any_timed_tiles(PrefillStudy {})
+    let csv=prefill_parts_csv(p)
+    assert !csv.contains("top-secret") && !csv.contains("934589")
+    assert csv.contains("1,playground,A,") && csv.contains("4,playground,B,")
+    assert csv.contains(",256,131072,269,0,true,true,0,256,256,400000000,640.0,false")
+    assert csv.contains(",256,131072,269,1,false,true,256,269,13,20000000,650.0,true")
+    assert prefill_median(p,269).ready && prefill_median(p,269,true).ready
+    let other=PrefillStudy {trials:1}
+    other.add(269,0,prefill_test_row(269,420000000),382,false,a)
+    other.add(269,1,prefill_test_row(269,450000000),382,false,a)
+    assert prefill_median(other,269).mismatch
+    assert !any_timed_tiles(other)
+}

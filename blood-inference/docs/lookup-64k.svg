@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 638" width="1220" height="638" role="img" aria-labelledby="heading detail">
+<title id="heading">GPU prompt speed over 63,543 input tokens</title>
+<desc id="detail">SIMD groups and Tiled prefill processed the same fresh input. All 43 generated IDs match   ·   Both retrievals correct. Each step shows new rows divided by median GPU duration. The horizontal axis is token position.</desc>
+<rect width="1220" height="638" rx="16" fill="#121316"/>
+<g font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif">
+<text x="42" y="47" font-size="29" font-weight="650" fill="#f4f5f6" text-anchor="start">Speed across the prompt</text>
+<text x="1174" y="45" font-size="17" font-weight="450" fill="#aeb5c2" text-anchor="end">63,543 input tokens   ·   256 per tile</text>
+<path d="M42 71 H1174 M42 556 H1174" stroke="#35383e"/>
+<rect x="42" y="98" width="24" height="5" rx="2.5" fill="#8abfff"/>
+<text x="77" y="106" font-size="17" font-weight="600" fill="#8abfff" text-anchor="start">A    SIMD groups</text>
+<text x="42" y="151" font-size="30" font-weight="400" fill="#f4f5f6" text-anchor="start">357 tok/s</text>
+<text x="42" y="181" font-size="16" font-weight="400" fill="#aeb5c2" text-anchor="start">178.27 s to first ID</text>
+<rect x="435" y="98" width="24" height="5" rx="2.5" fill="#6de3bb"/>
+<text x="470" y="106" font-size="17" font-weight="600" fill="#6de3bb" text-anchor="start">B    Tiled prefill</text>
+<text x="435" y="151" font-size="30" font-weight="400" fill="#f4f5f6" text-anchor="start">646 tok/s</text>
+<text x="435" y="181" font-size="16" font-weight="400" fill="#aeb5c2" text-anchor="start">98.55 s to first ID</text>
+<text x="840" y="106" font-size="17" font-weight="400" fill="#aeb5c2" text-anchor="start">First ID speedup</text>
+<text x="840" y="151" font-size="30" font-weight="400" fill="#f4f5f6" text-anchor="start">1.81×</text>
+<text x="840" y="181" font-size="16" font-weight="400" fill="#aeb5c2" text-anchor="start">79.72 s saved on B</text>
+<text x="42" y="222" font-size="15" font-weight="400" fill="#aeb5c2" text-anchor="start">GPU tokens/s</text>
+<text x="1174" y="222" font-size="15" font-weight="400" fill="#aeb5c2" text-anchor="end">Fresh input only    ·    Last interval includes first prediction</text>
+<path d="M104 490.0 H1120" stroke="#343941"/>
+<text x="90" y="495.0" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="end">0</text>
+<path d="M104 430.25 H1120" stroke="#343941"/>
+<text x="90" y="435.25" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="end">200</text>
+<path d="M104 370.5 H1120" stroke="#343941"/>
+<text x="90" y="375.5" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="end">400</text>
+<path d="M104 310.75 H1120" stroke="#343941"/>
+<text x="90" y="315.75" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="end">600</text>
+<path d="M104 251.0 H1120" stroke="#343941"/>
+<text x="90" y="256.0" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="end">800</text>
+<path d="M104.00 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="104.0" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">0</text>
+<path d="M234.98 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="234.98" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">8,192</text>
+<path d="M365.97 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="365.97" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">16,384</text>
+<path d="M496.95 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="496.95" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">24,576</text>
+<path d="M627.93 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="627.93" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">32,768</text>
+<path d="M758.92 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="758.92" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">40,960</text>
+<path d="M889.90 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="889.9" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">49,152</text>
+<path d="M1020.88 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="1020.88" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">57,344</text>
+<path d="M1120.00 251 V490" stroke="#343941" stroke-dasharray="4 5"/>
+<text x="1120.0" y="514" font-size="14" font-weight="400" fill="#aeb5c2" text-anchor="middle">63,543</text>
+<path fill="none" stroke="#8abfff" stroke-width="3.25" d="M104 265.20 V265.20 H136.75 V294.18 H169.49 V305.45 H202.24 V316.09 H234.98 V322.49 H267.73 V329.79 H300.47 V338.16 H333.22 V353.05 H365.97 V362.31 H398.71 V363.96 H431.46 V362.01 H464.20 V365.71 H496.95 V370.09 H529.70 V379.57 H562.44 V378.69 H595.19 V385.37 H627.93 V392.92 H660.68 V394.87 H693.42 V392.46 H726.17 V394.84 H758.92 V398.69 H791.66 V403.27 H824.41 V405.10 H857.15 V403.73 H889.90 V405.28 H922.65 V407.46 H955.39 V408.57 H988.14 V411.29 H1020.88 V413.81 H1053.63 V414.40 H1086.37 V416.67 H1119.12 V427.89 H1120.00"/>
+<rect x="104.00" y="258.20" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [0, 2048)   752.5 tok/s</title></rect>
+<rect x="136.75" y="287.18" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [2048, 4096)   655.5 tok/s</title></rect>
+<rect x="169.49" y="298.45" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [4096, 6144)   617.7 tok/s</title></rect>
+<rect x="202.24" y="309.09" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [6144, 8192)   582.1 tok/s</title></rect>
+<rect x="234.98" y="315.49" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [8192, 10240)   560.7 tok/s</title></rect>
+<rect x="267.73" y="322.79" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [10240, 12288)   536.3 tok/s</title></rect>
+<rect x="300.47" y="331.16" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [12288, 14336)   508.3 tok/s</title></rect>
+<rect x="333.22" y="346.05" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [14336, 16384)   458.4 tok/s</title></rect>
+<rect x="365.97" y="355.31" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [16384, 18432)   427.4 tok/s</title></rect>
+<rect x="398.71" y="356.96" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [18432, 20480)   421.9 tok/s</title></rect>
+<rect x="431.46" y="355.01" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [20480, 22528)   428.4 tok/s</title></rect>
+<rect x="464.20" y="358.71" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [22528, 24576)   416.0 tok/s</title></rect>
+<rect x="496.95" y="363.09" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [24576, 26624)   401.4 tok/s</title></rect>
+<rect x="529.70" y="372.57" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [26624, 28672)   369.7 tok/s</title></rect>
+<rect x="562.44" y="371.69" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [28672, 30720)   372.6 tok/s</title></rect>
+<rect x="595.19" y="378.37" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [30720, 32768)   350.2 tok/s</title></rect>
+<rect x="627.93" y="385.92" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [32768, 34816)   324.9 tok/s</title></rect>
+<rect x="660.68" y="387.87" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [34816, 36864)   318.4 tok/s</title></rect>
+<rect x="693.42" y="385.46" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [36864, 38912)   326.5 tok/s</title></rect>
+<rect x="726.17" y="387.84" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [38912, 40960)   318.5 tok/s</title></rect>
+<rect x="758.92" y="391.69" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [40960, 43008)   305.6 tok/s</title></rect>
+<rect x="791.66" y="396.27" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [43008, 45056)   290.3 tok/s</title></rect>
+<rect x="824.41" y="398.10" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [45056, 47104)   284.2 tok/s</title></rect>
+<rect x="857.15" y="396.73" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [47104, 49152)   288.8 tok/s</title></rect>
+<rect x="889.90" y="398.28" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [49152, 51200)   283.6 tok/s</title></rect>
+<rect x="922.65" y="400.46" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [51200, 53248)   276.3 tok/s</title></rect>
+<rect x="955.39" y="401.57" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [53248, 55296)   272.6 tok/s</title></rect>
+<rect x="988.14" y="404.29" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [55296, 57344)   263.5 tok/s</title></rect>
+<rect x="1020.88" y="406.81" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [57344, 59392)   255.0 tok/s</title></rect>
+<rect x="1053.63" y="407.40" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [59392, 61440)   253.1 tok/s</title></rect>
+<rect x="1086.37" y="409.67" width="32.75" height="14" fill="none" pointer-events="all"><title>SIMD groups, [61440, 63488)   245.5 tok/s</title></rect>
+<rect x="1119.12" y="420.89" width="0.88" height="14" fill="none" pointer-events="all"><title>SIMD groups, [63488, 63543)   207.9 tok/s</title></rect>
+<circle cx="1120" cy="427.89" r="4" fill="#8abfff"/>
+<path fill="none" stroke="#6de3bb" stroke-width="3.25" d="M104 266.61 V266.61 H136.75 V266.08 H169.49 V266.64 H202.24 V259.67 H234.98 V266.65 H267.73 V278.94 H300.47 V271.23 H333.22 V276.95 H365.97 V278.72 H398.71 V281.29 H431.46 V283.51 H464.20 V285.15 H496.95 V286.49 H529.70 V292.89 H562.44 V293.58 H595.19 V297.35 H627.93 V299.69 H660.68 V299.89 H693.42 V301.64 H726.17 V305.73 H758.92 V305.90 H791.66 V307.74 H824.41 V311.18 H857.15 V313.80 H889.90 V315.33 H922.65 V319.75 H955.39 V318.80 H988.14 V317.92 H1020.88 V322.79 H1053.63 V325.40 H1086.37 V327.23 H1119.12 V366.37 H1120.00"/>
+<rect x="104.00" y="259.61" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [0, 2048)   747.7 tok/s</title></rect>
+<rect x="136.75" y="259.08" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [2048, 4096)   749.5 tok/s</title></rect>
+<rect x="169.49" y="259.64" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [4096, 6144)   747.7 tok/s</title></rect>
+<rect x="202.24" y="252.67" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [6144, 8192)   771.0 tok/s</title></rect>
+<rect x="234.98" y="259.65" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [8192, 10240)   747.6 tok/s</title></rect>
+<rect x="267.73" y="271.94" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [10240, 12288)   706.5 tok/s</title></rect>
+<rect x="300.47" y="264.23" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [12288, 14336)   732.3 tok/s</title></rect>
+<rect x="333.22" y="269.95" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [14336, 16384)   713.1 tok/s</title></rect>
+<rect x="365.97" y="271.72" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [16384, 18432)   707.2 tok/s</title></rect>
+<rect x="398.71" y="274.29" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [18432, 20480)   698.6 tok/s</title></rect>
+<rect x="431.46" y="276.51" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [20480, 22528)   691.2 tok/s</title></rect>
+<rect x="464.20" y="278.15" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [22528, 24576)   685.7 tok/s</title></rect>
+<rect x="496.95" y="279.49" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [24576, 26624)   681.2 tok/s</title></rect>
+<rect x="529.70" y="285.89" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [26624, 28672)   659.8 tok/s</title></rect>
+<rect x="562.44" y="286.58" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [28672, 30720)   657.5 tok/s</title></rect>
+<rect x="595.19" y="290.35" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [30720, 32768)   644.8 tok/s</title></rect>
+<rect x="627.93" y="292.69" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [32768, 34816)   637.0 tok/s</title></rect>
+<rect x="660.68" y="292.89" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [34816, 36864)   636.4 tok/s</title></rect>
+<rect x="693.42" y="294.64" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [36864, 38912)   630.5 tok/s</title></rect>
+<rect x="726.17" y="298.73" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [38912, 40960)   616.8 tok/s</title></rect>
+<rect x="758.92" y="298.90" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [40960, 43008)   616.2 tok/s</title></rect>
+<rect x="791.66" y="300.74" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [43008, 45056)   610.1 tok/s</title></rect>
+<rect x="824.41" y="304.18" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [45056, 47104)   598.6 tok/s</title></rect>
+<rect x="857.15" y="306.80" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [47104, 49152)   589.8 tok/s</title></rect>
+<rect x="889.90" y="308.33" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [49152, 51200)   584.7 tok/s</title></rect>
+<rect x="922.65" y="312.75" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [51200, 53248)   569.9 tok/s</title></rect>
+<rect x="955.39" y="311.80" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [53248, 55296)   573.0 tok/s</title></rect>
+<rect x="988.14" y="310.92" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [55296, 57344)   576.0 tok/s</title></rect>
+<rect x="1020.88" y="315.79" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [57344, 59392)   559.7 tok/s</title></rect>
+<rect x="1053.63" y="318.40" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [59392, 61440)   551.0 tok/s</title></rect>
+<rect x="1086.37" y="320.23" width="32.75" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [61440, 63488)   544.9 tok/s</title></rect>
+<rect x="1119.12" y="359.37" width="0.88" height="14" fill="none" pointer-events="all"><title>Tiled prefill, [63488, 63543)   413.8 tok/s</title></rect>
+<circle cx="1120" cy="366.37" r="4" fill="#6de3bb"/>
+<text x="612" y="540" font-size="15" font-weight="400" fill="#aeb5c2" text-anchor="middle">Input position</text>
+<text x="42" y="589" font-size="17" font-weight="500" fill="#f4f5f6" text-anchor="start">All 43 generated IDs match   ·   Both retrievals correct</text>
+<text x="1174" y="589" font-size="17" font-weight="600" fill="#aeb5c2" text-anchor="end">Blood Inference</text>
+<text x="42" y="616" font-size="15" font-weight="400" fill="#aeb5c2" text-anchor="start">1 timed pass per path after setup   ·   Up to 8 tiles per interval   ·   Warm weights, cold prefix</text>
+</g></svg>

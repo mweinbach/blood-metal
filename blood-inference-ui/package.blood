@@ -1,0 +1,22 @@
+Package {
+    name: "blood_inference_ui"
+    version: "0.1.0"
+    entry: "blood_inference_ui.main"
+    ffi: Ffi {
+        symbols: ["bi_choose_folder","bi_save_path","bi_resources","bi_copy_text","bi_edit_prompt","bi_main_window","bi_begin_conversion","bi_measure_packs","bi_poll_conversion","bi_stop_conversion"]
+        macos: Link {
+            c_sources: ["src/panels.m"]
+            c_flags: ["-fno-objc-arc","-Wall","-Wextra"]
+            frameworks: ["AppKit","Foundation"]
+        }
+    }
+    deps: [
+        Dep { name:"ui", source:.Blood, allow_ffi:true, allow_callbacks:["blood_ui_live_relayout_cb"] }
+        Dep { name:"ui.app", source:.Blood, allow_ffi:true }
+
+        Dep { name: "blood_inference", source: .Path { path: "../blood-inference" }, allow_ffi:true }
+        Dep { name: "blood_metal_rt", source: .Path { path: "../blood-metal-rt" }, allow_ffi: true }
+        Dep { name: "blood_metal_graph", source: .Path { path: "../blood-metal-graph" } }
+        Dep { name: "blood_model", source: .Path { path: "../blood-model" }, allow_ffi: true }
+    ]
+}

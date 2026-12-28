@@ -1,0 +1,26 @@
+namespace blood_metal_rt
+
+/// Live, compiler-reported buffers at indices 0..63. Reflection is separate
+/// from the production pipeline constructor. Never infer that an unreported
+/// or optimized-away resource is safe to write.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ComputeLayout {
+    pub simd_width:u64
+    pub max_threads:u64
+    pub threadgroup_bytes:u64
+    pub active:u64
+    pub writable:u64
+    pub readonly:u64
+    pub other_bindings:u64
+}
+
+pub fn Device.compute_layout(dev:Device,f:Function) -> ComputeLayout needs {MetalSys} fails {MetalError} {
+    let words:[u64;7]=[0;7]
+    if MetalSys.reflect_compute_layout(dev.handle,f.handle,mut words)!=1 {
+        fail last_error("failed to inspect compute layout")
+    }
+    ComputeLayout {
+        simd_width:words[0],max_threads:words[1],threadgroup_bytes:words[2],active:words[3]
+        writable:words[4],readonly:words[5],other_bindings:words[6]
+    }
+}

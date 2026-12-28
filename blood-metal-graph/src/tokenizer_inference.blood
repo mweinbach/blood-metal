@@ -1,0 +1,147 @@
+namespace blood_metal_graph
+
+// The inference view understands one strict subset of BTKC v1. It holds
+// raw token bytes in a shared arena, a byte-to-ID table, a slot index into
+// the arena and a packed pair index. Only added tokens need to be strings.
+// The regular cache reader handles other profiles and the editable API.
+priv fn btc_runtime(mut tok:Tokenizer,mut r:std.bytes.Reader,n:u64,extra:u64,count:u64) fails { GraphError } {
+    let plain=n-extra
+    if plain<256 || !tok.ignore_merges || tok.unk_id>=0 || tok.byte_level_add_prefix_space {
+        fail btc_error("inference index requires dense plain byte-level merges")
+    }
+    let (table,reverse)=tk_build_gpt2_byte_tables()
+    let cp=Vec.filled(324,-1i32)
+    for b in 0..256 { cp[table[b].to_u64()]=b.to_i32() }
+    tok.byte_to_cp=move table
+    tok.cp_to_byte=move reverse
+    tok.decoded_byte=move cp
+    tok.token_to_id=Map.with_capacity(256+extra)
+    let offsets:Vec<u32> = Vec.with_capacity(n+1)
+    let bytes:Vec<u8> = Vec.with_capacity(n*7)
+    let size=512u64
+    while size<plain*2 {size*=2}
+    let words=Vec.filled(size,0u32)
+    let single=Vec.filled(256,-1i32)
+    let label:Vec<str> = []
+    label.reserve(extra)
+    for id in 0..n {
+        let length=btc_word(mut r)?.to_u64()
+        let .Some(raw)=r.take(length) else { fail btc_error("truncated vocabulary") }
+        if length==0 || length>BTC_MAX_PIECE { fail btc_error("invalid token size") }
+        let lo=bytes.len()
+        offsets.push(lo.to_u32())
+        if length>tok.max_piece_bytes {tok.max_piece_bytes=length}
+        if id>=plain {
+            // Only unambiguous ASCII sentinels are accepted here. A model
+            // with arbitrary added pieces uses the full tokenizer instead.
+            let text=try {std.bytes.to_str(raw)?} catch {_=>fail btc_error("invalid added token")}
+            for b in raw { if b<33 || b>126 { fail btc_error("non-ASCII delimiter") } }
+            if tok.token_to_id.contains_str(text) { fail btc_error("duplicate delimiter") }
+            tok.token_to_id.insert(text.clone(),id.to_i32())
+            label.push(move text)
+            bytes.push_bytes(raw)
+        } else {
+            // The GPT-2 byte alphabet is exactly ASCII graphic characters
+            // and canonical 2-byte UTF-8 escapes up to U+0143.
+            let p=0u64
+            while p<raw.len() {
+                let b=raw[p]
+                p+=1
+                if b>=33 && b<=126 { bytes.push(b);continue }
+                if b<194 || b>197 || p==raw.len() || (raw[p]&0xc0)!=0x80 {fail btc_error("noncanonical byte escape")}
+                let code=((b.to_u64()&31)<<6)|(raw[p].to_u64()&63)
+                if code>=tok.decoded_byte.len() || tok.decoded_byte[code]<0 {fail btc_error("unknown byte escape")}
+                bytes.push(tok.decoded_byte[code].to_u8())
+                p+=1
+            }
+        }
+        if bytes.len()-lo==1 {
+            let b=bytes[lo].to_u64()
+            if id>=plain || single[b]!=-1 {fail btc_error("duplicate alphabet symbol")}
+            single[b]=id.to_i32()
+            let text=try {std.bytes.to_str(raw)?} catch {_=>fail btc_error("invalid alphabet bytes")}
+            tok.token_to_id.insert(move text,id.to_i32())
+            continue
+        }
+        let slot=tk_word_hash(bytes[lo..])&(size-1)
+        let probes=0u32
+        while words[slot]!=0 {
+            let a=words[slot].to_u64()-1
+            let begin=offsets[a].to_u64()
+            let end=offsets[a+1].to_u64()
+            if end-begin==bytes.len()-lo && bytes[begin..end]==bytes[lo..] { fail btc_error("duplicate token") }
+            if probes>=63 {fail btc_error("excessive word collisions")}
+            slot=(slot+1)&(size-1)
+            probes+=1
+        }
+        if id<plain { words[slot]=(id+1).to_u32() }
+    }
+    for id in single { if id<0 {fail btc_error("missing alphabet byte")} }
+    offsets.push(bytes.len().to_u32())
+    for _ in 0..extra {
+        let id=btc_word(mut r)?.to_u64()
+        let mode=btc_word(mut r)?
+        if id<plain || id>=n || mode>31 || !tok.verbatim_by_id.insert(id.to_i32()) { fail btc_error("invalid delimiter") }
+        if (mode&16)!=0 {let _=tok.added_by_id.insert(id.to_i32())}
+        tok.added_tokens.push(SpecialToken {
+            id:id.to_i32(),content:label[id-plain].clone()
+            lstrip:(mode&1)!=0,rstrip:(mode&2)!=0,single_word:(mode&4)!=0
+            normalized:(mode&8)!=0,special:(mode&16)!=0
+        })
+    }
+    let slots=512u64
+    while slots<2*count {slots*=2}
+    let ranks=Vec.filled(slots,0u64)
+    let head=Vec.filled(65536,TK_NONE_U32)
+    let result:Vec<i32> = Vec.with_capacity(count)
+    for rank in 0..count {
+        let .Some(pair)=r.u64_le() else { fail btc_error("truncated merge") }
+        let id=btc_word(mut r)?.to_u64()
+        let a=pair>>32
+        let b=pair&0xffffffff
+        if a>=plain || b>=plain || id>=plain {fail btc_error("merge outside ordinary alphabet")}
+        let start=offsets[id].to_u64()
+        let first=offsets[a].to_u64()
+        let right=offsets[b].to_u64()
+        let mid=start+(offsets[a+1].to_u64()-first)
+        let end=offsets[id+1].to_u64()
+        if mid>=end || end-mid!=offsets[b+1].to_u64()-right ||
+           bytes[start..mid]!=bytes[first..offsets[a+1].to_u64()] ||
+           bytes[mid..end]!=bytes[right..offsets[b+1].to_u64()] {
+            fail btc_error("invalid merge result")
+        }
+        let key=((a<<20)|b)+1
+        let slot=tk_compact_hash(key)&(slots-1)
+        let probes=0u32
+        while ranks[slot]!=0 {
+            if ranks[slot]>>22==key || probes>=63 {fail btc_error("invalid merge rank index")}
+            slot=(slot+1)&(slots-1)
+            probes+=1
+        }
+        ranks[slot]=(key<<22)|rank
+        if a<256 && b<256 { head[(a<<8)|b]=rank.to_u32() }
+        result.push(id.to_i32())
+    }
+    if r.remaining()!=0 { fail btc_error("unexpected trailing bytes") }
+    for id in tok.added_by_id.items() { offsets[id.to_u64()]|=0x80000000 }
+    tok.byte_words=move words
+    tok.decoded_offsets=move offsets
+    tok.decoded_text=move bytes
+    tok.decoded_verbatim=tok.verbatim_by_id.len()
+    tok.decoded_special=tok.added_by_id.len()
+    tok.compact_ranks=move ranks
+    tok.initial_ranks=move head
+    tok.merged_ids=move result
+    tk_autodetect_from_added(mut tok)
+    tk_sort_added_tokens(mut tok.added_tokens)
+    tk_init_byte_bpe(mut tok)
+    if tok.byte_ids.len()!=256 || (extra>0 && tok.special_limit==0) {fail btc_error("ambiguous byte alphabet or added tokens")}
+}
+
+priv fn btc_check_role(tok:Tokenizer,v:JsonVal,key:str) fails { GraphError } {
+    let .Some(spec)=tk_json_token_spec(v) else { return }
+    let .Some(id)=tok.token_to_id.lookup_str(spec.0) else {fail btc_error("read $key from the full vocabulary")}
+    if !tok.verbatim_by_id.contains(id) || (spec.1 && !tok.added_by_id.contains(id)) {
+        fail btc_error("$key changes the decode table")
+    }
+}

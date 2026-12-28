@@ -1,0 +1,328 @@
+namespace blood_inference_ui
+
+/// Display isolated counters and production replay as separate measurements.
+priv fn stage_picker(s:Lab,mut v:ui.View<Action>) {
+    v.row("graph-head",ui.Box {align:.Center,gap:9.0}) { mut v =>
+        word(mut v,"title","Execution graph",21.0,INK,ui.FACE_BOLD)
+        v.describe_heading()
+        spacer(mut v)
+        let audit=if s.busy is .Validating { "Checking…" } else if s.kernels.is_empty() { "Check kernels" } else { "${s.kernels.len()} verified" }
+        button(mut v,"compat",audit,size(119.0),34.0,false,s.idle(),.Audit)
+        if !s.json.is_empty() { link(mut v,"save","Export JSON",.Host {task:.ExportGraph}) }
+        button(mut v,"capture",if s.busy is .Profiling { "Measuring…" } else { "Profile GPU" },size(127.0),34.0,true,s.idle() && s.loaded,.Profile)
+    }
+    let selected=if s.draft {s.block} else {0u32}
+    v.row("modes",ui.Box {gap:14.0,align:.Center}) { mut v =>
+        let style=pane(mut v,WELL,true,8.0)
+        v.row("stage",ui.Box { w:size(if s.draft {495.0} else {298.0}),style,pad:ui.Insets.all(3.0),gap:2.0 }) { mut v =>
+            segment(mut v,"decode","Decode",selected==0 && s.rows==1,.ProfileMode {rows:1,block:0,ingest:false})
+            segment(mut v,"interior","Ingest ${s.tile_size}",selected==0 && s.ingest,.ProfileMode {rows:s.tile_size,block:0,ingest:true})
+            segment(mut v,"prefill","Last ${s.tile_size}",selected==0 && s.rows==s.tile_size && !s.ingest,.ProfileMode {rows:s.tile_size,block:0,ingest:false})
+            if s.draft {
+                segment(mut v,"b8","DFlash 8",selected==8,.ProfileMode {rows:1,block:8,ingest:false})
+                segment(mut v,"b16",if s.paths_active() { "Fork 16" } else { "DFlash 16" },selected==16,.ProfileMode {rows:1,block:16,ingest:false})
+            }
+        }
+        faint(mut v,"label","Prefix")
+        v.row("pre",ui.Box {w:size(if s.capacity>8192 {273.0f32} else {204.0f32}),style:pane(mut v,WELL,true,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+            segment(mut v,"none","0",s.prior==0,.ProfilePrefix {count:0})
+            segment(mut v,"k1","1,024",s.prior==1024,.ProfilePrefix {count:1024})
+            segment(mut v,"k4","4,096",s.prior==4096,.ProfilePrefix {count:4096})
+            if s.capacity>8192 {
+                let last=s.capacity-1024
+                segment(mut v,"far","${last/1024}K",s.prior==last,.ProfilePrefix {count:last})
+            }
+        }
+        spacer(mut v)
+        if v.width()>1175.0 { faint(mut v,"discard","Profiling resets the prompt cache.") }
+    }
+}
+priv fn graph_line(mut v:ui.View<Action>,key:str,text:str,value:str) {
+    v.row(key,ui.Box { align:.Center,gap:15.0 }) { mut v =>
+        word(mut v,"name",text,12.5,SUB)
+        spacer(mut v)
+        word(mut v,"num",value,12.0,INK,ui.FACE_MONO)
+    }
+}
+
+/// Show immediate edges of the selected operation. A layer number, temporal
+/// adjacency, or matching slot name is insufficient for this. DecodeProgram
+/// tracks overlapping byte intervals when building each edge list.
+priv fn flow_list(
+    mut v:ui.View<Action>,key:str,ids:[u64],plan:blood_metal_graph.DecodeProgram,
+    ns:[u64],incoming:bool,order:bool
+) {
+    let col=v.open_col(key,ui.Box {w:.Fill,h:.Fill,gap:8.0})
+    let name=if order {
+        if incoming { "Must finish first" } else { "Waits for this op" }
+    } else if incoming { "Producers" } else { "Consumers" }
+    let tint=if order {INDIGO} else if incoming {SKY} else {MINT}
+    v.row("heading",ui.Box {align:.Center,gap:7.0}) {mut v =>
+        pill_dot(mut v,"mark",tint)
+        word(mut v,"caption","$name   ${ids.len()}",12.5,SUB,ui.FACE_MEDIUM)
+    }
+    let body=v.open_scroll("nodes",ui.Box {h:.Fill,gap:6.0})
+    if ids.is_empty() {
+        let empty=if order { "No reuse constraints" } else if incoming { "External input" } else { "No downstream reads" }
+        faint(mut v,"empty",empty)
+    }
+    for i in ids {
+        let op=plan.ops[i]
+        let style=v.style(ui.Style {bg:.Some(color(WELL)),hover_bg:.Some(color(ELEVATED)),radius:7.0})
+        let card=v.open_col_at("node",i,ui.Box {style,pad:ui.Insets.xy(10.0,8.0),gap:5.0})
+        v.row("stage",ui.Box {gap:5.0,align:.Center}) {mut v =>
+            word(mut v,"number","#$i",11.5,tint,ui.FACE_MONO)
+            let layer=if op.layer<0 { "Shared" } else { "Layer ${op.layer}" }
+            faint(mut v,"layer",layer)
+            spacer(mut v)
+            word(mut v,"duration","${decimal1((ns[i]+50)/100)} µs",11.5,INK,ui.FACE_MONO)
+        }
+        v.text_box("name",op.stage,.Fill,.Hug,ink(mut v,12.5,INK,ui.FACE_MEDIUM))
+        v.end(move card)
+        v.on_click(.SelectOp {id:i})
+        v.describe_click_label("Follow dispatch $i · ${op.stage}")
+    }
+    v.end(move body)
+    v.end(move col)
+}
+
+/// Two distinct questions: what produced a value, and which accesses have to
+/// finish before the same storage can be overwritten? The latter includes
+/// independent dispatches that would otherwise look safe to reorder.
+priv fn dispatch_flow(
+    mut v:ui.View<Action>,plan:blood_metal_graph.DecodeProgram,ns:[u64],selected:u64,order:bool
+) {
+    let users=plan.successors(selected,order)
+    let op=plan.ops[selected]
+    v.row("lens",ui.Box {align:.Center,gap:9.0}) {mut v =>
+        v.row("mode",ui.Box {w:size(210.0),style:pane(mut v,WELL,true,8.0),gap:3.0,pad:ui.Insets.all(3.0)}) {mut v =>
+            segment(mut v,"values","Data flow",!order,.OrderingEdges)
+            segment(mut v,"reuse","Buffer reuse",order,.OrderingEdges)
+        }
+        spacer(mut v)
+        faint(mut v,"step","Select a node to follow it.")
+    }
+    v.row("selected",ui.Box {gap:9.0,align:.Center,pad:ui.Insets.xy(12.0,11.0),style:pane(mut v,0x342227,true,7.0)}) {mut v =>
+        word(mut v,"id","#$selected",12.0,ACCENT,ui.FACE_MONO)
+        v.text_box("stage",op.stage,.Fill,.Hug,ink(mut v,14.0,INK,ui.FACE_SEMIBOLD))
+        word(mut v,"time","${decimal1((ns[selected]+50)/100)} µs",12.5,SUB,ui.FACE_MONO)
+    }
+    v.row("connections",ui.Box {gap:14.0,h:.Fill}) {mut v =>
+        if order { flow_list(mut v,"producers",op.order_after,plan,ns,true,true) }
+        else { flow_list(mut v,"producers",op.dependencies,plan,ns,true,false) }
+        v.rect("separator",ui.Box {w:size(1.0),h:.Fill,style:pane(mut v,EDGE)})
+        flow_list(mut v,"users",users,plan,ns,false,order)
+    }
+    faint(mut v,"why",if order { "These constraints prevent early writes to storage still in use." }
+                       else { "Only direct dependencies between recorded buffer ranges are shown." })
+}
+
+priv fn profiled(s:Lab,data:blood_model.GlimmerSample,mut v:ui.View<Action>) {
+    let plan=data.program
+    let ticks=data.dispatch_ns
+    if ticks.is_empty() || plan.ops.len()!=ticks.len() { return }
+    let chosen=std.num.min(s.chosen,plan.ops.len()-1)
+    let op=plan.ops[chosen]
+    let groups=try { plan.summary(ticks)? } catch { _ => return }
+    let total:u64=0
+    let bytes:u64=0
+    for g in groups { total+=g.dispatch_ns; bytes+=g.weight_bytes }
+    let graph_w=std.num.max(555.0f32,v.width()-47.0f32)
+    let right=if v.width()>1100.0 { 390.0f32 } else { 334.0f32 }
+    v.row("summary",ui.Box {
+        gap:21.0,pad:ui.Insets.xy(19.0,14.0),align:.Center,style:pane(mut v,PANEL,true,9.0)
+    }) { mut v =>
+        metric(mut v,"pass","Graph replay",ms(data.replay_ns),"ms",data.replay_ns>0)
+        metric(mut v,"gpu","Dispatch sum",ms(total),"ms",total>0)
+        if plan.rows>1 && plan.context_rows==0 {
+            metric(mut v,"replay-rate","Prefill replay",rate(plan.rows.to_u64(),data.replay_ns),"tok/s",data.replay_ns>0)
+        } else { metric(mut v,"ops","Operations","${plan.ops.len()}","",true) }
+        metric(mut v,"weights","Weight reads",size_gb(bytes),"GB",bytes>0)
+        if v.width()>1092.0 {
+            metric(mut v,"rate","Weight bytes / replay",decimal1(bytes*10/std.num.max(1u64,data.replay_ns)),"GB/s",data.replay_ns>0)
+        }
+        metric(mut v,"scratch","Scratch","${(plan.scratch_bytes+500000)/1000000}","MB",true)
+    }
+    v.row("capture-kind",ui.Box { align:.Center,gap:10.0 }) { mut v =>
+        title(mut v,"graph","${plan.name}   /   ${plan.rows} rows   ·   ${plan.prior_tokens} cached")
+        spacer(mut v)
+        faint(mut v,"caption","Counter samples serialize operations. Replay uses an uninstrumented pass.")
+    }
+    let timeline_width=graph_w-32.0
+    let chain=if s.ordering { s.chain_ids } else { s.data_ids }
+    let cost=if s.ordering { s.order_sum } else { s.data_sum }
+    v.col("sequence",ui.Box {gap:8.0,pad:ui.Insets.xy(14.0,12.0),style:pane(mut v,WELL,true,8.0)}) {mut v =>
+        v.canvas_static("dispatches",ui.Size { w:timeline_width,h:72.0 }) { mut c =>
+            // Preserve the slowest dispatch of each bucket even when several
+            // hundred steps have to fit within the native canvas budget.
+            let count=std.num.min(181u64,ticks.len())
+            let max_ns:u64=1
+            for g in groups { max_ns=std.num.max(max_ns,g.peak_ns) }
+            let width=timeline_width/count.to_f32()
+            let link_index=0u64
+            for k in 0..count {
+                let start=k*ticks.len()/count
+                let end=(k+1)*ticks.len()/count
+                let ns:u64=0
+                for j in start..end { ns=std.num.max(ns,ticks[j]) }
+                let y=69.0-64.0*ns.to_f32()/max_ns.to_f32()
+                while link_index<chain.len() && chain[link_index]<start { link_index+=1 }
+                let included=link_index<chain.len() && chain[link_index]<end
+                let col=if start<=chosen && chosen<end { MINT } else if s.flow && !included {DIM} else {ACCENT}
+                let xx=width*(k.to_f32()+0.5)
+                stroke(mut c,xx,70.0,xx,y,std.num.max(1.0f32,width-1.3),col)
+            }
+        }
+        v.describe_image(if s.flow {
+            "Counter times by operation. Red includes the longest sampled path. Mint is selected."
+        } else { "Dispatch time by operation index. Selected operation is mint." })
+        v.row("scale",ui.Box {gap:8.0,align:.Center}) { mut v =>
+            faint(mut v,"first","0")
+            spacer(mut v)
+            pill_dot(mut v,"highlight",MINT)
+            faint(mut v,"index","Operation $chosen")
+            if s.flow && !chain.is_empty() {
+                spacer(mut v)
+                bar(mut v,"line",13.0,2.0,ACCENT)
+                faint(mut v,"length","Longest path · ${chain.len()} nodes · ${ms(cost)} ms in sampled dispatches")
+            }
+            spacer(mut v)
+            faint(mut v,"last","${ticks.len()-1}")
+        }
+    }
+    v.row("inspector",ui.Box { h:.Fill,gap:15.0 }) { mut v =>
+        let table=v.open_col("families",ui.Box {h:.Fill,style:pane(mut v,PANEL,true,9.0),gap:12.0,pad:ui.Insets.all(16.0)})
+        v.row("chart-type",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            title(mut v,"breakdown",if s.flow { "Dispatch flow" } else { "Time by operation" })
+            spacer(mut v)
+            button(mut v,"toggle",if s.flow { "Show timing" } else { "Trace edges" },size(111.0),29.0,false,true,.FlowChart)
+        }
+        if s.flow {
+            dispatch_flow(mut v,plan,ticks,chosen,s.ordering)
+        } else {
+        v.row("col-labels",ui.Box {gap:6.0}) { mut v =>
+            v.text_box("stage","Stage",.Fill,.Hug,ink(mut v,12.0,DIM))
+            fixed_text(mut v,"count","Calls",49.0)
+            fixed_text(mut v,"time","GPU ms",72.0)
+            fixed_text(mut v,"share","Share",58.0)
+        }
+        let body=v.open_scroll("stages",ui.Box {h:.Fill,gap:4.0})
+        for i in 0..groups.len() {
+            let g=groups[i]
+            let active=op.stage==g.stage
+            let st=v.style(ui.Style {bg:.Some(color(if active {0x342227} else {PANEL})),hover_bg:.Some(color(ELEVATED)),radius:6.0})
+            let line=v.open_col_at("op",i,ui.Box { style:st,pad:ui.Insets.xy(6.0,7.0),gap:6.0 })
+            v.row("record",ui.Box {gap:6.0,align:.Center}) { mut v =>
+                v.text_box("name",g.stage,.Fill,.Hug,ink(mut v,12.5,if active {ACCENT} else {INK},ui.FACE_MEDIUM))
+                fixed_text(mut v,"count","${g.count}",49.0,12.0,SUB,ui.FACE_MONO)
+                fixed_text(mut v,"total",ms(g.dispatch_ns),72.0,12.0,INK,ui.FACE_MONO)
+                fixed_text(mut v,"share",pct(g.dispatch_ns,total),54.0,12.0,SUB,ui.FACE_MONO)
+            }
+            let ratio=g.dispatch_ns.to_f32()/std.num.max(1u64,groups[0].dispatch_ns).to_f32()
+            let span=std.num.max(85.0f32,graph_w-right-71.0)
+            v.row("bar",ui.Box { style:pane(mut v,EDGE,false,2.0) }) { mut v =>
+                bar(mut v,"relative",std.num.max(1.0f32,span*ratio),3.0,if active {ACCENT} else {0xad565d},2.0)
+            }
+            v.end(move line)
+            v.on_click(.SelectOp {id:g.peak_index})
+            v.describe_click_label("Inspect slowest ${g.stage}")
+        }
+        v.end(move body)
+        }
+        v.end(move table)
+        let detail=v.open_scroll("op-detail",ui.Box {w:size(right),h:.Fill,gap:11.0,pad:ui.Insets.all(16.0),style:pane(mut v,PANEL,true,9.0)})
+        v.row("title",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            title(mut v,"selection","Dispatch #$chosen")
+            spacer(mut v)
+            if chosen>0 { link(mut v,"prev","←",.SelectOp {id:chosen-1}) }
+            if chosen+1<ticks.len() { link(mut v,"next","→",.SelectOp {id:chosen+1}) }
+        }
+        word(mut v,"stage",op.stage,14.0,INK,ui.FACE_SEMIBOLD)
+        word(mut v,"shader",op.kernel,12.0,ACCENT,ui.FACE_MONO)
+        graph_line(mut v,"layer","Layer",if op.layer<0 { "Shared" } else { "${op.layer}" })
+        graph_line(mut v,"time","GPU time","${decimal1((ticks[chosen]+50)/100)} µs")
+        graph_line(mut v,"grid","Threadgroups","${op.groups_x} × ${op.groups_y}")
+        graph_line(mut v,"threads","Threads per group","${op.threads}")
+        graph_line(mut v,"bytes","Weight bytes","${op.weight_bytes}")
+        if ticks[chosen]>0 && op.weight_bytes>0 {
+            graph_line(mut v,"rate","Weight bytes / GPU time","${decimal1(op.weight_bytes*10/ticks[chosen])} GB/s")
+        }
+        for info in s.kernels {
+            if info.kernel!=op.kernel { continue }
+            rule(mut v,"audit-rule")
+            word(mut v,"compiled","Metal bindings verified",12.0,MINT,ui.FACE_MEDIUM)
+            graph_line(mut v,"width","SIMD width","${info.simd_width}")
+            graph_line(mut v,"cap","Maximum threads","${info.max_threads}")
+            graph_line(mut v,"shared","Threadgroup memory","${info.shared_bytes} B")
+            graph_line(mut v,"slots","Buffer slots","${info.buffers}${if info.needs_control { " + control" } else { "" }}")
+            break
+        }
+        rule(mut v,"bindings-rule")
+        word(mut v,"inputs","Resource bindings",13.0,SUB,ui.FACE_SEMIBOLD)
+        if !op.constants.is_empty() {
+            graph_line(mut v,"params","Constants","[${op.buffer_count()}]   ${op.constants.len()*4} B")
+            v.text_box("values",std.text.show(op.constants),.Fill,.Hug,ink(mut v,12.0,INK,ui.FACE_MONO))
+        }
+        for info in s.kernels {
+            if info.kernel==op.kernel && info.needs_control {
+                graph_line(mut v,"ctrl","[7]   Round control","Read only")
+                break
+            }
+        }
+        let slot:u64=0
+        for i in 0..op.inputs.len() {
+            let b=op.inputs[i]
+            let g=v.open_col_at("resource",i,ui.Box {gap:3.0})
+            if b.storage is .Buffer {
+                let mode=match b.access { .Read=>"Read", .Write=>"Write", .ReadWrite=>"Read + write" }
+                word(mut v,"name","[$slot]    ${plan.slots[b.slot].label}",12.0,INK,ui.FACE_MEDIUM)
+                faint(mut v,"value","$mode    offset ${b.byte_offset}    ${b.byte_count} B")
+            } else {
+                let index=if b.storage is .Affine { "$slot, ${slot+1}" } else { "$slot" }
+                v.text_box("matrix","[$index]    ${b.matrix}",.Fill,.Hug,ink(mut v,11.0,INK,ui.FACE_MONO))
+                let geometry=if b.planes==1 { "${b.rows} × ${b.cols}" } else { "${b.planes} × ${b.rows} × ${b.cols}" }
+                faint(mut v,"shape","$geometry    ·    ${if b.source==0 { "target" } else { "draft" }}")
+                if b.parent_rows!=0 { faint(mut v,"view","Rows ${b.first_row} – ${b.first_row+b.rows-1} of ${b.parent_rows}") }
+                if op.weight_bytes>0 {
+                    faint(mut v,"codes","Offset ${b.byte_offset} B")
+                    if b.storage is .Affine { faint(mut v,"pairs","Scale and bias offset ${b.affine_offset} B") }
+                }
+            }
+            slot+=b.field().metal_count()
+            v.end(move g)
+        }
+        rule(mut v,"dependencies-rule")
+        word(mut v,"parents","Dependencies",13.0,SUB,ui.FACE_SEMIBOLD)
+        if op.dependencies.is_empty() { faint(mut v,"source","External inputs") }
+        for j in 0..op.dependencies.len() {
+            let idx=op.dependencies[j]
+            let pred=plan.ops[idx]
+            let st=click_style(mut v,WELL,SUB,false,false,12.0,29.0)
+            v.button_box("parent-$idx","←    #$idx    ${pred.stage}",.Fill,size(29.0),st,.SelectOp {id:idx})
+        }
+        if !op.order_after.is_empty() {
+            rule(mut v,"reuse-rule")
+            word(mut v,"hazards","Buffer reuse",13.0,SUB,ui.FACE_SEMIBOLD)
+            for j in 0..op.order_after.len() {
+                let idx=op.order_after[j]
+                let pred=plan.ops[idx]
+                let st=click_style(mut v,WELL,SUB,false,false,12.0,29.0)
+                v.button_box("predecessor-$idx","←    #$idx    ${pred.stage}",.Fill,size(29.0),st,.SelectOp {id:idx})
+            }
+        }
+        v.end(move detail)
+    }
+}
+
+priv fn graph_page(s:Lab,mut v:ui.View<Action>) {
+    stage_picker(s,mut v)
+    if s.sample is .Some(data) { profiled(s,data,mut v); return }
+    v.col("no-sample",ui.Box {h:.Fill,align:.Center,justify:.Center,gap:13.0,style:pane(mut v,PANEL,true,10.0)}) {mut v =>
+        word(mut v,"headline","Explore the Metal graph",19.0,INK,ui.FACE_SEMIBOLD)
+        word(mut v,"method","Inspect the kernel, buffers and dependencies behind every dispatch.",13.0,SUB)
+        if s.busy is .Profiling { word(mut v,"waiting","Sampling Metal 4 counters…",13.0,MINT) }
+        else if s.busy is .Validating { word(mut v,"audit","Checking compiled Metal pipelines…",13.0,MINT) }
+        else if !s.loaded { button(mut v,"back","Choose a model",size(164.0),36.0,true,s.idle(),.Page {tab:.Playground}) }
+        else { button(mut v,"sample","Capture a profile",size(174.0),36.0,true,s.idle(),.Profile) }
+    }
+}

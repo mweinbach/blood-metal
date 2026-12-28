@@ -1,0 +1,337 @@
+namespace blood_inference_ui
+
+/// The chart uses elapsed decode time on X and an eight-round trailing
+/// throughput on Y. Each window divides output tokens by total wall time.
+/// Averaging individual rates would overweight short, successful rounds.
+pub fn trailing(run:Run,i:u64) -> u64 {
+    if i>=run.points.len() { return 0 }
+    let first=if i<8 { 0u64 } else { i-7 }
+    let time:u64=0
+    let n:u64=0
+    for j in first..i+1 {
+        time+=run.points[j].elapsed_ns
+        n+=run.points[j].emitted.to_u64()
+    }
+    if time==0 { return 0 }
+    (n*1000000000+time/2)/time
+}
+priv fn baseline(r:Run) -> u64 {
+    if r.stats.tokens<2 || r.stats.decode_ns==0 { return 0 }
+    ((r.stats.tokens-1)*1000000000+r.stats.decode_ns/2)/r.stats.decode_ns
+}
+priv fn chart_peak(run:Run) -> u64 {
+    let high:u64=0
+    for i in 0..run.points.len() { high=std.num.max(high,trailing(run,i)) }
+    std.num.max(40u64,((high+39)/40)*40)
+}
+priv fn idle_chart(mut v:ui.View<Action>,width:f32,h:f32) {
+    v.canvas_static("blank",ui.Size {w:width,h}) { mut c =>
+        stroke(mut c,0.0,h-1.0,width,h-1.0,1.0,EDGE)
+        stroke(mut c,0.0,1.0,width,1.0,1.0,EDGE)
+        for i in 1..4 { let y=(h-2.0)*i.to_f32()/4.0+1.0; stroke(mut c,0.0,y,width,y,1.0,ELEVATED) }
+    }
+    v.describe_image("No decode measurements yet")
+}
+priv fn draw_rate(run:Run,mut v:ui.View<Action>,width:f32,h:f32,peak:u64) {
+    let n=run.points.len()
+    if n==0 || run.stats.decode_ns==0 { idle_chart(mut v,width,h); return }
+    let avg=baseline(run).to_f32()
+    let total=run.stats.decode_ns.to_f32()
+    let scale=(h-5.0)/peak.to_f32()
+    let vals:Vec<ui.canvas.Pt> = []
+    let step=(n+78)/79
+    let i:u64=0
+    while i<n {
+        let last=std.num.min(n,i+step)-1
+        let y=h-2.5-trailing(run,last).to_f32()*scale
+        let x=run.points[last].time_ns.to_f32()*width/total
+        if vals.is_empty() { vals.push(ui.canvas.Pt {x:0.0,y}) }
+        vals.push(ui.canvas.Pt { x,y })
+        i=last+1
+    }
+    v.canvas_static("data",ui.Size { w:width,h }) { mut c =>
+        for j in 0..5 {
+            let y=2.5+(h-5.0)*j.to_f32()/4.0
+            stroke(mut c,0.0,y,width,y,1.0,EDGE)
+        }
+        for j in 0..7 {
+            let x=width*j.to_f32()/6.0
+            stroke(mut c,x,2.5,x,h-2.5,1.0,ELEVATED)
+        }
+        let bottom=h-2.5
+        for j in 1..vals.len() {
+            let a=vals[j-1]
+            let b=vals[j]
+            let fill=ui.Color.from_rgb(ACCENT,0.13)
+            let foot=ui.Color.from_rgb(ACCENT,0.01)
+            c.tri(a,b,ui.canvas.Pt {x:b.x,y:bottom},fill,fill,foot,0)
+            c.tri(a,ui.canvas.Pt {x:b.x,y:bottom},ui.canvas.Pt {x:a.x,y:bottom},fill,foot,foot,0)
+        }
+        let mean_y=bottom-avg*scale
+        for j in 0..32 {
+            let x=j.to_f32()*width/32.0
+            stroke(mut c,x,mean_y,x+width/59.0,mean_y,1.0,0x888990)
+        }
+        for j in 1..vals.len() {
+            let a=vals[j-1]
+            let b=vals[j]
+            stroke(mut c,a.x,a.y,b.x,b.y,2.1,ACCENT)
+        }
+    }
+    v.describe_image("Decode throughput over time, mean $avg tokens per second")
+}
+
+priv fn trend(s:Lab,mut v:ui.View<Action>,w:f32,h:f32,stats:blood_inference.GenerationStats) {
+    let peak=if s.runs.is_empty() { 0u64 } else { chart_peak(s.runs[s.selected]) }
+    v.row("plot",ui.Box {gap:10.0,h:size(h)}) { mut v =>
+        v.col("y",ui.Box { w:size(29.0),h:.Fill }) { mut v =>
+            for i in 0..5 {
+                let label=if stats.decode_ns==0 && i!=4 { "—" } else { "${peak*(4-i)/4}" }
+                let st=v.style(ui.Style { font:ui.Font {align:.Right,..face(10.5,ui.FACE_MONO)},color:.Some(color(DIM)) })
+                v.text_box("tick-$i",label,.Fill,size(12.0),st)
+                if i!=4 { v.spacer("gap-$i",size(1.0),.Fill) }
+            }
+        }
+        if s.selected<s.runs.len() { draw_rate(s.runs[s.selected],mut v,w,h,peak) }
+        else { idle_chart(mut v,w,h) }
+    }
+    v.row("time",ui.Box {pad:ui.Insets {left:39.0}}) { mut v =>
+        for i in 0..5 {
+            let unit=decimal1(((stats.decode_ns*i/4)+50000000)/100000000)
+            if stats.decode_ns!=0 || i==0 { word(mut v,"time-$i","${unit}s",10.5,DIM,ui.FACE_MONO) }
+            if i!=4 { v.spacer("x-gap-$i",.Fill,size(1.0)) }
+        }
+    }
+}
+
+priv fn metric(mut v:ui.View<Action>,k:str,label:str,value:str,unit:str,enabled:bool) {
+    v.col(k,ui.Box {gap:4.0}) { mut v =>
+        faint(mut v,"caption",label)
+        v.row("readout",ui.Box {align:.Center,gap:5.0}) { mut v =>
+            word(mut v,"value",if enabled { value } else { "—" },23.0,if enabled {INK} else {DIM},ui.FACE_SEMIBOLD)
+            if !unit.is_empty() { word(mut v,"unit",unit,11.0,DIM,ui.FACE_MEDIUM) }
+        }
+    }
+}
+/// Plot each tile over its new tokens. Prefix hits do not count as GPU
+/// throughput. The dashed reference divides all fresh tokens by total GPU time.
+pub fn tile_speed(p:PromptPoint) -> u64 {
+    if p.gpu_ns==0 { return 0 }
+    (p.tokens*1000000000+p.gpu_ns/2)/p.gpu_ns
+}
+
+priv fn prefill_chart(r:Run,mut v:ui.View<Action>,w:f32,h:f32) {
+    let t=r.stats
+    if t.prompt>0 && t.reused==t.prompt {
+        v.col("cached-ingest",ui.Box {gap:5.0,h:size(h+20.0),pad:ui.Insets {left:14.0}}) { mut v =>
+            v.spacer("above",size(1.0),.Fill)
+            word(mut v,"hit","Full prompt cached",14.0,MINT,ui.FACE_MEDIUM)
+            faint(mut v,"tokens","All ${t.prompt} input tokens reused  ·  0 ms GPU prefill")
+            faint(mut v,"explain","The first ID was ready in memory. Decoding runs again.")
+            v.spacer("below",size(1.0),.Fill)
+        }
+        return
+    }
+    let peak:u64=0
+    for p in r.tiles { peak=std.num.max(peak,tile_speed(p)) }
+    peak=std.num.max(200u64,200*((peak+199)/200))
+    let total=std.num.max(t.prefilled,1u64)
+    v.row("ingest",ui.Box {gap:10.0,h:size(h)}) { mut v =>
+        v.col("y",ui.Box {w:size(29.0),h:.Fill}) { mut v =>
+            for i in 0..5 {
+                let label=if t.gpu_prefill_ns==0 && i!=4 { "—" } else { "${peak*(4-i)/4}" }
+                let st=v.style(ui.Style {font:ui.Font {align:.Right,..face(10.5,ui.FACE_MONO)},color:.Some(color(DIM))})
+                v.text_box("tick-$i",label,.Fill,size(12.0),st)
+                if i!=4 { v.spacer("gap-$i",size(1.0),.Fill) }
+            }
+        }
+        // Build a small, immutable series before the canvas recording.
+        let lines:Vec<ui.canvas.Pt> = []
+        let scale=(h-5.0)/peak.to_f32()
+        let stride=(r.tiles.len()+127)/128
+        let i=0u64
+        while i<r.tiles.len() {
+            let elapsed=0u64
+            let count=0u64
+            let end=std.num.min(r.tiles.len(),i+stride)
+            for j in i..end {
+                elapsed+=r.tiles[j].gpu_ns
+                count+=r.tiles[j].tokens
+            }
+            let done=r.tiles[end-1].total
+            let per=tile_speed(PromptPoint {total:done,tokens:count,gpu_ns:elapsed})
+            let y=h-2.5-per.to_f32()*scale
+            let x=done.to_f32()*w/total.to_f32()
+            lines.push(ui.canvas.Pt {x,y})
+            i=end
+        }
+        let mean=t.gpu_prefill_speed().to_f32()
+        v.canvas_static("blocks",ui.Size {w,h}) { mut c =>
+            for j in 0..5 {
+                let y=2.5+(h-5.0)*j.to_f32()/4.0
+                stroke(mut c,0.0,y,w,y,1.0,EDGE)
+            }
+            let last=0.0f32
+            let prior=h-2.5
+            for j in 0..lines.len() {
+                let a=lines[j]
+                let x0=last
+                let y0=h-2.5
+                let fill=ui.Color.from_rgb(MINT,0.16)
+                let foot=ui.Color.from_rgb(MINT,0.015)
+                let top=ui.canvas.Pt {x:x0,y:a.y}
+                c.tri(top,a,ui.canvas.Pt {x:a.x,y:y0},fill,fill,foot,0)
+                c.tri(top,ui.canvas.Pt {x:a.x,y:y0},ui.canvas.Pt {x:x0,y:y0},fill,foot,foot,0)
+                if j>0 { stroke(mut c,x0,prior,x0,a.y,1.25,MINT) }
+                stroke(mut c,x0,a.y,a.x,a.y,2.2,MINT)
+                prior=a.y
+                last=a.x
+            }
+            let mark=h-2.5-mean*scale
+            if mean>0.0 { for j in 0..32 {
+                let x=j.to_f32()*w/32.0
+                stroke(mut c,x,mark,x+w/58.0,mark,1.0,0xacb1bd)
+            } }
+        }
+        v.describe_image("GPU prompt throughput by new input token. The dashed line shows the overall GPU rate.")
+    }
+    v.row("input-tokens",ui.Box {pad:ui.Insets {left:39.0}}) {mut v =>
+        word(mut v,"start","0",10.5,DIM,ui.FACE_MONO)
+        spacer(mut v)
+        word(mut v,"end","${t.prefilled} new tokens  ·  ${t.reused} reused  ·  ${ms(t.gpu_prefill_ns)} ms GPU",10.5,DIM,ui.FACE_MONO)
+    }
+}
+
+priv fn telemetry(s:Lab,mut v:ui.View<Action>,w:f32,h:f32) {
+    let t=if s.selected<s.runs.len() { s.runs[s.selected].stats } else { blood_inference.GenerationStats {} }
+    let prompt_chart=s.selected<s.runs.len() && (s.input_chart || (s.running() && t.tokens==0))
+    v.col("performance",ui.Box { gap:11.0,pad:ui.Insets.xy(18.0,15.0),style:pane(mut v,PANEL,true,9.0) }) { mut v =>
+        v.row("caption",ui.Box {align:.Center,gap:8.0}) { mut v =>
+            title(mut v,"title","Performance")
+            if s.running() { pill_dot(mut v,"live",MINT); word(mut v,"label","Live",11.5,MINT,ui.FACE_MEDIUM) }
+            spacer(mut v)
+            if s.selected<s.runs.len() {
+                link(mut v,"prefill","Prefill",.InputChart {enabled:true},prompt_chart)
+                link(mut v,"decode","Decode",.InputChart {enabled:false},!prompt_chart)
+            }
+            if w>560.0 && (!prompt_chart || t.reused==0 || t.reused<t.prompt) {
+                bar(mut v,"legend",18.0,2.0,if prompt_chart {MINT} else {ACCENT})
+                faint(mut v,"series",if prompt_chart { "GPU · tok/s" } else { "8 rounds" })
+                bar(mut v,"mean",16.0,1.0,DIM)
+                faint(mut v,"avg","Average")
+            }
+        }
+        v.row("numbers",ui.Box {gap:9.0}) { mut v =>
+            if w>590.0 || prompt_chart {
+                if t.prompt>0 && t.reused==t.prompt { metric(mut v,"cached","Prompt reused","100","%",true) }
+                else { metric(mut v,"ingest","Prefill GPU",rate(t.prefilled,t.gpu_prefill_ns),"tok/s",t.gpu_prefill_ns!=0) }
+            }
+            if w>590.0 || !prompt_chart { metric(mut v,"decode","Decode",rate(if t.tokens==0 {0} else {t.tokens-1},t.decode_ns),"tok/s",t.decode_ns!=0) }
+            metric(mut v,"first","First token",ms(t.first_ns),"ms",t.first_ns>0)
+            metric(mut v,"draft","Draft accepted",pct(t.accepted,t.proposed),"",t.proposed>0)
+            metric(mut v,"memory","Peak Metal",size_gb(t.peak_device_bytes),"GB",t.peak_device_bytes>0)
+        }
+        if prompt_chart { prefill_chart(s.runs[s.selected],mut v,w-82.0,h) }
+        else { trend(s,mut v,w-82.0,h,t) }
+    }
+}
+
+priv fn output(s:Lab,mut v:ui.View<Action>,small:bool) {
+    v.col("completion",ui.Box { h:.Fill,min_h:108.0,gap:12.0,pad:ui.Insets.xy(17.0,13.0),style:pane(mut v,PANEL,true,9.0) }) { mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:8.0}) { mut v =>
+            title(mut v,"title","Output")
+            if s.selected<s.runs.len() {
+                let a=s.runs[s.selected]
+                faint(mut v,"tokens","${a.stats.tokens} tokens")
+                spacer(mut v)
+                if !a.response.is_empty() { link(mut v,"copy","Copy",.Host {task:.CopyOutput}) }
+                if s.idle() { link(mut v,"history","Run #${a.index}  ↗",.Page {tab:.Runs}) }
+            }
+        }
+        v.scroll("response",ui.Box {h:.Fill}) { mut v =>
+            if s.selected<s.runs.len() {
+                let a=s.runs[s.selected]
+                if !a.response.is_empty() {
+                    let text=v.style(ui.Style { color:.Some(color(INK)),font:ui.Font {line_height:21.0,..face(13.0,ui.FACE_MONO)} })
+                    v.text_box("answer",a.response,.Fill,.Hug,text)
+                } else {
+                    let info=if s.running() && a.stats.tokens==0 { "Processing prompt…" }
+                        else if s.running() { "Waiting for the first visible token…" }
+                        else if a.cancelled { "Generation stopped." }
+                        else if a.failed { "Generation failed." }
+                        else { "No visible text arrived. Try a larger token limit." }
+                    word(mut v,"wait",info,13.0,DIM)
+                }
+            } else {
+                word(mut v,"placeholder","The response will stream here.",13.5,DIM)
+            }
+        }
+        if s.selected<s.runs.len() && !small {
+            let a=s.runs[s.selected]
+            let t=a.stats
+            v.row("run-facts",ui.Box {gap:12.0,align:.Center}) { mut v =>
+                faint(mut v,"prompt","${t.prompt} prompt tokens")
+                faint(mut v,"reuse","${t.reused} reused")
+                faint(mut v,"visible","${t.visible_tokens} visible")
+                if t.visible_ns!=0 { faint(mut v,"latency","First text  ${ms(t.visible_ns)} ms") }
+                spacer(mut v)
+                if t.proposed>0 { faint(mut v,"accepted","${t.accepted} / ${t.proposed} accepted") }
+            }
+        }
+    }
+}
+
+priv fn composer(s:Lab,mut v:ui.View<Action>,small:bool) {
+    v.col("composer",ui.Box {gap:9.0,pad:ui.Insets.xy(16.0,12.0),style:pane(mut v,PANEL,true,9.0)}) { mut v =>
+        v.row("header",ui.Box {align:.Center,gap:7.0}) { mut v =>
+            title(mut v,"title","Prompt")
+            spacer(mut v)
+            if s.loaded && s.idle() && !s.prompt.trim().is_empty() { link(mut v,"count-tokens","Count tokens",.CountTokens) }
+            link(mut v,"edit-prompt","Edit multiline…",.Host {task:.EditPrompt})
+            link(mut v,"example","Try an example",.Example)
+            link(mut v,"clear","Clear",.Clear)
+        }
+        let st=field_style(mut v,INK,14.0)
+        let spec=ui.FieldSpec {w:.Fill,h:size(if small { 38.0 } else { 47.0 }),style:st}
+        v.field("prompt","Enter a prompt",s.prompt,spec) { move next => .Prompt {text:move next} }
+        v.on_key(.Enter,ui.Mods {cmd:true},.Run)
+        v.row("controls",ui.Box {align:.Center,gap:10.0}) { mut v =>
+            if s.running() {
+                pill_dot(mut v,"dot",MINT)
+                word(mut v,"status",s.status,12.0,SUB)
+            } else if !s.loaded { faint(mut v,"help","Load a model to run inference.") }
+            else if s.busy is .Counting { faint(mut v,"counting","Counting input…") }
+            else if s.prompt_tokens>0 {
+                let keep=s.available_output()
+                let requested=try { std.num.parse_u64(s.limit.trim())? } catch { _=>0u64 }
+                let tint=if keep==0 || keep<requested {ACCENT} else {SUB}
+                let info=if small { "${s.prompt_tokens} in   ·   $keep left" }
+                    else { "${s.prompt_tokens} input   ·   $keep available   ·   ${ms(s.count_ns)} ms" }
+                word(mut v,"count",info,12.0,tint)
+            }
+            else if s.draft && !small { faint(mut v,"hint",if s.paths_active() { "Compare Off, 4, 16, Auto and Fork." } else { "Compare runs Off, 4, 16 and Auto." }) }
+            else { faint(mut v,"hint","⌘ Return to run") }
+            spacer(mut v)
+            if s.running() {
+                button(mut v,"stop",if s.stopping { "Stopping…" } else { "■   Stop" },size(110.0),34.0,false,!s.stopping,.Cancel)
+            } else {
+                if s.draft && s.loaded { button(mut v,"compare","Compare",size(99.0),35.0,false,s.idle() && !s.prompt.trim().is_empty(),.Compare) }
+                button(mut v,"run","▶   Run",size(110.0),35.0,true,s.loaded && s.idle() && !s.prompt.trim().is_empty(),.Run)
+            }
+        }
+    }
+}
+
+priv fn playground(s:Lab, mut v:ui.View<Action>) {
+    let narrow=v.width()<=1120.0
+    let h=v.height()
+    let compact=h<760.0
+    let chart_h=if compact { 91.0f32 } else { std.num.min(195.0f32,134.0f32+(h-824.0f32)*0.25f32) }
+    let usable=std.num.max(234.0f32,v.width()-(if narrow {301.0f32} else {333.0f32}))
+    let group=if h<672.0 { v.open_scroll("compact",ui.Box {h:.Fill,gap:14.0}) }
+        else { v.open_col("wide",ui.Box {h:.Fill,gap:15.0}) }
+    composer(s,mut v,compact)
+    output(s,mut v,compact)
+    telemetry(s,mut v,usable,chart_h)
+    v.end(move group)
+}

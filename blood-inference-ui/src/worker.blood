@@ -1,0 +1,159 @@
+namespace blood_inference_ui
+
+// The task owns all Metal resources. Only owned data crosses the channels.
+// Generation, cancellation and profiling serialize at a tile or round boundary.
+pub enum Request {
+    Open { folder: str, assistant: str, kernel: str, tensor: bool, strict: bool, attention: TileMode, staged:bool, fused_gate:bool, tile:u32, capacity:u32 }
+    CountPrompt { text:str,effort:str,revision:u64 }
+    Generate { prompt: str, settings: blood_inference.DecodeSettings }
+    Measure { max_tokens:u64, trials:u64, pair:PrefillPair }
+    MeasureChat { prompt:str,effort:str,revision:u64,trials:u64,pair:PrefillPair }
+    SetPrefill { gated:bool, tiled:bool }
+    CheckOutput { text:str,effort:str,revision:u64,pair:PrefillPair,gated:bool,tiled:bool }
+    Inspect { rows: u32, block: u32, prior:u32, branch:bool, ingest:bool }
+    Validate { kernel:str }
+    Unload
+}
+
+pub enum Notice {
+    Ready { name:str, weights:u64, workspace:u64, load_ns:u64, tokenizer_ns:u64, assistant:bool, tensors:bool }
+    Progress { update:blood_inference.TextUpdate }
+    Sample { data:blood_model.GlimmerSample, json:str }
+    Problem { message:str, unloaded:bool }
+    Cancelled
+    Checked { report:Vec<blood_model.GlimmerKernelAudit> }
+    Released
+    ChatShape { tokens:u64,revision:u64,ns:u64 }
+    Ingesting { progress:IngestProgress }
+    Probe { tokens:u64, trial:u64, stats:blood_inference.GenerationStats, first:i32, other:bool, parts:Vec<PromptPoint> }
+    Measured
+    ComparedOutput { check:ContinuationCheck }
+    UpdatedPrefill { gated:bool,tiled:bool }
+    Counted { tokens:u64,revision:u64,ns:u64 }
+}
+
+priv fn work_validate(file:str, results:std.sync.Channel<Notice>) needs { std.sys.Fs,blood_metal_rt.MetalSys } {
+    let report=try { blood_model.audit_glimmer_kernels(file)? } catch {
+        e=>{ let _=results.send(.Problem {message:e.message.clone(),unloaded:false});return }
+    }
+    let _=results.send(.Checked {report:move report})
+}
+
+
+
+priv fn work_generate(
+    mut session:blood_model.GlimmerSession, mut tok:blood_metal_graph.InferenceTokenizer,
+    prompt:str, settings:blood_inference.DecodeSettings,
+    results:std.sync.Channel<Notice>, stop:std.sync.Atomic<bool>,
+) needs { std.sys.Clock, blood_metal_rt.MetalSys } fails { blood_model.ModelError } {
+    let run=blood_inference.generation_begin(mut session,mut tok,prompt,settings)?
+    while !run.done {
+        if stop.load(.Acquire) {
+            session.reset()
+            let _=results.send(.Cancelled)
+            return
+        }
+        let update=run.step(mut session,tok)?
+        match move results.send(.Progress { update:move update }) {
+            .Ok(_) => {}
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn work_loaded(
+    folder:str, assistant:str, kernel:str, tensor:bool, strict:bool, attention:TileMode, staged:bool, fused_gate:bool, tile:u32, capacity:u32,
+    requests:std.sync.Channel<Request>, results:std.sync.Channel<Notice>,
+    stop:std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, blood_metal_rt.MetalSys } fails { blood_model.ModelError } {
+    let timer=std.time.Timer.start()
+    let tok=blood_model.load_inference_tokenizer(folder)?
+    let tokenizer_ns=timer.elapsed_ns()
+    let spec=blood_metal_graph.GlimmerOptions {
+        capacity,tile,capture:!assistant.is_empty(),tensor_ops:tensor,strict_verify:strict,stage_weights:staged,fuse_mlp:fused_gate
+        tile_prefill:attention is .Prefill,tile_target:attention is .Both
+        tile_draft:attention is .Proposal || attention is .Both
+    }
+    let session=blood_model.GlimmerSession.open(folder,kernel,spec)?
+    defer { blood_model.GlimmerSession.release(move session) }
+    if spec.capture { session.attach_assistant(assistant)? }
+    if results.send(.Ready {
+        name:session.device_name(),weights:session.file_bytes,workspace:session.working_bytes
+        load_ns:timer.elapsed_ns()-tokenizer_ns,tokenizer_ns
+        assistant:session.has_assistant(),tensors:session.options.tensor_ops
+    }) is .Err(_) { return }
+    loop {
+        let req=try { requests.recv()? } catch { _ => return }
+        try {
+            match move req {
+                .CountPrompt { text,effort,revision } => {
+                    let timer=std.time.Timer.start()
+                    let cfg=blood_inference.DecodeSettings {effort:move effort}
+                    let tokens=try { blood_inference.inference_prompt_count(tok,text,cfg)? } catch {
+                        e => {
+                            let _=results.send(.Problem { message:e.message.clone(),unloaded:false })
+                            continue
+                        }
+                    }
+                    let _=results.send(.Counted {tokens,revision,ns:timer.elapsed_ns()})
+                }
+                .Generate { prompt,settings } => work_generate(mut session,mut tok,prompt,settings,results,stop)?
+                .Validate { kernel } => work_validate(kernel,results)
+                .Measure { max_tokens,trials,pair } => {
+                    work_measure(mut session,mut tok,max_tokens,trials,pair,results,stop)?
+                }
+                .MeasureChat { prompt,effort,revision,trials,pair } => {
+                    work_measure(mut session,mut tok,0,trials,pair,results,stop,prompt,effort,revision)?
+                }
+                .CheckOutput { text,effort,revision,pair,gated,tiled } => {
+                    work_check_output(mut session,mut tok,text,effort,revision,pair,gated,tiled,results,stop)?
+                }
+                .SetPrefill { gated,tiled } => {
+                    session.set_prefill(gated,tiled)
+                    tok.forget_prompt()
+                    let _=results.send(.UpdatedPrefill {gated,tiled})
+                }
+                .Inspect { rows,block,prior,branch,ingest } => {
+                    session.configure_branch(if branch {blood_metal_graph.GLIMMER_BRANCH_ROWS} else {0u32},
+                                             blood_metal_graph.GLIMMER_BRANCH_MARGIN)?
+                    // Counters use synthetic IDs in a separate request. Invalidate
+                    // the cached prefix before reusing any of its physical slots.
+                    session.reset()
+                    tok.forget_prompt()
+                    let data=session.sample_at(rows,block,prior,ingest)?
+                    let json=data.json()?
+                    let _=results.send(.Sample { data:move data,json:move json })
+                }
+                .Unload => break
+                .Open { .. } => fail blood_model.model_err("unload the current model before opening another")
+            }
+        } catch {
+            e => {
+                session.reset()
+                tok.forget_prompt()
+                let _=results.send(.Problem { message:e.message.clone(),unloaded:false })
+            }
+        }
+    }
+}
+
+pub fn inference_worker(
+    requests:std.sync.Channel<Request>, results:std.sync.Channel<Notice>,
+    stop:std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Clock, blood_metal_rt.MetalSys } {
+    loop {
+        let req=try { requests.recv()? } catch { _ => return }
+        if req is .Validate { kernel } { work_validate(kernel,results); continue }
+        let .Open { folder,assistant,kernel,tensor,strict,attention,staged,fused_gate,tile,capacity }=move req else {
+            let _=results.send(.Problem { message:"load model weights first",unloaded:true })
+            continue
+        }
+        try { work_loaded(folder,assistant,kernel,tensor,strict,attention,staged,fused_gate,tile,capacity,requests,results,stop)? } catch {
+            e => {
+                let _=results.send(.Problem { message:e.message.clone(),unloaded:true })
+                continue
+            }
+        }
+        if results.send(.Released) is .Err(_) { return }
+    }
+}

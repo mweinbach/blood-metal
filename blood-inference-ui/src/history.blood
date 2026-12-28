@@ -1,0 +1,193 @@
+namespace blood_inference_ui
+
+priv fn run_title(run:Run) -> str {
+    let cfg=run.settings
+    let width=if cfg.width==0 { "Target only" } else if cfg.branch_rows>0 { "DFlash · Fork" } else { "DFlash · ${width_name(cfg.width)}" }
+    if run.cancelled { return "$width   /   Stopped" }
+    if run.failed { return "$width   /   Failed" }
+    width.clone()
+}
+
+priv fn summary_cell(mut v:ui.View<Action>,key:str,label:str,w:f32,emphasis:bool=false) {
+    let st=ink(mut v,12.5,if emphasis { INK } else { SUB },ui.FACE_TABULAR_MONO)
+    v.text_box(key,label,size(w),.Hug,st)
+}
+priv fn detail_line(mut v:ui.View<Action>,key:str,label:str,text:str) {
+    v.row(key,ui.Box {align:.Center,gap:12.0}) { mut v =>
+        faint(mut v,"name",label)
+        spacer(mut v)
+        word(mut v,"value",text,12.0,INK,ui.FACE_MONO)
+    }
+}
+
+/// Comparable bar heights use tenths of the displayed unit. A fully
+/// reused prompt and a single-ID generation have no relevant rate.
+pub fn run_measure(r:Run,kind:RunMetric) -> u64 {
+    if r.failed { return 0 }
+    let t=r.stats
+    match kind {
+        .Decode => (t.decode_speed()*10.0+0.5).to_u64()
+        .Prompt => (t.gpu_prefill_speed()*10.0+0.5).to_u64()
+        .First => (t.first_ns+50000)/100000
+    }
+}
+
+priv fn run_summary(s:Lab,mut v:ui.View<Action>,available:f32) {
+    let n=s.runs.len()
+    let peak:u64=0
+    let start=if n<=12 {0u64} else {n-12}
+    for i in start..n { peak=std.num.max(peak,run_measure(s.runs[i],s.run_metric)) }
+    let span=std.num.max(110.0f32,available-363.0f32)
+    v.col("comparison",ui.Box {pad:ui.Insets.all(15.0),style:pane(mut v,PANEL,true,9.0),gap:9.0}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.row("metrics",ui.Box {w:size(267.0),style:pane(mut v,WELL,true,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+                segment(mut v,"decode","Decode",s.run_metric is .Decode,.ChartBy {metric:.Decode})
+                segment(mut v,"prompt","Prefill",s.run_metric is .Prompt,.ChartBy {metric:.Prompt})
+                segment(mut v,"first","First ID",s.run_metric is .First,.ChartBy {metric:.First})
+            }
+            faint(mut v,"context",match s.run_metric {
+                .Decode => "After the first token"
+                .Prompt => "New prompt tokens · GPU"
+                .First => "Time to first ID · lower is faster"
+            })
+            if start>0 && available>1100.0 {faint(mut v,"window","Latest 12")}
+            spacer(mut v)
+            bar(mut v,"solo",11.0,6.0,SKY,2.0)
+            faint(mut v,"target","Target only")
+            bar(mut v,"spec",11.0,6.0,ACCENT,2.0)
+            faint(mut v,"draft","DFlash-2")
+        }
+        let g=v.open_scroll("speed",ui.Box {h:size(std.num.min(128.0f32,(n-start).to_f32()*26.0)),gap:5.0})
+        for i in start..n {
+            let r=s.runs[i]
+            let row=v.open_row_at("result",i,ui.Box {align:.Center,gap:9.0,h:size(21.0)})
+            fixed_text(mut v,"label","#${r.index}   ${run_title(r)}",205.0,12.0,if s.selected==i {INK} else {SUB},ui.FACE_MEDIUM)
+            let value=run_measure(r,s.run_metric)
+            let pct=value.to_f32()/std.num.max(1u64,peak).to_f32()
+            let rgb=if r.failed || r.cancelled {DIM} else if r.settings.width==0 {SKY} else {ACCENT}
+            v.row("bar",ui.Box { w:size(span),style:pane(mut v,EDGE,false,4.0) }) {mut v =>
+                if value>0 { bar(mut v,"amount",std.num.max(1.0f32,span*pct),8.0,rgb,4.0) }
+                else { spacer(mut v) }
+            }
+            let text=if value==0 { "—" } else if s.run_metric is .First { "${decimal1(value)} ms" }
+                else { "${decimal1(value)} tok/s" }
+            word(mut v,"rate",text,12.0,INK,ui.FACE_MONO)
+            v.end(move row)
+            v.on_click(.ShowRun {id:i})
+            v.describe_click_label("Inspect run ${r.index}")
+        }
+        v.end(move g)
+    }
+}
+
+priv fn run_detail(r:Run,s:Lab,mut v:ui.View<Action>) {
+    let st=r.stats
+    let opts=r.settings
+    let g=v.open_scroll("selected-${r.index}",ui.Box {w:size(305.0),h:.Fill,style:pane(mut v,PANEL,true,9.0),pad:ui.Insets.all(16.0),gap:12.0})
+    v.row("heading",ui.Box {align:.Center}) { mut v =>
+        title(mut v,"title","Run #${r.index}")
+        spacer(mut v)
+        if s.idle() { link(mut v,"rerun","Use settings",.Repeat {id:s.selected},true) }
+    }
+    faint(mut v,"mode",run_title(r))
+    v.text_box("prompt",r.prompt,.Fill,.Hug,ink(mut v,13.0,INK,ui.FACE_MEDIUM))
+    rule(mut v,"first")
+    detail_line(mut v,"target","Target",trim_name(r.folder))
+    if opts.width>0 { detail_line(mut v,"draft","Assistant",trim_name(r.assistant)) }
+    if r.comparison>0 {
+        let result=if r.comparison==r.index { "Baseline" } else if r.parity is .Some(same) {
+            if same { "Identical" } else { "Different" }
+        } else { "Incomplete" }
+        detail_line(mut v,"compare","Compare to #${r.comparison}",if r.speedup.is_empty() { "Target" } else {r.speedup})
+        detail_line(mut v,"parity","Greedy tokens",result)
+    }
+    detail_line(mut v,"attention","Attention",r.attention.text())
+    detail_line(mut v,"effort","Reasoning effort",opts.effort)
+    detail_line(mut v,"tokens","Token budget","${opts.limit}")
+    detail_line(mut v,"encode","Tokenization","${ms(st.encoded_ns)} ms")
+    detail_line(mut v,"chunk-size","Prefill chunk","${r.tile_size} tokens")
+    detail_line(mut v,"context","Context slots","${r.capacity}")
+    detail_line(mut v,"mlp-path","Gate + activation",if r.fused_gate {"Fused"} else {"Separate"})
+    detail_line(mut v,"ingested","New prompt tokens","${st.prefilled} / ${st.prompt}")
+    detail_line(mut v,"ingest","Prefill to first ID",if st.prompt>0 && st.reused==st.prompt { "Cached" } else if st.prefill_ns==0 { "—" } else { "${rate(st.prefilled,st.prefill_ns)} tok/s" })
+    detail_line(mut v,"gpu-in","GPU prefill",if st.gpu_prefill_ns==0 { "—" } else { "${rate(st.prefilled,st.gpu_prefill_ns)} tok/s" })
+    detail_line(mut v,"metal-in","GPU prefill time",if st.reused>0 && st.prefilled==0 { "0 ms" } else { "${ms(st.gpu_prefill_ns)} ms" })
+    detail_line(mut v,"first","First token","${ms(st.first_ns)} ms")
+    detail_line(mut v,"public","First text",if st.visible_ns==0 { "—" } else { "${ms(st.visible_ns)} ms" })
+    detail_line(mut v,"end","End-to-end",rate(st.tokens,st.decode_ns+st.first_ns))
+    detail_line(mut v,"gpu","GPU decode","${ms(st.gpu_decode_ns)} ms")
+    detail_line(mut v,"plans","Graph hits / builds","${st.plan_hits} / ${st.plan_builds}")
+    detail_line(mut v,"tokens-shared","Reused tokenizer IDs","${st.tokenizer_hits} / ${st.prompt}")
+    detail_line(mut v,"cache","Reused KV rows","${st.reused} / ${st.prompt}")
+    detail_line(mut v,"prefix","Draft accepted","${st.accepted} / ${st.proposed}")
+    if opts.branch_rows>0 {
+        detail_line(mut v,"fallback","Forks taken","${st.diversions} / ${st.forks}")
+        detail_line(mut v,"boost","Alternate matches","${st.alternate_matches} / ${st.alternate_proposals}")
+    }
+    detail_line(mut v,"memory","Peak device","${size_gb(st.peak_device_bytes)} GB")
+    rule(mut v,"bottom")
+    link(mut v,"see","View output  ↗",.ShowRun {id:s.selected})
+    v.end(move g)
+}
+
+priv fn runs_page(s:Lab,mut v:ui.View<Action>) {
+    if s.prefill_tab { prefill_page(s,mut v); return }
+    v.row("runs-title",ui.Box {align:.Center,gap:10.0}) { mut v =>
+        word(mut v,"title","Runs",21.0,INK,ui.FACE_BOLD)
+        v.describe_heading()
+        if !s.runs.is_empty() { faint(mut v,"count","${s.runs.len()} in this session") }
+        spacer(mut v)
+        button(mut v,"prefill","Measure prefill",size(142.0),33.0,s.runs.is_empty() && s.loaded,true,.PrefillPage {show:true})
+        if !s.runs.is_empty() {
+            if s.idle() { link(mut v,"clear","Clear history",.Discard) }
+            button(mut v,"export","Export CSV",size(121.0),33.0,false,s.idle(),.Host {task:.ExportRuns})
+        }
+    }
+    if s.runs.is_empty() {
+        v.col("empty",ui.Box {align:.Center,justify:.Center,h:.Fill,gap:14.0,style:pane(mut v,PANEL,true,9.0)}) {mut v =>
+            word(mut v,"title","No runs yet",18.0,INK,ui.FACE_SEMIBOLD)
+            word(mut v,"intro","Run the same prompt with and without DFlash-2 to compare performance.",13.0,SUB)
+            button(mut v,"open","Open Playground",size(162.0),36.0,true,true,.Page {tab:.Playground})
+        }
+        return
+    }
+    let room=v.width()-46.0
+    run_summary(s,mut v,room)
+    v.row("history",ui.Box {h:.Fill,gap:14.0}) { mut v =>
+        let table=v.open_col("table",ui.Box { h:.Fill,pad:ui.Insets.all(15.0),style:pane(mut v,PANEL,true,9.0),gap:11.0 })
+        title(mut v,"title","Run history")
+        v.row("columns",ui.Box {gap:8.0,pad:ui.Insets.xy(7.0,0.0)}) {mut v =>
+            fixed_text(mut v,"no","Run",47.0)
+            v.text_box("mode","Mode",.Fill,.Hug,ink(mut v,12.0,SUB))
+            fixed_text(mut v,"gen","Tokens",62.0)
+            fixed_text(mut v,"speed","tok/s",66.0)
+            fixed_text(mut v,"latency","First (ms)",79.0)
+            fixed_text(mut v,"kept","Accepted",75.0)
+            fixed_text(mut v,"mem","GB",53.0)
+        }
+        rule(mut v,"base")
+        let list=v.open_scroll("runs",ui.Box {h:.Fill,gap:4.0})
+        for i in 0..s.runs.len() {
+            let id=s.runs.len()-1-i
+            let r=s.runs[id]
+            let t=r.stats
+            let selected=id==s.selected
+            let st=v.style(ui.Style {bg:.Some(color(if selected {0x382529} else {PANEL})),hover_bg:.Some(color(ELEVATED)),radius:6.0})
+            let row=v.open_row_at("row",r.index,ui.Box { style:st,align:.Center,gap:8.0,pad:ui.Insets.xy(7.0,12.0) })
+            fixed_text(mut v,"id","#${r.index}",47.0,12.0,if selected {ACCENT} else {SUB},ui.FACE_MONO)
+            v.text_box("mode",run_title(r),.Fill,.Hug,ink(mut v,12.5,INK,ui.FACE_MEDIUM))
+            summary_cell(mut v,"tokens","${t.tokens}",62.0)
+            summary_cell(mut v,"speed",rate(if t.tokens>0 {t.tokens-1} else {0},t.decode_ns),66.0,true)
+            summary_cell(mut v,"first",ms(t.first_ns),79.0)
+            summary_cell(mut v,"keep",pct(t.accepted,t.proposed),75.0)
+            summary_cell(mut v,"gb",size_gb(t.peak_device_bytes),53.0)
+            v.end(move row)
+            v.on_click(.PickRun {id})
+            v.describe_click_label("Select run ${r.index}")
+        }
+        v.end(move list)
+        v.end(move table)
+        if s.selected<s.runs.len() { run_detail(s.runs[s.selected],s,mut v) }
+    }
+    faint(mut v,"notice","Runs stay in memory. CSV exports include settings and measured values only.")
+}

@@ -1,0 +1,179 @@
+namespace blood_inference_ui
+
+/// Same-device timing records emitted by tools/bench_report.py. Dropping
+/// stale or unmatched rows is preferable to comparing incompatible runs.
+pub struct PackTiming {
+    pub cohort:str
+    pub assistant:str
+    pub draft_crc32:Option<u64> = .None
+    pub device:str
+    pub samples:u64
+    pub budget:u64
+    pub tokens:u64
+    pub target:u64
+    pub adaptive:u64
+    pub fixed:u64
+    pub first:u64
+    pub fraction:u64
+    pub branch_rows:u64=0
+    pub branch_margin:u64=0
+}
+
+/// A quick local stale-file check on the small blood.json header. The
+/// benchmarking tool checks SHA-256; the worker validates the actual pack.
+pub fn library_crc(data:[u8]) -> u64 {
+    let c=0xffffffffu32
+    for b in data {
+        c=c ^ b.to_u32()
+        for _ in 0..8 {
+            let mask=if (c&1)==0 {0u32} else {0xedb88320u32}
+            c=(c>>1)^mask
+        }
+    }
+    (c^0xffffffffu32).to_u64()
+}
+
+pub fn match_timing(pack:ModelPack,doc:blood_metal_graph.JsonVal,crc:u64) -> Option<PackTiming> {
+    if pack.assistant || doc.get_str("model")!=.Some(pack.name.clone()) ||
+       doc.get_u64("file_bytes")!=.Some(pack.bytes) || doc.get_u64("manifest_crc32")!=.Some(crc) ||
+       doc.get_bool("equal")!=.Some(true) { return .None }
+    let .Some(cohort)=doc.get_str("cohort") else { return .None }
+    let .Some(assistant)=doc.get_str("assistant") else { return .None }
+    let .Some(device)=doc.get_str("device") else { return .None }
+    let .Some(samples)=doc.get_u64("samples") else { return .None }
+    let .Some(budget)=doc.get_u64("budget") else { return .None }
+    let .Some(tokens)=doc.get_u64("tokens") else { return .None }
+    if cohort.len()!=64 || assistant.is_empty() || device.is_empty() || samples<1 ||
+       samples>100000 || budget<2 || budget>1048576 || tokens<2*samples || tokens>budget*samples { return .None }
+    let .Some(base)=doc.get_f64("reference") else {return .None}
+    let .Some(auto)=doc.get_f64("adaptive") else {return .None}
+    let .Some(full)=doc.get_f64("fixed") else {return .None}
+    let .Some(ms)=doc.get_f64("first_ms") else {return .None}
+    let .Some(ratio)=doc.get_f64("accepted") else {return .None}
+    if !(base>=0.1 && base<=1e6 && auto>=0.1 && auto<=1e6 && full>=0.1 && full<=1e6 &&
+         ms>=0.0 && ms<=1e9 && ratio>=0.0 && ratio<=1.0) {return .None}
+    let rows=0u64
+    let margin=0u64
+    if doc.get("tile_policy") is .Some(cfg) && !(cfg is .Null) {
+        let .Some(w)=cfg.get_u64("rows") else { return .None }
+        let .Some(d)=cfg.get_u64("margin") else { return .None }
+        if w<1 || w>8 || d>64000 { return .None }
+        rows=w
+        margin=d
+    }
+    .Some(PackTiming {
+        cohort:move cohort,assistant:move assistant,device:move device,samples,budget,tokens,
+        branch_rows:rows,branch_margin:margin,draft_crc32:doc.get_u64("draft_crc32"),
+        target:(base*10.0+0.5).to_u64(),adaptive:(auto*10.0+0.5).to_u64(),fixed:(full*10.0+0.5).to_u64()
+        first:(ms+0.5).to_u64(),fraction:(ratio*1000.0+0.5).to_u64()
+    })
+}
+
+/// The native benchmark has its own report. Never mix one side of a fresh
+/// comparison with another session, even after replacing the assistant.
+pub fn match_pair(mut s:Lab,doc:blood_metal_graph.JsonVal,install:bool) -> bool {
+    if doc.get_str("schema")!=.Some("blood.lab-pair.v1") { return false }
+    let .Some(a)=doc.get("first") else { return false }
+    let .Some(b)=doc.get("second") else { return false }
+    if a.get_str("model")==b.get_str("model") || a.get_str("cohort")!=b.get_str("cohort") ||
+       a.get_str("assistant")!=b.get_str("assistant") || a.get_u64("draft_crc32")!=b.get_u64("draft_crc32") ||
+       a.get_str("device")!=b.get_str("device") || a.get_u64("budget")!=b.get_u64("budget") ||
+       a.get_u64("samples")!=b.get_u64("samples") { return false }
+    let valid:u64=0
+    for p in s.packs {
+        if p.assistant {
+            if a.get_str("assistant")==.Some(p.name.clone()) &&
+               a.get_u64("draft_crc32")==.Some(p.manifest_crc32) { valid+=1 }
+        } else if match_timing(p,a,p.manifest_crc32) is .Some(_) ||
+                  match_timing(p,b,p.manifest_crc32) is .Some(_) { valid+=1 }
+    }
+    if valid!=3 { return false }
+    if install {
+        for i in 0..s.packs.len() {
+            let m=s.packs[i]
+            let timing=match_timing(m,a,m.manifest_crc32)
+            s.packs[i].timing=if timing is .Some(_) { timing } else { match_timing(m,b,m.manifest_crc32) }
+        }
+    }
+    true
+}
+
+pub fn timed_packs(s:Lab) -> Vec<u64> {
+    let key=""
+    let ids:Vec<u64>=[]
+    for pack in s.packs {
+        if pack.timing is .Some(t) {
+            if pack.path==s.folder { key=t.cohort.clone(); break }
+            if key.is_empty() { key=t.cohort.clone() }
+        }
+    }
+    if key.is_empty() { return ids }
+    for i in 0..s.packs.len() {
+        if s.packs[i].timing is .Some(t) && t.cohort==key { ids.push(i) }
+    }
+    ids
+}
+
+priv fn plot_rate(mut v:ui.View<Action>,id:str,tenth:u64,peak:u64,w:f32,c:u32) {
+    v.row(id,ui.Box {w:size(w+63.0),gap:8.0,align:.Center}) {mut v =>
+        v.row("track",ui.Box {w:size(w),style:pane(mut v,EDGE,false,3.0)}) {mut v =>
+            bar(mut v,"data",std.num.max(1.0f32,w*tenth.to_f32()/peak.to_f32()),7.0,c,3.0)
+        }
+        fixed_text(mut v,"rate",decimal1(tenth),55.0,12.0,SUB,ui.FACE_MONO)
+    }
+}
+
+/// All columns start at zero and share one scale. The summary uses counts
+/// divided by elapsed time, never the mean of per-prompt rates.
+priv fn model_rates(s:Lab,ids:[u64],mut v:ui.View<Action>) {
+    if ids.is_empty() { return }
+    let peak=1u64
+    for i in ids {
+        if s.packs[i].timing is .Some(t) {
+            peak=std.num.max(peak,std.num.max(t.target,std.num.max(t.adaptive,t.fixed)))
+        }
+    }
+    let .Some(first)=s.packs[ids[0]].timing else { return }
+    let mode=if first.branch_rows>0 { "Fork · tok/s" } else { "Block 16 · tok/s" }
+    // Subtract fixed columns, all six gutters, panel and page insets,
+    // and room for the scrollbar. Fractions remain legible at small widths.
+    let length=std.num.max(64.0f32,(v.width()-714.0)/3.0)
+    v.col("performance",ui.Box {gap:7.0,style:pane(mut v,PANEL,true,10.0),pad:ui.Insets.xy(18.0,12.0)}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:10.0}) {mut v =>
+            title(mut v,"title","Decode speed")
+            faint(mut v,"source","${first.device}  ·  ${first.samples} runs each  ·  ${first.budget} token limit  ·  ${first.assistant}")
+            spacer(mut v)
+            let policy=if first.branch_rows>0 {
+                let d=first.branch_margin
+                "Fork · ${first.branch_rows} rows · gap ≤ ${d/1000}.${(d/100)%10}${(d/10)%10}${d%10}"
+            } else { "Generated tokens per second" }
+            faint(mut v,"last",policy)
+        }
+        v.row("labels",ui.Box {align:.Center,gap:12.0}) {mut v =>
+            fixed_text(mut v,"label","Checkpoint",155.0,11.5,DIM)
+            fixed_text(mut v,"base","Target · tok/s",length+63.0,11.5,SKY)
+            fixed_text(mut v,"adaptive","Auto · tok/s",length+63.0,11.5,INDIGO)
+            fixed_text(mut v,"fixed",mode,length+63.0,11.5,MINT)
+            fixed_text(mut v,"speedup","Gain",49.0,11.5,DIM)
+            fixed_text(mut v,"first","First token",85.0,11.5,DIM)
+            fixed_text(mut v,"rate","Accepted",69.0,11.5,DIM)
+        }
+        let list=v.open_scroll("rates",ui.Box {h:size(std.num.min(176.0f32,ids.len().to_f32()*22.0)),gap:2.0})
+        for i in ids {
+            let m=s.packs[i]
+            let .Some(t)=m.timing else { continue }
+            let row=v.open_row_at("model",i,ui.Box {h:size(20.0),align:.Center,gap:12.0})
+            let label=if m.name=="target-m5" { "Published Q4" } else { m.name.clone() }
+            fixed_text(mut v,"label",label,155.0,12.5,if m.path==s.folder {ACCENT} else {INK},ui.FACE_MEDIUM)
+            plot_rate(mut v,"base",t.target,peak,length,SKY)
+            plot_rate(mut v,"auto",t.adaptive,peak,length,INDIGO)
+            plot_rate(mut v,"fixed",t.fixed,peak,length,MINT)
+            let gain=(t.fixed*10+t.target/2)/t.target
+            fixed_text(mut v,"speedup","${decimal1(gain)}×",49.0,12.0,INK,ui.FACE_MONO)
+            fixed_text(mut v,"ttft","${t.first} ms",85.0,12.0,SUB,ui.FACE_MONO)
+            fixed_text(mut v,"frac","${decimal1(t.fraction)}%",69.0,12.0,SUB,ui.FACE_MONO)
+            v.end(move row)
+        }
+        v.end(move list)
+    }
+}

@@ -1,0 +1,70 @@
+namespace blood_metal_graph
+
+priv fn check_o200k_spans(s: str, expected: [str]) needs { std.r#test.Asserts } {
+    let pos: u64 = 0
+    for piece in expected {
+        let end = tk_o200k_next(s, pos)
+        let got: view str = s[pos..end]
+        assert got == piece
+        pos = end
+    }
+    assert pos == s.len()
+}
+
+test "o200k preserves digit groups, case, combining marks and whitespace" {
+    check_o200k_spans("ABCdefghiHTTPServer's ß12345678", ["ABCdefghi", "HTTPServer's", " ß", "123", "456", "78"])
+    check_o200k_spans("123４５６٧٨٩Ⅻ", ["123", "４５６", "٧٨٩", "Ⅻ"])
+    check_o200k_spans(" ABCDEF I'll we'll I'VE I'M We're  they've", [" ABCDEF", " I'll", " we'll", " I'VE", " I'M", " We're", " ", " they've"])
+    check_o200k_spans("Hello 世界XYZa-Bc 友A", ["Hello", " 世界XYZa", "-Bc", " 友", "A"])
+    check_o200k_spans("x\t\tq   r  \n  \ns\r\n", ["x", "\t", "\tq", "  ", " r", "  \n  \n", "s", "\r\n"])
+    check_o200k_spans("🪴🌿!\r\n// foo!\n\nx", ["🪴🌿!\r\n//", " foo", "!\n\n", "x"])
+    check_o200k_spans("A\u{0301}bcD…1234   ", ["A\u{0301}bc", "D", "…", "123", "4", "   "])
+}
+
+test "BPE ignore_merges looks up complete words only when requested" {
+    let tok = Tokenizer.from_bpe_tables(["a","b","c","ab","abc"], [("a","b")], false, false, false)
+    assert tok.encode("abc", false, false) == [3, 2]
+    tok.ignore_merges = true
+    assert tok.encode("abc", false, false) == [4]
+    assert tok.encode("abcab", false, false) == [3, 2, 3]
+}
+
+test "byte BPE parses the checkpoint split, preserves literal delimiters and ignore_merges" {
+    let pre = "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]}"
+    let json = "{\"pre_tokenizer\":$pre,\"model\":{\"type\":\"BPE\",\"vocab\":{\"1\":0,\"11\":1,\"111\":2,\"1111\":3,\"<\":4,\"|\":5,\"a\":6,\">\":7,\"ab\":8,\"b\":9},\"merges\":[],\"ignore_merges\":true},\"added_tokens\":[{\"id\":10,\"content\":\"<|a|>\",\"special\":true,\"single_word\":false,\"normalized\":false,\"lstrip\":false,\"rstrip\":false}]}"
+    let t = parse_hf_tokenizer_json(std.bytes.of_str(json))?
+    assert t.encode("1111", false, false) == [2, 0]
+    assert t.encode("ab<|a|>ab", false, false) == [8,10,8]
+    assert t.encode_ordinary("<|a|>") == [4,5,6,5,7]
+    assert t.decode(t.encode("<|a|>a",false,false),true) == "a"
+    assert t.decode(t.encode_ordinary("<|a|>"),false) == "<|a|>"
+    assert !tk_o200k_pattern("\\p{N}{1,3}")
+}
+
+test "tokenizer decodes split code points, special IDs, and unfinished streams" {
+    let t = Tokenizer.simple_byte_level()
+    let tail: Vec<u8> = []
+    let ids: Vec<i32> = [240, 159, 258, -1, 123456, 140, 177]
+    assert t.decode(ids, true) == "🌱"
+    for i in 0..ids.len() - 1 {
+        assert t.decode_stream(ids[i], mut tail, true) == ""
+    }
+    assert t.decode_stream(177, mut tail, true) == "🌱"
+    assert finish_token_stream(mut tail) == ""
+    assert t.decode_stream(240, mut tail, false) == ""
+    assert t.decode_stream(159, mut tail, false) == ""
+    assert finish_token_stream(mut tail) == t.decode([240, 159], false)
+    assert tail.is_empty()
+    assert t.decode([65, 200, 13, 195, 169, 10, 66], false) == "A�\ré\nB"
+}
+
+test "o200k split uses checkpoint Unicode properties independent of the host" {
+    // Newer character databases classify U+332EB as an uncased letter.
+    // It belongs to punctuation for the checkpoint. The slashes stay with
+    // the line endings. U+0295 is lowercase in this vocabulary's splitter.
+    assert tk_o200k_class(0x332eb)==0
+    assert tk_o200k_class(0x323af)==3
+    assert tk_o200k_class(0x0295)==2
+    check_o200k_spans("\u{332eb}\n\n/",["\u{332eb}\n\n/"])
+    check_o200k_spans("aʕB",["aʕ","B"])
+}

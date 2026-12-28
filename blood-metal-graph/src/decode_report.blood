@@ -1,0 +1,115 @@
+namespace blood_metal_graph
+
+/// Freeze the actual recording for charts and profiling. Keep all launch
+/// flags and resolved binding metadata, including newly registered policies.
+pub fn DecodeProgram.for_sample(plan:DecodeProgram,prior:u32) -> DecodeProgram {
+    let out=plan.clone()
+    out.prior_tokens=prior
+    move out
+}
+
+/// Versioned, machine-readable decode plan. GPU timing is optional. An absent
+/// sample is null so a static chart can never be mistaken for a measured run.
+pub fn DecodeProgram.to_json(
+    plan: DecodeProgram, ns: [u64], replay_ns: u64, frequency_hz: u64,
+) -> str fails { GraphError } {
+    if !ns.is_empty() && (ns.len()!=plan.ops.len() || frequency_hz==0) {
+        fail graph_err("decode_profile", "need one GPU time per dispatch and a counter frequency")
+    }
+    let b=std.text.Builder.new()
+    b.push_str("{\"schema\":\"blood.decode.v1\",\"name\":")
+    lib_push_json_str(mut b,plan.name)
+    b.push_str(",\"rows\":${plan.rows},\"context_rows\":${plan.context_rows},\"capacity\":${plan.context},\"prior_tokens\":${plan.prior_tokens}")
+    b.push_str(",\"branch_rows\":${plan.branch_rows},\"branch_margin\":${plan.branch_margin}")
+    b.push_str(",\"tiled_attention\":")
+    b.push_str(if plan.tiled_attention { "true" } else { "false" })
+    b.push_str(",\"fusion_requested\":")
+    b.push_str(if plan.fusion_requested { "true" } else { "false" })
+    b.push_str(",\"full_k_tail\":")
+    b.push_str(if plan.full_k_tail { "true" } else { "false" })
+    b.push_str(",\"scratch_bytes\":${plan.scratch_bytes},\"state_bytes\":${plan.state_bytes}")
+    b.push_str(",\"replay_ns\":")
+    if replay_ns==0 { b.push_str("null") } else { b.push_u64(replay_ns) }
+    b.push_str(",\"counter_hz\":")
+    if ns.is_empty() { b.push_str("null") } else { b.push_u64(frequency_hz) }
+    b.push_str(",\"slots\":[")
+    for i in 0..plan.slots.len() {
+        if i>0 { b.push_str(",") }
+        let slot=plan.slots[i]
+        b.push_str("{\"id\":$i,\"label\":")
+        lib_push_json_str(mut b,slot.label)
+        b.push_str(",\"bytes\":${slot.bytes},\"external\":")
+        b.push_str(if slot.external { "true" } else { "false" })
+        b.push_str("}")
+    }
+    b.push_str("],\"ops\":[")
+    for i in 0..plan.ops.len() {
+        let op=plan.ops[i]
+        if i>0 { b.push_str(",") }
+        b.push_str("{\"id\":$i,\"stage\":")
+        lib_push_json_str(mut b,op.stage)
+        b.push_str(",\"kernel\":")
+        lib_push_json_str(mut b,op.kernel)
+        b.push_str(",\"layer\":${op.layer},\"grid\":[${op.groups_x},${op.groups_y}],\"threads\":${op.threads}")
+        b.push_str(",\"weight_bytes\":${op.weight_bytes},\"gpu_ns\":")
+        if ns.is_empty() { b.push_str("null") } else { b.push_u64(ns[i]) }
+        b.push_str(",\"dependencies\":[")
+        for d in 0..op.dependencies.len() {
+            if d!=0 { b.push_str(",") }
+            b.push_u64(op.dependencies[d])
+        }
+        b.push_str("],\"order_after\":[")
+        for d in 0..op.order_after.len() {
+            if d!=0 { b.push_str(",") }
+            b.push_u64(op.order_after[d])
+        }
+        b.push_str("],\"constants\":[")
+        for k in 0..op.constants.len() {
+            if k!=0 { b.push_str(",") }
+            b.push_u64(op.constants[k].to_u64())
+        }
+        let count=op.buffer_count()
+        b.push_str("],\"buffer_count\":$count,\"constants_slot\":")
+        if op.constants.is_empty() { b.push_str("null") } else { b.push_u64(count) }
+        b.push_str(",\"bindings\":[")
+        let physical:u64=0
+        for k in 0..op.inputs.len() {
+            let v=op.inputs[k]
+            if k!=0 { b.push_str(",") }
+            let width=v.field().metal_count()
+            b.push_str("{\"metal_slot\":$physical,\"metal_count\":$width,")
+            physical+=width
+            if v.storage is .Buffer {
+                b.push_str("\"slot\":${v.slot},\"access\":")
+                b.push_str(match v.access {
+                    .Read => "\"read\""
+                    .Write => "\"write\""
+                    .ReadWrite => "\"read-write\""
+                })
+                b.push_str(",\"offset\":${v.byte_offset},\"bytes\":${v.byte_count}}")
+            } else {
+                b.push_str("\"source\":${v.source},\"matrix\":")
+                lib_push_json_str(mut b,v.matrix)
+                b.push_str(",\"layout\":")
+                b.push_str(match v.storage {
+                    .Vector => "\"vector\""
+                    .Dense => "\"dense\""
+                    .Affine => "\"affine\""
+                    .Buffer => "\"buffer\""
+                })
+                if op.weight_bytes!=0 {
+                    b.push_str(",\"weight_offset\":")
+                    b.push_u64(v.byte_offset)
+                    if v.storage is .Affine {
+                        b.push_str(",\"affine_offset\":")
+                        b.push_u64(v.affine_offset)
+                    }
+                }
+                b.push_str(",\"shape\":[${v.planes},${v.rows},${v.cols}],\"first_row\":${v.first_row},\"parent_rows\":${v.parent_rows}}")
+            }
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    std.text.Builder.finish(move b)
+}

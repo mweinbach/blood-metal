@@ -1,0 +1,376 @@
+namespace blood_inference_ui
+
+test "packs are selected by role and only apply to a new session" {
+    let state=Lab { draft:false,width:0,tab:.Models }
+    let folder=state.folder.clone()
+    let meta=blood_metal_graph.parse_json("{\"network\":\"dflash2\",\"conversion\":\"repack\",\"file_bytes\":40,\"group\":256}")?
+    let .Some(m)=model_pack("local","draft",meta) else { assert false; return }
+    assert m.assistant && !m.fragment && m.group==256
+    state.packs.push(move m)
+    choose_pack(mut state,111)
+    assert !state.draft
+    choose_pack(mut state,0)
+    assert state.draft && state.assistant=="local/draft" && state.width==1
+    assert state.folder==folder && state.tab is .Playground
+    state.loaded=true
+    state.draft=false
+    choose_pack(mut state,0)
+    assert !state.draft
+}
+
+test "quality scores require matching evaluation and role" {
+    let meta=blood_metal_graph.parse_json("{\"network\":\"glimmer1.5\",\"conversion\":\"bf16-uniform\",\"layout\":\"apple-fragment16-q4-v1\",\"file_bytes\":40,\"group\":128}")?
+    let .Some(m)=model_pack("models","test",meta) else { assert false; return }
+    assert m.fragment && m.samples==0 && !m.assistant
+    let foreign=blood_metal_graph.parse_json("{\"model\":\"other\",\"teacher\":\"bf16-probs\",\"tokens\":530,\"top1\":0.975}")?
+    m.attach_score(foreign)
+    assert m.samples==0
+    let score=blood_metal_graph.parse_json("{\"model\":\"test\",\"teacher\":\"bf16-probs\",\"tokens\":530,\"top1\":0.975}")?
+    m.attach_score(score)
+    assert m.quality=="97.5%" && m.samples==530
+    let bad=blood_metal_graph.parse_json("{\"network\":\"unrelated\"}")?
+    assert model_pack("models","test",bad) is .None
+}
+
+priv fn complete_compare(mut s:Lab, i:u64) {
+    let ids:[u8;32]=[0;32]
+    if i==2 { ids[19]=1 }
+    let stats=blood_inference.GenerationStats {
+        tokens:11,decode_ns:if i==0 { 200000000 } else { 100000000 },prompt:50
+    }
+    let update=blood_inference.TextUpdate {
+        delta:"answer",processed:50,finished:true,stats,fingerprint:.Some(ids)
+    }
+    receive(mut s,.Progress {update:move update})
+}
+
+test "compare fixes the prompt and budget, matches token IDs and stops at four" {
+    let s=Lab { loaded:true,prompt:"Original",limit:"128",width:14,reuse:true }
+    begin_play(mut s,true)
+    s.prompt="next trial"
+    s.limit="1"
+    let widths:Vec<u32> = [0,4,16,1]
+    for i in 0..widths.len() {
+        assert s.running() && s.runs.len()==i+1
+        assert s.runs[i].settings.width==widths[i] && !s.runs[i].settings.reuse_prefix
+        assert s.runs[i].prompt=="Original" && s.runs[i].settings.limit==128
+        assert s.runs[i].comparison==1
+        complete_compare(mut s,i)
+    }
+    assert s.idle() && s.tab is .Runs
+    assert s.runs[0].parity is .None && s.runs[1].parity is .Some(true)
+    assert s.runs[2].parity is .Some(false) && s.runs[3].speedup=="2.0×"
+    assert s.width==14 && s.limit=="1" && s.reuse
+    let csv=run_csv(s.runs)
+    assert !csv.contains("Original") && !csv.contains("answer")
+    assert csv.contains(",match") && csv.contains(",different")
+}
+
+test "cancel and invalid input never enqueue a subsequent comparison" {
+    let s=Lab {loaded:true,prompt:"   "}
+    begin_play(mut s,true)
+    assert s.idle() && s.runs.is_empty()
+    s.prompt="abc"
+    s.draft=false
+    begin_play(mut s,true)
+    assert s.idle() && s.runs.is_empty()
+    s.draft=true
+    begin_play(mut s,true)
+    receive(mut s,.Cancelled)
+    assert s.runs.len()==1 && s.idle() && s.runs[0].cancelled
+}
+
+
+test "mixed M5 checkpoints are distinguished from legacy row and Q4 packs" {
+    let meta=blood_metal_graph.parse_json("{\"network\":\"glimmer1.5\",\"conversion\":\"bf16-compact\",\"layout\":\"apple-fragment16-q3q4-v1\",\"file_bytes\":123,\"group\":64}")?
+    let .Some(m)=model_pack("models","compact",meta) else { assert false; return }
+    assert m.fragment && m.mixed && m.group==64 && !m.assistant && !m.lanes
+    let zipped=blood_metal_graph.parse_json("{\"network\":\"glimmer1.5\",\"conversion\":\"bf16-m5-small\",\"layout\":\"apple-fragment16-q3q4-v2\",\"file_bytes\":111,\"group\":64}")?
+    let .Some(small)=model_pack("models","small",zipped) else { assert false; return }
+    assert small.fragment && small.mixed && small.lanes && !small.assistant
+    let future=blood_metal_graph.parse_json("{\"network\":\"glimmer1.5\",\"conversion\":\"future\",\"layout\":\"reserved\",\"file_bytes\":123,\"group\":64}")?
+    assert model_pack("models","unknown",future) is .None
+}
+
+test "conversion events track the selected build, progress, cancellation and completion" {
+    let app=Lab {}
+    let original=app.folder.clone()
+    let start="{\"stage\":\"started\",\"model\":\"m5-balanced\",\"detail\":\"Checking inputs\"}"
+    let work="{\"stage\":\"fit\",\"model\":\"m5-balanced\",\"detail\":\"Layer 26\",\"percent\":57.4}"
+    let done="{\"stage\":\"ready\",\"model\":\"m5-balanced\"}"
+    assert !conversion_event(mut app,"{}")
+    assert !conversion_event(mut app,done)
+    assert !conversion_event(mut app,start)
+    assert app.busy is .Converting && app.tab is .Models && app.progress==0
+    assert !conversion_event(mut app,work)
+    assert app.progress==57 && app.build_detail=="Layer 26"
+    assert !conversion_event(mut app,"{\"stage\":\"ready\",\"model\":\"m5-small\"}")
+    assert !conversion_event(mut app,"{\"stage\":\"fit\",\"model\":\"m5-balanced\",\"percent\":12}")
+    assert app.progress==57
+    app.stopping=true
+    assert !conversion_event(mut app,"{\"stage\":\"cancelled\",\"model\":\"m5-balanced\"}")
+    assert app.idle() && !app.stopping && app.folder==original
+    app.loaded=true
+    assert !conversion_event(mut app,start)
+    assert app.idle() && app.folder==original
+    app.loaded=false
+    assert !conversion_event(mut app,start)
+    assert conversion_event(mut app,done)
+    assert app.idle() && app.progress==100 && !app.stopping
+    assert !conversion_event(mut app,"{\"stage\":\"error\",\"detail\":\"Missing weights\"}")
+    assert app.issue=="Missing weights"
+}
+
+
+test "precision comparisons require the same BF16 teacher positions and a finite KL" {
+    let s=Lab {}
+    let manifest="{\"network\":\"glimmer1.5\",\"conversion\":\"bf16-m5-balanced\",\"layout\":\"apple-fragment16-q3q4-v1\",\"file_bytes\":30000,\"group\":128}"
+    let names=["target-m5","m5-balanced","older","incomplete","no-kl","other-pack","unknown"]
+    for i in 0..7 {
+        let name=names[i]
+        let .Some(m)=model_pack("models",name,blood_metal_graph.parse_json(manifest)?) else { assert false; return }
+        let count:u64=if name=="incomplete" { 3338 } else { 3339 }
+        let key=if name=="older" { "different" } else if name=="unknown" { "" } else { "same" }
+        if name=="other-pack" { m.conversion="repack" }
+        let divergence=if name=="no-kl" { "-1.0" } else { "0.0255357" }
+        let result=blood_metal_graph.parse_json("{\"model\":\"$name\",\"teacher\":\"bf16-expanded\",\"tokens\":$count,\"top1\":0.9353,\"fixtures_sha256\":\"$key\",\"kl\":$divergence}")?
+        m.attach_score(result)
+        s.packs.push(move m)
+    }
+    let matches=matched_packs(s)
+    assert matches.len()==2 && matches[0]==0 && matches[1]==1
+    assert s.packs[1].kl is .Some(25536)
+    assert s.packs[1].quality=="93.5%"
+    s.packs[0].test_key=""
+    assert matched_packs(s).is_empty()
+}
+
+test "a draft or an out-of-range result cannot acquire a model score" {
+    let pack=ModelPack {path:"models/m",name:"m",assistant:true,conversion:"repack",fragment:true,group:256,bytes:40}
+    pack.attach_score(blood_metal_graph.parse_json("{\"model\":\"m\",\"teacher\":\"bf16-expanded\",\"tokens\":4,\"top1\":0.95}")?)
+    assert pack.samples==0
+    pack.assistant=false
+    for bad in ["1.02","-0.01","null"] {
+        pack.attach_score(blood_metal_graph.parse_json("{\"model\":\"m\",\"teacher\":\"bf16-expanded\",\"tokens\":4,\"top1\":$bad}")?)
+    }
+    assert pack.samples==0 && pack.kl is .None
+    pack.attach_score(blood_metal_graph.parse_json("{\"model\":\"m\",\"teacher\":\"bf16-expanded\",\"tokens\":4,\"top1\":1.0,\"kl\":0.0}")?)
+    assert pack.samples==4 && pack.kl is .Some(0) && pack.quality=="100.0%"
+}
+
+test "run export records attention policy without prompts or full source paths" {
+    let s=Lab { loaded:true,attention:.Proposal,prompt:"day-forecast-test",folder:"/archive/branch/model" }
+    begin_play(mut s,false)
+    assert s.runs.len()==1 && s.runs[0].attention is .Proposal
+    let csv=run_csv(s.runs)
+    assert csv.contains("attention_policy") && csv.contains("Draft tiles")
+    assert !csv.contains(s.prompt) && !csv.contains("/archive/branch")
+    assert TileMode.Both.text()!=TileMode.Reference.text()
+}
+
+test "run charts use uncached GPU rows and first-ID wall latency independently" {
+    let r=Run {index:1,folder:"test",assistant:"",prompt:"",settings:blood_inference.DecodeSettings {limit:2}}
+    assert run_measure(r,.Prompt)==0 && run_measure(r,.First)==0 && run_measure(r,.Decode)==0
+    r.stats=blood_inference.GenerationStats {
+        prompt:768,reused:512,prefilled:256,first_ns:480000000,prefill_ns:480000000
+        tokens:2,gpu_prefill_ns:320000000,decode_ns:5000000
+    }
+    assert run_measure(r,.Prompt)==8000 && run_measure(r,.First)==4800 && run_measure(r,.Decode)==2000
+    r.stats.reused=768
+    r.stats.prefilled=0
+    assert run_measure(r,.Prompt)==0 && run_measure(r,.First)==4800
+    r.failed=true
+    assert run_measure(r,.First)==0 && run_measure(r,.Decode)==0
+}
+
+test "prompt-only attention keeps speculative comparisons and exports the policy" {
+    let s=Lab {loaded:true,draft:true,width:16,alternate:true,attention:.Prefill,prompt:"explain the test"}
+    assert s.paths_active()
+    begin_play(mut s,false)
+    assert s.runs.len()==1 && s.runs[0].attention is .Prefill
+    assert s.runs[0].settings.branch_rows==blood_metal_graph.GLIMMER_BRANCH_ROWS
+    assert run_csv(s.runs).contains("Prefill tiles")
+}
+
+test "library timing requires the measured target, exact IDs and feasible sample counts" {
+    assert library_crc([49u8,50,51,52,53,54,55,56,57])==0xcbf43926
+    let m=ModelPack {path:"models/m",name:"m",assistant:false,conversion:"m5",fragment:true,group:128,bytes:530}
+    let field="\"model\":\"m\",\"file_bytes\":530,\"manifest_crc32\":761,\"device\":\"Metal\",\"assistant\":\"qat\""
+    let key="1111111111111111111111111111111111111111111111111111111111111111"
+    let values="\"cohort\":\"$key\",\"reference\":30.52,\"adaptive\":130.06,\"fixed\":141.6,\"first_ms\":80.01,\"accepted\":0.7612"
+    let doc=blood_metal_graph.parse_json("{$field,$values,\"equal\":true,\"samples\":2,\"budget\":8,\"tokens\":16}")?
+    let .Some(t)=match_timing(m,doc,761) else { assert false; return }
+    assert t.target==305 && t.adaptive==1301 && t.fixed==1416 && t.fraction==761 && t.first==80
+    assert t.branch_rows==0
+    let fork=blood_metal_graph.parse_json("{$field,$values,\"equal\":true,\"samples\":2,\"budget\":8,\"tokens\":16,\"tile_policy\":{\"rows\":7,\"margin\":1500}}")?
+    let .Some(f)=match_timing(m,fork,761) else { assert false; return }
+    assert f.branch_rows==7 && f.branch_margin==1500
+    let lib=Lab {}
+    let tagged=f.clone()
+    tagged.draft_crc32=.Some(123)
+    let target=m.clone()
+    target.timing=.Some(move tagged)
+    lib.packs.push(move target)
+    lib.packs.push(ModelPack {path:"models/qat",name:"qat",assistant:true,conversion:"repack",fragment:true,group:256,bytes:42,manifest_crc32:123})
+    remove_stale_timings(mut lib)
+    assert lib.packs[0].timing is .Some(_)
+    lib.packs[1].manifest_crc32=124
+    remove_stale_timings(mut lib)
+    assert lib.packs[0].timing is .None
+    let stale=blood_metal_graph.parse_json("{$field,$values,\"equal\":true,\"samples\":2,\"budget\":8,\"tokens\":16,\"tile_policy\":{\"rows\":9,\"margin\":1500}}")?
+    assert match_timing(m,stale,761) is .None
+    assert match_timing(m,doc,762) is .None
+    m.bytes=531
+    assert match_timing(m,doc,761) is .None
+    m.bytes=530
+    for bad in ["\"equal\":false,\"tokens\":16","\"equal\":true,\"tokens\":17","\"equal\":true,\"tokens\":1"] {
+        let other=blood_metal_graph.parse_json("{$field,$values,$bad,\"samples\":2,\"budget\":8}")?
+        assert match_timing(m,other,761) is .None
+    }
+    m.timing=.Some(move t)
+    let s=Lab {folder:"models/n"}
+    s.packs.push(m.clone())
+    m.path=s.folder.clone()
+    if m.timing is .Some(x) {
+        let other=x.clone()
+        other.cohort="different"
+        m.timing=.Some(move other)
+    }
+    s.packs.push(move m)
+    let ids=timed_packs(s)
+    assert ids.len()==1 && ids[0]==1
+}
+
+
+test "two-path verification is optional and adds a fifth measured comparison on compatible sessions" {
+    let s=Lab {loaded:true,prompt:"Single immutable comparison input",width:16,alternate:true}
+    assert s.paths_active()
+    begin_play(mut s,true)
+    // Edits to future runs never change a comparison in progress.
+    s.alternate=false
+    s.prompt="replacement"
+    for i in 0..5 {
+        assert s.running() && s.runs.len()==i+1
+        let cfg=s.runs[i].settings
+        assert !cfg.reuse_prefix
+        assert (cfg.branch_rows>0)==(i==4)
+        if i==4 {assert cfg.width==16}
+        assert s.runs[i].comparison==1 && s.runs[i].prompt=="Single immutable comparison input"
+        complete_compare(mut s,i)
+    }
+    assert s.idle() && s.runs.len()==5 && run_csv(s.runs).contains("alternate_matches")
+    s.strict=true
+    s.alternate=true
+    assert !s.paths_active()
+    s.strict=false
+    s.attention=.Both
+    assert !s.paths_active()
+    s.attention=.Proposal
+    assert s.paths_active()
+    s.draft=false
+    assert !s.paths_active()
+}
+
+test "preload is optional, idle only and exported with the current session" {
+    let s=Lab {folder:"a",assistant:"b"}
+    assert !s.staged
+    s.toggle_staging()
+    assert s.staged
+    s.busy=.Loading
+    s.toggle_staging()
+    assert s.staged
+    s.busy=.Idle
+    s.loaded=true
+    s.toggle_staging()
+    assert s.staged
+    s.prompt="hello"
+    begin_play(mut s)
+    assert s.runs[0].staged && run_csv(s.runs).contains("preloaded")
+}
+
+test "startup prefers the measured pair without overriding command line choices" {
+    for flip in [false,true] {
+        let s=Lab {folder:"external/target",assistant:"external/draft",draft:false}
+        let paths=if flip { ["m5-balanced","m5-dflash-qat","target-m5"] } else { ["target-m5","m5-dflash-qat","m5-balanced"] }
+        for item in paths {
+            s.packs.push(ModelPack {name:item.clone(),path:"root/$item",assistant:item=="m5-dflash-qat",fragment:true,conversion:"test",group:128,bytes:100})
+        }
+        pick_defaults(mut s,true,true)
+        assert s.folder=="external/target" && s.assistant=="external/draft"
+        pick_defaults(mut s,true,false)
+        assert s.folder=="external/target" && s.assistant=="root/m5-dflash-qat" && !s.draft
+        pick_defaults(mut s,false,true)
+        assert s.folder=="root/m5-balanced"
+    }
+}
+
+
+test "the paired chart installs only when both results and the same assistant still match" {
+    let s=Lab {tab:.Models}
+    let fields="\"conversion\":\"unit\",\"file_bytes\":120,\"group\":128,\"layout\":\"apple-fragment16-q4-v1\""
+    for name in ["p","r","d","control"] {
+        let network=if name=="d" {"dflash2"} else {"glimmer1.5"}
+        let entry=blood_metal_graph.parse_json("{\"network\":\"$network\",$fields}")?
+        let .Some(m)=model_pack("local",name,entry) else { assert false; return }
+        m.manifest_crc32=41
+        s.packs.push(move m)
+    }
+    let sha="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let state="\"cohort\":\"$sha\",\"equal\":true,\"file_bytes\":120,\"manifest_crc32\":41,\"assistant\":\"d\",\"draft_crc32\":41"
+    let ms="\"device\":\"M5\",\"reference\":30.00,\"adaptive\":110.40,\"fixed\":131.7,\"first_ms\":238.0,\"accepted\":0.298,\"samples\":2,\"budget\":16,\"tokens\":28"
+    let report=blood_metal_graph.parse_json("{\"schema\":\"blood.lab-pair.v1\",\"first\":{\"model\":\"p\",$state,$ms},\"second\":{\"model\":\"r\",$state,$ms}}")?
+    assert match_pair(mut s,report,false)
+    assert timed_packs(s).is_empty()
+    assert match_pair(mut s,report,true)
+    assert timed_packs(s)==[0u64,1]
+    assert s.packs[2].timing is .None && s.packs[3].timing is .None
+    s.packs[1].manifest_crc32=31
+    assert !match_pair(mut s,report,true)
+    s.packs[1].manifest_crc32=41
+    s.packs[2].manifest_crc32=12
+    assert !match_pair(mut s,report,true)
+}
+
+test "native timing shares the converter lifecycle and preserves user choices" {
+    let s=Lab {folder:"A",assistant:"D",draft:true}
+    assert !conversion_event(mut s,"{\"stage\":\"benchmark\",\"detail\":\"Loading\",\"model\":\"A vs B\"}")
+    assert s.benchmarking && !s.idle() && s.build_detail=="Loading"
+    assert !conversion_event(mut s,"{\"stage\":\"timing\",\"detail\":\"Coding\",\"model\":\"A vs B\",\"percent\":25}")
+    assert s.progress==25
+    assert !conversion_event(mut s,"{\"stage\":\"ready\",\"model\":\"Other\"}")
+    assert !s.idle()
+    assert conversion_event(mut s,"{\"stage\":\"ready\",\"model\":\"A vs B\"}")
+    assert s.idle() && s.progress==100 && s.folder=="A" && s.assistant=="D"
+    assert !conversion_event(mut s,"{\"stage\":\"started\",\"model\":\"fit\"}")
+    assert !s.benchmarking
+    assert !conversion_event(mut s,"{\"stage\":\"cancelled\",\"model\":\"fit\"}")
+    assert s.idle()
+}
+
+test "prefill points skip cached KV and decode rounds and keep a short final tile" {
+    let s=Lab {loaded:true,prompt:"Long prompt"}
+    begin_play(mut s)
+    let start=blood_inference.GenerationStats {}
+    assert start.prefill_speed()==0.0 && start.gpu_prefill_speed()==0.0
+    for i in 0..3 {
+        let t=blood_inference.GenerationStats {
+            prompt:641,reused:512,prefilled:if i==0 {128} else {129}
+            tokens:i,prefill_ns:if i==0 {160000000} else {200000000}
+            first_ns:if i==0 {0} else {200000000}
+            gpu_prefill_ns:if i==0 {128000000} else {129000000}
+        }
+        let update=blood_inference.TextUpdate {
+            delta:"",processed:512+t.prefilled,stats:t,finished:i==2
+        }
+        receive(mut s,.Progress {update:move update})
+    }
+    let run=s.runs[0]
+    assert run.tiles.len()==2 && run.tiles[0].tokens==128 && run.tiles[1].tokens==1
+    assert run.tiles[1].total==129 && run.tiles[1].gpu_ns==1000000
+    assert tile_speed(run.tiles[0])==1000 && tile_speed(run.tiles[1])==1000
+    assert tile_speed(PromptPoint {tokens:22,total:22,gpu_ns:0})==0
+    assert run.stats.prefill_speed()==645.0 && run.stats.gpu_prefill_speed()==1000.0
+    let exported=run_csv(s.runs)
+    assert exported.contains("prefilled_tokens,prefill_ns,prefill_tps,gpu_prefill_tps")
+    assert exported.contains(",129,200000000,")
+}

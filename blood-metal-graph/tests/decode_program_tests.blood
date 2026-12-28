@@ -1,0 +1,821 @@
+namespace blood_metal_graph
+
+priv fn test_plan(n:u64) -> DecodeProgram {
+    let slots:Vec<DecodeSlot> = []
+    for i in 0..n { slots.push(DecodeSlot {label:"scratch $i",bytes:64}) }
+    DecodeProgram {name:"custom",rows:1,context:64,slots:move slots}
+}
+
+priv fn test_op(mut plan:DecodeProgram,move fields:Vec<DecodeBinding>) {
+    plan.dispatch(-1,"Custom","copy_or_update",move fields,[],1,1,32)
+}
+
+test "decode program reads disjoint initialized ranges in either order" {
+    let p=test_plan(1)
+    test_op(mut p,[DecodeBinding.buffer(0,.Write,32,32)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Write,0,16)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,64)])
+    assert (try p.verify()).is_err()
+    p.ops[2].inputs[0].byte_offset=32
+    p.ops[2].inputs[0].byte_count=32
+    p.verify()?
+    assert p.ops[1].order_after.is_empty()
+    assert p.ops[2].dependencies==[0]
+    test_op(mut p,[DecodeBinding.buffer(0,.Write,16,16)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,64)])
+    p.verify()?
+    for k in [0u64,1,3] { assert p.ops[4].dependencies.contains(k) }
+    assert p.ops[4].dependencies.len()==3
+    assert p.scratch_bytes==64
+    assert p.state_bytes==0
+}
+
+test "decode program tracks split producers, overlapping readers, WAW and WAR" {
+    let p=test_plan(1)
+    test_op(mut p,[DecodeBinding.buffer(0,.Write,0,64)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,64)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,64)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Write,16,32)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,64)])
+    test_op(mut p,[DecodeBinding.buffer(0,.ReadWrite,48,16)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,16)])
+    p.verify()?
+    assert p.ops[3].dependencies.is_empty()
+    assert p.ops[3].order_after==[0,1,2]
+    assert p.ops[4].dependencies.len()==2
+    assert p.ops[4].dependencies.contains(3)
+    assert p.ops[4].dependencies.contains(0)
+    assert p.ops[5].dependencies==[0]
+    assert p.ops[5].order_after==[1,2,4]
+    assert p.ops[6].dependencies==[0]
+    p.verify()?
+    assert p.ops[3].order_after==[0,1,2]
+    let report=p.to_json([],0,0)?
+    assert report.contains("\"order_after\":[0,1,2]")
+}
+
+test "decode program aliases only prior dispatches in persistent views" {
+    let p=test_plan(1)
+    p.slots[0].external=true
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,16),DecodeBinding.buffer(0,.ReadWrite,0,16)])
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,16,48)])
+    test_op(mut p,[DecodeBinding.buffer(0,.ReadWrite,0,64)])
+    p.verify()?
+    assert p.state_bytes==64
+    assert p.ops[0].order_after.is_empty()
+    assert p.ops[1].dependencies.is_empty()
+    assert p.ops[2].dependencies==[0]
+    assert p.ops[2].order_after==[1]
+}
+
+test "decode program kernel contract rejects mismatched accesses and scalar words" {
+    let p=test_plan(2)
+    p.slots[0].external=true
+    test_op(mut p,[DecodeBinding.buffer(0,.Read,0,64),DecodeBinding.buffer(1,.Write,0,64)])
+    p.verify()?
+    assert (try p.check_kernels([])).is_err()
+    let custom=[DecodeKernel {name:"copy_or_update",signature:[.Read,.Write],threads:32}]
+    p.check_kernels(custom)?
+    assert p.ops[0].buffer_count()==2
+    p.ops[0].constants.push(9)
+    assert (try p.check_kernels(custom)).is_err()
+    p.ops[0].constants.clear()
+    p.ops[0].inputs[0].access=.Write
+    assert (try p.check_kernels(custom)).is_err()
+    p.ops[0].inputs[0].access=.Read
+    p.ops[0].threads=64
+    assert (try p.check_kernels(custom)).is_err()
+    p.ops[0].threads=32
+    p.ops[0].inputs[0]=DecodeBinding.matrix("mlp",64,128,0)
+    assert p.ops[0].buffer_count()==3
+    assert (try p.check_kernels(custom)).is_err()
+}
+
+test "decode kernel registry reserves control and rejects conflicting layouts" {
+    validate_decode_kernels(glimmer_decode_kernels())?
+    let spec=DecodeKernel {name:"scored",signature:[.Affine,.Read,.Write],words:1,threads:64}
+    assert spec.buffer_count()==4 && spec.write_mask()==8
+    validate_decode_kernels([spec.clone()])?
+    assert (try validate_decode_kernels([spec.clone(),spec.clone()])).is_err()
+    let similarly_named=spec.clone()
+    similarly_named.control=true
+    assert (try validate_decode_kernels([spec,similarly_named])).is_err()
+    for bad in [
+        DecodeKernel {name:"collide",signature:[.Affine,.Affine,.Affine,.Write],words:1},
+        DecodeKernel {name:"oversize",signature:[.Read,.Write],words:1025},
+        DecodeKernel {name:"bad_group",signature:[.Read,.Write],threads:30},
+        DecodeKernel {name:"no_output",signature:[.Read,.Vector]}
+    ] {
+        assert (try validate_decode_kernels([bad.clone()])).is_err()
+    }
+}
+
+test "decode graph describes physical slot expansion including folded weights" {
+    let p=test_plan(2)
+    p.slots[0].external=true
+    p.dispatch(0,"Two outputs","scored",[
+        DecodeBinding.matrix("proj",16,128,1),
+        DecodeBinding.buffer(0,.Read,0,64),
+        DecodeBinding.buffer(1,.Write,0,32)
+    ],[1],1,1,64)
+    p.verify()?
+    let logical=p.to_json([],0,0)?
+    assert logical.contains("\"buffer_count\":4,\"constants_slot\":4")
+    assert logical.contains("\"metal_slot\":0,\"metal_count\":2,\"source\":1")
+    assert logical.contains("\"metal_slot\":2,\"metal_count\":1,\"slot\":0")
+    assert logical.contains("\"metal_slot\":3,\"metal_count\":1,\"slot\":1")
+    assert !logical.contains("weight_offset")
+    p.ops[0].inputs[0].byte_offset=16
+    p.ops[0].inputs[0].affine_offset=1040
+    p.ops[0].weight_bytes=1088
+    let resolved=p.to_json([187],300,24000000)?
+    assert resolved.contains("\"weight_offset\":16,\"affine_offset\":1040")
+    p.ops[0].constants.clear()
+    assert p.to_json([],0,0)?.contains("\"constants_slot\":null")
+}
+
+test "decode program dispatch summaries reject missing and overflowing counters" {
+    let p=test_plan(1)
+    for i in 0..3 { test_op(mut p,[DecodeBinding.buffer(0,.Write,0,64)]) }
+    p.ops[2].stage="Fused pair"
+    p.ops[1].weight_bytes=48
+    p.verify()?
+    let static=p.summary([])?
+    assert static.len()==2
+    assert static[0].count==2 && static[0].weight_bytes==48
+    assert static[0].dispatch_ns==0
+    let measured=p.summary([3,4,12])?
+    assert measured[0].stage=="Fused pair" && measured[0].dispatch_ns==12
+    assert measured[1].peak_index==1 && measured[1].dispatch_ns==7
+    assert (try p.summary([1])).is_err()
+    assert (try p.summary([std.u64.MAX,1,1])).is_err()
+    assert (try p.to_json([1,2,3],10,0)).is_err()
+    assert (try p.to_json([1,2],10,1000)).is_err()
+}
+
+test "Glimmer joined graph checks every projection before specializing the layout" {
+    let opt=GlimmerOptions {capture:true}
+    for width in [2u32,3,4,5,8,12,14,16] {
+        let p=glimmer_dflash_program(opt,1,width,true)?
+        p.check_glimmer_kernels()?
+        let found=false
+        for i in 0..p.ops.len() {
+            if p.ops[i].kernel.starts_with("blood_") {
+                assert p.ops[i].buffer_count()==4
+                p.ops[i].constants[1]+=32
+                assert (try p.check_glimmer_kernels()).is_err()
+                found=true
+                break
+            }
+        }
+        assert found
+    }
+}
+
+test "Glimmer preset agrees with the public text model and Metal decode graph" {
+    let cfg=ModelConfig.muse_glimmer_1_5_30b()
+    assert cfg.vocab_size==GLIMMER_VOCAB.to_u64()
+    assert cfg.vocab_size==202048
+    assert cfg.hidden_size==6656
+    assert cfg.intermediate_size==19968
+    assert cfg.max_position_embeddings==1048576
+    assert cfg.rms_norm_eps==0.00001
+    assert cfg.sliding_window==2048
+}
+
+test "Glimmer fragment selection checks shapes and keeps target reduction order across widths" {
+    let cfg=GlimmerOptions {}
+    for batch in [1u32,2,3,4,8,14,16] {
+        let p=glimmer_target_program(cfg,batch,true)?
+        let masks:u64=0
+        for i in 0..p.ops.len() {
+            if !p.ops[i].kernel.starts_with("blood_") { continue }
+            p.ops[i].constants[3]=128
+            p.ops[i].constants[4]=4
+            p.ops[i].bind_fragment(cfg)?
+            let op=p.ops[i]
+            if op.stage=="Down projection" || op.stage=="QKV + gate" {
+                assert op.kernel=="blood_fragment4_k4"
+                assert op.groups_x==op.inputs[0].rows.to_u64()/32 && op.threads==128
+                masks+=1
+            }
+            if op.stage=="Output projection" {
+                assert op.kernel=="blood_fragment4_k8"
+                assert op.groups_x==208 && op.threads==256
+                masks+=1
+            }
+            if op.stage=="Gate + up" { assert op.kernel=="blood_fragment4_32" }
+            assert op.groups_y==1
+        }
+        assert masks==52*3
+        p.check_glimmer_kernels()?
+        p.ops[2].groups_x+=1
+        assert (try p.check_glimmer_kernels()).is_err()
+    }
+}
+
+test "Glimmer short warm tails retain a wide tile's unsplit target reduction" {
+    let cfg=GlimmerOptions {}
+    for m in [1u32,3,7,16,32] {
+        // Check the production Q4 / 256 down and optional output specializations.
+        cfg.reuse_scales=m==3 || m==16
+        let p=glimmer_target_program(cfg,m,false)?
+        p.full_k_tail=true
+        let checked=0u64
+        for i in 0..p.ops.len() {
+            if !p.ops[i].kernel.starts_with("blood_") { continue }
+            p.ops[i].constants[3]=if m==32 {128u32} else {256u32}
+            p.ops[i].constants[4]=4
+            let full=p.ops[i].layer<52
+            p.ops[i].bind_fragment(cfg,full)?
+            let op=p.ops[i]
+            if op.stage=="Down projection" || op.stage=="QKV + gate" || op.stage=="Output projection" {
+                assert op.kernel=="blood_fragment4_32"
+                assert op.groups_y==(m.to_u64()+15)/16
+                assert op.groups_x*op.threads/32*32==op.inputs[0].rows.to_u64()
+                checked+=1
+            }
+        }
+        assert checked==52*3
+        p.check_glimmer_kernels()?
+        let dump=p.to_json([],0,0)?
+        assert dump.contains("\"full_k_tail\":true")
+    }
+}
+
+test "Glimmer fragment selection handles the portable path and incorrect matrix fragments" {
+    let opts=GlimmerOptions { tensor_ops:false }
+    let p=glimmer_target_program(opts,7,false)?
+    p.ops[2].constants[3]=128
+    p.ops[2].constants[4]=4
+    p.ops[2].bind_fragment(opts)?
+    assert p.ops[2].kernel=="blood_fragment4_vec"
+    assert p.ops[2].groups_y==7
+    assert p.ops[2].groups_x==272
+    p.check_glimmer_kernels()?
+    p.ops[2].inputs[0].first_row=3
+    assert (try p.ops[2].bind_fragment(opts)).is_err()
+    p.ops[2].inputs[0].first_row=0
+    p.ops[2].constants[4]=8
+    assert (try p.ops[2].bind_fragment(opts)).is_err()
+    p.ops[2].constants.clear()
+    assert (try p.ops[2].bind_fragment(opts)).is_err()
+}
+
+
+test "Glimmer prefill streams two cooperative fragments per projection at irregular lengths" {
+    let opt=GlimmerOptions {tile:256}
+    for n in [33u32,46,63,64,65,128,249,256] {
+        let p=glimmer_target_program(opt,n,false)?
+        let changed:u64=0
+        let first:u64=0
+        for i in 0..p.ops.len() {
+            if !p.ops[i].kernel.starts_with("blood_") { continue }
+            p.ops[i].constants[3]=128
+            p.ops[i].constants[4]=4
+            p.ops[i].bind_fragment(opt)?
+            let item=p.ops[i]
+            if item.kernel.starts_with("blood_prefill4_") {
+                if changed==0 { first=i }
+                changed+=1
+                let width=32u64
+                assert item.kernel=="blood_prefill4_stream_32" && item.threads==64
+                let launch=width*item.threads/32
+                assert item.groups_x==(item.constants[1].to_u64()+launch-1)/launch
+                assert item.groups_y==(n.to_u64()+31)/32
+            } else {
+                assert item.stage=="Vocabulary projection"
+            }
+        }
+        assert changed==52*4
+        p.check_glimmer_kernels()?
+        p.ops[first].groups_y+=1
+        assert (try p.check_glimmer_kernels()).is_err()
+        p.ops[first].groups_y-=1
+        p.ops[first].constants[4]=8
+        assert (try p.check_glimmer_kernels()).is_err()
+    }
+}
+
+test "Glimmer prompt scale reuse requires a full strip and more than two row tiles" {
+    let opt=GlimmerOptions {}
+    for rows in [32u32,33,101] {
+        let graph=glimmer_target_program(opt,rows,false)?
+        let found=false
+        let first:u64=0
+        for i in 0..graph.ops.len() {
+            if !graph.ops[i].kernel.starts_with("blood_") { continue }
+            if !found { first=i; found=true }
+            graph.ops[i].constants[3]=32
+            graph.ops[i].constants[4]=4
+            graph.ops[i].bind_fragment(opt)?
+            assert !graph.ops[i].kernel.ends_with("_stream_32")
+        }
+        assert found
+        graph.check_glimmer_kernels()?
+        graph.ops[first].kernel="blood_prefill4_stream_32"
+        graph.ops[first].threads=64
+        graph.ops[first].groups_x=(graph.ops[first].constants[1].to_u64()+63)/64
+        graph.ops[first].groups_y=(rows.to_u64()+31)/32
+        assert (try graph.check_glimmer_kernels()).is_err()
+        graph.ops[first].constants[3]=64
+        if rows<=32 { assert (try graph.check_glimmer_kernels()).is_err() }
+        else {
+            graph.check_glimmer_kernels()?
+            graph.ops[first].threads=32
+            assert (try graph.check_glimmer_kernels()).is_err()
+            graph.ops[first].threads=64
+            graph.ops[first].inputs[0].source=1
+            assert (try graph.check_glimmer_kernels()).is_err()
+        }
+    }
+}
+
+test "Glimmer Q3 reads one scale pair per four gate tiles by default" {
+    let opt=GlimmerOptions {}
+    for rows in [5u32,16,17,31,32,33] {
+        let p=glimmer_target_program(opt,rows,rows<=16)?
+        let n:u64=0
+        for j in 0..p.ops.len() {
+            if p.ops[j].stage!="Gate + up" {continue}
+            p.ops[j].constants[3]=64
+            p.ops[j].constants[4]=3
+            p.ops[j].bind_fragment(opt)?
+            if rows<=16 {
+                assert p.ops[j].kernel=="blood_fragment3_stream"
+                assert p.ops[j].groups_y==(rows.to_u64()+15)/16
+            } else {assert p.ops[j].kernel=="blood_prefill3_stream_32"}
+            n+=1
+        }
+        assert n==52
+        p.check_glimmer_kernels()?
+    }
+}
+
+test "Glimmer kernel registry expands affine writes, allows optional taps and declares control" {
+    let specs=glimmer_decode_kernels()
+    let prefill=false
+    let taps:u64=0
+    for spec in specs {
+        if spec.name=="blood_prefill4_32" {
+            assert spec.write_mask()==8
+            assert !spec.control
+            prefill=true
+        }
+        if spec.name=="glimmer_norm" { taps|=spec.write_mask() }
+        if spec.name=="glimmer_commit" {
+            assert spec.write_mask()==2
+            assert spec.control
+        }
+    }
+    assert prefill && taps==49
+}
+
+
+
+test "Glimmer grouped attention validates ring length, launch grid and assistant views" {
+    for strict in [false,true] {
+        let opt=GlimmerOptions {capture:true,strict_verify:strict}
+        let p=glimmer_dflash_program(opt,1,16,true)?
+        let targets:u64=0
+        let proposals:u64=0
+        for i in 0..p.ops.len() {
+            let target=p.ops[i].kernel.starts_with("glimmer_attention")
+            let assistant=p.ops[i].kernel.starts_with("dflash_attention")
+            if !target && !assistant { continue }
+            if target { targets+=1 } else { proposals+=1 }
+            let pair=p.ops[i].kernel.ends_with("_pair")
+            assert pair==!strict
+            assert p.ops[i].groups_x==if pair {16u64} else {32}
+            if assistant && proposals==1 {
+                p.ops[i].constants[1]-=1
+                assert (try p.check_glimmer_kernels()).is_err()
+                p.ops[i].constants[1]+=1
+                p.ops[i].inputs[1].byte_count-=4096
+                assert (try p.check_glimmer_kernels()).is_err()
+                p.ops[i].inputs[1].byte_count+=4096
+            }
+            if target && targets==1 {
+                p.ops[i].threads=33
+                assert (try p.check_glimmer_kernels()).is_err()
+                p.ops[i].threads=opt.attention_threads
+                p.ops[i].groups_x*=2
+                assert (try p.check_glimmer_kernels()).is_err()
+                p.ops[i].groups_x/=2
+            }
+        }
+        assert targets==52 && proposals==5
+        p.check_glimmer_kernels()?
+    }
+    let single=glimmer_target_program(GlimmerOptions {},1,false)?
+    assert single.ops.any(|op| op.kernel=="glimmer_attention_vec")
+}
+
+test "Glimmer BF16 scale reuse requires whole compatible groups and a matching reduction grid" {
+    for g in [64u32,128,256] {
+        let opt=GlimmerOptions { reuse_scales:true }
+        let graph=glimmer_target_program(opt,16,true)?
+        let seen:u64=0
+        let down:u64=0
+        for i in 0..graph.ops.len() {
+            if !graph.ops[i].kernel.starts_with("blood_") { continue }
+            let gate=graph.ops[i].stage=="Gate + up"
+            graph.ops[i].constants[3]=g
+            graph.ops[i].constants[4]=if gate {3} else {4}
+            graph.ops[i].bind_fragment(opt)?
+            let op=graph.ops[i]
+            if gate {
+                assert op.kernel=="blood_fragment3_stream"
+                seen+=1
+            }
+            if op.stage=="Down projection" {
+                let want=if g==256 { "blood_fragment4_quad256" } else { "blood_fragment4_k4" }
+                assert op.kernel==want
+                down=i
+                seen+=1
+            }
+            if op.stage=="Output projection" {
+                if g==256 { assert op.kernel=="blood_fragment4_out256" }
+                else { assert op.kernel=="blood_fragment4_k8" }
+                seen+=1
+            }
+        }
+        assert seen==52*3
+        graph.check_glimmer_kernels()?
+        if g==256 {
+            graph.ops[down].constants[3]=128
+            assert (try graph.check_glimmer_kernels()).is_err()
+            graph.ops[down].constants[3]=256
+            graph.ops[down].groups_x+=1
+            assert (try graph.check_glimmer_kernels()).is_err()
+        }
+    }
+}
+
+test "Glimmer automatically reuses complete M5 Q4 MLP groups and preserves partial groups" {
+    let opt=GlimmerOptions {}
+    let graph=glimmer_target_program(opt,16,true)?
+    let seen:u64=0
+    for i in 0..graph.ops.len() {
+        if !graph.ops[i].kernel.starts_with("blood_") { continue }
+        for g in [64u32,128,256] {
+            graph.ops[i].constants[3]=g
+            graph.ops[i].constants[4]=4
+            graph.ops[i].bind_fragment(opt)?
+            let op=graph.ops[i]
+            if op.stage=="Gate + up" {
+                if g==256 { assert op.kernel=="blood_fragment4_stream" && op.threads==128 }
+                else { assert op.kernel!="blood_fragment4_stream" }
+                seen+=1
+            }
+            if op.stage=="Down projection" {
+                if g==256 { assert op.kernel=="blood_fragment4_quad256" && op.threads==128 }
+                else { assert op.kernel=="blood_fragment4_k4" }
+                seen+=1
+            }
+            if op.stage=="Output projection" {
+                assert op.kernel=="blood_fragment4_k8"
+                seen+=1
+            }
+        }
+    }
+    assert seen==52*3*3
+    graph.check_glimmer_kernels()?
+}
+
+test "Glimmer compact weight strips specialize through every row regime" {
+    for n in [1u32,2,16,29,33,65] {
+        let opt=GlimmerOptions {tensor_ops:n!=2}
+        let p=glimmer_target_program(opt,n,false)?
+        let found:u64=0
+        let first:u64=0
+        for i in 0..p.ops.len() {
+            if !p.ops[i].kernel.starts_with("blood_") { continue }
+            if found==0 { first=i }
+            p.ops[i].constants[3]=64
+            p.ops[i].constants[4]=3
+            p.ops[i].bind_fragment(opt)?
+            let k=p.ops[i].kernel
+            if n==2 { assert k=="blood_fragment3_vec" }
+            else if (n>32 && p.ops[i].constants[2]>32) || (n>16 && p.ops[i].stage=="Gate + up") { assert k.starts_with("blood_prefill3_") }
+            else { assert k.starts_with("blood_fragment3_") }
+            found+=1
+        }
+        assert found==209
+        p.check_glimmer_kernels()?
+        p.ops[first].constants[4]=4
+        assert (try p.check_glimmer_kernels()).is_err()
+        p.ops[first].constants[4]=3
+        p.ops[first].constants[3]=81
+        assert (try p.check_glimmer_kernels()).is_err()
+        p.ops[first].constants[3]=64
+        p.ops[first].groups_x+=1
+        assert (try p.check_glimmer_kernels()).is_err()
+    }
+}
+
+
+test "M5 lane triples survive policy selection, fusion and graph validation" {
+    for rows in [1u32,2,16,24,65] {
+        let opt=GlimmerOptions {tensor_ops:rows!=2}
+        let g=glimmer_target_program(opt,rows,false)?
+        let gate:u64=0
+        let first:u64=0
+        for j in 0..g.ops.len() {
+            if !g.ops[j].kernel.starts_with("blood_") { continue }
+            if g.ops[j].stage!="Gate + up" {
+                assert (try g.ops[j].use_lane_triples()).is_err()
+                continue
+            }
+            g.ops[j].constants[3]=64
+            g.ops[j].constants[4]=3
+            g.ops[j].bind_fragment(opt)?
+            g.ops[j].use_lane_triples()?
+            let k=g.ops[j].kernel
+            if rows==2 { assert k=="blood_fragment3_lanes_vec" }
+            else if rows>16 { assert k=="blood_prefill3_lanes_stream_32" }
+            else { assert k=="blood_fragment3_lanes_stream" }
+            if gate==0 { first=j }
+            gate+=1
+        }
+        assert gate==52
+        g.check_glimmer_kernels()?
+        assert (try g.ops[first].use_lane_triples()).is_err()
+        assert g.fuse_glimmer_mlp()?==if rows==2 {0} else {52}
+        if rows!=2 {
+            assert g.ops[first].kernel==if rows>16 {"blood_swiglu3_lanes_stream_32"} else {"blood_swiglu3_lanes_stream_16"}
+        }
+        g.check_glimmer_kernels()?
+    }
+}
+
+test "Glimmer streamed SwiGLU selects a legal affine span even at partial prompt tile sizes" {
+    for m in [1u32,16,17,32,33,47,256,257] {
+        let opts=GlimmerOptions {fuse_mlp:true,tile:512}
+        let graph=glimmer_target_program(opts,m,false)?
+        let at=0u64
+        for i in 0..graph.ops.len() {
+            if graph.ops[i].stage!="Gate + up" {continue}
+            graph.ops[i].constants[3]=if at==0 {32u32} else if i%2==0 {64} else {256}
+            graph.ops[i].constants[4]=4
+            graph.ops[i].bind_fragment(opts)?
+            if at==0 { at=i }
+        }
+        assert graph.fuse_glimmer_mlp()?==52
+        assert graph.ops[at].kernel==if m>32 {"blood_swiglu4_32"} else {"blood_swiglu4_16"}
+        let seen=0u32
+        for j in 0..graph.ops.len() {
+            if !graph.ops[j].kernel.starts_with("blood_swiglu4_stream_") {continue}
+            assert graph.ops[j].kernel==if m>16 {"blood_swiglu4_stream_32"} else {"blood_swiglu4_stream_16"}
+            if seen==0 {
+                let group=graph.ops[j].constants[3]
+                graph.ops[j].constants[3]=32
+                assert (try graph.check_glimmer_kernels()).is_err()
+                graph.ops[j].constants[3]=group
+            }
+            seen+=1
+        }
+        assert seen==51
+        graph.check_glimmer_kernels()?
+    }
+}
+
+test "Glimmer affine epilogue fusion preserves real dependencies and obeys fan-out" {
+    for rows in [1u32,16,46,128] {
+        let opt=GlimmerOptions {}
+        let graph=glimmer_target_program(opt,rows,false)?
+        let original=graph.ops.len()
+        let gate:u64=0
+        for i in 0..original {
+            if graph.ops[i].stage!="Gate + up" { continue }
+            if gate==0 { gate=i }
+            graph.ops[i].constants[3]=64
+            graph.ops[i].constants[4]=if graph.ops[i].layer%2==0 {3} else {4}
+            graph.ops[i].bind_fragment(opt)?
+        }
+        let control=graph.clone()
+        assert graph.fuse_glimmer_mlp()?==52
+        assert graph.ops.len()+52==original && graph.ops[gate].inputs[2].slot==GL_SILU
+        assert graph.ops[gate].inputs[2].byte_count==rows.to_u64()*19968*2
+        assert graph.ops[gate+1].dependencies.contains(gate)
+        assert graph.ops[gate].kernel==if rows>16 {"blood_swiglu3_stream_32"} else {"blood_swiglu3_stream_16"}
+        assert graph.fuse_glimmer_mlp()?==0
+        graph.ops[gate].groups_x+=1
+        assert (try graph.check_glimmer_kernels()).is_err()
+        // A second, independent reader makes the temporary live even
+        // though the first use is immediately adjacent.
+        control.slots.push(DecodeSlot {label:"retained gate",bytes:rows.to_u64()*19968*2})
+        let second=control.ops[gate+1].clone()
+        second.inputs[1].slot=control.slots.len()-1
+        let reordered:Vec<DecodeOp> = []
+        for i in 0..control.ops.len() {
+            reordered.push(control.ops[i].clone())
+            if i==gate+1 { reordered.push(second.clone()) }
+        }
+        control.ops=move reordered
+        assert control.fuse_glimmer_mlp()?==51
+        assert control.ops[gate+1].kernel=="glimmer_swiglu"
+        assert control.ops[gate+2].dependencies.contains(gate)
+    }
+}
+
+test "M5 cooperative attention maps all query heads and masks draft tails" {
+    let opt=GlimmerOptions {capture:true,tile_target:true,tile_draft:true,prior_hint:2048}
+    for block in [8u32,9,12,13,15,16] {
+        let g=glimmer_dflash_program(opt,3,block,true)?
+        assert g.tiled_attention
+        let n=0u64
+        for i in 0..g.ops.len() {
+            if g.ops[i].kernel=="glimmer_attention_tile" {
+                n+=1
+                assert g.ops[i].groups_x==2 && g.ops[i].groups_y==block.to_u64() && g.ops[i].threads==128
+            } else if g.ops[i].kernel=="dflash_attention_tile" {
+                n+=1
+                assert g.ops[i].groups_x==8 && g.ops[i].groups_y==(block.to_u64()+3)/4 && g.ops[i].threads==128
+                if n==1 {
+                    g.ops[i].groups_y+=1
+                    assert (try g.check_glimmer_kernels()).is_err()
+                    g.ops[i].groups_y-=1
+                    g.ops[i].threads=256
+                    assert (try g.check_glimmer_kernels()).is_err()
+                    g.ops[i].threads=128
+                }
+            }
+        }
+        assert n==57
+        g.check_glimmer_kernels()?
+    }
+}
+
+test "M5 four-head prompt attention has an exact stripe contract and no verify crossover" {
+    let opt=GlimmerOptions {capture:true,tile:256}
+    for width in [32u32,127,128,256] {
+        let plan=glimmer_ingest_program(opt,width)?
+        let seen=0u32
+        for i in 0..plan.ops.len() {
+            if plan.ops[i].kernel!="glimmer_attention_prompt" { continue }
+            seen+=1
+            assert plan.ops[i].groups_x==8 && plan.ops[i].groups_y==width.to_u64() && plan.ops[i].threads==128
+            if seen==1 {
+                plan.ops[i].groups_x=16
+                assert (try plan.check_glimmer_kernels()).is_err()
+                plan.ops[i].groups_x=8
+                plan.ops[i].threads=256
+                assert (try plan.check_glimmer_kernels()).is_err()
+                plan.ops[i].threads=128
+            }
+        }
+        assert seen==51
+        plan.check_glimmer_kernels()?
+    }
+    assert glimmer_target_program(opt,16,true)?.ops.any(|op| op.kernel=="glimmer_attention_pair")
+    assert glimmer_target_program(opt,31,false)?.ops.any(|op| op.kernel=="glimmer_attention_pair")
+    opt.attention_threads=256
+    assert glimmer_target_program(opt,128,false)?.ops.any(|op| op.kernel=="glimmer_attention_pair")
+    opt.strict_verify=true
+    assert glimmer_ingest_program(opt,128)?.ops.any(|op| op.kernel=="glimmer_attention")
+}
+
+test "M5 prompt tiles preserve the paired verifier and fork graph" {
+    let opt=GlimmerOptions { capture:true,tile_prefill:true,prior_hint:4096,branch_rows:5 }
+    let ingest=glimmer_ingest_program(opt,128)?
+    let tail=glimmer_target_program(opt,16,false)?
+    assert ingest.tiled_attention && tail.tiled_attention
+    assert !glimmer_target_program(opt,1,false)?.tiled_attention
+    assert !glimmer_target_program(opt,16,true)?.tiled_attention
+    assert tail.ops.any(|op| op.kernel=="glimmer_attention_tile" && op.threads==128)
+    assert ingest.ops.any(|op| op.kernel=="glimmer_attention_ingest" && op.threads==64 && op.groups_x==2)
+    for i in 0..ingest.ops.len() {
+        if ingest.ops[i].kernel=="glimmer_attention_ingest" {
+            ingest.ops[i].threads=128
+            assert (try ingest.check_glimmer_kernels()).is_err()
+            ingest.ops[i].threads=64
+            break
+        }
+    }
+    ingest.check_glimmer_kernels()?
+    let fork=glimmer_dflash_program(opt,6,16,true)?
+    assert !fork.tiled_attention && fork.branch_rows==5
+    assert fork.ops.any(|op| op.kernel=="glimmer_attention_branch")
+    assert !fork.ops.any(|op| op.kernel=="dflash_attention_tile")
+    opt.branch_rows=0
+    opt.strict_verify=true
+    assert !glimmer_ingest_program(opt,128)?.tiled_attention
+    opt.strict_verify=false
+    opt.tensor_ops=false
+    assert !glimmer_target_program(opt,128,false)?.tiled_attention
+}
+
+test "M5 tiled attention is opt-in and falls back at small widths and in strict mode" {
+    let opt=GlimmerOptions {capture:true,tile_target:true,tile_draft:true}
+    assert !opt.use_attention_tile(16)
+    assert opt.use_attention_tile(128)
+    opt.prior_hint=192
+    assert opt.use_attention_tile(16)
+    assert !opt.use_attention_tile(4) && !opt.use_attention_tile(1)
+    opt.tile_target=false
+    let assist=glimmer_dflash_program(opt,2,16,true)?
+    assert assist.ops.any(|op| op.kernel=="dflash_attention_tile")
+    assert !assist.ops.any(|op| op.kernel=="glimmer_attention_tile")
+    assert !glimmer_target_program(opt,128,false)?.tiled_attention
+    opt.tile_target=true
+    opt.strict_verify=true
+    assert !glimmer_dflash_program(opt,2,16,true)?.tiled_attention
+    opt.strict_verify=false
+    opt.attention_threads=256
+    assert !opt.use_attention_tile(16)
+    opt.attention_threads=128
+    opt.tensor_ops=false
+    assert !opt.use_attention_tile(16)
+}
+
+
+test "DFlash fork passes a dedicated metadata span through all target layers and compacts accepted state" {
+    let opt=GlimmerOptions { capture:true, branch_rows:6, branch_margin:2500, capacity:4096 }
+    let graph=glimmer_dflash_program(opt,1,16,true)?
+    let branched=0u64
+    let compacted=0u64
+    for i in 0..graph.ops.len() {
+        let op=graph.ops[i].clone()
+        if !op.kernel.ends_with("_branch") { continue }
+        branched+=1
+        if op.kernel=="dflash_branch" {
+            assert op.constants==[15,6,2500] && op.threads==512
+            graph.ops[i].constants[1]=9
+            assert (try graph.check_glimmer_kernels()).is_err()
+            graph.ops[i].constants[1]=6
+        }
+        if op.kernel=="glimmer_move_branch" {
+            compacted+=1
+            assert i+1==graph.ops.len()
+            assert op.constants==[4096,2560] && op.groups_x==117
+            graph.ops[i].inputs[2].byte_count-=8
+            assert (try graph.check_glimmer_kernels()).is_err()
+            graph.ops[i].inputs[2].byte_count+=8
+        } else {
+            let last=op.inputs.len()-1
+            assert op.inputs[last].slot==GL_TOKENS && op.inputs[last].byte_offset==256
+            assert op.inputs[last].byte_count==GL_FORK_BYTES
+            if op.kernel=="dflash_branch" || op.kernel=="glimmer_verify_branch" {
+                // The verifier also reads secondary ID ranks. A 16-byte
+                // fork header alone would hide a live range from the DAG.
+                graph.ops[i].inputs[last].byte_count=16
+                assert (try graph.check_glimmer_kernels()).is_err()
+                graph.ops[i].inputs[last].byte_count=GL_FORK_BYTES
+            }
+            if op.kernel=="glimmer_attention_branch" && op.layer==0 {
+                graph.ops[i].inputs[last].byte_offset=0
+                assert (try graph.check_glimmer_kernels()).is_err()
+                graph.ops[i].inputs[last].byte_offset=256
+            }
+        }
+    }
+    let sampled=graph.for_sample(1024)
+    assert graph.prior_tokens==0 && sampled.prior_tokens==1024
+    assert sampled.branch_rows==6 && sampled.branch_margin==2500
+    assert sampled.ops.len()==graph.ops.len() && sampled.tiled_attention==graph.tiled_attention
+    let record=sampled.to_json([],0,0)?
+    assert record.contains("\"branch_rows\":6,\"branch_margin\":2500") && record.contains("\"prior_tokens\":1024")
+    assert record.contains("\"glimmer_move_branch\"")
+
+    assert branched==107 && compacted==1
+    graph.check_glimmer_kernels()?
+    for n in [2u32,4,7,15] {
+        let tail=glimmer_dflash_program(opt,2,n,true)?
+        assert tail.ops[tail.ops.len()-1].kernel=="glimmer_commit"
+        for op in tail.ops {assert !op.kernel.ends_with("_branch")}
+    }
+    let prefill=glimmer_target_program(opt,16,false)?
+    for op in prefill.ops {assert !op.kernel.ends_with("_branch")}
+    for bad in [GlimmerOptions {capture:true,branch_rows:9},GlimmerOptions {capture:true,branch_rows:1,strict_verify:true},
+                GlimmerOptions {capture:true,branch_rows:2,tile_target:true},GlimmerOptions {capture:true,branch_rows:1,branch_margin:65001}] {
+        if (try glimmer_dflash_program(bad,1,16,true)).is_ok() {assert false}
+    }
+}
+test "Glimmer and DFlash recordings distinguish gate fusion for resident comparisons" {
+    for fused in [false,true] {
+        let opt=GlimmerOptions {capture:true,fuse_mlp:fused,tile_prefill:true}
+        let before=glimmer_ingest_program(opt,128)?
+        let tail=glimmer_target_program(opt,9,false)?
+        let draft=glimmer_dflash_program(opt,16,16,true)?
+        let resume=glimmer_dflash_resume_program(opt,16)?
+        assert before.fusion_requested==fused && tail.fusion_requested==fused
+        assert draft.fusion_requested==fused && resume.fusion_requested==fused
+        assert before.tiled_attention && !draft.tiled_attention && !resume.tiled_attention
+    }
+}
+
+test "Glimmer 128K workspace keeps both local KV rings bounded" {
+    let base=GlimmerOptions {capacity:8192,tile:256,capture:true}
+    let big=GlimmerOptions {capacity:131072,tile:256,capture:true,prior_hint:130048}
+    assert big.window_slots()==2560
+    assert big.kv_storage()-base.kv_storage()==(131072-8192)*13*1024
+    let plan=glimmer_ingest_program(big,256)?
+    assert plan.slots[GL_KV].bytes==(13*131072+39*2560)*1024
+    assert plan.slots[GL_DRAFT_KV].bytes==5*4096*2560
+    assert big.kv_storage()==plan.slots[GL_KV].bytes+plan.slots[GL_DRAFT_KV].bytes
+    let largest=GlimmerOptions {capacity:1048576,tile:1024,capture:true}
+    assert largest.kv_storage()>4294967296
+    let single=GlimmerOptions {capacity:8192,tile:256,capture:false}
+    assert single.window_slots()==2304 && single.kv_storage()==(13*8192+39*2304)*1024+16
+}

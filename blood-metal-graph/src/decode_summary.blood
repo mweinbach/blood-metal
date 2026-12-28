@@ -1,0 +1,114 @@
+namespace blood_metal_graph
+
+/// Additive counters for a named family of operations. Weight byte counts
+/// are from physical binding metadata (including affine coefficients).
+/// Never divide by batched replay time to produce serialized dispatch shares.
+pub struct DispatchSummary {
+    pub stage:str
+    pub count:u64=0
+    pub dispatch_ns:u64=0
+    pub weight_bytes:u64=0
+    pub peak_index:u64=0
+    pub peak_ns:u64=0
+}
+
+pub fn DecodeProgram.summary(plan:DecodeProgram,times:[u64]) -> Vec<DispatchSummary> fails { GraphError } {
+    if !times.is_empty() && times.len()!=plan.ops.len() {
+        fail graph_err("decode_profile","need one sample per operation")
+    }
+    let buckets:Vec<DispatchSummary> = []
+    for i in 0..plan.ops.len() {
+        let op=plan.ops[i]
+        let k:u64=0
+        while k<buckets.len() && buckets[k].stage!=op.stage { k+=1 }
+        if k==buckets.len() { buckets.push(DispatchSummary { stage:op.stage.clone(),peak_index:i }) }
+        let ns=if times.is_empty() { 0u64 } else { times[i] }
+        if std.u64.MAX-buckets[k].dispatch_ns<ns ||
+            std.u64.MAX-buckets[k].weight_bytes<op.weight_bytes {
+            fail graph_err("decode_profile","counter summary exceeds 64 bits")
+        }
+        buckets[k].count+=1
+        buckets[k].weight_bytes+=op.weight_bytes
+        buckets[k].dispatch_ns+=ns
+        if ns>buckets[k].peak_ns { buckets[k].peak_index=i; buckets[k].peak_ns=ns }
+    }
+    // Stable at equal duration so a static plan shows stages in program order.
+    for i in 1..buckets.len() {
+        let j=i
+        while j>0 && buckets[j].dispatch_ns>buckets[j-1].dispatch_ns {
+            buckets.swap(j,j-1)
+            j-=1
+        }
+    }
+    move buckets
+}
+
+
+/// Return direct users in dispatch order. Data dependencies carry actual
+/// values, while order edges constrain the lifetime of reused scratch.
+/// These lists can differ even for a resource read and re-written in place.
+pub fn DecodeProgram.successors(plan:DecodeProgram,source:u64,order:bool) -> Vec<u64> {
+    let ids:Vec<u64>=[]
+    if source>=plan.ops.len() { return ids }
+    for i in (source+1)..plan.ops.len() {
+        if order {
+            for d in plan.ops[i].order_after {
+                if d==source { ids.push(i); break }
+            }
+        } else {
+            for d in plan.ops[i].dependencies {
+                if d==source { ids.push(i); break }
+            }
+        }
+    }
+    move ids
+}
+
+/// The longest path under sampled dispatch costs. It is a property of the
+/// recorded dependency graph, not an estimate of the wall time: concurrent
+/// dispatches contend for resources, and the counter pass serializes work.
+pub struct DecodeChain {
+    pub ids:Vec<u64>=[]
+    pub cost_ns:u64=0
+}
+
+pub fn DecodeProgram.longest_chain(plan:DecodeProgram,ns:[u64],order:bool=true) -> DecodeChain fails { GraphError } {
+    if ns.len()!=plan.ops.len() {
+        fail graph_err("decode_chain","need one duration per operation")
+    }
+    let chain=DecodeChain {}
+    let end=ns.len()
+    let prev:Vec<u64>=[]
+    let cost:Vec<u64>=[]
+    for i in 0..ns.len() {
+        let best=0u64
+        let parent=ns.len()
+        for d in plan.ops[i].dependencies {
+            if d>=i { fail graph_err("decode_chain","invalid data dependency on operation $d at $i") }
+            if parent==ns.len() || cost[d]>best { best=cost[d];parent=d }
+        }
+        if order {
+            for d in plan.ops[i].order_after {
+                if d>=i { fail graph_err("decode_chain","invalid ordering dependency on operation $d at $i") }
+                if parent==ns.len() || cost[d]>best { best=cost[d];parent=d }
+            }
+        }
+        if std.u64.MAX-best<ns[i] {
+            fail graph_err("decode_chain","GPU counter sum exceeds 64 bits")
+        }
+        best+=ns[i]
+        prev.push(parent)
+        cost.push(best)
+        if end==ns.len() || best>chain.cost_ns { end=i;chain.cost_ns=best }
+    }
+    while end!=ns.len() {
+        chain.ids.push(end)
+        end=prev[end]
+    }
+    let i=0u64
+    while i<chain.ids.len()/2 {
+        chain.ids.swap(i,chain.ids.len()-1-i)
+        i+=1
+    }
+    move chain
+}

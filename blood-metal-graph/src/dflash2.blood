@@ -1,0 +1,175 @@
+namespace blood_metal_graph
+
+/// Build the dynamic-convolution half of one DFlash-2 sublayer. Project both
+/// sets of two-tap coefficients once. The finish op reuses the second set.
+priv fn df_convolution(
+    mut plan: DecodeProgram, opt: GlimmerOptions, layer: i32, name: str, root: str,
+    norm: str, finish: bool,
+) {
+    let m=plan.rows.to_u64()
+    let hidden=m*6656*2
+    let input = if finish { GL_BRANCH } else { GL_INPUT }
+    let out = if finish { gd_rw(GL_RESIDUAL,hidden) } else { gd_w(GL_BRANCH,hidden) }
+    if !finish {
+        plan.dispatch(layer,"Assistant RMS","dflash_rms",[
+            gd_r(GL_RESIDUAL,hidden),DecodeBinding.vector("$root.$norm.weight",6656,1),gd_w(GL_INPUT,hidden)
+        ],[],m,1,256)
+        let tiled=opt.tensor_ops && opt.tuned_fragments && !opt.strict_verify
+        plan.dispatch(layer,"Convolution coefficients",if tiled { "dflash_coeff_mpp" } else { "dflash_coeff" },[
+            DecodeBinding.dense("$root.$name.kernel_projection.weight",1664,6656,1),
+            gd_r(GL_INPUT,hidden),gd_w(GL_DRAFT_DYNAMIC,m*1664*2)
+        ],[plan.rows],if tiled { 52 } else { 416 },1,if tiled { 256 } else { 128 })
+    }
+    plan.dispatch(layer,if finish { "Dynamic convolution + residual" } else { "Dynamic convolution" },"dflash_conv",[
+        gd_r(input,hidden),gd_r(GL_DRAFT_DYNAMIC,m*1664*2),
+        DecodeBinding { storage: .Dense, matrix: "$root.$name.base_kernel", planes: 2, rows: 2, cols: 6656, source: 1 },move out
+    ],[if finish { 1 } else { 0 }],13,m,128)
+}
+
+priv fn df_kv(opt:GlimmerOptions, layer: u64, mode: DecodeAccess) -> DecodeBinding {
+    // Proposal slots and retained context never alias in the same round.
+    let block=opt.window_slots().to_u64()*4096
+    DecodeBinding.buffer(GL_DRAFT_KV,mode,layer*block,block)
+}
+
+priv fn df_context(mut plan: DecodeProgram, opt: GlimmerOptions, count: u32) {
+    let m=count.to_u64()
+    gd_project(mut plan,opt,-1,"Fuse five target features","fc",6656,33280,count,GL_TAPS,GL_BRANCH,0,1)
+    plan.dispatch(-1,"Context RMS","dflash_rms",[
+        gd_r(GL_BRANCH,m*6656*2),DecodeBinding.vector("hidden_norm.weight",6656,1),gd_w(GL_INPUT,m*6656*2)
+    ],[],m,1,256)
+    for i in 0..5 {
+        let attn = "layers.$i.self_attn"
+        gd_project(mut plan,opt,i.to_i32(),"Context KV","$attn.qkv_proj",2048,6656,count,GL_INPUT,GL_QKV,0,1)
+        // Use the KV submatrix of [Q|K|V], preserving a zero-copy mmap.
+        let which=plan.ops.len()-1
+        plan.ops[which].inputs[0].parent_rows=6144
+        plan.ops[which].inputs[0].first_row=4096
+        plan.dispatch(i.to_i32(),"Context RMS + RoPE + KV","dflash_qk",[
+            gd_rw(GL_QKV,m*2048*2), DecodeBinding.vector("$attn.q_norm.weight",128,1),
+            DecodeBinding.vector("$attn.k_norm.weight",128,1), df_kv(opt,i,.Write)
+        ],[opt.window_slots(),1,count],4,m,64)
+    }
+}
+
+priv fn df_block(mut plan: DecodeProgram, opt: GlimmerOptions) {
+    let m=plan.rows.to_u64()
+    let hidden=m*6656*2
+    let paired=opt.tuned_fragments && !opt.strict_verify
+    let tiled=plan.tiled_attention && opt.tile_draft
+    let attention=if tiled { "dflash_attention_tile" } else if paired { "dflash_attention_pair" } else { "dflash_attention" }
+    plan.dispatch(-1,"Anchor and masks","glimmer_embed",[
+        DecodeBinding.matrix("embed_tokens",202048,6656,0),gd_r(GL_IDS,plan.slots[GL_IDS].bytes),
+        gd_w(GL_RESIDUAL,hidden)
+    ],[0,0,1],m,1,256)
+    for i in 0..5 {
+        let layer=i.to_i32()
+        let root="layers.$i"
+        let attn="$root.self_attn"
+        df_convolution(mut plan,opt,layer,"attention_conv",root,"input_layernorm",false)
+        gd_project(mut plan,opt,layer,"Proposal QKV","$attn.qkv_proj",6144,6656,plan.rows,GL_BRANCH,GL_QKV,0,1)
+        plan.dispatch(layer,"Proposal RoPE","dflash_qk",[
+            gd_rw(GL_QKV,m*6144*2),DecodeBinding.vector("$attn.q_norm.weight",128,1),
+            DecodeBinding.vector("$attn.k_norm.weight",128,1),df_kv(opt,i,.ReadWrite)
+        ],[opt.window_slots(),0,plan.rows],20,m,64)
+        plan.dispatch(layer,"Bidirectional grouped attention",attention,[
+            gd_r(GL_QKV,m*6144*2),df_kv(opt,i,.Read),gd_w(GL_ATTN,m*4096*2)
+        ],[opt.window_slots(),plan.rows],if tiled {8} else if paired {16} else {32},if tiled {(m+3)/4} else {m},opt.attention_threads)
+        gd_project(mut plan,opt,layer,"Attention projection","$attn.o_proj",6656,4096,plan.rows,GL_ATTN,GL_BRANCH,0,1)
+        df_convolution(mut plan,opt,layer,"attention_conv",root,"",true)
+        df_convolution(mut plan,opt,layer,"mlp_conv",root,"post_attention_layernorm",false)
+        gd_project(mut plan,opt,layer,"Gate + up","$root.mlp.gate_up_proj",39936,6656,plan.rows,GL_BRANCH,GL_MLP,0,1)
+        plan.dispatch(layer,"Assistant SwiGLU","dflash_swiglu",[
+            gd_r(GL_MLP,m*39936*2),gd_w(GL_SILU,m*19968*2)
+        ],[],39,m,128)
+        gd_project(mut plan,opt,layer,"Down projection","$root.mlp.down_proj",6656,19968,plan.rows,GL_SILU,GL_BRANCH,0,1)
+        df_convolution(mut plan,opt,layer,"mlp_conv",root,"",true)
+    }
+    let picks=m-1
+    plan.dispatch(5,"Assistant final RMS","dflash_rms",[
+        gd_r(GL_RESIDUAL,hidden),DecodeBinding.vector("norm.weight",6656,1),gd_w(GL_INPUT,hidden)
+    ],[],m,1,256)
+    gd_project(mut plan,opt,5,"Shared vocabulary projection","lm_head",202048,6656,plan.rows-1,GL_INPUT,GL_LOGITS,1,0)
+    plan.dispatch(5,"Selector rank projection","dflash_rank",[
+        DecodeBinding.dense("candidate_selector.hidden_projection.weight",256,6656,1),
+        gd_r(GL_INPUT,hidden),gd_w(GL_DRAFT_RANK,picks*256*2)
+    ],[plan.rows],256,1,32)
+    plan.dispatch(5,"Local top 16","dflash_shortlist",[
+        gd_r(GL_LOGITS,picks*202048*2),gd_w(GL_DRAFT_LISTS,picks*395*16*8)
+    ],[],395,picks,32)
+    plan.dispatch(5,"Merge top 16","dflash_merge",[
+        gd_r(GL_DRAFT_LISTS,picks*395*16*8),gd_w(GL_DRAFT_TOP,picks*16*8)
+    ],[],picks,1,256)
+    if opt.branch_enabled(plan.rows) {
+        plan.dispatch(5,"Second continuation","dflash_branch",[
+            DecodeBinding.dense("candidate_selector.predecessor_codebook.weight",202048,256,1),
+            DecodeBinding.dense("candidate_selector.successor_codebook.weight",202048,256,1),
+            gd_r(GL_DRAFT_RANK,picks*256*2),gd_r(GL_DRAFT_TOP,picks*16*8)
+            gd_rw(GL_IDS,plan.slots[GL_IDS].bytes),gd_fork_info(.Write)
+        ],[plan.rows-1,opt.branch_rows,opt.branch_margin],1,1,512)
+        return
+    }
+    plan.dispatch(5,"Codebook transitions","dflash_choose",[
+        DecodeBinding.dense("candidate_selector.predecessor_codebook.weight",202048,256,1),
+        DecodeBinding.dense("candidate_selector.successor_codebook.weight",202048,256,1),
+        gd_r(GL_DRAFT_RANK,picks*256*2),gd_r(GL_DRAFT_TOP,picks*16*8),gd_rw(GL_IDS,plan.slots[GL_IDS].bytes)
+    ],[plan.rows-1],1,1,512)
+}
+
+/// Build context-only, proposal-only or end-to-end speculative schedules. A
+/// context-only program handles long prefills without doing any draft work.
+/// Context comes exclusively from the committed prefix. The tail can contain
+/// arbitrary rejected tokens and is deliberately outside the projection view.
+pub fn glimmer_dflash_program(
+    opt: GlimmerOptions, context: u32, block: u32, include_target: bool,
+) -> DecodeProgram fails { GraphError } {
+    if context==0 { fail graph_err("dflash2","use a resumed round for a fully projected prompt") }
+    df_program(opt,context,block,include_target)?
+}
+
+/// Resume only at a committed prompt with all five context projections
+/// resident. Re-projecting the last target tap would read verifier scratch.
+pub fn glimmer_dflash_resume_program(opt:GlimmerOptions,block:u32) -> DecodeProgram fails { GraphError } {
+    df_program(opt,0,block,true)?
+}
+
+priv fn df_program(opt:GlimmerOptions,context:u32,block:u32,include_target:bool) -> DecodeProgram fails { GraphError } {
+    if !opt.capture || (block == 0 && include_target) || block == 1 || block > GLIMMER_MAX_BLOCK {
+        fail graph_err("dflash2","enable hidden taps and use a block size of 2 to 16, or 0 for context only")
+    }
+    gd_validate_options(opt,if context==0 {block} else {context})?
+    let plan = DecodeProgram {
+        name: if block == 0 { "DFlash context" } else if include_target { "DFlash round" } else { "DFlash draft" }
+        rows: if block == 0 { context } else { block }
+        context_rows: context
+        fusion_requested:opt.fuse_mlp
+        tiled_attention: block>0 && opt.use_attention_tile(block) && (opt.tile_draft || (include_target && opt.tile_target))
+        context: opt.capacity
+        slots: gd_allocations(opt)
+    }
+    if opt.branch_enabled(block) {
+        plan.branch_rows=opt.branch_rows
+        plan.branch_margin=opt.branch_margin
+    }
+    if context>0 { df_context(mut plan,opt,context) }
+    if block != 0 { df_block(mut plan,opt) }
+    if include_target {
+        let target = gd_target_program(opt,block,true,true,false)?
+        for step in move target.ops { plan.ops.push(move step) }
+        if opt.branch_enabled(block) {
+            plan.dispatch(52,"Verify both paths","glimmer_verify_branch",[
+                gd_r(GL_IDS,plan.slots[GL_IDS].bytes),gd_rw(GL_TOKENS,256),gd_fork_info(.Read)
+            ],[],1,1,32)
+            plan.dispatch(52,"Retain accepted KV and taps","glimmer_move_branch",[
+                gd_r(GL_TOKENS,256),gd_rw(GL_KV,plan.slots[GL_KV].bytes),gd_rw(GL_TAPS,16*6656*5*2)
+            ],[opt.capacity,opt.window_slots()],117,1,128)
+        } else {
+            plan.dispatch(52,"Verify and commit","glimmer_commit",[
+                gd_r(GL_IDS,plan.slots[GL_IDS].bytes),gd_rw(GL_TOKENS,256)
+            ],[block],1,1,32)
+        }
+    }
+    plan.verify()?
+    plan.check_glimmer_kernels()?
+    plan
+}

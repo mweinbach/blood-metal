@@ -43,3 +43,14 @@ __pycache__/
 .DS_Store
 *.swp
 *.swo
+
+# Local inference weights, runs, and development tools
+/.work/
+/.blood-inference/
+
+/blood-inference/blood-inference
+/blood-inference/blood_inference
+/blood-inference-ui/blood-inference-ui
+/blood-inference-ui/blood_inference_ui
+
+/dist/

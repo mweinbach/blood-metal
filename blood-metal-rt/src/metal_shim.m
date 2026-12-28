@@ -1013,6 +1013,76 @@ uint64_t bm_new_function(uint64_t lib, const uint8_t *name, size_t len) {
     return ret;
 }
 
+// Pipeline reflection is opt-in for graph authors. Keep the lean production
+// path intact. The layout is [SIMD width, max threads, static bytes, live,
+// writable, readonly, unsupported bindings] with one bit per buffer index.
+int32_t bm_reflect_compute_layout(uint64_t dev, uint64_t fn,
+                                  uint64_t *result, size_t result_len) {
+    void *pool = objc_autoreleasePoolPush();
+    id<MTLDevice> d = nil;
+    id<MTLFunction> f = nil;
+    id<MTLComputePipelineState> pso = nil;
+    int32_t ok = 0;
+    @try {
+        bm_clear_err();
+        if (!result || result_len != 7) {
+            bm_set_err("compute reflection requires a seven word destination");
+            goto done;
+        }
+        d = bm_get_handle(dev, BM_KIND_DEVICE, NULL, NULL);
+        if (d == nil) goto done;
+        f = bm_get_handle(fn, BM_KIND_FUNCTION, NULL, NULL);
+        if (f == nil) goto done;
+        if (f.device != d || f.functionType != MTLFunctionTypeKernel) {
+            bm_set_err("expected a compute function from this Metal device");
+            goto done;
+        }
+        if (@available(macOS 13.0, *)) {
+            MTLComputePipelineReflection *reflection = nil;
+            NSError *err = nil;
+            pso = [d newComputePipelineStateWithFunction:f
+                                                 options:MTLPipelineOptionBindingInfo
+                                              reflection:&reflection error:&err];
+            if (!pso || !reflection) {
+                bm_set_nserror("could not obtain compute pipeline reflection", err);
+                goto done;
+            }
+            uint64_t live = 0, written = 0, readonly = 0, others = 0;
+            for (id<MTLBinding> arg in reflection.bindings) {
+                if (!arg.used) continue;
+                if (arg.type != MTLBindingTypeBuffer || arg.index >= 64) {
+                    ++others;
+                    continue;
+                }
+                const uint64_t bit = UINT64_C(1) << arg.index;
+                live |= bit;
+                if (arg.access == MTLBindingAccessReadOnly) readonly |= bit;
+                else written |= bit;
+            }
+            result[0] = pso.threadExecutionWidth;
+            result[1] = pso.maxTotalThreadsPerThreadgroup;
+            result[2] = pso.staticThreadgroupMemoryLength;
+            result[3] = live;
+            result[4] = written;
+            result[5] = readonly;
+            result[6] = others;
+            ok = 1;
+        } else {
+            bm_set_err("binding reflection requires macOS 13 or newer");
+        }
+    done:;
+    } @catch (id ex) {
+        bm_set_exception(ex);
+        ok = 0;
+    } @finally {
+        bm_release_nothrow(pso);
+        bm_release_nothrow(f);
+        bm_release_nothrow(d);
+        bm_pop_pool_nothrow(pool);
+    }
+    return ok;
+}
+
 uint64_t bm_new_compute_pipeline(uint64_t dev, uint64_t fn) {
     void *pool = objc_autoreleasePoolPush();
     uint64_t ret = 0;
@@ -7241,7 +7311,41 @@ static id bm_pool_get_handle_ex(
 
 // 1. Zero-copy mmap read-only buffer & fast fill-zero
 
-uint64_t bm_new_buffer_mmap_ro(
+// Split a large checkpoint into disjoint page-aligned runs. Pread avoids
+// per-thread file positions and writes directly to a shared Metal allocation.
+// No extra full-weight CPU buffer, memory pinning or global cache setting.
+static bool bm_fill_file_ro(int fd, void *dst, uint64_t length, uint64_t page_size) {
+    const size_t requested = (size_t)((length - 1) / (32u << 20) + 1);
+    const size_t parts = requested < 16 ? requested : 16;
+    const uint64_t pages = (length - 1) / page_size + 1;
+    int failures[16] = {0};
+    int *errors = failures;
+    dispatch_apply(parts, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        uint64_t at = (pages * i / parts) * page_size;
+        uint64_t end = (pages * (i + 1) / parts) * page_size;
+        if (end > length) end = length;
+        while (at < end) {
+            size_t chunk = (size_t)MIN(end - at, 16ull << 20);
+            ssize_t n = pread(fd, (uint8_t *)dst + at, chunk, (off_t)at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                errors[i] = n < 0 ? errno : EIO;
+                break;
+            }
+            at += (uint64_t)n;
+        }
+    });
+    for (size_t i = 0; i < parts; ++i) {
+        if (failures[i]) {
+            bm_set_err("short or failed checkpoint read (stripe %zu): %s", i, strerror(failures[i]));
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t bm_load_buffer_file_ro(
+    bool eager,
     uint64_t dev_h,
     const uint8_t *path,
     size_t path_len,
@@ -7329,6 +7433,21 @@ uint64_t bm_new_buffer_mmap_ro(
             goto done;
         }
 
+        if (eager) {
+            uint64_t budget = (uint64_t)d.recommendedMaxWorkingSetSize;
+            uint64_t used = (uint64_t)d.currentAllocatedSize;
+            if (budget && (used >= budget || map_len > budget - used)) {
+                bm_set_err("shared checkpoint exceeds the recommended Metal working set. Try memory mapping.");
+                goto done;
+            }
+            buf = [d newBufferWithLength:(NSUInteger)map_len options:MTLResourceStorageModeShared];
+            if (buf == nil || buf.contents == NULL) {
+                bm_set_err("could not allocate shared read-only checkpoint (%llu bytes)", (unsigned long long)map_len);
+                goto done;
+            }
+            if (!bm_fill_file_ro(fd, buf.contents, logical_len, page_size)) goto done;
+            goto publish;
+        }
         void *ptr = mmap(NULL, (size_t)map_len, PROT_READ, MAP_PRIVATE, fd, 0);
         int mmap_errno = errno;
         close(fd);
@@ -7355,6 +7474,7 @@ uint64_t bm_new_buffer_mmap_ro(
         mapped = NULL;
         map_len = 0;
 
+    publish:
         ret = bm_alloc_handle_ex(buf, BM_KIND_BUFFER, 0, BM_BUF_FLAG_READONLY, 0, logical_len);
         if (ret != 0 && out_logical_len != NULL && out_logical_len_len >= 1u) {
             *out_logical_len = logical_len;
@@ -7376,6 +7496,16 @@ uint64_t bm_new_buffer_mmap_ro(
         bm_pop_pool_nothrow(pool);
     }
     return ret;
+}
+
+uint64_t bm_new_buffer_mmap_ro(uint64_t dev, const uint8_t *p, size_t n,
+                               uint64_t *out, size_t out_n) {
+    return bm_load_buffer_file_ro(false, dev, p, n, out, out_n);
+}
+
+uint64_t bm_new_buffer_staged_ro(uint64_t dev, const uint8_t *p, size_t n,
+                                 uint64_t *out, size_t out_n) {
+    return bm_load_buffer_file_ro(true, dev, p, n, out, out_n);
 }
 
 int32_t bm_buffer_fill_zero(uint64_t buf_h, uint64_t offset, uint64_t len) {
@@ -7425,6 +7555,32 @@ int32_t bm_buffer_fill_zero(uint64_t buf_h, uint64_t offset, uint64_t len) {
         bm_pop_pool_nothrow(pool);
     }
     return ret;
+}
+
+// Read process information only at benchmark boundaries. A missing reading
+// must stay distinguishable from nominal operation. No system policy changes.
+uint64_t bm_system_conditions(void) {
+    void *pool = objc_autoreleasePoolPush();
+    uint64_t flags = 0;
+    @try {
+        NSProcessInfo *process = NSProcessInfo.processInfo;
+        switch (process.thermalState) {
+            case NSProcessInfoThermalStateNominal:  flags = 1; break;
+            case NSProcessInfoThermalStateFair:     flags = 2; break;
+            case NSProcessInfoThermalStateSerious:  flags = 3; break;
+            case NSProcessInfoThermalStateCritical: flags = 4; break;
+            default: break;
+        }
+        if (@available(macOS 12.0, *)) {
+            if (process.lowPowerModeEnabled) flags |= 8;
+        }
+    } @catch (id ex) {
+        (void)ex;
+        flags = 0;
+    } @finally {
+        bm_pop_pool_nothrow(pool);
+    }
+    return flags;
 }
 
 // 2. Device & PSO queries + concurrent compilation

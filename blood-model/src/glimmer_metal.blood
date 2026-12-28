@@ -1,0 +1,325 @@
+namespace blood_model
+
+/// A matrix in a combined, mmap-backed text checkpoint. Offsets are absolute
+/// byte addresses relative to the start of the Metal buffer. Logical shapes
+/// are checked before the driver sees a GPU address.
+@derive(Copy, Eq, Show)
+pub struct GlimmerMatrix {
+    pub codes: u64
+    pub affine: u64
+    pub inputs: u32
+    pub outputs: u32
+    pub group: u32
+    pub bits: u32
+}
+
+pub fn glimmer_tensor(h: blood_metal_graph.SafeTensorsHeader, name: str, dims: [u64], dtype: blood_metal_graph.DType) -> u64 fails { ModelError } {
+    let .Some(idx) = h.index.lookup(name) else { fail model_err("missing tensor '$name'") }
+    let entry = h.tensors[idx]
+    if entry.dtype != dtype || entry.shape.len() != dims.len() {
+        fail model_err("unexpected type or rank for '$name'")
+    }
+    for i in 0..dims.len() {
+        if dims[i] != entry.shape[i] {
+            fail model_err("invalid '$name' dimension $i, expected ${dims[i]}, got ${entry.shape[i]}")
+        }
+    }
+    let at = h.data_base_offset + entry.data_start
+    if at % 16 != 0 { fail model_err("misaligned tensor '$name' at $at") }
+    at
+}
+
+pub fn glimmer_matrix(h: blood_metal_graph.SafeTensorsHeader, key: str, n: u32, k: u32) -> GlimmerMatrix fails { ModelError } {
+    let name = "$key.weight"
+    let meta = "$key.affine"
+    let .Some(wi) = h.index.lookup(name) else { fail model_err("missing tensor '$name'") }
+    let .Some(si) = h.index.lookup(meta) else { fail model_err("missing coefficients '$meta'") }
+    let w = h.tensors[wi]
+    let sb = h.tensors[si]
+    if n == 0 || k == 0 || n % 32 != 0 || k % 256 != 0 || w.shape.len() != 2 || sb.shape.len() != 2 || sb.shape[1] == 0 {
+        fail model_err("expected an aligned quantized matrix for '$key'")
+    }
+    let bits = if w.shape[1] == k.to_u64() / 8 { 4u32 }
+        else if w.shape[1] == k.to_u64() / 4 { 8u32 }
+        else if w.shape[1] == k.to_u64()*3/32 &&
+                (h.metadata.lookup("layout")==.Some("apple-fragment16-q3q4-v1") ||
+                 h.metadata.lookup("layout")==.Some("apple-fragment16-q3q4-v2")) && key!="embed_tokens" { 3u32 }
+        else { fail model_err("unsupported packed bit width in '$key'") }
+    let g = k.to_u64() / sb.shape[1]
+    if (g != 32 && g != 64 && g != 128 && g != 256) || k.to_u64() % g != 0 {
+        fail model_err("bad affine group for '$key'")
+    }
+    let codes = glimmer_tensor(h, name, [n.to_u64(), k.to_u64() * bits.to_u64() / 32], .U32)?
+    let affine = glimmer_tensor(h, meta, [n.to_u64(), k.to_u64() / g], .U32)?
+    GlimmerMatrix { codes, affine, inputs: k, outputs: n, group: g.to_u32(), bits }
+}
+
+priv fn glimmer_library(dev: blood_metal_rt.Device, path: str) -> blood_metal_rt.Library needs { std.sys.Fs, blood_metal_rt.MetalSys } fails { ModelError } {
+    if path.ends_with(".metallib") {
+        return try { blood_metal_rt.Library.from_file(dev,path)? } catch {
+            e => fail wrap_metal_err("loading compiled Glimmer kernels",e)
+        }
+    }
+    let code = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail model_err("cannot read Glimmer kernels at '$path'")
+        std.Malformed { .. } => fail model_err("invalid UTF-8 in Glimmer kernels")
+    }
+    try { blood_metal_rt.Library.from_source(dev, code, 0x40000)? } catch {
+        e => fail wrap_metal_err("compiling Glimmer kernels", e)
+    }
+}
+
+priv fn glimmer_pipeline(dev: blood_metal_rt.Device, lib: blood_metal_rt.Library, name: str) -> blood_metal_rt.ComputePipeline needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let f = try { lib.function(name)? } catch {
+        e => fail wrap_metal_err("look up $name", e)
+    }
+    defer { blood_metal_rt.Function.release(move f) }
+    try { dev.new_compute_pipeline(f)? } catch {
+        e => fail wrap_metal_err("pipeline $name", e)
+    }
+}
+
+priv fn glimmer_submit(q: blood_metal_rt.CommandQueue, pass: blood_metal_rt.ComputePass) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    try { q.submit_compute_pass(pass)? } catch {
+        e => fail wrap_metal_err("Glimmer compute pass", e)
+    }
+}
+
+/// A matrix kernel using the usual W, affine, input, output and dimension
+/// arguments. Multiple probes share one library, device and mmap.
+pub struct GlimmerProbe {
+    pub name:str
+    pub rows:u32
+    pub tile_n:u32
+    pub tile_m:u32
+    pub threads:u32
+    pub projection:str="gate"
+}
+
+priv fn glimmer_bench_matrix(
+    hdr:blood_metal_graph.SafeTensorsHeader, i:u64, projection:str,
+) -> GlimmerMatrix fails { ModelError } {
+    if projection=="down" { return glimmer_matrix(hdr,"layers.$i.mlp.down_proj",6656,19968)? }
+    if projection=="out" { return glimmer_matrix(hdr,"layers.$i.self_attn.o_proj",6656,4096)? }
+    if projection=="qkv" { return glimmer_matrix(hdr,"layers.$i.self_attn.qkvg_proj",8704,6656)? }
+    if projection=="gate" { return glimmer_matrix(hdr,"layers.$i.mlp.gate_up_proj",39936,6656)? }
+    fail model_err("unknown projection '$projection', expected gate, down, out or qkv")
+}
+
+// Independently decode the final matrix used by the throughput loop. Probe
+// complete row tiles at both ends of the matrix and up to four input rows.
+// This is deliberately outside all recorded command buffers and GPU timings.
+priv fn glimmer_projection_error(
+    hdr: blood_metal_graph.SafeTensorsHeader,
+    weights: blood_metal_rt.Buffer, output: blood_metal_rt.Buffer, rows: u32, projection:str,
+) -> (u64,u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let w=glimmer_bench_matrix(hdr,11,projection)?
+    let k=w.inputs.to_u64()
+    let n=w.outputs.to_u64()
+    let group=w.group.to_u64()
+    let fmt=hdr.metadata.lookup("layout") ?? "affine-pair-v1"
+    let tiled=(fmt=="apple-fragment16-q4-v1" || fmt=="apple-fragment16-q3q4-v1" || fmt=="apple-fragment16-q3q4-v2") && w.bits<=4
+    let bits=w.bits.to_u64()
+    let error2:f64=0.0
+    let norm2:f64=0.0
+    let exact:u64=0
+    let samples=std.num.min(rows.to_u64(),4u64)
+    for base in [0u64,n-16] {
+        let codes=try { weights.read_u32s(w.codes+base*k*bits/8,16*k*bits/32)? } catch { e=>fail wrap_metal_err("probe codes",e) }
+        let pairs=try { weights.read_u32s(w.affine+4*base*k/group,16*k/group)? } catch { e=>fail wrap_metal_err("probe scales",e) }
+        for i in 0..samples {
+            let m=if i<2 {i} else {rows.to_u64()-samples+i}
+            let out=try { output.read_u16s((m*n+base)*2,16)? } catch { e=>fail wrap_metal_err("probe result",e) }
+            for row in 0..16 {
+                let sum:f32=0.0
+                for j in 0..k {
+                    let a=if tiled { (j/group)*16+2*(row&7)+(row>>3) } else { row*(k/group)+j/group }
+                    let pair=pairs[a]
+                    let scale=std.f32.from_bits((pair&65535)<<16)
+                    let bias=std.f32.from_bits(pair&0xffff0000)
+                    let pos=if tiled {
+                        // Two output rows eight apart share every word.
+                        let lane=(row&4)*4+(row&3)*2+(j&8)+((j&4)>>2)
+                        (j/16)*32+lane
+                    } else { row*(k/8)+j/8 }
+                    let shift=if tiled { (row&8)*2+(j&3)*4 } else { (j&7)*4 }
+                    let code=if bits==3 {
+                        // Reconstruct the 24-bit value independently using
+                        // only word loads from the two strip segments.
+                        let start=(j/64)*96
+                        let lane=pos%128
+                        let raw=if fmt=="apple-fragment16-q3q4-v2" {
+                            let tile=lane/32
+                            let p=start+lane%32
+                            if tile<3 { codes[p+32*tile]&0xffffff }
+                            else { (codes[p]>>24) | ((codes[p+32]>>16)&65280) | ((codes[p+64]>>8)&16711680) }
+                        } else {
+                            let a=codes[start+lane/2]>>((lane%2)*16).to_u32()
+                            let b=codes[start+64+lane/4]>>((lane%4)*8).to_u32()
+                            (a&65535) | ((b&255)<<16)
+                        }
+                        let offset=((row/8)*12+(j%4)*3).to_u32()
+                        ((raw>>offset)&7).to_f32()
+                    } else { ((codes[pos]>>shift.to_u32())&15).to_f32() }
+                    let weight=blood_metal_graph.bf16_bits_to_f32(blood_metal_graph.f32_to_bf16_bits(code*scale+bias))
+                    let x=(((m*k+j)%59).to_f32()-29.0)/32.0
+                    sum+=weight*x
+                }
+                let ref=blood_metal_graph.f32_to_bf16_bits(sum)
+                if ref==out[row] { exact+=1 }
+                let actual=blood_metal_graph.bf16_bits_to_f32(out[row])
+                if !std.f32.is_finite(actual) { fail model_err("nonfinite projection result") }
+                let diff=(actual-blood_metal_graph.bf16_bits_to_f32(ref)).to_f64()
+                error2+=diff*diff
+                norm2+=sum.to_f64()*sum.to_f64()
+            }
+        }
+    }
+    let ppm=std.f64.sqrt(error2/std.num.max(norm2,1e-15))*1000000.0
+    if !std.f64.is_finite(ppm) || ppm>10000.0 { fail model_err("projection exceeded 1 percent RMS error ($ppm ppm)") }
+    (exact,ppm.to_u64())
+}
+
+priv fn glimmer_qbench(
+    dev: blood_metal_rt.Device,
+    queue: blood_metal_rt.CommandQueue,
+    hdr: blood_metal_graph.SafeTensorsHeader,
+    weights: blood_metal_rt.Buffer,
+    lib: blood_metal_rt.Library,
+    name: str, rows: u32, tile_n: u32, tile_m: u32, threads: u32, projection:str="gate",
+) -> str needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let w=glimmer_bench_matrix(hdr,0,projection)?
+    let fmt=hdr.metadata.lookup("layout") ?? "affine-pair-v1"
+    let tiled=fmt=="apple-fragment16-q4-v1" || fmt=="apple-fragment16-q3q4-v1" || fmt=="apple-fragment16-q3q4-v2"
+    let strip=name.starts_with("blood_fragment") || name.starts_with("blood_prefill")
+    let q3=name.starts_with("blood_fragment3_") || name.starts_with("blood_prefill3_")
+    if (w.bits!=4 && w.bits!=3) || q3!=(w.bits==3) || tiled!=strip ||
+       (q3 && name.contains("_lanes_")!=(fmt=="apple-fragment16-q3q4-v2")) {
+        fail model_err("microbench kernel '$name' does not match '$projection' layout")
+    }
+    let pso = glimmer_pipeline(dev, lib, name)?
+    defer { blood_metal_rt.ComputePipeline.release(move pso) }
+    let x = ex_alloc_zero_buf(dev, rows.to_u64() * w.inputs.to_u64() * 2, "x")?
+    let (xb, _) = move x
+    defer { blood_metal_rt.Buffer.release(move xb) }
+    let (yb, _) = ex_alloc_zero_buf(dev, rows.to_u64() * w.outputs.to_u64() * 2, "y")?
+    defer { blood_metal_rt.Buffer.release(move yb) }
+    let vals: Vec<u16> = []
+    for j in 0..(rows.to_u64()*w.inputs.to_u64()) {
+        let v = ((j % 59).to_f32()-29.0) / 32.0
+        vals.push((v.to_bits() >> 16).to_u16())
+    }
+    try { xb.write_u16s(0, vals)? } catch { e => fail wrap_metal_err("test input", e) }
+    let pass = blood_metal_rt.ComputePass.new()
+    pass.set_pipeline(pso)
+    pass.set_buffer(2, xb, 0)
+    pass.set_buffer(3, yb, 0)
+    pass.set_u32s(4, [w.inputs, w.outputs, rows, w.group, w.bits])
+    let tgs = (w.outputs + tile_n*(threads/32)-1)/(tile_n*(threads/32))
+    let size: u64 = 0
+    for i in 0..12 {
+        let wi=glimmer_bench_matrix(hdr,i,projection)?
+        if wi.bits != w.bits || wi.group != w.group { fail model_err("bench needs the same group and bit width on layers 0..11") }
+        pass.set_buffer(0, weights, wi.codes)
+        pass.set_buffer(1, weights, wi.affine)
+        pass.dispatch_grid(tgs.to_u64(), ((rows+tile_m-1)/tile_m).to_u64(), 1, threads.to_u64(), 1, 1)
+        size += wi.inputs.to_u64() * wi.outputs.to_u64() * wi.bits.to_u64() / 8
+        size += wi.inputs.to_u64() * wi.outputs.to_u64() * 4 / wi.group.to_u64()
+    }
+    let _ = glimmer_submit(queue, pass)?
+    let times: Vec<u64> = []
+    for _ in 0..5 { times.push(glimmer_submit(queue, pass)?) }
+    times.sort()
+    let ns = times[2]
+    let y = try { yb.read_u16s(0, 4)? } catch { e => fail wrap_metal_err("check output",e) }
+    let (exact,rmse_ppm)=glimmer_projection_error(hdr,weights,yb,rows,projection)?
+    let checked=std.num.min(rows,4u32)*32
+    let gb = if ns == 0 { 0 } else { size * 10 / ns }
+    "$name rows=$rows projection=$projection threads=$threads gpu_ns=$ns GB/s=${gb/10}.${gb%10} bf16=${std.text.show(y)} exact=$exact/$checked relative_rms_ppm=$rmse_ppm"
+}
+
+pub fn glimmer_microbench(folder: str, kernels: str, tile:bool=false, probes:[GlimmerProbe]=[]) -> str needs { std.sys.Fs, blood_metal_rt.MetalSys } fails { ModelError } {
+    let dev = try { blood_metal_rt.Device.default()? } catch {
+        e => fail wrap_metal_err("no Metal device",e)
+    }
+    defer { blood_metal_rt.Device.release(move dev) }
+    let q = try { dev.new_command_queue()? } catch { e => fail wrap_metal_err("command queue",e) }
+    defer { blood_metal_rt.CommandQueue.release(move q) }
+    let (hdr, weights, bytes) = inspect_safetensors_mmap(dev,"$folder/model.safetensors")?
+    defer { blood_metal_rt.Buffer.release(move weights) }
+    let lib = glimmer_library(dev,kernels)?
+    defer { blood_metal_rt.Library.release(move lib) }
+    let out = std.text.Builder.new()
+    out.push_str("${dev.name()} $bytes bytes\n")
+    if !probes.is_empty() {
+        for p in probes {
+            if p.rows==0 || p.rows>512 || p.tile_n==0 || p.tile_n>128 || p.tile_m==0 || p.tile_m>128 ||
+               p.threads==0 || p.threads>512 || p.threads%32!=0 || p.name.is_empty() {
+                fail model_err("invalid projection probe")
+            }
+            let result=glimmer_qbench(dev,q,hdr,weights,lib,p.name,p.rows,p.tile_n,p.tile_m,p.threads,p.projection)?
+            out.push_str("$result\n")
+        }
+        return std.text.Builder.finish(move out)
+    }
+    let fmt=hdr.metadata.lookup("layout") ?? "affine-pair-v1"
+    if fmt=="apple-fragment16-q3q4-v1" || fmt=="apple-fragment16-q3q4-v2" {
+        let gate=glimmer_bench_matrix(hdr,0,"gate")?
+        let bits=gate.bits
+        let mode=if bits==3 && fmt=="apple-fragment16-q3q4-v2" { "3_lanes" } else { "$bits" }
+        for rows in [1u32,4,8,16,32,128] {
+            let r=glimmer_qbench(dev,q,hdr,weights,lib,"blood_fragment${mode}_32",rows,32,16,64)?
+            out.push_str("$r\n")
+        }
+        let v=glimmer_qbench(dev,q,hdr,weights,lib,"blood_fragment${mode}_vec",1,16,1,128)?
+        out.push_str("$v\n")
+        return std.text.Builder.finish(move out)
+    }
+    if fmt=="apple-fragment16-q4-v1" {
+        for rows in [1u32,4,8,16,32,128] {
+            let r = glimmer_qbench(dev,q,hdr,weights,lib,"blood_fragment4_32",rows,32,16,64)?
+            out.push_str("$r\n")
+        }
+        let r = glimmer_qbench(dev,q,hdr,weights,lib,"blood_fragment4_mv",1,32,1,128)?
+        out.push_str("$r\n")
+        return std.text.Builder.finish(move out)
+    }
+    if tile {
+        for n in [32u32] {
+            for bm in [1u32,2,3,4] {
+                for v in [0u32,1] {
+                    for u in [1u32,2,4,8] {
+                        if !(bm==1 && (u==2 || u==4 || (v==0 && (u==1 || u==8))) ||
+                            bm==2 && ((v==0 && u==2) || (v==1 && u==4)) ||
+                            bm==3 && v==0 && u==2 ||
+                            bm==4 && ((v==0 && u==2) || (v==1 && u==4))) { continue }
+                        let name="blood_tile4_${n}_${bm}_${v}_$u"
+                        for tg in [32u32,64,128] {
+                            let r = glimmer_qbench(dev,q,hdr,weights,lib,name,bm*16,n,bm*16,tg)?
+                            out.push_str("$r\n")
+                        }
+                    }
+                }
+            }
+        }
+        return std.text.Builder.finish(move out)
+    }
+    for n in [1u32,2,4,8] {
+        for tg in [64u32,128,256] {
+            let r = glimmer_qbench(dev,q,hdr,weights,lib,"blood_mv4_$n",1,n,1,tg)?
+            out.push_str("$r\n")
+        }
+    }
+    for m in [4u32,8,16] {
+        let n: u32 = if m == 16 { 1 } else { 2 }
+        let r = glimmer_qbench(dev,q,hdr,weights,lib,"blood_mv4_m$m",m,n,m,128)?
+        out.push_str("$r\n")
+    }
+    for n in [32u32] {
+        for tg in [32u32,64,128] {
+            let r = glimmer_qbench(dev,q,hdr,weights,lib,"blood_tensor4_$n",8,n,16,tg)?
+            out.push_str("$r\n")
+        }
+    }
+    std.text.Builder.finish(move out)
+}

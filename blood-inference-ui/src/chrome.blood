@@ -1,0 +1,208 @@
+namespace blood_inference_ui
+
+priv fn page_tab(mut v:ui.View<Action>,key:str,label:str,width:f32,tab:Tab,active:bool) {
+    let fg=if active { INK } else { DIM }
+    let st=v.style(ui.Style {
+        bg:.Some(color(BASE)),hover_bg:.Some(color(SIDE)),color:.Some(color(fg))
+        hover_color:.Some(color(INK)),radius:0.0,pad:ui.Insets.xy(0.0,19.0),font:ui.Font { align:.Center,..face(13.5,ui.FACE_SEMIBOLD) }
+    })
+    v.col(key,ui.Box {w:size(width),h:.Fill}) { mut v =>
+        v.button_box("open",label,.Fill,.Fill,st,.Page {tab})
+        v.rect("indicator",ui.Box {h:size(2.0),style:pane(mut v,if active {ACCENT} else {BASE})})
+    }
+}
+priv fn top(s:Lab,mut v:ui.View<Action>,rail:f32) {
+    v.row("header",ui.Box {
+        h:size(58.0),gap:10.0,align:.Center,pad:ui.Insets.xy(22.0,0.0)
+    }) { mut v =>
+        v.row("wordmark",ui.Box { w:size(rail-12.0),gap:10.0,align:.Center }) { mut v => brand(mut v) }
+        page_tab(mut v,"play","Playground",103.0,.Playground,s.tab is .Playground)
+        page_tab(mut v,"graph","Graph",70.0,.Graph,s.tab is .Graph)
+        page_tab(mut v,"runs","Runs",61.0,.Runs,s.tab is .Runs)
+        page_tab(mut v,"models","Models",78.0,.Models,s.tab is .Models)
+        spacer(mut v)
+        let drift=s.study.drift && s.prefill_tab && s.tab is .Runs
+        pill_dot(mut v,"state",if !s.issue.is_empty() {ACCENT} else if !s.idle() || drift {0xffbd6f} else if s.loaded {MINT} else {DIM})
+        word(mut v,"status",if !s.loaded && s.idle() { "No model loaded" } else {s.status},12.5,SUB,ui.FACE_MEDIUM)
+        v.describe_live_polite()
+        if !s.device.is_empty() && v.width()>980.0 {
+            bar(mut v,"divider",1.0,15.0,EDGE)
+            word(mut v,"chip",s.device,12.5,DIM)
+        }
+    }
+    rule(mut v,"header-border")
+}
+
+priv fn file_row(mut v:ui.View<Action>,key:str,folder:str,is_target:bool,enabled:bool) {
+    let name=trim_name(folder)
+    let label=if name.is_empty() { "Choose folder" } else {name}
+    v.row(key,ui.Box {
+        h:size(40.0),gap:5.0,align:.Center,pad:ui.Insets.xy(11.0,0.0)
+        style:pane(mut v,WELL,true,7.0)
+    }) { mut v =>
+        v.text_box("folder",label,.Fill,size(18.0),ink(mut v,12.5,INK,ui.FACE_MEDIUM))
+        if enabled {
+            v.button_box("choose","Browse…",.Hug,size(28.0),click_style(mut v,WELL,SUB,false,false,12.0,28.0),
+                .Host {task:if is_target {.ChooseTarget} else {.ChooseAssistant}})
+        }
+    }
+}
+priv fn section_label(mut v:ui.View<Action>,key:str,value:str) { word(mut v,key,value,11.5,DIM,ui.FACE_SEMIBOLD) }
+
+priv fn rail(s:Lab,mut v:ui.View<Action>,w:f32) {
+    let can_choose=s.idle() && !s.loaded
+    v.col("rail",ui.Box {w:size(w),h:.Fill,style:pane(mut v,SIDE)}) { mut v =>
+        v.scroll("choices",ui.Box { h:.Fill,gap:17.0,pad:ui.Insets.xy(19.0,21.0) }) { mut v =>
+            v.col("model",ui.Box {gap:9.0}) { mut v =>
+                title(mut v,"name","Target model")
+                file_row(mut v,"folder",s.folder,true,can_choose)
+                word(mut v,"architecture","Muse Glimmer 1.5    ·    30B",12.5,SUB)
+            }
+            v.col("drafter",ui.Box {gap:9.0}) { mut v =>
+                switch_line(mut v,"assistant","DFlash-2 assistant",s.draft,can_choose,.Draft)
+                if s.draft { file_row(mut v,"folder",s.assistant,false,can_choose) }
+            }
+            if !s.loaded {
+                v.col("storage",ui.Box {gap:5.0}) {mut v =>
+                    word(mut v,"ctx","Context · prompt and output",12.5,SUB)
+                    v.row("capacity",ui.Box {style:pane(mut v,WELL,false,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+                        for k in [8u32,16,32,64,128] {
+                            let total=k*1024
+                            segment(mut v,"k-$k","${k}K",s.capacity==total,.Context {tokens:total})
+                        }
+                    }
+                    let graph=blood_metal_graph.GlimmerOptions { capacity:s.capacity,tile:s.tile_size,capture:s.draft }
+                    faint(mut v,"budget","KV cache   ·   ${size_gb(graph.kv_storage())} GB")
+                    word(mut v,"tile-label","Prefill chunk · tokens",12.5,SUB)
+                    v.row("prompt-chunks",ui.Box {style:pane(mut v,WELL,false,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+                        for n in [128u32,256,512,1024] {
+                            segment(mut v,"rows-$n","$n",s.tile_size==n,.TileSize {rows:n})
+                        }
+                    }
+                    switch_line(mut v,"epilogue","Fuse SwiGLU",s.fused_gate,can_choose && s.tensor && !s.strict,.FuseGate)
+                    switch_line(mut v,"stage","Preload weights",s.staged,can_choose,.StageWeights)
+                    faint(mut v,"ram",if s.staged { "Faster start · uses full RAM until unload." } else { "Memory mapped · loads pages on demand." })
+                }
+            }
+            if s.loaded {
+                button(mut v,"unload","Unload model",.Fill,36.0,false,s.idle(),.Unload)
+            } else {
+                button(mut v,"load",if s.busy is .Loading { "Loading…" } else { "Load model" },.Fill,37.0,true,s.idle(),.Open)
+            }
+            rule(mut v,"separator")
+            title(mut v,"decoding","Generation")
+            v.col("widths",ui.Box {gap:8.0}) { mut v =>
+                v.row("label",ui.Box {align:.Center}) { mut v =>
+                    word(mut v,"caption","Block size",13.0,SUB)
+                    spacer(mut v)
+                    word(mut v,"value",if !s.draft || s.width==0 { "Target only" } else if s.width==1 { "Adaptive" } else if s.paths_active() { "Fork · 16 rows" } else { "Fixed" },11.5,DIM)
+                }
+                v.row("values",ui.Box { style:pane(mut v,WELL,false,8.0),gap:3.0,pad:ui.Insets.all(3.0) }) { mut v =>
+                    for b in [0u32,1u32,4u32,8u32,16u32] {
+                        let label=if b==0 { "Off" } else { width_name(b) }
+                        let active=if !s.draft { b==0 } else { s.width==b }
+                        segment(mut v,"width-$b",label,active,.Width { size:b })
+                    }
+                }
+                if s.supports_paths() {
+                    switch_line(mut v,"fork","Verify alternatives",s.paths_active(),true,.TwoPaths)
+                }
+            }
+            v.row("limit",ui.Box {align:.Center}) { mut v =>
+                word(mut v,"caption","Max tokens",13.0,INK,ui.FACE_MEDIUM)
+                spacer(mut v)
+                let spec=ui.FieldSpec { w:size(91.0),h:size(33.0),style:field_style(mut v,INK,13.0) }
+                v.field("input","Maximum generated tokens",s.limit,spec) { move value => .SetLimit { text:move value } }
+            }
+            v.col("effort",ui.Box {gap:8.0}) { mut v =>
+                word(mut v,"caption","Reasoning effort",13.0,SUB)
+                v.row("choices",ui.Box { style:pane(mut v,WELL,false,8.0),gap:3.0,pad:ui.Insets.all(3.0) }) { mut v =>
+                    segment(mut v,"low","Low",s.effort=="low",.Effort {label:"low"})
+                    segment(mut v,"medium","Medium",s.effort=="medium",.Effort {label:"medium"})
+                    segment(mut v,"high","High",s.effort=="high",.Effort {label:"high"})
+                }
+            }
+            switch_line(mut v,"reuse","Reuse prompt prefix",s.reuse,true,.Reuse)
+            rule(mut v,"kernel-divider")
+            title(mut v,"kernel","Metal execution")
+            switch_line(mut v,"tensor","Tensor operations",s.tensor,can_choose,.Tensors)
+            switch_line(mut v,"parity","Strict verification",s.strict,can_choose,.Strict)
+            if can_choose && s.tensor && !s.strict {
+                v.col("attention",ui.Box {gap:7.0}) { mut v =>
+                    word(mut v,"caption","Tiled attention",13.0,SUB)
+                    v.row("policies",ui.Box {style:pane(mut v,WELL,false,8.0),gap:3.0,pad:ui.Insets.all(3.0)}) { mut v =>
+                        segment(mut v,"reference","Off",s.attention is .Reference,.ChooseTiles {mode:.Reference})
+                        segment(mut v,"prefill","Prompt",s.attention is .Prefill,.ChooseTiles {mode:.Prefill})
+                        if s.draft { segment(mut v,"draft","Draft",s.attention is .Proposal,.ChooseTiles {mode:.Proposal}) }
+                        segment(mut v,"full",if s.draft {"Both"} else {"Target"},s.attention is .Both,.ChooseTiles {mode:.Both})
+                    }
+                    if s.attention is .Both || s.attention is .Prefill { faint(mut v,"note","May change target token IDs.") }
+                    else if s.attention is .Proposal { faint(mut v,"note","Draft only · long prefixes.") }
+                }
+            }
+            if s.strict { faint(mut v,"help","Checks ID parity. Slower with DFlash-2.") }
+            else if !can_choose && !(s.attention is .Reference) { faint(mut v,"help",s.attention.text()) }
+            else if !can_choose { faint(mut v,"help","Unload to edit model or kernel settings.") }
+            else { faint(mut v,"help","Changes take effect on load.") }
+        }
+        rule(mut v,"device-divider")
+        v.col("device",ui.Box { pad:ui.Insets.xy(19.0,15.0),gap:8.0 }) { mut v =>
+            if s.loaded {
+                v.row("size",ui.Box {align:.Center}) { mut v =>
+                    faint(mut v,"caption","Mapped weights")
+                    spacer(mut v)
+                    word(mut v,"value","${size_gb(s.weights)} GB",12.0,SUB,ui.FACE_MONO)
+                }
+                v.row("workspace",ui.Box {align:.Center}) {mut v =>
+                    faint(mut v,"title","${s.capacity/1024}K workspace")
+                    spacer(mut v)
+                    word(mut v,"value","${size_gb(s.workspace)} GB",12.0,SUB,ui.FACE_MONO)
+                }
+                v.row("load",ui.Box {align:.Center}) { mut v =>
+                    faint(mut v,"caption","Model + tokenizer")
+                    spacer(mut v)
+                    word(mut v,"value","${ms(s.model_ns+s.tokenizer_ns)} ms",12.0,SUB,ui.FACE_MONO)
+                }
+            } else {
+                word(mut v,"backend","Blood Metal",13.0,INK,ui.FACE_SEMIBOLD)
+                faint(mut v,"local","Local weights   ·   Greedy decoding")
+            }
+        }
+    }
+    v.rect("rail-rule",ui.Box { w:size(1.0),h:.Fill,style:pane(mut v,EDGE) })
+}
+
+priv fn banner(s:Lab,mut v:ui.View<Action>) {
+    if s.issue.is_empty() { return }
+    v.row("error",ui.Box {pad:ui.Insets.xy(13.0,7.0),gap:9.0,align:.Center,style:pane(mut v,0x361e22,true,7.0)}) {mut v =>
+        v.text_box("info",s.issue,.Fill,.Hug,ink(mut v,12.5,0xffaaa8))
+        v.describe_live_polite()
+        link(mut v,"dismiss","Dismiss",.Dismiss)
+    }
+}
+
+priv fn draw(w:ui.app.Main,s:Lab,mut v:ui.View<Action>) {
+    let screen_w=v.width()
+    let sidebar=if screen_w>1120.0 {286.0f32} else {254.0f32}
+    v.col("content",ui.Box { h:.Fill,style:pane(mut v,BASE) }) { mut v =>
+        top(s,mut v,sidebar)
+        v.row("body",ui.Box { h:.Fill }) { mut v =>
+            if s.tab is .Playground { rail(s,mut v,sidebar) }
+            v.col("page",ui.Box { h:.Fill,pad:ui.Insets.xy(23.0,20.0),gap:16.0 }) { mut v =>
+                banner(s,mut v)
+                match s.tab {
+                    .Playground => playground(s,mut v)
+                    .Graph => graph_page(s,mut v)
+                    .Runs => runs_page(s,mut v)
+                    .Models => models_page(s,mut v)
+                }
+            }
+        }
+    }
+    v.key(.Enter,ui.Mods {cmd:true},.Run)
+    v.key(.Escape,ui.Mods {},.Cancel)
+    v.key(.Char { ch:49 },ui.Mods {cmd:true},.Page {tab:.Playground})
+    v.key(.Char { ch:50 },ui.Mods {cmd:true},.Page {tab:.Graph})
+    v.key(.Char { ch:52 },ui.Mods {cmd:true},.Page {tab:.Models})
+    v.key(.Char { ch:51 },ui.Mods {cmd:true},.Page {tab:.Runs})
+}

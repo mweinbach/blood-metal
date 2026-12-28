@@ -1,0 +1,693 @@
+namespace blood_model
+
+/// Owns all handles captured by recorded passes. Positions and IDs stay in
+/// shared buffers. A warm token replays the same graph without rebuilding it.
+pub linear struct GlimmerSession {
+    priv dev: blood_metal_rt.Device
+    priv queue: blood_metal_rt.CommandQueue
+    priv library: blood_metal_rt.Library
+    priv weights: Vec<blood_metal_rt.Buffer>
+    priv headers: Vec<blood_metal_graph.SafeTensorsHeader>
+    priv storage: Vec<blood_metal_rt.Buffer>
+    priv pipelines: Vec<blood_metal_rt.ComputePipeline>
+    priv names: Vec<str>
+    priv passes: Vec<blood_metal_rt.ComputePass>
+    priv plans: Vec<blood_metal_graph.DecodeProgram>
+    pub cache: GlimmerPlanCache = GlimmerPlanCache {}
+    priv prefix: GlimmerPrefix = GlimmerPrefix {}
+    pub options: blood_metal_graph.GlimmerOptions
+    pub file_bytes: u64
+    pub working_bytes: u64
+    pub pending_features: u32 = 0
+    pub committed: u32
+    pub gpu_ns: u64
+    pub passes_run: u64
+}
+
+pub fn GlimmerSession.release(move s: GlimmerSession) needs { blood_metal_rt.MetalSys } {
+    let GlimmerSession {
+        dev
+        queue
+        library
+        weights
+        headers: _
+        storage
+        pipelines
+        names: _
+        passes: _
+        plans: _
+        cache: _
+        prefix: _
+        options: _
+        file_bytes: _
+        working_bytes: _
+        committed: _
+        gpu_ns: _
+        pending_features: _
+        passes_run: _
+    } = move s
+    for p in move pipelines { blood_metal_rt.ComputePipeline.release(move p) }
+    for b in move storage { blood_metal_rt.Buffer.release(move b) }
+    for b in move weights { blood_metal_rt.Buffer.release(move b) }
+    blood_metal_rt.Library.release(move library)
+    blood_metal_rt.CommandQueue.release(move queue)
+    blood_metal_rt.Device.release(move dev)
+}
+
+pub fn GlimmerSession.device_name(s: GlimmerSession) -> str needs { blood_metal_rt.MetalSys } { s.dev.name() }
+
+priv fn gl_session_pso(mut s: GlimmerSession, kernel: str) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    for i in 0..s.names.len() {
+        if s.names[i] == kernel { return i }
+    }
+    let index = s.names.len()
+    let pso = glimmer_pipeline(s.dev,s.library,kernel)?
+    s.pipelines.push(move pso)
+    s.names.push(kernel.clone())
+    index
+}
+
+/// Reject a plan with out-of-bounds views, an absent feature sink, wrong bit
+/// widths or a missing tensor before dispatching any part of the model.
+/// A missing layout means the original row-major v1 format. Unknown
+/// layouts must never silently fall through to a different indexing scheme.
+priv fn gl_checkpoint_matches(h: blood_metal_graph.SafeTensorsHeader, assistant: bool) -> bool {
+    let network=if assistant { "dflash2" } else { "glimmer1.5" }
+    let layout=h.metadata.lookup("layout") ?? "affine-pair-v1"
+    h.data_base_offset%16384==0 && h.metadata.lookup("format")==.Some("blood-metal") &&
+    h.metadata.lookup("network")==.Some(network) &&
+    (layout=="affine-pair-v1" || layout=="apple-fragment16-q4-v1" || layout=="apple-fragment16-q3q4-v1" || layout=="apple-fragment16-q3q4-v2")
+}
+
+priv fn gl_resolve_program(s: GlimmerSession, mut plan: blood_metal_graph.DecodeProgram) fails { ModelError } {
+    // Only called on the verified target and DFlash constructors. Resolution
+    // leaves the allocation ranges and dependency order untouched. Check the
+    // specialized registry and matrix dimensions again before recording.
+    if plan.slots.len() > s.storage.len() { fail model_err("missing decode buffers") }
+    for i in 0..plan.ops.len() {
+        let base_kernel = plan.ops[i].kernel.clone()
+        let bytes: u64 = 0
+        for j in 0..plan.ops[i].inputs.len() {
+            let binding=plan.ops[i].inputs[j].clone()
+            if binding.storage is .Buffer { continue }
+            let src = binding.source.to_u64()
+            if src >= s.headers.len() { fail model_err("unloaded model for '${binding.matrix}'") }
+            if binding.storage is .Affine {
+                let mat = gl_matrix_view(s.headers[src],binding)?
+                plan.ops[i].inputs[j].byte_offset=mat.codes
+                plan.ops[i].inputs[j].affine_offset=mat.affine
+                if base_kernel == "glimmer_embed" {
+                    plan.ops[i].constants[0] = mat.group
+                    plan.ops[i].constants[1] = mat.bits
+                } else {
+                    plan.ops[i].constants[3] = mat.group
+                    plan.ops[i].constants[4] = mat.bits
+                    let fmt=s.headers[src].metadata.lookup("layout") ?? "affine-pair-v1"
+                    if (mat.bits==4 || mat.bits==3) && (fmt=="apple-fragment16-q4-v1" || fmt=="apple-fragment16-q3q4-v1" || fmt=="apple-fragment16-q3q4-v2") {
+                        if binding.first_row%16!=0 || mat.outputs%32!=0 {
+                            fail model_err("misaligned Metal fragment view for '${binding.matrix}'")
+                        }
+                        let full=plan.full_k_tail && plan.ops[i].layer>=0 && plan.ops[i].layer<52
+                        try { plan.ops[i].bind_fragment(s.options,full)? } catch {
+                            e => fail wrap_graph_err("selecting an Apple projection",e)
+                        }
+                        if mat.bits==3 && fmt=="apple-fragment16-q3q4-v2" {
+                            try { plan.ops[i].use_lane_triples()? } catch {
+                                e => fail wrap_graph_err("binding lane triples",e)
+                            }
+                        }
+                    } else if mat.bits == 8 {
+                        plan.ops[i].kernel = if base_kernel == "blood_tensor4_32" { "blood_tensor8_32" }
+                            else if base_kernel == "blood_mv4_2" { "blood_mv8_2" }
+                            else if base_kernel == "blood_mv4_m4" { "blood_mv8_m4" }
+                            else if base_kernel == "blood_mv4_m8" { "blood_mv8_m8" }
+                            else if base_kernel == "blood_mv4_m16" { "blood_mv8_m16" }
+                            else { fail model_err("unsupported Q8 specialization for ${base_kernel}") }
+                    }
+                }
+                bytes += mat.inputs.to_u64()*mat.outputs.to_u64()*mat.bits.to_u64()/8
+                bytes += mat.inputs.to_u64()*mat.outputs.to_u64()*4/mat.group.to_u64()
+            } else {
+                let offset = if binding.planes > 1 {
+                    glimmer_tensor(s.headers[src],binding.matrix,[binding.planes.to_u64(),binding.rows.to_u64(),binding.cols.to_u64()],.BF16)?
+                } else if binding.storage is .Vector {
+                    glimmer_tensor(s.headers[src],binding.matrix,[binding.cols.to_u64()],.BF16)?
+                } else {
+                    glimmer_tensor(s.headers[src],binding.matrix,[binding.rows.to_u64(),binding.cols.to_u64()],.BF16)?
+                }
+                plan.ops[i].inputs[j].byte_offset=offset
+                bytes += binding.planes.to_u64()*binding.rows.to_u64()*binding.cols.to_u64()*2
+            }
+        }
+        plan.ops[i].weight_bytes = bytes
+    }
+    if s.options.fuse_mlp && s.options.tuned_fragments && !s.options.strict_verify {
+        let _=try { plan.fuse_glimmer_mlp()? } catch { e=>fail wrap_graph_err("fusing MLP projections",e) }
+    } else {
+        try { plan.check_glimmer_kernels()? } catch { e => fail wrap_graph_err("checking specialized decoder bindings",e) }
+    }
+}
+
+priv fn gl_record(mut s: GlimmerSession, plan: blood_metal_graph.DecodeProgram, begin: u64, end: u64) -> blood_metal_rt.ComputePass needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let pass = blood_metal_rt.ComputePass.new()
+    if begin >= end || end > plan.ops.len() { fail model_err("invalid dispatch range $begin..$end") }
+    let prev: u64 = 0xFFFF_FFFF
+    for idx in begin..end {
+        let op = plan.ops[idx]
+        let pi = gl_session_pso(mut s,op.kernel)?
+        if pi != prev {
+            pass.set_pipeline(s.pipelines[pi])
+            prev = pi
+        }
+        let slot: u64 = 0
+        for arg in op.inputs {
+            let src = arg.source.to_u64()
+            if arg.storage is .Buffer {
+                pass.set_buffer(slot,s.storage[arg.slot],arg.byte_offset)
+            } else {
+                // Use the views validated during resolution. Reading each
+                // SafeTensors entry again here repeated hundreds of lookups.
+                pass.set_buffer(slot,s.weights[src],arg.byte_offset)
+                if arg.storage is .Affine {
+                    pass.set_buffer(slot+1,s.weights[src],arg.affine_offset)
+                }
+            }
+            slot += arg.field().metal_count()
+        }
+        if !op.constants.is_empty() { pass.set_u32s(slot,op.constants) }
+        if idx == begin { pass.set_buffer(7,s.storage[blood_metal_graph.GL_CONTROL],0) }
+        pass.dispatch_grid(op.groups_x,op.groups_y,1,op.threads,1,1)
+    }
+    pass
+}
+
+/// Positions live in buffer seven. Only matrix shape, schedule and the
+/// number of newly accepted features specialize these pre-recorded passes.
+/// A chat with many different prefill lengths and rejected prefixes can
+/// otherwise retain thousands of copies of the full 568-dispatch IR.
+pub const GLIMMER_GRAPH_CACHE_LIMIT:u64=48
+
+pub struct GlimmerPlanCache {
+    pub usage:Vec<u64> = []
+    pub hits:u64=0
+    pub builds:u64=0
+    pub evictions:u64=0
+}
+
+pub fn GlimmerPlanCache.hit(mut c:GlimmerPlanCache, slot:u64) {
+    if slot>=c.usage.len() { return }
+    c.hits+=1
+    c.usage[slot]=c.hits+c.builds
+}
+
+pub fn GlimmerPlanCache.insert(mut c:GlimmerPlanCache) -> u64 {
+    c.builds+=1
+    let time=c.hits+c.builds
+    if c.usage.len()<GLIMMER_GRAPH_CACHE_LIMIT {
+        c.usage.push(time)
+        return c.usage.len()-1
+    }
+    let oldest:u64=0
+    for i in 1..c.usage.len() {
+        if c.usage[i]<c.usage[oldest] { oldest=i }
+    }
+    c.evictions+=1
+    c.usage[oldest]=time
+    oldest
+}
+
+priv fn gl_save_recording(mut s:GlimmerSession,move plan:blood_metal_graph.DecodeProgram,move pass:blood_metal_rt.ComputePass) -> u64 {
+    // Both handles become visible together. Compilation or recording errors
+    // return before this boundary, so eviction never invalidates a live pass.
+    let slot=s.cache.insert()
+    if slot<s.plans.len() {
+        s.plans[slot]=move plan
+        s.passes[slot]=move pass
+    } else {
+        s.plans.push(move plan)
+        s.passes.push(move pass)
+    }
+    slot
+}
+
+priv fn gl_prepare(mut s: GlimmerSession, rows: u32, verify: bool, ingest:bool=false) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let name = if ingest { "Glimmer ingest" } else if verify { "Glimmer verify" } else if rows == 1 { "Glimmer decode" } else { "Glimmer prefill" }
+    let opt=s.options.clone()
+    opt.prior_hint=s.committed
+    let tiled=opt.use_target_tile(rows,verify)
+    let full=!verify && rows<=32 && s.committed.to_u64()<s.prefix.wide_goal
+    for i in 0..s.plans.len() {
+        if s.plans[i].rows == rows && s.plans[i].name == name && s.plans[i].tiled_attention==tiled &&
+           s.plans[i].fusion_requested==opt.fuse_mlp && s.plans[i].full_k_tail==full { s.cache.hit(i); return i }
+    }
+    let prog = try {
+        if ingest { blood_metal_graph.glimmer_ingest_program(opt,rows)? }
+        else { blood_metal_graph.glimmer_target_program(opt,rows,verify)? }
+    } catch {
+        e => fail wrap_graph_err("target decode graph", e)
+    }
+    prog.full_k_tail=full
+    gl_resolve_program(s,mut prog)?
+    let pass = gl_record(mut s,prog,0,prog.ops.len())?
+    gl_save_recording(mut s,move prog,move pass)
+}
+
+pub fn GlimmerSession.open(
+    folder: str, kernels: str, opt: blood_metal_graph.GlimmerOptions,
+) -> GlimmerSession needs { std.sys.Fs, blood_metal_rt.MetalSys } fails { ModelError } {
+    let program = try { blood_metal_graph.glimmer_target_program(opt,1,false)? } catch {
+        e => fail wrap_graph_err("Glimmer options", e)
+    }
+    let dev = try { blood_metal_rt.Device.default()? } catch { e => fail wrap_metal_err("default Metal device",e) }
+    let qr = try { dev.new_command_queue()? }
+    let q = match move qr {
+        .Ok(v) => move v
+        .Err(e) => {
+            blood_metal_rt.Device.release(move dev)
+            fail wrap_metal_err("Glimmer command queue",e)
+        }
+    }
+    let lr = try { glimmer_library(dev,kernels)? }
+    let lib = match move lr {
+        .Ok(v) => move v
+        .Err(e) => {
+            blood_metal_rt.CommandQueue.release(move q)
+            blood_metal_rt.Device.release(move dev)
+            fail move e
+        }
+    }
+    let s = GlimmerSession {
+        dev: move dev
+        queue: move q
+        library: move lib
+        weights: Vec.new_linear<blood_metal_rt.Buffer>()
+        headers: []
+        storage: Vec.new_linear<blood_metal_rt.Buffer>()
+        pipelines: Vec.new_linear<blood_metal_rt.ComputePipeline>()
+        names: []
+        passes: []
+        plans: []
+        options: opt.clone()
+        file_bytes: 0
+        working_bytes: 0
+        committed: 0
+        gpu_ns: 0
+        passes_run: 0
+    }
+    errdefer { GlimmerSession.release(move s) }
+    if !s.dev.supports_neural_accelerators() { s.options.tensor_ops=false }
+    let (h, w, len) = inspect_safetensors_ro(s.dev,"$folder/model.safetensors",s.options.stage_weights)?
+    s.weights.push(move w)
+    s.file_bytes = len
+    if !gl_checkpoint_matches(h,false) {
+        fail model_err("expected a page-aligned Glimmer text checkpoint with a known layout. Run mac_pack.py first.")
+    }
+    s.headers.push(move h)
+    for slot in program.slots {
+        let (mem, n) = ex_alloc_zero_buf(s.dev,slot.bytes,slot.label)?
+        s.storage.push(move mem)
+        s.working_bytes += n
+    }
+    let _ = gl_prepare(mut s,1,false)?
+    move s
+}
+
+priv fn gl_set_inputs(mut s: GlimmerSession, pos: u32, ids: [u32]) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if ids.is_empty() || ids.len() > s.options.tile.to_u64() || pos.to_u64()+ids.len() > s.options.capacity.to_u64() {
+        fail model_err("context full or invalid block length")
+    }
+    for id in ids {
+        if id >= blood_metal_graph.GLIMMER_VOCAB { fail model_err("token $id outside vocabulary") }
+    }
+    try { s.storage[blood_metal_graph.GL_IDS].write_u32s(pos.to_u64()*4,ids)? } catch {
+        e => fail wrap_metal_err("upload tokens",e)
+    }
+    try { s.storage[blood_metal_graph.GL_CONTROL].write_u32s(0,[pos,ids.len().to_u32(),s.options.capacity])? } catch {
+        e => fail wrap_metal_err("set position",e)
+    }
+}
+
+pub fn GlimmerSession.forward(mut s: GlimmerSession, ids: [u32], verify: bool) -> Vec<u32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    gl_forward(mut s,ids,verify,false)?
+}
+
+/// Keep target KV and all assistant features without reading a prediction.
+pub fn GlimmerSession.ingest(mut s:GlimmerSession, ids:[u32], remaining:u64=0) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    // The draft's context projection is token-local. Keys and values before
+    // prompt_end - GLIMMER_WINDOW cannot participate in its first or later
+    // proposals. Keep the target's entire prefix and all target attention.
+    let _=gl_forward(mut s,ids,false,true)?
+    if s.pending_features>0 && remaining>=blood_metal_graph.GLIMMER_WINDOW.to_u64() {
+        s.prefix.draft_start=s.committed.to_u64()
+        s.pending_features=0
+    }
+}
+
+priv fn gl_forward(mut s: GlimmerSession, ids:[u32], verify:bool, ingest:bool) -> Vec<u32> needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.headers.len() > 1 && s.pending_features > 0 { gl_flush_features(mut s)? }
+    gl_set_inputs(mut s,s.committed,ids)?
+    let n = ids.len().to_u32()
+    let graph = gl_prepare(mut s,n,verify,ingest)?
+    s.prefix.written=std.num.max(s.prefix.written,s.committed.to_u64()+ids.len())
+    let ns = glimmer_submit(s.queue,s.passes[graph])?
+    s.gpu_ns += ns
+    s.passes_run += 1
+    let outputs = if verify { ids.len() } else { 1u64 }
+    let pred:Vec<u32> = if ingest { [] } else { try { s.storage[blood_metal_graph.GL_TOKENS].read_u32s(0,outputs)? } catch {
+        e => fail wrap_metal_err("read predicted IDs",e)
+    } }
+    for tok in pred {
+        if tok >= blood_metal_graph.GLIMMER_VOCAB { fail model_err("invalid predicted token $tok") }
+    }
+    if !verify {
+        if (ids.len()>32 || s.committed.to_u64()<s.prefix.wide_goal) && s.committed.to_u64()==s.prefix.wide_end {
+            s.prefix.wide_end+=ids.len()
+        }
+        for id in ids { s.prefix.history.push(id) }
+        s.committed += n
+        if s.headers.len() > 1 { s.pending_features=n }
+    }
+    pred
+}
+
+pub fn GlimmerSession.prefill(mut s: GlimmerSession, ids: [u32]) -> u32 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if ids.is_empty() { fail model_err("prefill requires at least one token") }
+    if ids.len() > (s.options.capacity-s.committed).to_u64() { fail model_err("prompt is longer than KV capacity") }
+    let last: u32 = 0
+    let start: u64 = 0
+    while start < ids.len() {
+        let end = start+s.options.tile.to_u64()
+        if end>ids.len() { end=ids.len() }
+        if end<ids.len() { s.ingest(ids[start..end],ids.len()-end)? }
+        else { last = s.forward(ids[start..end],false)?[0] }
+        start=end
+    }
+    last
+}
+
+priv fn gl_matrix_view(header: blood_metal_graph.SafeTensorsHeader, arg: blood_metal_graph.DecodeBinding) -> GlimmerMatrix fails { ModelError } {
+    let full = if arg.parent_rows > 0 { arg.parent_rows } else { arg.rows }
+    if arg.first_row > full || arg.rows > full-arg.first_row { fail model_err("bad row view of '${arg.matrix}'") }
+    let m = glimmer_matrix(header,arg.matrix,full,arg.cols)?
+    let elements=arg.first_row.to_u64()*arg.cols.to_u64()
+    m.codes += elements*m.bits.to_u64()/8
+    m.affine += elements*4/m.group.to_u64()
+    m.outputs = arg.rows
+    m
+}
+
+/// The local adaptive policy uses a narrow shape prior for SIMD, row-major
+/// and strict verification. On the M5 fragment path both passes are tiled.
+/// Change only the prefill-only tensor attention and the gate epilogue.
+/// Storage, assistant policy and verification attention remain fixed.
+/// Require a fresh prefix before sampling another graph. A saved recording
+/// is only eligible if its resolved kernels match this selection.
+pub fn GlimmerSession.set_prefill(mut s:GlimmerSession,fused:bool,tiled:bool) {
+    s.reset()
+    s.options.fuse_mlp=fused
+    s.options.tile_prefill=tiled
+}
+
+pub fn GlimmerSession.can_fuse_prefill(s:GlimmerSession) -> bool {
+    if !s.options.tensor_ops || s.options.strict_verify || !s.options.tuned_fragments || s.headers.is_empty() {return false}
+    let fmt=s.headers[0].metadata.lookup("layout") ?? ""
+    fmt=="apple-fragment16-q4-v1" || fmt=="apple-fragment16-q3q4-v1" || fmt=="apple-fragment16-q3q4-v2"
+}
+
+pub fn GlimmerSession.configure_branch(mut s:GlimmerSession,rows:u32,margin:u32) fails {ModelError} {
+    try { s.options.configure_branch(rows,margin)? } catch {e=>fail wrap_graph_err("DFlash fork",e)}
+}
+
+pub fn GlimmerSession.one_tile_draft(s:GlimmerSession) -> bool {
+    if !s.options.tensor_ops || !s.options.tuned_fragments || s.options.strict_verify || s.headers.len()!=2 {
+        return false
+    }
+    for h in s.headers {
+        let fmt=h.metadata.lookup("layout") ?? "affine-pair-v1"
+        if fmt!="apple-fragment16-q4-v1" && fmt!="apple-fragment16-q3q4-v1" && fmt!="apple-fragment16-q3q4-v2" { return false }
+    }
+    true
+}
+
+priv fn gl_dflash_pass(mut s: GlimmerSession, count: u32, block: u32, verify: bool) -> u64 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let name=if block==0 { "DFlash context" } else if verify { "DFlash round" } else { "DFlash draft" }
+    let rows=if block==0 { count } else { block }
+    let opt=s.options.clone()
+    opt.prior_hint=s.committed
+    let branched=opt.branch_enabled(block)
+    let branch_rows=if branched {opt.branch_rows} else {0u32}
+    let branch_margin=if branched {opt.branch_margin} else {0u32}
+    let tiled=block>0 && opt.use_attention_tile(block) && (opt.tile_draft || (verify && opt.tile_target))
+    for i in 0..s.plans.len() {
+        let prog=s.plans[i]
+        if prog.name==name && prog.rows==rows && prog.context_rows==count && prog.tiled_attention==tiled && prog.fusion_requested==opt.fuse_mlp &&
+           prog.branch_rows==branch_rows && prog.branch_margin==branch_margin { s.cache.hit(i); return i }
+    }
+    let prog=try {
+        if count==0 && verify { blood_metal_graph.glimmer_dflash_resume_program(opt,block)? }
+        else { blood_metal_graph.glimmer_dflash_program(opt,count,block,verify)? }
+    } catch {
+        e => fail wrap_graph_err("DFlash program",e)
+    }
+    gl_resolve_program(s,mut prog)?
+    let pass=gl_record(mut s,prog,0,prog.ops.len())?
+    gl_save_recording(mut s,move prog,move pass)
+}
+
+priv fn gl_flush_features(mut s: GlimmerSession) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.pending_features == 0 { return }
+    let n = s.pending_features
+    if n > s.committed || s.headers.len() != 2 { fail model_err("no target features for the assistant") }
+    let pass = gl_dflash_pass(mut s,n,0,false)?
+    try { s.storage[blood_metal_graph.GL_CONTROL].write_u32s(0,[s.committed,0,s.options.capacity])? } catch {
+        e => fail wrap_metal_err("context position", e)
+    }
+    let ns=glimmer_submit(s.queue,s.passes[pass])?
+    s.gpu_ns += ns
+    s.passes_run+=1
+    s.pending_features=0
+}
+
+pub fn GlimmerSession.attach_assistant(mut s: GlimmerSession, folder: str) needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.headers.len()!=1 || s.committed!=0 || !s.options.capture {
+        fail model_err("enable five hidden taps and attach a single assistant before prefill")
+    }
+    let (h,w,bytes) = inspect_safetensors_ro(s.dev,"$folder/model.safetensors",s.options.stage_weights)?
+    if !gl_checkpoint_matches(h,true) {
+        blood_metal_rt.Buffer.release(move w)
+        fail model_err("expected a packed DFlash-2 checkpoint")
+    }
+    s.weights.push(move w)
+    s.file_bytes += bytes
+    s.headers.push(move h)
+    // Validate every assistant tensor and compile its graph before the first token.
+    let _ = gl_dflash_pass(mut s,1,4,true)?
+}
+
+@derive(Eq, Show)
+pub struct GlimmerRound {
+    pub proposal: Vec<u32>
+    pub predictions: Vec<u32>
+    pub accepted: u32
+    /// The physical tile includes candidates off the selected path.
+    pub width:u32=0
+    pub primary:u32=0
+    pub fork:u32=0
+    pub diverted:bool=false
+    /// 0 = primary, 1 = first alternate, 2 = second alternate.
+    pub winner:u32=0
+    pub first_fork:u32=0
+    pub extra_fork:u32=0
+    pub extra_rank:u32=0
+    pub extra_row:u32=0
+    pub margin:u32=0
+    /// 0 for full main acceptance or no branch trace. 4 includes unlisted IDs.
+    pub first_miss_rank:u32=0
+    pub main_kept:u32=0
+    pub margins:Vec<u32>=[]
+    pub gpu_ns: u64
+}
+
+/// Invoke DFlash's five noncausal layers, select the conditional candidate
+/// path, verify it with the causal target and retain the matching KV prefix.
+/// The caller owns the bonus token and supplies it as the following anchor.
+pub fn GlimmerSession.speculate(
+    mut s: GlimmerSession, anchor: u32, width: u32,
+) -> GlimmerRound needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let projected=s.committed>0 && s.prefix.prompt_end==s.committed.to_u64()
+    if s.headers.len()!=2 || (s.pending_features==0 && !projected) || s.pending_features>s.committed {
+        fail model_err("DFlash-2 requires a prefilled target with an attached draft")
+    }
+    if width<2 || width>16 || width>s.options.capacity-s.committed {
+        fail model_err("invalid verification width or context full")
+    }
+    if s.prefix.draft_start>0 && s.committed.to_u64()<s.prefix.draft_start+blood_metal_graph.GLIMMER_WINDOW.to_u64() {
+        fail model_err("incomplete assistant context after interrupted prompt")
+    }
+    let idx=gl_dflash_pass(mut s,s.pending_features,width,true)?
+    gl_set_inputs(mut s,s.committed,[anchor])?
+    s.prefix.written=std.num.max(s.prefix.written,s.committed.to_u64()+width.to_u64())
+    let ns=glimmer_submit(s.queue,s.passes[idx])?
+    s.gpu_ns+=ns
+    s.passes_run+=1
+    let reply = try { s.storage[blood_metal_graph.GL_TOKENS].read_u32s(0,if s.options.branch_enabled(width) {64} else {50})? } catch {
+        e => fail wrap_metal_err("read verified block",e)
+    }
+    let branch=s.options.branch_enabled(width)
+    let n = if branch {reply[50].to_u64()} else {width.to_u64()}
+    let count = reply[48]
+    let primary=if branch {reply[51]} else {width}
+    let fork=if branch {reply[52]} else {0u32}
+    let diverted=branch && reply[53]==1
+    // The verified path is a logical sequence. The optional second
+    // continuation may occupy just a suffix of the alternate tile.
+    let secondary=if branch {reply[18]&255} else {width}
+    let extra_fork=if branch {(reply[18]>>8)&255} else {0u32}
+    let tier=if branch {reply[18]>>16} else {0u32}
+    let winner=if branch {reply[20]} else {0u32}
+    let root=if branch {reply[19]} else {0u32}
+    let start=if branch {reply[16]} else {width}
+    let stop=if branch {reply[17]} else {width}
+    if branch && (primary<8 || primary>width || fork>=primary || (fork==0)!=(primary==width) ||
+       (fork>0 && primary+s.options.branch_rows!=width) || reply[53]>1 || winner>2 ||
+       diverted!=(winner>0) || (secondary==width)!=(extra_fork==0) || root>=primary ||
+       (root==0)!=(primary==width) || (extra_fork==0 && tier!=0) ||
+       (extra_fork!=0 && (secondary<=primary || secondary>=width || extra_fork>=primary || extra_fork<root ||
+          (tier!=2 && tier!=3) || (tier==3)!=(extra_fork==root))) ||
+       start!=(if winner==2 {secondary} else {primary}) ||
+       stop!=(if winner==2 {width} else {secondary}) ||
+       fork!=(if winner==2 {extra_fork} else {root}) ||
+       (diverted && (fork==0 || reply[55]!=fork || count<=fork || n!=(fork+stop-start).to_u64())) ||
+       (!diverted && n!=primary.to_u64())) {
+        fail model_err("invalid assistant branch descriptor")
+    }
+    if count<1 || count.to_u64()>n || reply[32]!=anchor {
+        fail model_err("invalid verification result, accepted prefix=$count width=$width")
+    }
+    let draft: Vec<u32> = []
+    let target: Vec<u32> = []
+    let kept: u32 = 1
+    for i in 0..n {
+        if reply[i]>=blood_metal_graph.GLIMMER_VOCAB || reply[32+i]>=blood_metal_graph.GLIMMER_VOCAB {
+            fail model_err("invalid vocabulary ID during verification")
+        }
+        if i>0 && i==kept.to_u64() && reply[i-1]==reply[32+i] && !glimmer_stop(reply[i-1].to_i32()) { kept += 1 }
+        draft.push(reply[32+i])
+        target.push(reply[i])
+    }
+    if kept!=count || reply[49]!=reply[kept.to_u64()-1] { fail model_err("assistant verification mismatch") }
+    let rank=if branch { reply[63]>>16 } else { 0u32 }
+    let main_kept=if branch { reply[55] } else { count }
+    let margins:Vec<u32>=[]
+    if branch {
+        if main_kept==0 || main_kept>primary || (diverted && rank!=(if winner==2 {tier} else {2})) ||
+           (main_kept==primary && rank!=0) || (main_kept<primary && (rank<2 || rank>4)) {
+            fail model_err("invalid assistant candidate diagnostics")
+        }
+        for j in 0..primary.to_u64()-1 {
+            let v=reply[56+j/2]>>((j%2)*16).to_u32()
+            margins.push(v&65535)
+        }
+    }
+    for i in 0..count.to_u64() { s.prefix.history.push(draft[i]) }
+    s.committed+=count
+    s.pending_features=count
+    GlimmerRound { proposal: move draft, predictions: move target, accepted: count-1, gpu_ns: ns,
+                   width,primary,fork,diverted,margin:if branch {reply[54]} else {0u32},
+                 winner,first_fork:root,extra_fork,extra_rank:tier,extra_row:secondary,
+                 main_kept,first_miss_rank:rank,margins:move margins }
+}
+
+
+/// Typed Metal counter sample for a graph viewer. Durations are in dispatch
+/// order. Replay time is the median of three passes without per-op barriers.
+pub struct GlimmerSample {
+    pub program: blood_metal_graph.DecodeProgram
+    pub dispatch_ns: Vec<u64>
+    pub replay_ns: u64
+    pub counter_hz: u64
+}
+
+pub fn GlimmerSample.json(sample:GlimmerSample) -> str fails { ModelError } {
+    try { sample.program.to_json(sample.dispatch_ns,sample.replay_ns,sample.counter_hz)? } catch {
+        e => fail wrap_graph_err("serialize instrumented plan",e)
+    }
+}
+
+pub fn GlimmerSession.profile(
+    mut s:GlimmerSession, rows:u32, block:u32,
+) -> str needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let sample=s.sample(rows,block)?
+    sample.json()?
+}
+
+/// Record a fresh verification, prefill or decode pass and sample the actual
+/// dispatches in order on Metal 4. Profiling uses an idle session. It writes
+/// only uncommitted positions, without advancing the target or assistant.
+pub fn GlimmerSession.sample(
+    mut s: GlimmerSession, rows: u32, block: u32,
+) -> GlimmerSample needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    s.sample_at(rows,block,0)?
+}
+
+/// Execute a synthetic prefix, including any DFlash features, outside the timed
+/// region. Positions must be real because local and global attention use
+/// different KV lengths and only local layers wrap at 2048. Reset ownership
+/// on all exits so a failed or cancelled sample cannot leak a synthetic prefix.
+pub fn GlimmerSession.sample_at(
+    mut s: GlimmerSession, rows: u32, block: u32, prior: u32, ingest:bool=false,
+) -> GlimmerSample needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    if s.committed!=0 || rows==0 || rows>s.options.tile || prior>s.options.capacity ||
+       rows>s.options.capacity-prior || block>s.options.capacity-prior-rows {
+        fail model_err("profiling needs an idle session and a prefix that fits one tile")
+    }
+    if ingest && block!=0 { fail model_err("an interior prompt tile cannot verify draft rows") }
+    if block==1 || block>16 || (block!=0 && s.weights.len()!=2) {
+        fail model_err("use block 0 or 2..16 and attach the assistant for verification")
+    }
+    if !s.dev.supports_metal4() { fail model_err("dispatch profiling requires Metal 4") }
+    defer { s.reset() }
+    if prior>0 {
+        let prefix:Vec<u32> = []
+        for i in 0..prior { prefix.push(if i==0 { 200000 } else { (i*13+251)%200000 }) }
+        let _=s.prefill(prefix)?
+        if s.pending_features>0 { gl_flush_features(mut s)? }
+    }
+    let prompt: Vec<u32> = []
+    for i in 0..rows { prompt.push(if prior+i==0 { 200000 } else { ((prior+i)*13+251)%200000 }) }
+    gl_set_inputs(mut s,prior,prompt)?
+    let base=gl_prepare(mut s,rows,false,ingest)?
+    let _=glimmer_submit(s.queue,s.passes[base])?
+    let idx=base
+    if block>0 {
+        idx=gl_dflash_pass(mut s,rows,block,true)?
+        gl_set_inputs(mut s,prior+rows,[328])?
+        let _=glimmer_submit(s.queue,s.passes[idx])?
+    }
+    let replay: Vec<u64> = []
+    for _ in 0..3 { replay.push(glimmer_submit(s.queue,s.passes[idx])?) }
+    replay.sort()
+    let mq=try { blood_metal_rt.Device.new_command_queue_4(s.dev)? } catch {
+        e => fail wrap_metal_err("create Metal 4 queue for graph counters",e)
+    }
+    defer { blood_metal_rt.CommandQueue4.release(move mq) }
+    let profile=try { mq.profile_dispatches(s.dev,s.passes[idx],true)? } catch {
+        e => fail wrap_metal_err("sample graph counters",e)
+    }
+    let plan=s.plans[idx]
+    GlimmerSample {
+        program:plan.for_sample(prior)
+        dispatch_ns:profile.dispatch_ns.clone()
+        replay_ns:replay[1]
+        counter_hz:profile.frequency_hz
+    }
+}
+
+
+pub fn GlimmerSession.recommended_memory(s:GlimmerSession) -> u64 needs { blood_metal_rt.MetalSys } {
+    s.dev.recommended_max_working_set_size()
+}
+
+pub fn GlimmerSession.device_memory(s: GlimmerSession) -> u64 needs { blood_metal_rt.MetalSys } {
+    s.dev.current_allocated_size()
+}

@@ -1,0 +1,263 @@
+namespace blood_metal_graph
+
+// Executable decode IR. Unlike the dense training graph this can bind an
+// interleaved packed matrix as two read-only device views. Stateful KV writes
+// and hidden-state taps are first-class accesses, so they survive scheduling
+// and show up in the dependency inspector. No Metal or filesystem dependency.
+
+@derive(Copy, Eq, Show)
+pub enum DecodeAccess {
+    Read
+    Write
+    ReadWrite
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecodeStorage {
+    Buffer
+    Vector
+    Affine
+    Dense
+}
+
+/// A linear projection expands into two slots. Other bindings use one.
+/// All offsets and byte lengths are relative to the corresponding allocation.
+@derive(Eq, Show)
+pub struct DecodeBinding {
+    pub storage: DecodeStorage = .Buffer
+    pub access: DecodeAccess = .Read
+    pub slot: u64 = 0
+    pub byte_offset: u64 = 0
+    pub byte_count: u64 = 0
+    /// Byte position of scale/bias pairs, populated only by the checkpoint
+    /// resolver. Logical programs do not depend on file offsets.
+    pub affine_offset: u64 = 0
+    pub matrix: str = ""
+    pub rows: u32 = 0
+    pub cols: u32 = 0
+    pub source: u32 = 0
+    pub planes: u32 = 1
+    // An affine view may select complete output rows of a fused weight.
+    pub first_row: u32 = 0
+    pub parent_rows: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct DecodeSlot {
+    pub label: str
+    pub bytes: u64
+    pub external: bool = false
+}
+
+@derive(Eq, Show)
+pub struct DecodeOp {
+    pub kernel: str
+    pub stage: str
+    pub layer: i32
+    pub inputs: Vec<DecodeBinding>
+    pub constants: Vec<u32> = []
+    pub groups_x: u64
+    pub groups_y: u64 = 1
+    pub threads: u64 = 128
+    /// Producers of the byte ranges actually consumed by this dispatch.
+    pub dependencies: Vec<u64> = []
+    /// Additional read-before-write and write-before-write edges when memory
+    /// is reused. A scheduler must honor both edge sets, even for scratch.
+    pub order_after: Vec<u64> = []
+    pub weight_bytes: u64 = 0
+}
+
+pub struct DecodeProgram {
+    pub name: str
+    pub rows: u32
+    pub context: u32
+    pub slots: Vec<DecodeSlot>
+    pub ops: Vec<DecodeOp> = []
+    pub scratch_bytes: u64 = 0
+    pub context_rows: u32 = 0
+    /// The launch grid changes when the context crosses the M5 crossover.
+    /// Reuse plans within a regime, independent of the exact prefix length.
+    pub tiled_attention: bool = false
+    /// Part of the replay key, including short rows whose fragment choice
+    /// changes with projection fusion even if the epilogue later falls back.
+    pub fusion_requested:bool=false
+    /// A short, edited suffix inside a formerly wide tile needs the cold
+    /// reduction order. Record this separately from equal-size decode plans.
+    pub full_k_tail:bool=false
+    /// The fork policy changes pipeline bindings and Metal constants, so
+    /// both fields are part of a full DFlash verification plan's cache key.
+    pub branch_rows: u32 = 0
+    pub branch_margin: u32 = 0
+    /// Synthetic prefix already materialized in KV before a measured sample.
+    /// This is measurement metadata and never participates in a plan key.
+    pub prior_tokens: u32 = 0
+    pub state_bytes: u64 = 0
+}
+
+/// A custom backend only needs a function name and a list of resources.
+/// Keep buffer effects explicit for both dependency analysis and live charts.
+pub fn DecodeBinding.buffer(idx: u64, mode: DecodeAccess, offset: u64, size: u64) -> DecodeBinding {
+    DecodeBinding { slot: idx, access: mode, byte_offset: offset, byte_count: size }
+}
+
+pub fn DecodeBinding.vector(key: str, width: u32, source: u32) -> DecodeBinding {
+    DecodeBinding { storage: .Vector, matrix: key.clone(), rows: 1, cols: width, source }
+}
+
+pub fn DecodeBinding.matrix(key: str, n: u32, k: u32, source: u32) -> DecodeBinding {
+    DecodeBinding { storage: .Affine, matrix: key.clone(), rows: n, cols: k, source }
+}
+
+pub fn DecodeBinding.dense(key: str, n: u32, k: u32, source: u32) -> DecodeBinding {
+    DecodeBinding { storage: .Dense, matrix: key.clone(), rows: n, cols: k, source }
+}
+
+priv fn dec_dep(mut edges: Vec<u64>, idx: u64) {
+    if idx == std.u64.MAX { return }
+    for e in edges { if e == idx { return } }
+    edges.push(idx)
+}
+
+// Disjoint half-open ranges of the most recent writes and readers since
+// the most recent write. A split view can have several real producers.
+@derive(Copy)
+priv struct DecodeRange {
+    lo: u64
+    hi: u64
+    op: u64
+}
+
+priv struct DecodeHistory {
+    written: Vec<DecodeRange> = []
+    readers: Vec<DecodeRange> = []
+}
+
+priv fn dec_read(h: DecodeHistory, lo:u64, hi:u64, mut edges:Vec<u64>) -> bool {
+    let covered:u64 = 0
+    for v in h.written {
+        let a=std.num.max(v.lo,lo)
+        let b=std.num.min(v.hi,hi)
+        if a>=b { continue }
+        covered+=b-a
+        dec_dep(mut edges,v.op)
+    }
+    covered==hi-lo
+}
+
+// Retain the portions on either side of a write. A dispatch may bind the
+// same storage more than once, so never introduce an edge to itself.
+priv fn dec_clobber(
+    mut ranges:Vec<DecodeRange>, v:DecodeRange, mut order:Vec<u64>,
+) {
+    let len=ranges.len()
+    let used:u64=0
+    for i in 0..len {
+        let old=ranges[i]
+        if old.lo>=v.hi || v.lo>=old.hi {
+            ranges[used]=old
+            used+=1
+            continue
+        }
+        if old.op!=v.op { dec_dep(mut order,old.op) }
+        if old.lo<v.lo {
+            ranges[used]=DecodeRange {lo:old.lo,hi:v.lo,op:old.op}
+            used+=1
+            if old.hi>v.hi {
+                // Split readers may overlap several other readers. Append the
+                // new right pieces beyond the original traversal range.
+                ranges.push(DecodeRange {lo:v.hi,hi:old.hi,op:old.op})
+            }
+        } else if old.hi>v.hi {
+            ranges[used]=DecodeRange {lo:v.hi,hi:old.hi,op:old.op}
+            used+=1
+        }
+    }
+    for i in len..ranges.len() {
+        let extra=ranges[i]
+        ranges[used]=extra
+        used+=1
+    }
+    ranges.truncate(used)
+}
+
+/// Verify the physical schedule and derive true data dependencies separately
+/// from scratch reuse. Disjoint writes may initialize a slot in either order.
+/// A read that crosses even one uninitialized byte is rejected. All reads of
+/// a dispatch see the state before that dispatch's writes.
+pub fn DecodeProgram.verify(mut plan: DecodeProgram) fails { GraphError } {
+    if plan.name.is_empty() || plan.slots.is_empty() || plan.rows == 0 || plan.ops.is_empty() {
+        fail graph_err("decode", "empty decode program or batch")
+    }
+    plan.state_bytes = 0
+    plan.scratch_bytes = 0
+    let history: Vec<DecodeHistory> = []
+    for s in plan.slots {
+        if s.bytes == 0 || s.bytes > 0x2000000000 {
+            fail graph_err("decode", "empty or oversized allocation '${s.label}'")
+        }
+        if s.external { plan.state_bytes += s.bytes } else { plan.scratch_bytes += s.bytes }
+        let h=DecodeHistory {}
+        if s.external { h.written.push(DecodeRange {lo:0, hi:s.bytes, op:std.u64.MAX}) }
+        history.push(move h)
+    }
+    for i in 0..plan.ops.len() {
+        let op = plan.ops[i]
+        if op.kernel.is_empty() || op.stage.is_empty() || op.groups_x == 0 || op.groups_y == 0 ||
+           op.threads == 0 || op.threads > 1024 || op.threads % 32 != 0 || op.constants.len() > 1024 {
+            fail graph_err("decode", "bad dispatch at $i '${op.kernel}'")
+        }
+        let bindings: u64 = 0
+        let deps: Vec<u64> = []
+        for arg in op.inputs {
+            bindings += arg.field().metal_count()
+            if !(arg.storage is .Buffer) {
+                if arg.matrix.is_empty() || arg.rows == 0 || arg.cols == 0 || arg.planes == 0 || arg.source > 1 || !(arg.access is .Read) {
+                    fail graph_err("decode", "bad parameter '${arg.matrix}' at $i")
+                }
+                if arg.planes > 1 && !(arg.storage is .Dense) { fail graph_err("decode","planes require dense storage at $i") }
+                if arg.parent_rows != 0 || arg.first_row != 0 {
+                    if !(arg.storage is .Affine) || arg.first_row > arg.parent_rows ||
+                        arg.rows > arg.parent_rows - arg.first_row {
+                        fail graph_err("decode","weight view exceeds the matrix at $i")
+                    }
+                }
+                continue
+            }
+            if arg.slot >= plan.slots.len() {
+                fail graph_err("decode", "unknown allocation ${arg.slot} at $i")
+            }
+            let s = plan.slots[arg.slot]
+            if !arg.matrix.is_empty() || arg.byte_offset % 4 != 0 || arg.byte_offset > s.bytes ||
+               arg.byte_count == 0 || arg.byte_count > s.bytes - arg.byte_offset {
+                fail graph_err("decode", "view outside '${s.label}' at $i '${op.stage}'")
+            }
+            let end = arg.byte_offset + arg.byte_count
+            if !(arg.access is .Write) {
+                if !dec_read(history[arg.slot],arg.byte_offset,end,mut deps) {
+                    fail graph_err("decode", "uninitialized read of '${s.label}' at $i '${op.stage}'")
+                }
+
+            }
+        }
+        if bindings > 7 || (bindings == 7 && !op.constants.is_empty()) {
+            fail graph_err("decode", "kernel arguments collide with control slot 7 at $i")
+        }
+        let order:Vec<u64> = []
+        for arg in op.inputs {
+            if !(arg.storage is .Buffer) { continue }
+            let v=DecodeRange {lo:arg.byte_offset,hi:arg.byte_offset+arg.byte_count,op:i}
+            if arg.access is .Read {
+                history[arg.slot].readers.push(v)
+            } else {
+                dec_clobber(mut history[arg.slot].written,v,mut order)
+                dec_clobber(mut history[arg.slot].readers,v,mut order)
+                history[arg.slot].written.push(v)
+            }
+        }
+        plan.ops[i].dependencies = move deps
+        plan.ops[i].order_after.clear()
+        for from in order {
+            if !plan.ops[i].dependencies.contains(from) { plan.ops[i].order_after.push(from) }
+        }
+    }
+}

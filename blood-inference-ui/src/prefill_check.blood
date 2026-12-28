@@ -1,0 +1,120 @@
+namespace blood_inference_ui
+
+/// The synthetic latency study checks only its first prediction. A separate
+/// opt-in continuation check compares exact IDs, including hidden reasoning,
+/// without attaching private text, IDs or generated answers to exported data.
+@derive(Copy,Eq)
+pub struct ContinuationCheck {
+    pub revision:u64=0
+    pub prompt:u64=0
+    pub common:u64=0
+    pub left:u64=0
+    pub right:u64=0
+    pub complete:bool=false
+}
+
+pub fn ContinuationCheck.equal(c:ContinuationCheck) -> bool {
+    c.common>0 && c.common==c.left && c.left==c.right
+}
+
+pub fn check_ids(a:[i32],b:[i32],prompt:u64,revision:u64,complete:bool) -> ContinuationCheck {
+    let n=std.num.min(a.len(),b.len())
+    let common=0u64
+    while common<n && a[common]==b[common] {common+=1}
+    ContinuationCheck {prompt,revision,common,left:a.len(),right:b.len(),complete}
+}
+
+pub fn start_output_check(mut s:Lab) {
+    let p=s.study
+    if !p.matches(s) {return}
+    if s.prompt.trim().is_empty() {
+        s.issue="Enter a prompt in Playground to compare the generated IDs."
+        return
+    }
+    for n in p.lengths {
+        if !prefill_median(p,n).ready || !prefill_median(p,n,true).ready {
+            s.issue="Finish a valid paired test first."
+            return
+        }
+    }
+    s.start(.CheckOutput {
+        text:s.prompt.clone(),effort:s.effort.clone(),revision:s.prompt_revision
+        pair:p.pair,gated:p.fused_gate,tiled:p.attention is .Prefill
+    },.CheckingOutput,"Checking up to 64 predictions")
+}
+
+/// Run exactly the same greedy target, effort, formatting and budget twice.
+/// DFlash and any alternate verifier shapes are deliberately excluded. The
+/// worker restores its original options on all exits, including cancellation.
+priv fn work_check_output(
+    mut session:blood_model.GlimmerSession,mut tok:blood_metal_graph.InferenceTokenizer,
+    prompt:str,effort:str,revision:u64,pair:PrefillPair,gated:bool,tiled:bool,
+    results:std.sync.Channel<Notice>,stop:std.sync.Atomic<bool>,
+) needs { std.sys.Clock, blood_metal_rt.MetalSys } fails {blood_model.ModelError} {
+    let saved_gate=session.options.fuse_mlp
+    let saved_tiles=session.options.tile_prefill
+    defer {
+        session.set_prefill(saved_gate,saved_tiles)
+        tok.forget_prompt()
+    }
+    if pair is .Single || (pair is .Activation && !session.can_fuse_prefill()) ||
+       (pair is .Attention && (session.options.tile_target || session.options.tile_draft ||
+                               !session.options.tensor_ops || session.options.strict_verify)) {
+        fail blood_model.model_err("Reload the same graph settings as the measured pair.")
+    }
+    let cfg=blood_inference.DecodeSettings {width:0,effort:effort.clone(),reuse_prefix:false,limit:64}
+    let count=blood_inference.inference_prompt_count(tok,prompt,cfg)?
+    let cap=session.options.capacity.to_u64()
+    if count>=cap { fail blood_model.model_err("Leave at least one output position before comparing the prompt.") }
+    cfg.limit=std.num.min(64u64,cap-count)
+    let base:Vec<i32>=[]
+    let stopped=false
+    for other in [false,true] {
+        session.set_prefill(if other {pair.gate(gated)} else {gated},
+                            if other && pair is .Attention {!tiled} else {tiled})
+        let run=blood_inference.generation_begin(mut session,mut tok,prompt,cfg)?
+        while !run.done {
+            if stop.load(.Acquire) {
+                let _=results.send(.Cancelled)
+                return
+            }
+            let _=run.step(mut session,tok)?
+        }
+        if run.output_ids.is_empty() || run.stats.prompt!=count || run.stats.prefilled!=count ||
+           run.stats.reused!=0 || run.stats.tokenizer_hits!=0 {
+            fail blood_model.model_err("Output check needs two complete fresh prefixes")
+        }
+        if other {
+            let check=check_ids(base,run.output_ids,count,revision,stopped && run.stats.stopped)
+            let _=results.send(.ComparedOutput {check})
+        } else {
+            base=run.output_ids.clone()
+            stopped=run.stats.stopped
+        }
+    }
+}
+
+priv fn output_comparison(s:Lab,mut v:ui.View<Action>) {
+    let p=s.study
+    if s.busy is .CheckingOutput {
+        word(mut v,"generating","Comparing two fresh continuations from Playground…",12.5,SUB)
+        return
+    }
+    if p.check is .Some(c) {
+        let which=if c.revision==s.prompt_revision {"Playground"} else {"Earlier prompt"}
+        let n=c.common
+        if c.equal() {
+            let end=if c.complete {"through the stop ID"} else {"up to the output limit"}
+            word(mut v,"same","$which   ·   ${c.prompt} input   ·   $n matching IDs $end",12.5,MINT)
+        } else {
+            word(mut v,"different","$which   ·   ${c.prompt} input   ·   First difference at output ID ${n+1}   ·   A ${c.left}  /  B ${c.right} IDs",12.5,ACCENT)
+        }
+    } else if p.matches(s) {
+        if s.prompt.trim().is_empty() {
+            faint(mut v,"guide","Enter a prompt in Playground to compare up to 64 generated IDs.")
+        } else {
+            faint(mut v,"guide","Check output runs the Playground prompt twice, up to 64 greedy IDs per schedule.")
+        }
+    }
+    if p.drift {word(mut v,"changed","A continuation differed in this study. Use the reference path for repeatable results.",12.0,ACCENT)}
+}

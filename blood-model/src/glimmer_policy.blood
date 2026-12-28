@@ -1,0 +1,107 @@
+namespace blood_model
+
+/// Online choice of verification width. The estimates are local to one decode
+/// stream, so a well-constrained prefix does not lock the next prompt to 16.
+pub struct GlimmerPolicy {
+    pub limit: u32 = 16
+    /// The M5 target and assistant both execute one M=16 tile at widths
+    /// 4..16. A short graph saves little bandwidth on that schedule.
+    pub one_tile: bool = false
+    pub branching: bool = false
+    pub solo_budget: u32 = 0
+    pub trials: u32 = 0
+    pub last: u32 = 4
+    pub misses: u32 = 0
+    // Initial probabilities favor the short, lower-cost graph. Decay old
+    // observations as the completion changes from planning to formatted output.
+    pub matches: f64 = 3.0
+    pub rejects: f64 = 2.0
+    pub narrow_ns: f64 = 0.0
+    pub wide_ns: f64 = 0.0
+}
+
+pub fn GlimmerPolicy.observe(mut policy: GlimmerPolicy, width: u32, kept: u32, gpu_ns: u64) {
+    if width<2 || width>16 || kept>=width || gpu_ns==0 { return }
+    policy.last=width
+    policy.trials+=1
+    // Only the first mismatch is observable. Entries after it belong to an
+    // unverified suffix. Treating the suffix as rejected biases short blocks.
+    policy.matches=0.82*policy.matches+kept.to_f64()
+    policy.rejects=0.82*policy.rejects+if kept+1<width { 1.0 } else { 0.0 }
+    policy.misses=if kept==0 { policy.misses+1 } else { 0 }
+    // One unproductive round still provides information. Only try target
+    // decode after several consecutive misses, then probe for recovery.
+    if policy.one_tile && policy.misses>=3 {
+        policy.solo_budget=if policy.misses>=5 { 4 } else { 2 }
+    }
+    let ns=gpu_ns.to_f64()
+    if width==4 {
+        policy.narrow_ns=if policy.narrow_ns==0.0 { ns } else { 0.8*policy.narrow_ns+0.2*ns }
+    } else if width==16 {
+        policy.wide_ns=if policy.wide_ns==0.0 { ns } else { 0.8*policy.wide_ns+0.2*ns }
+    }
+}
+
+/// Return 1 for target decode or a legal verification width. Reuse two warm
+/// batch shapes whenever possible. The last partial round never overdraws the
+/// requested budget or runs more than the configured limit.
+pub fn GlimmerPolicy.choose(p: GlimmerPolicy, remaining: u64) -> u32 {
+    let max_width=std.num.min(p.limit,16u32)
+    if remaining<2 || max_width<2 { return 1 }
+    let cap=if remaining<max_width.to_u64() { remaining.to_u32() } else { max_width }
+    if p.one_tile && p.solo_budget>0 { return 1 }
+    if cap<=4 { return cap }
+    if p.one_tile && p.trials<2 { return cap }
+    if p.trials<2 { return 4 }
+    if p.misses>=3 && (!p.one_tile || p.narrow_ns==0.0) { return 4 }
+    // On short M5 contexts the M=16 fragment pass streams every weight
+    // even for four rows. In that regime the extra K/V work costs less
+    // than splitting a run of accepted proposals. Check the measured
+    // widths again after every miss streak in case attention takes over.
+    if p.one_tile && (p.narrow_ns==0.0 || p.wide_ns<=1.12*p.narrow_ns) {
+        if p.misses>=3 && p.trials%8==0 { return 4 }
+        return cap
+    }
+    let prob=p.matches/(p.matches+p.rejects)
+    // Expected tokens = 1 + Pr(k>=1) + ... + Pr(k>=B-1). Extend the
+    // observed short-prefix survival curve and amortize the GPU time.
+    let expected: f64=1.0
+    let survival: f64=1.0
+    let base: f64=0.0
+    for j in 1..cap {
+        survival*=prob
+        expected+=survival
+        if j==3 { base=expected }
+    }
+    let ratio=if p.narrow_ns>0.0 && p.wide_ns>0.0 {
+        std.num.clamp(p.wide_ns/p.narrow_ns,1.01,2.4)
+    } else if p.one_tile { 1.06 } else { 1.64 }
+    // A small switching cost avoids recompilation when the estimated gain is
+    // close to measurement noise. Avoid a fresh irregular graph at the tail.
+    let cutoff=if p.one_tile { ratio*(if p.last>4 { 0.985 } else { 1.03 }) }
+        else if p.last>4 { ratio*0.94 } else { ratio*1.08 }
+    if p.one_tile && cap<max_width {
+        // A tail with a high acceptance rate typically saves several full
+        // passes at the price of one short-lived graph with the same PSOs.
+        if expected>base*1.07 { return cap }
+    }
+    if expected>base*cutoff && cap==max_width { return cap }
+    4
+}
+
+/// A fork occupies rows that a predictable continuation could otherwise
+/// accept. Use recent *verified* matches per observed rejection, never the
+/// number of draft rows attempted. Keep two shapes hot to limit graph churn.
+/// The thresholds have hysteresis so borderline estimates do not flip the
+/// verifier on each round. A change never touches already committed KV.
+pub fn GlimmerPolicy.use_branch(mut p:GlimmerPolicy, width:u32) -> bool {
+    if !p.one_tile || width!=16 { return false }
+    if p.trials==0 { p.branching=true }
+    else if p.matches>5.0*p.rejects { p.branching=false }
+    else if p.matches<3.5*p.rejects { p.branching=true }
+    p.branching
+}
+
+pub fn GlimmerPolicy.solo(mut p:GlimmerPolicy) {
+    if p.solo_budget>0 { p.solo_budget-=1 }
+}

@@ -1,0 +1,529 @@
+namespace blood_metal_graph
+
+/// The M5 long-context sweep favors 256 rows. Smaller requests use
+/// only their live rows. The caller may set a lower scratch ceiling.
+pub const GLIMMER_PROMPT_TILE:u32=256
+
+/// Text backend profile. The device-independent plan includes SIMD width and
+/// matrix tile choices so the same graph can be inspected without opening a GPU.
+pub struct GlimmerOptions {
+    pub capacity: u32 = 8192
+    pub tile: u32 = GLIMMER_PROMPT_TILE
+    pub tensor_ops: bool = true
+    /// Disable for a controlled comparison with the original single-split
+    /// tensor or scalar fallback schedule. No storage-format change is needed.
+    pub tuned_fragments: bool = true
+    /// Also reuse BF16 scale/offset pairs on narrow Q4 groups. Q3 and Q4/256 use the tuned path by default.
+    pub reuse_scales: bool = false
+    /// M5 grouped attention uses a different floating-point reduction order.
+    /// Keep target and proposal choices independent for parity experiments.
+    /// Cooperative target attention during prompt ingestion only. The
+    /// verifier and draft keep their independent accumulation policies.
+    pub tile_prefill:bool = false
+    pub tile_target: bool = false
+    pub tile_draft: bool = false
+    /// Used only to choose an implementation. Exact masking uses GL_CONTROL.
+    pub prior_hint: u32 = 0
+    /// Use the single-row reduction order for every verified projection.
+    /// Useful for exact greedy regression tests on numerically close logits.
+    pub strict_verify: bool = false
+    /// A zero budget keeps linear speculation. A positive budget splits
+    /// a full 16-row tile when two early conditional scores are close.
+    pub branch_rows:u32=0
+    pub branch_margin:u32=GLIMMER_BRANCH_MARGIN
+    /// Read the checkpoint into an anonymous shared Metal buffer at open.
+    pub stage_weights:bool=false
+    pub capture: bool = false
+    /// Combine eligible gate/up fragments and the BF16 activation map.
+    pub fuse_mlp:bool = false
+    pub attention_threads: u64 = 128
+    pub mv_threads: u64 = 128
+    pub tensor_threads: u64 = 64
+}
+
+pub const GLIMMER_WIDTH: u32 = 6656
+pub const GLIMMER_FFN: u32 = 19968
+pub const GLIMMER_VOCAB: u32 = 202048
+pub const GLIMMER_LAYERS: u32 = 52
+pub const GLIMMER_WINDOW: u32 = 2048
+pub const GLIMMER_MAX_BLOCK: u32 = 16
+
+/// Logical slot numbers are shared by target and assistant programs.
+pub const GL_IDS: u64 = 0
+pub const GL_RESIDUAL: u64 = 1
+pub const GL_INPUT: u64 = 2
+pub const GL_QKV: u64 = 3
+pub const GL_ATTN: u64 = 4
+pub const GL_BRANCH: u64 = 5
+pub const GL_MLP: u64 = 6
+pub const GL_SILU: u64 = 7
+pub const GL_LOGITS: u64 = 8
+pub const GL_PARTIAL: u64 = 9
+pub const GL_TOKENS: u64 = 10
+pub const GL_TAPS: u64 = 11
+pub const GL_KV: u64 = 12
+pub const GL_CONTROL: u64 = 13
+pub const GL_DRAFT_KV: u64 = 14
+pub const GL_DRAFT_DYNAMIC: u64 = 15
+pub const GL_DRAFT_RANK: u64 = 16
+pub const GL_DRAFT_LISTS: u64 = 17
+pub const GL_DRAFT_TOP: u64 = 18
+
+pub fn GlimmerOptions.use_target_tile(opt:GlimmerOptions,rows:u32,verify:bool) -> bool {
+    (opt.tile_target || (!verify && opt.tile_prefill)) && opt.use_attention_tile(rows)
+}
+
+/// Measured crossover for 128-dimensional Glimmer heads. The fragment
+/// schedule needs 16 live query rows. For small prefixes the SIMD pair
+/// kernel saves the four-group reduction and the scratch exchange.
+pub fn GlimmerOptions.use_attention_tile(opt:GlimmerOptions,rows:u32) -> bool {
+    if (!opt.tile_prefill && !opt.tile_target && !opt.tile_draft) || !opt.tensor_ops || !opt.tuned_fragments ||
+       opt.strict_verify || opt.attention_threads!=128 { return false }
+    if rows>=64 { return true }
+    if rows>=32 { return opt.prior_hint>=96 }
+    if rows>=12 { return opt.prior_hint>=192 }
+    rows>=8 && opt.prior_hint>=1024
+}
+
+pub fn GlimmerOptions.window_slots(opts: GlimmerOptions) -> u32 {
+    // The active window still spans 2,048 keys. Keep extra *physical*
+    // positions in both rings so an ordinary answer and a rejected draft
+    // can be rewound without overwriting the start of the prompt window.
+    let extra=if opts.capture && opts.tile<512 {512u32} else {opts.tile}
+    let keep = GLIMMER_WINDOW + extra
+    if opts.capacity < keep { opts.capacity } else { keep }
+}
+
+pub fn GlimmerOptions.branch_enabled(opt:GlimmerOptions,rows:u32) -> bool {
+    opt.branch_rows>0 && rows==GLIMMER_MAX_BLOCK && opt.capture
+}
+
+/// Change only speculative graph parameters between synchronous requests.
+/// Callers can switch a resident checkpoint without invalidating target KV.
+pub fn GlimmerOptions.configure_branch(mut opt:GlimmerOptions,rows:u32,margin:u32) fails { GraphError } {
+    let next=opt.clone()
+    next.branch_rows=rows
+    next.branch_margin=margin
+    gd_validate_options(next,1)?
+    opt.branch_rows=rows
+    opt.branch_margin=margin
+}
+
+// Full-tile M5 verifier. Nine primary positions, up to five on the
+// first alternate and two on the second. With no early close pair the
+// kernel automatically extends the main path to all sixteen positions.
+pub const GLIMMER_BRANCH_ROWS:u32=7
+pub const GLIMMER_BRANCH_MARGIN:u32=1500
+
+// A separate 256-byte-aligned region in the existing token buffer. It
+// survives logit reduction and is local to a single verification dispatch.
+// The first four words describe the fork. The selector additionally exposes
+// primary-path diagnostics at offsets 4..48 to the verifier. Every reader
+// declares the same range so lifetime analysis also covers the score rows.
+pub const GL_FORK_BYTES:u64=256
+priv fn gd_fork_info(mode:DecodeAccess) -> DecodeBinding {
+    DecodeBinding.buffer(GL_TOKENS,mode,256,GL_FORK_BYTES)
+}
+
+priv fn gd_slot(name: str, bytes: u64, external: bool) -> DecodeSlot {
+    DecodeSlot { label: name.clone(), bytes, external }
+}
+
+priv fn gd_allocations(options: GlimmerOptions) -> Vec<DecodeSlot> {
+    let m = options.tile.to_u64()
+    let cap = options.capacity.to_u64()
+    let window = options.window_slots().to_u64()
+    let logits_rows: u64 = if options.tile < 16 { m } else { 16 }
+    [
+        gd_slot("Token IDs", (cap+16)*4, true),
+        gd_slot("Residual", m*6656*2, false),
+        gd_slot("Normalized input", m*6656*2, false),
+        gd_slot("Query, key, value, gate", m*8704*2, false),
+        gd_slot("Gated heads", m*4096*2, false),
+        gd_slot("Output projection", m*6656*2, false),
+        gd_slot("Gate and up", m*39936*2, false),
+        gd_slot("SwiGLU", m*19968*2, false),
+        gd_slot("Logits", logits_rows*202048*2, false),
+        gd_slot("Block maxima", logits_rows*198*8, false),
+        gd_slot("Tokens and scores", 4096, true),
+        gd_slot("DFlash target features", if options.capture { m*6656*5*2 } else { 16 }, true),
+        gd_slot("Hybrid KV", (13*cap+39*window)*1024, true),
+        gd_slot("Position and limits", 256, true),
+        gd_slot("Assistant KV", if options.capture { 5*4096*window } else { 16 }, true),
+        gd_slot("Dynamic convolution", if options.capture { 16*1664*2 } else { 16 }, false),
+        gd_slot("Codebook features", if options.capture { 16*256*2 } else { 16 }, false),
+        gd_slot("Local top 16", if options.capture { 16*395*16*8 } else { 16 }, false),
+        gd_slot("Global top 16", if options.capture { 16*16*8 } else { 16 }, false),
+    ]
+}
+
+/// Physical cache storage. Both local rings have a short reserve for
+/// speculative writes. Only the 13 global layers grow past that reserve.
+pub fn GlimmerOptions.kv_storage(opt:GlimmerOptions) -> u64 {
+    let slots=gd_allocations(opt)
+    slots[GL_KV].bytes+slots[GL_DRAFT_KV].bytes
+}
+
+priv fn gd_ref(slot: u64, effect: DecodeAccess, bytes: u64) -> DecodeBinding {
+    DecodeBinding.buffer(slot,effect,0,bytes)
+}
+
+priv fn gd_r(slot: u64, bytes: u64) -> DecodeBinding { gd_ref(slot,.Read,bytes) }
+priv fn gd_w(slot: u64, bytes: u64) -> DecodeBinding { gd_ref(slot,.Write,bytes) }
+priv fn gd_rw(slot: u64, bytes: u64) -> DecodeBinding { gd_ref(slot,.ReadWrite,bytes) }
+
+priv fn gd_project(
+    mut plan: DecodeProgram, opt: GlimmerOptions, layer: i32, stage: str,
+    key: str, n: u32, k: u32, rows: u32, input: u64, output: u64,
+    row_offset: u32, source: u32,
+) {
+    let tg = opt.mv_threads
+    let bm: u32 = 1
+    let bn: u64 = 2
+    let kernel = "blood_mv4_2"
+    if rows >= 5 && opt.tensor_ops {
+        bm = 16
+        bn = 32
+        tg = opt.tensor_threads
+        kernel = "blood_tensor4_32"
+    } else if rows > 8 {
+        bm = 16
+        bn = 1
+        kernel = "blood_mv4_m16"
+    } else if rows > 4 {
+        bm = 8
+        kernel = "blood_mv4_m8"
+    } else if rows > 1 {
+        bm = 4
+        kernel = "blood_mv4_m4"
+    }
+    let step_n = bn * (tg/32)
+    plan.dispatch(layer,stage,kernel,[
+        DecodeBinding.matrix(key,n,k,source),
+        DecodeBinding.buffer(input,.Read,row_offset.to_u64()*k.to_u64()*2,rows.to_u64()*k.to_u64()*2),
+        gd_w(output,rows.to_u64()*n.to_u64()*2)
+    ],[k,n,rows,0,0], (n.to_u64()+step_n-1)/step_n, ((rows+bm-1)/bm).to_u64(),tg)
+}
+
+priv fn gd_norm(mut plan: DecodeProgram, layer: i32, kind: u32, post: str, pre: str, tap: u32, norm_kernel:str) {
+    let size=plan.rows.to_u64()*6656*2
+    let add = kind == 1 || kind == 2
+    let branch = if add { gd_r(GL_BRANCH,size) } else { gd_r(GL_RESIDUAL,size) }
+    let after = if add { DecodeBinding.vector(post,6656,0) } else { gd_r(GL_RESIDUAL,size) }
+    let copy = if tap < 5 { gd_w(GL_TAPS,size*5) } else { gd_r(GL_TAPS,16) }
+    let mode: DecodeAccess = if add { .ReadWrite } else { .Read }
+    plan.dispatch( layer, if add { "Residual + RMS" } else { "Input RMS" }, norm_kernel, [
+        gd_ref(GL_RESIDUAL,mode,size), move branch, move after, DecodeBinding.vector(pre,6656,0),
+        gd_w(GL_INPUT,size), move copy
+    ],[kind,tap],plan.rows.to_u64(),1,256)
+}
+
+priv fn gd_validate_options(opts: GlimmerOptions, rows: u32) fails { GraphError } {
+    if rows == 0 || rows > opts.tile || opts.tile < 16 || opts.tile > 1024 ||
+       opts.capacity < opts.tile || opts.capacity > 1048576 {
+        fail graph_err("glimmer_shape", "expected 0 < rows <= tile <= context <= 1048576 and tile in 16..1024")
+    }
+    if opts.branch_rows>8 || opts.branch_margin>64000 || (opts.branch_rows>0 &&
+        (!opts.capture || opts.strict_verify || !opts.tuned_fragments || opts.tile_target)) {
+        fail graph_err("glimmer_branch","branch verification requires capture, tuned paired attention, 1..8 extra rows and a margin in 0..64000")
+    }
+    for tg in [opts.mv_threads,opts.tensor_threads,opts.attention_threads] {
+        if tg == 0 || tg % 32 != 0 || tg > 256 { fail graph_err("glimmer_tile", "invalid SIMD group size $tg") }
+    }
+}
+
+/// Construct the 52-layer text graph for prefill, decode or speculative verify.
+/// Prefill only needs the last logit row. Verify must project every candidate,
+/// including the anchor, to produce the correct bonus or correction token.
+pub fn glimmer_target_program(opt: GlimmerOptions, rows: u32, verify: bool) -> DecodeProgram fails { GraphError } {
+    // A separate verify invocation has no draft metadata. It always
+    // consumes a linear prefix, even in a session supporting two paths.
+    gd_target_program(opt,rows,verify,false,false)?
+}
+
+/// The last useful result of a nonterminal prompt tile is the final
+/// layer's KV append. All five DFlash taps have been written by layer 49.
+pub fn glimmer_ingest_program(opt:GlimmerOptions,rows:u32) -> DecodeProgram fails { GraphError } {
+    gd_target_program(opt,rows,false,false,true)?
+}
+
+priv fn gd_target_program(opt:GlimmerOptions,rows:u32,verify:bool,with_layout:bool,ingest:bool) -> DecodeProgram fails { GraphError } {
+    gd_validate_options(opt, rows)?
+    if verify && rows > GLIMMER_MAX_BLOCK {
+        fail graph_err("glimmer_verify", "DFlash-2 supports at most 16 tokens in a verification batch")
+    }
+    let projection=opt.clone()
+    if verify && opt.strict_verify { projection.tensor_ops=false }
+    let m=rows.to_u64()
+    let hidden = m*6656*2
+    let scores = if verify { rows } else { 1u32 }
+    let plan = DecodeProgram {
+        name: if ingest { "Glimmer ingest" } else if verify { "Glimmer verify" } else if rows == 1 { "Glimmer decode" } else { "Glimmer prefill" }
+        rows
+        tiled_attention: opt.use_target_tile(rows,verify)
+        fusion_requested:opt.fuse_mlp
+        context: opt.capacity
+        slots: gd_allocations(opt)
+    }
+    plan.dispatch(-1,"Token embedding + RMS","glimmer_embed",[
+        DecodeBinding.matrix("embed_tokens",202048,6656,0),gd_r(GL_IDS,plan.slots[GL_IDS].bytes),
+        gd_w(GL_RESIDUAL,hidden)
+    ],[0,0,0],m,1,256)
+    let norm_kernel=if opt.tuned_fragments && !opt.strict_verify { "glimmer_norm" } else { "glimmer_norm_reference" }
+    let streaming=opt.tuned_fragments && !opt.strict_verify
+    let branch=with_layout && verify && opt.branch_enabled(rows)
+    let paired=streaming && rows>1
+    // Four queries per KV stream amortize reads on M5. Keep the same
+    // four reduction stripes and the short-prompt/verification schedules.
+    let grouped=streaming && !verify && rows>=32 && opt.attention_threads==128
+    // The prompt-only schedule uses two SIMD groups per KV head when
+    // there are enough query rows to fill the machine. The assistant
+    // and verification keep their own stripe order and scratch contract.
+    let compact_tile=plan.tiled_attention && !verify && rows>=64
+    let attention=if !streaming { "glimmer_attention" }
+        else if compact_tile { "glimmer_attention_ingest" }
+        else if plan.tiled_attention { "glimmer_attention_tile" }
+        else if grouped { "glimmer_attention_prompt" }
+        else if paired { "glimmer_attention_pair" } else { "glimmer_attention_vec" }
+    if branch {plan.branch_rows=opt.branch_rows;plan.branch_margin=opt.branch_margin}
+    gd_norm(mut plan,-1,0,"","layers.0.input_layernorm.weight",5,norm_kernel)
+    let cache: u64 = 0
+    for i in 0..52 {
+        let layer = i.to_i32()
+        let root = "layers.$i"
+        let attn = "$root.self_attn"
+        let local = (i+1)%4 != 0
+        let capacity = if local { opt.window_slots() } else { opt.capacity }
+        let kv_len = capacity.to_u64()*1024
+        let local_flag: u32 = if local { 1 } else { 0 }
+        gd_project(mut plan,projection,layer,"QKV + gate","$attn.qkvg_proj",8704,6656,rows,GL_INPUT,GL_QKV,0,0)
+        if branch {
+            plan.dispatch(layer,"Fork positions + QK RMS + KV","glimmer_qk_branch",[
+                gd_rw(GL_QKV,m*8704*2),DecodeBinding.buffer(GL_KV,.Write,cache,kv_len),gd_fork_info(.Read)
+            ],[capacity,local_flag],17,m,64)
+            plan.dispatch(layer,if local { "Fork window attention" } else { "Fork global attention" },"glimmer_attention_branch",[
+                gd_r(GL_QKV,m*8704*2),DecodeBinding.buffer(GL_KV,.Read,cache,kv_len),gd_w(GL_ATTN,m*4096*2),gd_fork_info(.Read)
+            ],[capacity,local_flag],16,m,opt.attention_threads)
+        } else {
+            plan.dispatch(layer,if local { "QK RMS + RoPE + KV" } else { "QK RMS + KV" },"glimmer_qk",[
+                gd_rw(GL_QKV,m*8704*2), DecodeBinding.buffer(GL_KV,.Write,cache,kv_len)
+            ],[capacity,local_flag],17,m,64)
+            if ingest && i==51 {
+                cache+=kv_len
+                break
+            }
+            plan.dispatch(layer,if local { "Window attention" } else { "Global attention" },attention,[
+                gd_r(GL_QKV,m*8704*2), DecodeBinding.buffer(GL_KV,.Read,cache,kv_len),gd_w(GL_ATTN,m*4096*2)
+            ],[capacity,local_flag],if plan.tiled_attention {2} else if grouped {8} else if paired {16} else {32},m,if compact_tile {64} else {opt.attention_threads})
+        }
+        cache += kv_len
+        gd_project(mut plan,projection,layer,"Output projection","$attn.o_proj",6656,4096,rows,GL_ATTN,GL_BRANCH,0,0)
+        gd_norm(mut plan,layer,1,"$root.post_attention_layernorm.weight","$root.pre_feedforward_layernorm.weight",5,norm_kernel)
+        gd_project(mut plan,projection,layer,"Gate + up","$root.mlp.gate_up_proj",39936,6656,rows,GL_INPUT,GL_MLP,0,0)
+        plan.dispatch(layer,"SwiGLU","glimmer_swiglu",[gd_r(GL_MLP,m*39936*2),gd_w(GL_SILU,m*19968*2)],[],39,m,128)
+        gd_project(mut plan,projection,layer,"Down projection","$root.mlp.down_proj",6656,19968,rows,GL_SILU,GL_BRANCH,0,0)
+        let tap: u32 = if opt.capture && i >= 1 && (i-1)%12 == 0 { ((i-1)/12).to_u32() } else { 5 }
+        let last = i == 51
+        let next = if last { "norm.weight" } else { "layers.${i+1}.input_layernorm.weight" }
+        gd_norm(mut plan,layer,if last { 2 } else { 1 },"$root.post_feedforward_layernorm.weight",next,tap,norm_kernel)
+    }
+    if cache != plan.slots[GL_KV].bytes { fail graph_err("glimmer", "inconsistent hybrid KV capacity") }
+    if !ingest {
+        gd_project(mut plan,projection,52,"Vocabulary projection","lm_head",202048,6656,scores,GL_INPUT,GL_LOGITS,rows-scores,0)
+        let s=scores.to_u64()
+        plan.dispatch(52,"Logit reduction","glimmer_partial_max",
+            [gd_r(GL_LOGITS,s*202048*2),gd_w(GL_PARTIAL,s*198*8)],[202048],198,s,256)
+        plan.dispatch(52,"Greedy sampling","glimmer_token",
+            [gd_r(GL_PARTIAL,s*198*8),gd_w(GL_TOKENS,128)],[202048],s,1,256)
+    }
+    plan.verify()?
+    plan.check_glimmer_kernels()?
+    plan
+}
+
+/// Specialize a packed projection after resolving its checkpoint layout.
+/// Each fragment holds 16 rows. A partial projection uses *all* SIMD groups
+/// of a threadgroup for one 32-column tile and partitions the input dimension.
+/// A vector projection assigns a whole 16-column tile to each SIMD group.
+pub fn DecodeOp.bind_fragment(mut op:DecodeOp,opt:GlimmerOptions,full_k:bool=false) fails { GraphError } {
+    if op.constants.len()!=5 || op.inputs.len()!=3 || !(op.inputs[0].storage is .Affine) ||
+       (op.constants[4]!=4 && op.constants[4]!=3) || op.inputs[0].first_row%16!=0 || op.constants[0]%64!=0 ||
+       op.constants[1]%32!=0 || op.constants[1]==0 || op.constants[2]==0 {
+        fail graph_err("decode_kernel","bad fragment shape for '${op.stage}'")
+    }
+    // Q3 uses a lane-interleaved 16×64 strip and has no row-major path.
+    let bits=op.constants[4]
+    let q3=bits==3
+    let rows=op.constants[2].to_u64()
+    let n=op.constants[1].to_u64()
+    let k=op.constants[0].to_u64()
+    let tg=if opt.tensor_ops {opt.tensor_threads} else {opt.mv_threads}
+    if tg==0 || tg>256 || tg%32!=0 { fail graph_err("decode_kernel","bad fragment threadgroup") }
+    op.kernel=if opt.tensor_ops { "blood_fragment${bits}_32" } else { "blood_fragment4_mv" }
+    op.threads=tg
+    op.groups_x=(n+tg-1)/tg
+    op.groups_y=if opt.tensor_ops { (rows+15)/16 } else { rows }
+    if !opt.tuned_fragments && (opt.tensor_ops || !q3) { return }
+    // Greedy target and verifier must use the same reduction even at M=1.
+    // A one-row SIMD dot product can differ by a BF16 rounding step from
+    // its tensor equivalent, flipping the greedy ID around near-tied logits.
+    if !opt.tensor_ops || (opt.strict_verify && op.inputs[0].source==0 && rows<=16) {
+        op.kernel="blood_fragment${bits}_vec"
+        op.threads=if n<16384 {64} else {128}
+        op.groups_x=(n+op.threads/2-1)/(op.threads/2)
+        op.groups_y=rows
+        return
+    }
+    // Prefill can reuse a decoded weight tile for two 16-row input fragments.
+    // Gate/up has enough independent output columns to reuse a whole
+    // 32-row tile at 17 rows. Keep the narrower split-K reductions on all
+    // other matrices through 32 rows and on every verification tile.
+    let early_gate=rows>16 && n==39936 && k==6656 && op.constants[3]>=64
+    if (rows>32 || early_gate) && op.inputs[0].source==0 {
+        // The Apple tensor pipeline has enough independent 32-column
+        // tiles to cover load latency, including a short last tile.
+        // A smaller stored group requires a fresh affine pair. Leave
+        // that fallback intact for both the plain and gated dispatches.
+        let size=op.constants[3].to_u64()
+        if size>=64 && size<=256 && size%64==0 && k%size==0 {
+            op.kernel="blood_prefill${bits}_stream_32"
+            op.threads=64
+            op.groups_x=(n+63)/64
+            op.groups_y=(rows+31)/32
+            return
+        }
+        let narrow=n==8704
+        op.kernel=if narrow { "blood_prefill${bits}_16" } else { "blood_prefill${bits}_32" }
+        op.threads=if narrow {32} else if n>=16384 {128} else {64}
+        let width=(if narrow {16u64} else {32})*(op.threads/32)
+        op.groups_x=(n+width-1)/width
+        op.groups_y=(rows+31)/32
+        return
+    }
+
+
+    let group=op.constants[3].to_u64()
+    if rows<=32 && group>=64 && group<=256 && k%group==0 &&
+       op.inputs[0].source==0 && !opt.strict_verify {
+        // One 16×64 Q3 strip spans four consecutive K slices. All four
+        // use the same BF16 affine pair, even with a 64-element group.
+        // G256 additionally decodes all four stripes from a single
+        // affine load. Keep the narrow Q4 policy independently tunable.
+        if (q3 || group==256 || opt.reuse_scales) && n==39936 && k==6656 && group%64==0 && !opt.fuse_mlp {
+            op.kernel="blood_fragment${bits}_stream"
+            if !q3 {
+                op.threads=128
+                op.groups_x=n/128
+            }
+            return
+        }
+        // Keep the established four/eight-way reduction. Changing the
+        // partition count can flip near-ties even with BF16 outputs.
+        if !full_k && !q3 && group==256 && k%256==0 {
+            if opt.reuse_scales && n==6656 && k==4096 {
+                op.kernel="blood_fragment4_out256"
+                op.threads=256
+                op.groups_x=n/32
+                return
+            }
+            if n==6656 && k==19968 {
+                op.kernel="blood_fragment4_quad256"
+                op.threads=128
+                op.groups_x=n/32
+                return
+            }
+        }
+    }
+
+    // Wide projections already saturate streaming bandwidth at one partition.
+    // The smaller attention and down projections otherwise expose too few
+    // independent tiles, especially for batches of at most sixteen rows.
+    // A short suffix of a wide prompt reuses the 16-row tensor tile
+    // above. It follows the same 16-column K order as the wide graph,
+    // including at M=1. Split-K stays enabled for actual decode rows.
+    if !full_k && n<=8704 && n>=4096 && rows<=32 && k%128==0 {
+        let parts:u64=if k<=4096 { 8 } else { 4 }
+        op.kernel="blood_fragment${bits}_k$parts"
+        op.threads=parts*32
+        op.groups_x=n/32
+        op.groups_y=(rows+15)/16
+    }
+}
+
+/// Q3 layout v2 changes only the code plane. Its thread and accumulator
+/// shapes match v1 exactly. Keep distinct names in exports so a loader that
+/// picks an unsupported projection fails during plan resolution.
+pub fn DecodeOp.use_lane_triples(mut op:DecodeOp) fails {GraphError} {
+    if op.constants.len()!=5 || op.constants[4]!=3 || op.constants[0]%64!=0 || op.inputs.len()!=3 {
+        fail graph_err("decode_kernel","expected a resolved Q3 fragment")
+    }
+    op.kernel=match op.kernel {
+        "blood_fragment3_stream"=>"blood_fragment3_lanes_stream"
+        "blood_fragment3_vec"=>"blood_fragment3_lanes_vec"
+        "blood_fragment3_32"=>"blood_fragment3_lanes_32"
+        "blood_fragment3_k4"=>"blood_fragment3_lanes_k4"
+        "blood_fragment3_k8"=>"blood_fragment3_lanes_k8"
+        "blood_prefill3_16"=>"blood_prefill3_lanes_16"
+        "blood_prefill3_32"=>"blood_prefill3_lanes_32"
+        "blood_prefill3_stream_32"=>"blood_prefill3_lanes_stream_32"
+        _=>fail graph_err("decode_kernel","unrecognized Q3 schedule '${op.kernel}'")
+    }
+}
+
+/// Fold a resolved, private Gate + up value into its only consumer. This
+/// pass runs after layout selection. The shader computes two 16-column
+/// fragments and uses their original BF16 epilogue before writing one tile.
+/// Rebuild both producer edges and scratch hazards after renumbering ops.
+pub fn DecodeProgram.fuse_glimmer_mlp(mut p:DecodeProgram) -> u64 fails { GraphError } {
+    p.verify()?
+    p.check_glimmer_kernels()?
+    let uses=Vec.filled(p.ops.len(),0u32)
+    for op in p.ops {
+        for j in op.dependencies { uses[j]+=1 }
+    }
+    let sequence:Vec<DecodeOp> = []
+    let skip=false
+    let fused:u64=0
+    for i in 0..p.ops.len() {
+        if skip { skip=false; continue }
+        let op=p.ops[i]
+        // Both layouts materialize the same two halves in the same scratch view.
+        let tiled=op.kernel=="blood_fragment4_32" || op.kernel=="blood_fragment3_32" ||
+                  op.kernel=="blood_fragment4_stream" || op.kernel=="blood_fragment3_stream" ||
+                  op.kernel=="blood_fragment3_lanes_32" || op.kernel=="blood_fragment3_lanes_stream"
+        let wide=op.kernel=="blood_prefill4_32" || op.kernel=="blood_prefill3_32" ||
+                 op.kernel=="blood_prefill4_stream_32" || op.kernel=="blood_prefill3_stream_32" ||
+                 op.kernel=="blood_prefill3_lanes_stream_32" || op.kernel=="blood_prefill3_lanes_32"
+        if (tiled || wide) && i+1<p.ops.len() && uses[i]==1 && op.inputs[0].source==0 &&
+           op.constants[1]==39936 && op.constants[0]==6656 && op.inputs[0].first_row==0 {
+            let act=p.ops[i+1]
+            let scratch=op.inputs[2]
+            let m=op.constants[2].to_u64()
+            if act.kernel=="glimmer_swiglu" && act.layer==op.layer && act.dependencies==[i] &&
+               !p.slots[scratch.slot].external && scratch.slot==act.inputs[0].slot &&
+               scratch.byte_offset==act.inputs[0].byte_offset && scratch.byte_count==act.inputs[0].byte_count &&
+               act.inputs[1].byte_count==m*19968*2 && act.inputs[1].slot!=scratch.slot &&
+               act.groups_x==39 && act.groups_y==m {
+                let bits=op.constants[4]
+                let typed=if op.kernel.contains("_lanes_") { "3_lanes" } else { "$bits" }
+                let next=op.clone()
+                // The group check is independent of the input kernel. Some
+                // 16-row Q4 gates still arrive on the generic schedule.
+                let grouped=op.constants[3]>=64 && op.constants[3]%64==0
+                let width=if wide {32u32} else {16u32}
+                next.kernel=if grouped { "blood_swiglu${typed}_stream_$width" } else { "blood_swiglu${typed}_$width" }
+                next.stage="Gate + up + SwiGLU"
+                next.inputs[2]=act.inputs[1].clone()
+                sequence.push(move next)
+                skip=true
+                fused+=1
+                continue
+            }
+        }
+        sequence.push(op.clone())
+    }
+    p.ops=move sequence
+    p.verify()?
+    p.check_glimmer_kernels()?
+    fused
+}

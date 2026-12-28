@@ -1,0 +1,67 @@
+namespace blood_model
+
+/// Text-only model output. Keep the header separate from the UTF-8 fragment
+/// buffer. Until a complete, recognized public recipient arrives, emit nothing.
+pub struct GlimmerStream {
+    pub visible: bool = false
+    pub answering: bool = false
+    pub finished: bool = false
+    pub answer_tokens: u64 = 0
+    priv header: bool = true
+    priv fields: Vec<i32> = []
+    priv pending: Vec<u8> = []
+}
+
+pub const GLIMMER_START: i32 = 200022
+pub const GLIMMER_MESSAGE: i32 = 200023
+pub const GLIMMER_EOM: i32 = 200007
+pub const GLIMMER_EOT: i32 = 200008
+pub const GLIMMER_EOS: i32 = 200001
+
+pub fn glimmer_stop(id: i32) -> bool { id == GLIMMER_EOT || id == GLIMMER_EOS }
+
+pub fn GlimmerStream.push<T:blood_metal_graph.TokenText>(mut s: GlimmerStream, tok: T, id: i32) -> str {
+    if s.finished { return "" }
+    if id==GLIMMER_START || id==GLIMMER_EOM || glimmer_stop(id) {
+        let end=if s.visible { blood_metal_graph.finish_token_stream(mut s.pending) } else { "" }
+        s.fields.clear()
+        s.header=true
+        s.visible=false
+        s.answering=false
+        s.finished=glimmer_stop(id)
+        return end
+    }
+    if s.header {
+        if id==GLIMMER_MESSAGE {
+            let recipient=tok.text_for(s.fields,false).trim()
+            s.answering=recipient=="to=user" || recipient=="assistant to=user"
+            s.visible=s.answering || recipient=="to=commentary" || recipient=="assistant to=commentary"
+            s.header=false
+            s.fields.clear()
+            return if s.visible && s.answer_tokens>0 { "\n\n" } else { "" }
+        }
+        // Never allow an unclosed recipient header to grow without bound.
+        if s.fields.len()<32 { s.fields.push(id) }
+        return ""
+    }
+    if !s.visible { return "" }
+    s.answer_tokens+=1
+    tok.text_chunk(id,mut s.pending,true)
+}
+
+/// Truncated generations may end inside a UTF-8 code point. Never emit partial
+/// bytes into the native text system.
+pub fn GlimmerStream.finish(mut s: GlimmerStream) -> str {
+    s.finished=true
+    blood_metal_graph.finish_token_stream(mut s.pending)
+}
+
+pub fn glimmer_visible_text(tok: blood_metal_graph.Tokenizer, ids: [i32]) -> str {
+    let s=GlimmerStream {}
+    let out=std.text.Builder.new()
+    for id in ids { out.push_str(s.push(tok,id)) }
+    out.push_str(s.finish())
+    std.text.Builder.finish(move out)
+}
+
+pub fn GlimmerStream.new() -> GlimmerStream { GlimmerStream {} }

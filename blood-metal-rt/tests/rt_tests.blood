@@ -2665,6 +2665,15 @@ test "v04_mmap_ro_and_buffer_helpers" {
         let read_back = mbuf.read_bytes(0, logical_len)?
         assert read_back == payload
 
+        // Eager loading must preserve the same safety and file length
+        // on a partial final page and return an independent snapshot.
+        let (copy,bytes_on_disk)=Buffer.from_staged_ro(dev,file_path)?
+        defer { Buffer.release(move copy) }
+        assert bytes_on_disk==123 && copy.length()==mbuf.length()
+        assert copy.read_bytes(0,bytes_on_disk)?==payload
+        expect_metal_err(try copy.fill_zero(0,4),"staged read-only fill")
+        assert copy.read_bytes(0,bytes_on_disk)?==payload
+
         // Alias on Device.
         let (mbuf2, logical_len2) = dev.mmap_buffer_ro(file_path)?
         assert logical_len2 == 123
@@ -2765,6 +2774,8 @@ kernel void copy_u8(device const uchar *in [[buffer(0)]],
         let empty_path = tmp.join("empty.bin")?
         let empty_bytes: Vec<u8> = []
         std.sys.Fs.write(empty_path, empty_bytes)?
+        expect_mmap_err(try Buffer.from_staged_ro(dev,empty_path),"stage empty file")
+        expect_mmap_err(try Buffer.from_staged_ro(dev,tmp.path()),"stage directory")
         expect_mmap_err(try Buffer.from_mmap_ro(dev, empty_path), "mmap empty file")
         expect_mmap_err(try Buffer.from_mmap_ro(dev, tmp.path()), "mmap directory")
         let missing_path = tmp.join("does_not_exist.bin")?

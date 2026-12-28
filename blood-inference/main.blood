@@ -1,0 +1,512 @@
+namespace blood_inference
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$line\n")?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn tokenize(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 2 {
+        say("usage: blood-inference tokenize MODEL_DIR TEXT_FILE [REPEATS] [--ids]")
+        return 2
+    }
+    let reps = if args.len() >= 3 {
+        try { std.num.parse_u64(args[2])? } catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+    } else { 1 }
+    if reps < 1 || reps > 100000 { say("invalid repetition count"); return 2 }
+    let text = try { std.sys.Fs.read_text(args[1])? } catch {
+        std.sys.IoError { .. } => { say("cannot read ${args[1]}"); return 2 }
+        std.Malformed { .. } => { say("input must be UTF-8"); return 2 }
+    }
+    let timer = std.time.Timer.start()
+    let tok = try { blood_model.load_inference_tokenizer(args[0])? } catch {
+        e => { say(e.message); return 1 }
+    }
+    let load_ns = timer.elapsed_ns()
+    let ids = tok.encode(text, false, false)
+    let count = ids.len()
+    let begin = std.time.Timer.start()
+    for _ in 0..reps {
+        ids = tok.encode(text, false, false)
+        if ids.len() != count { say("unstable token count"); return 1 }
+    }
+    let encode_ns = begin.elapsed_ns()
+    let decode_timer = std.time.Timer.start()
+    let decoded = ""
+    for _ in 0..reps { decoded = tok.decode(ids, false) }
+    let decode_ns = decode_timer.elapsed_ns()
+    say("{\"load_ns\":$load_ns,\"bytes\":${text.len()},\"count\":$count,\"repeat\":$reps,\"encode_ns\":$encode_ns,\"decode_ns\":$decode_ns,\"roundtrip\":${decoded == text}}")
+    if args.len() > 3 && args[3] == "--ids" { say(std.text.show(ids)) }
+    if decoded == text { 0 } else { 1 }
+}
+
+
+@derive(std.Json)
+pub struct GenerateResult {
+    pub iteration: u64
+    pub arm: str = ""
+    pub trial:u64=0
+    pub fused_gate:bool=false
+    pub prefill_tiled:bool=false
+    pub tile:u32=0
+    pub device: str
+    pub block: u32
+    pub branch_rows:u32=0
+    pub branch_margin:u32=0
+    pub weights: u64
+    pub workspace: u64
+    pub stage_weights: bool = false
+    pub model_load_ns: u64
+    pub tokenizer_ns: u64
+    pub output: str
+    pub stats: GenerationStats
+    pub ids: Vec<i32>
+    pub ingest:Vec<IngestTile> = []
+}
+
+priv fn native_decode(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, blood_metal_rt.MetalSys } {
+    if args.len() < 2 {
+        say("usage: blood-inference generate MODEL_DIR PROMPT [TOKENS] [--raw] [--simd]")
+        return 2
+    }
+    let n = if args.len()>2 {
+        try { std.num.parse_u64(args[2])? } catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+    } else { 64 }
+    if n<1 || n>8192 { say("invalid token limit"); return 2 }
+    let raw=false
+    let tensor=true
+    let draft=""
+    let block: u32=0
+    let trace=false
+    let effort="low"
+    let capacity:u32=8192
+    let tile:u32=0
+    let date=std.time.format_date(std.time.utc(std.time.Timestamp { ns:std.time.wall_ns() }).date)
+    let adaptive=false
+    let strict=false
+    let tuned=true
+    let fuse=false
+    let scales=false
+    let stage=false
+    let tile_prefill=false
+    let tile_target=false
+    let tile_draft=false
+    let branch_rows=0u32
+    let explicit_rows=false
+    let auto_branch=false
+    let branch_margin=blood_metal_graph.GLIMMER_BRANCH_MARGIN
+    let kernel="blood-model/kernels/glimmer.metal"
+    let repeats=1u64
+    let pair=""
+    let prompt_list=false
+    let stream=false
+    let reuse=true
+    let json=false
+    let tile_trace=false
+    let show_ids=false
+    let i: u64=3
+    while i<args.len() {
+        if (args[i]=="--capacity" || args[i]=="--tile") && i+1<args.len() {
+            let value=gi_count(args[i+1])
+            if args[i]=="--capacity" { capacity=value } else { tile=value }
+            if value==0 { say("invalid size for ${args[i]}"); return 2 }
+            i+=2
+            continue
+        }
+        if args[i]=="--prefill-pair" && i+1<args.len() {
+            if !pair.is_empty() || (args[i+1]!="attention" && args[i+1]!="gate") {
+                say("choose one --prefill-pair gate|attention")
+                return 2
+            }
+            pair=args[i+1].clone()
+            i+=2
+            continue
+        }
+        if args[i]=="--repeat" && i+1<args.len() {
+            repeats=gi_count(args[i+1]).to_u64()
+            if repeats<1 || repeats>1000 { say("repeats outside 1..1000"); return 2 }
+            i+=2
+            continue
+        }
+        if args[i]=="--stream" { stream=true; i+=1; continue }
+        if args[i]=="--cold-prefix" { reuse=false; i+=1; continue }
+        if args[i]=="--stage-weights" { stage=true; i+=1; continue }
+        if args[i]=="--json" { json=true; i+=1; continue }
+        if args[i]=="--trace-prefill" { tile_trace=true;json=true;i+=1;continue }
+        if args[i]=="--draft" && i+1<args.len() { draft=args[i+1].clone(); i+=2; continue }
+        if args[i]=="--block" && i+1<args.len() {
+            if args[i+1]=="auto" { adaptive=true; block=16; i+=2; continue }
+            adaptive=false
+            let value=try { std.num.parse_u64(args[i+1])? } catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            if value<2 || value>16 { say("block size must be in 2..16"); return 2 }
+            block=value.to_u32()
+            i+=2
+            continue
+        }
+        if args[i]=="--date" && i+1<args.len() { date=args[i+1].clone(); i+=2; continue }
+        if args[i]=="--effort" && i+1<args.len() { effort=args[i+1].clone(); i+=2; continue }
+        if args[i]=="--prompt-list" { prompt_list=true; json=true; i+=1; continue }
+        if args[i]=="--ids" { show_ids=true; i+=1; continue }
+        if (args[i]=="--branch-rows" || args[i]=="--branch-margin") && i+1<args.len() {
+            let num=try { std.num.parse_u64(args[i+1])? } catch { _ => 999999u64 }
+            if args[i]=="--branch-rows" {
+                if num>8 {say("branch rows must be 0..8");return 2}
+                branch_rows=num.to_u32(); explicit_rows=true
+            } else {
+                if num>64000 {say("branch margin must be 0..64000");return 2}
+                branch_margin=num.to_u32()
+            }
+            i+=2
+            continue
+        }
+        if args[i]=="--adaptive-branch" { auto_branch=true; i+=1; continue }
+        if args[i]=="--tile-attention" { tile_target=true; tile_draft=true; i+=1; continue }
+        if args[i]=="--tile-prefill" { tile_prefill=true; i+=1; continue }
+        if args[i]=="--tile-draft" { tile_draft=true; i+=1; continue }
+        if args[i]=="--ref-attention" { tile_prefill=false; tile_draft=false; tile_target=false; i+=1; continue }
+        if args[i]=="--strict" { strict=true; i+=1; continue }
+        if args[i]=="--kernel" && i+1<args.len() {
+            kernel=args[i+1].clone()
+            i+=2
+            continue
+        }
+        if args[i]=="--reuse-scales" { scales=true; i+=1; continue }
+        if args[i]=="--fuse-mlp" { fuse=true; i+=1; continue }
+        if args[i]=="--base-tiles" { tuned=false; i+=1; continue }
+        if args[i]=="--trace" { trace=true; i+=1; continue }
+        if args[i]=="--raw" { raw=true }
+        else if args[i]=="--simd" { tensor=false }
+        else { say("unknown option ${args[i]}"); return 2 }
+        i+=1
+    }
+    // A draft with no explicit width selects the measured one-tile policy.
+    // An explicit --block 16 remains the linear control in comparisons.
+    if !draft.is_empty() && block==0 {
+        block=16
+        if !auto_branch && !strict && tensor && !tile_target && tuned && !explicit_rows {
+            branch_rows=blood_metal_graph.GLIMMER_BRANCH_ROWS
+        } else { adaptive=true }
+    }
+    if block!=0 && draft.is_empty() { say("block verification needs --draft PACKED_FOLDER"); return 2 }
+    if tile==0 { tile=std.num.min(capacity,blood_metal_graph.GLIMMER_PROMPT_TILE) }
+    if tile<16 || tile>1024 || capacity<tile || capacity>1048576 {
+        say("expected 16 <= tile <= 1024 and tile <= capacity <= 1048576")
+        return 2
+    }
+    if auto_branch && (!adaptive || strict || !tensor || tile_target || !tuned || branch_rows>0) {
+        say("adaptive branching requires a draft, --block auto and paired attention, without --branch-rows or strict mode")
+        return 2
+    }
+    if branch_rows>0 && (block!=16 || strict || tile_target || !tuned) {
+        say("branching requires a draft with --block 16 or auto and the tuned paired target")
+        return 2
+    }
+    let sides=if pair.is_empty() {1u64} else {2u64}
+    if !pair.is_empty() && (!json || reuse || strict || !tuned || !tensor || stream || trace || tile_target || !show_ids || repeats<2 || (pair=="attention" && tile_prefill) || (pair=="gate" && fuse)) {
+        say("paired trials require --json --ids --cold-prefix --repeat N (N >= 2) and the default tuned projection or attention being compared")
+        return 2
+    }
+    if json && (stream || trace) { say("--json requires buffered output without --trace"); return 2 }
+    // Read each prompt once. Run the entire list in order with one
+    // tokenizer, one KV history and one set of recorded Metal graphs.
+    let prompts:Vec<str> = if prompt_list {
+        try {
+            let data=std.sys.Fs.read(args[1])?
+            std.json.decode_bytes<Vec<str>>(data)?
+        } catch { _=>{say("--prompt-list expects a JSON array of strings");return 2} }
+    } else { [args[1].clone()] }
+    if prompts.is_empty() || prompts.len()>1000 || prompts.len()*repeats*sides>1000 {
+        say("expected 1..1000 requests including repeats"); return 2
+    }
+    let timer = std.time.Timer.start()
+    let tok = try { blood_model.load_inference_tokenizer(args[0])? } catch {
+        e => { say(e.message); return 1 }
+    }
+    let tok_load = timer.elapsed_ns()
+    let opts = blood_metal_graph.GlimmerOptions { capacity,tile,stage_weights:stage,tensor_ops: tensor, tuned_fragments:tuned, strict_verify:strict, tile_prefill, tile_draft, tile_target, branch_rows, branch_margin, reuse_scales:scales, fuse_mlp:fuse, capture: block!=0 }
+    let init = std.time.Timer.start()
+    let s = try { blood_model.GlimmerSession.open(args[0],kernel,opts)? } catch {
+        e => { say(e.message); return 1 }
+    }
+    defer { blood_model.GlimmerSession.release(move s) }
+    if block>0 {
+        try { s.attach_assistant(draft)? } catch { e => { say(e.message); return 1 } }
+    }
+    let model_load=init.elapsed_ns()
+    let cfg=DecodeSettings {
+        limit:n
+        width:if adaptive { 1 } else { block }
+        effort:move effort
+        auto_branch,branch_rows,branch_margin
+        date:move date
+        raw
+        reuse_prefix:reuse
+    }
+    let budget=s.recommended_memory()
+    if pair=="gate" && !s.can_fuse_prefill() {
+        say("paired gate measurement requires an M5 fragment checkpoint")
+        return 2
+    }
+    for sequence in 0..(repeats*prompts.len()*sides) {
+        let rep=sequence/sides
+        let trial=rep/prompts.len()
+        // Reverse the A/B order by shape and repetition. Never share
+        // prefixes or change speculative attention between the two arms.
+        let other=sides==2 && (trial+rep%prompts.len()+sequence%2)%2==1
+        if sides==2 {
+            s.set_prefill(fuse || (pair=="gate" && other),tile_prefill || (pair=="attention" && other))
+        }
+        let before=if json { blood_metal_rt.system_conditions() } else { 0u64 }
+        let run=try { generation_begin(mut s,mut tok,prompts[rep%prompts.len()],cfg)? } catch { e => { say(e.message); return 2 } }
+        run.trace=trace
+        let encode_ns=run.stats.encoded_ns
+        if !json { say("device=${s.device_name()} weights=${s.file_bytes} workspace=${s.working_bytes} load_ns=$model_load tokenizer_ns=$tok_load encode_ns=$encode_ns prompt=${run.stats.prompt} iteration=$rep") }
+        let body=std.text.Builder.new()
+        let ingest:Vec<IngestTile> = []
+        while !run.done {
+            let prev=run.stats
+            let delta=try { run.step(mut s,tok)? } catch { e => { say(e.message); return 1 } }
+            if tile_trace && run.stats.prefilled>prev.prefilled {
+                let .Some(part)=run.stats.ingest_since(prev) else {
+                    say("Nonmonotonic prefill counters")
+                    return 1
+                }
+                ingest.push(part)
+            }
+            if !delta.delta.is_empty() {
+                if stream {
+                    try { std.sys.Stdio.write_out(delta.delta)? } catch { std.sys.IoError { .. } => return 1 }
+                }
+                body.push_str(delta.delta)
+            }
+            if trace {
+                let .Some(r)=run.trace_round else { continue }
+                let round=run.stats.rounds-1
+                say("round=$round width=${r.width} primary=${r.primary} fork=${r.fork} diverted=${if r.diverted {1u32} else {0u32}} margin=${r.margin} primary_count=${r.main_kept} first_miss_rank=${r.first_miss_rank} root=${r.first_fork} extra=${r.extra_fork} extra_rank=${r.extra_rank} extra_row=${r.extra_row} winner=${r.winner} gaps=${std.text.show(r.margins)} draft=${std.text.show(r.proposal)} target=${std.text.show(r.predictions)} accepted=${r.accepted} gpu_ns=${r.gpu_ns}")
+            }
+        }
+        let text=std.text.Builder.finish(move body)
+        let stats=run.stats
+        if json { stats.environment(before,blood_metal_rt.system_conditions(),budget) }
+        let rate=if stats.decode_ns==0 { 0 } else { (stats.tokens-1)*1000000000000/stats.decode_ns }
+        if json {
+            let record=GenerateResult {
+                iteration:sequence,trial,arm:if sides==1 {""} else if other {"B"} else {"A"}
+                fused_gate:s.options.fuse_mlp,prefill_tiled:s.options.tile_prefill || s.options.tile_target,tile:s.options.tile
+                device:s.device_name(), block:cfg.width,stage_weights:stage,branch_rows:cfg.branch_rows,branch_margin:cfg.branch_margin
+                weights:s.file_bytes, workspace:s.working_bytes, model_load_ns:model_load
+                tokenizer_ns:tok_load, stats, ingest:move ingest, output:move text, ids:if show_ids { run.output_ids.clone() } else { [] }
+            }
+            say(std.json.encode(record))
+        } else {
+            if stream { say("") }
+            say("first_ns=${stats.first_ns} gpu_prefill_ns=${stats.gpu_prefill_ns} decode_ns=${stats.decode_ns} gpu_decode_ns=${stats.gpu_decode_ns} count=${stats.tokens} tps_x1000=$rate block=$block auto=$adaptive strict=$strict accepted=${stats.accepted} proposed=${stats.proposed} rounds=${stats.rounds} path_rounds=${stats.path_rounds} forks=${stats.forks} diversions=${stats.diversions} alternate_matches=${stats.alternate_matches} reused=${stats.reused} tokenizer_hits=${stats.tokenizer_hits} peak_device=${stats.peak_device_bytes} visible_ns=${stats.visible_ns} graph_hits=${stats.plan_hits} graph_builds=${stats.plan_builds} graph_evictions=${stats.plan_evictions}")
+            if show_ids || trace { say(std.text.show(run.output_ids)) }
+            if !stream { say(text) }
+        }
+    }
+    0
+}
+
+priv fn gi_count(text: str) -> u32 {
+    let n=try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if n>1048576 { 0 } else { n.to_u32() }
+}
+
+priv fn inspect_decode(args:[str], measured:bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, blood_metal_rt.MetalSys } {
+    let first:u64=if measured { 1 } else { 0 }
+    let argc=args.len()
+    let prior:u32=0
+    let opt=blood_metal_graph.GlimmerOptions {}
+    let margin_set=false
+    let ingest=false
+    let kernel="blood-model/kernels/glimmer.metal"
+    let custom_kernel=false
+    while argc>first+1 {
+        let flag=args[argc-1]
+        if flag=="--tile-attention" { opt.tile_target=true; opt.tile_draft=true }
+        else if flag=="--tile-prefill" { opt.tile_prefill=true }
+        else if flag=="--tile-draft" { opt.tile_draft=true }
+        else if flag=="--reuse-scales" { opt.reuse_scales=true }
+        else if flag=="--fuse-mlp" { opt.fuse_mlp=true }
+        else if flag=="--strict" { opt.strict_verify=true }
+        else if flag=="--base-tiles" { opt.tuned_fragments=false }
+        else if flag=="--simd" { opt.tensor_ops=false; opt.tuned_fragments=false }
+        else if flag=="--ingest" { ingest=true }
+        else if flag=="--capture-taps" {opt.capture=true}
+        else if measured && flag=="--stage-weights" { opt.stage_weights=true }
+        else {
+            let key=args[argc-2]
+            if measured && key=="--kernel" {
+                if custom_kernel || flag.is_empty() {say("choose one Metal library or shader file");return 2}
+                kernel=flag.clone()
+                custom_kernel=true
+                argc-=2
+                continue
+            }
+            if key!="--prefix" && key!="--branch-rows" && key!="--branch-margin" { break }
+            let number=gi_count(flag)
+            if number==0 && flag!="0" { say("expected an integer argument to $key");return 2 }
+            if key=="--prefix" {
+                prior=number
+            } else if key=="--branch-rows" {
+                if number<1 || number>8 { say("branch rows must be in 1..8");return 2 }
+                opt.branch_rows=number
+            } else {
+                if number>64000 {say("branch margin must be 0..64000");return 2}
+                opt.branch_margin=number
+                margin_set=true
+            }
+            argc-=1
+        }
+        argc-=1
+    }
+    if argc<first+1 || argc>first+3 {
+        say("usage: graph ROWS [BLOCK] | profile MODEL_DIR ROWS [BLOCK DRAFT_DIR] [--prefix TOKENS]")
+        return 2
+    }
+    let rows=gi_count(args[first])
+    let block=if argc>first+1 { gi_count(args[first+1]) } else { 0u32 }
+    if rows==0 || rows>1024 || block==1 || block>16 ||
+       (argc>first+1 && block==0) || (!measured && argc>2) ||
+       (measured && block>0 && argc!=4) {
+        say("expected 1..1024 prefill rows and optional verification block 2..16")
+        return 2
+    }
+    if prior+rows+block>1048576 {say("prefix, input and block exceed context limit");return 2}
+    if ingest && block!=0 {say("--ingest only accepts an unverified prompt tile");return 2}
+    if opt.branch_rows>0 && block!=16 {say("branch graphs require block 16");return 2}
+    if opt.branch_rows==0 && margin_set {say("branch margin requires branch rows");return 2}
+    opt.capture=opt.capture || block>0
+    opt.tile=std.num.max(blood_metal_graph.GLIMMER_PROMPT_TILE,rows)
+    opt.capacity=std.num.max(8192u32,prior+rows+block)
+    opt.prior_hint=prior
+    if measured {
+        let s=try { blood_model.GlimmerSession.open(args[0],kernel,opt)? } catch {
+            e => { say(e.message); return 1 }
+        }
+        defer { blood_model.GlimmerSession.release(move s) }
+        if block>0 {
+            try { s.attach_assistant(args[3])? } catch { e => { say(e.message); return 1 } }
+        }
+        let measured_plan=try { s.sample_at(rows,block,prior,ingest)? } catch { e => { say(e.message); return 1 } }
+        let report=try { measured_plan.json()? } catch { e => { say(e.message); return 1 } }
+        say(report)
+    } else {
+        let report=try {
+            let program=if ingest { blood_metal_graph.glimmer_ingest_program(opt,rows)? }
+                else if block==0 { blood_metal_graph.glimmer_target_program(opt,rows,false)? }
+                else { blood_metal_graph.glimmer_dflash_program(opt,rows,block,true)? }
+            program.for_sample(prior).to_json([],0,0)?
+        } catch { e => { say(e.message); return 1 } }
+        say(report)
+    }
+    0
+}
+
+priv fn compile_tokenizer(folder:str) -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
+    let location=std.path.join(folder,"tokenizer.json")
+    let cache=std.path.join(folder,"tokenizer.btk")
+    let src=try { std.sys.Fs.read(location)? } catch { _=>{ say("cannot read $location");return 1 } }
+    let timer=std.time.Timer.start()
+    let packed=try { blood_metal_graph.compile_tokenizer_cache(src)? } catch { e=>{ say(e.message);return 1 } }
+    let size=packed.len()
+    let compiled=timer.elapsed_ns()
+    let _=try { blood_metal_graph.load_tokenizer_cache(packed,src)? } catch { e=>{ say(e.message);return 1 } }
+    let verified=timer.elapsed_ns()-compiled
+    try { std.sys.Fs.write_atomic(cache,packed)? } catch { _=>{ say("cannot write $cache");return 1 } }
+    say("source_bytes=${src.len()} packed_bytes=$size compile_ns=$compiled verify_ns=$verified")
+    0
+}
+
+priv fn audit_dispatches(args:[str]) -> u8 needs { std.sys.Stdio,std.sys.Fs,blood_metal_rt.MetalSys } {
+    if args.len()>1 { say("usage: blood-inference audit-kernels [KERNEL_FILE]"); return 2 }
+    let src=if args.is_empty() { "blood-model/kernels/glimmer.metal" } else { args[0] }
+    let report=try { blood_model.audit_glimmer_kernels(src)? } catch {
+        e=>{say(e.message);return 1}
+    }
+    say(std.json.encode(report))
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if !args.is_empty() && (args[0]=="graph" || args[0]=="profile") {
+        return provide { blood_metal_rt.MetalSys } { inspect_decode(args[1..],args[0]=="profile") }
+    }
+    if !args.is_empty() && args[0]=="audit-kernels" {
+        return provide { blood_metal_rt.MetalSys } { audit_dispatches(args[1..]) }
+    }
+    if args.len()==1 && args[0]=="kernels" {
+        let specs=blood_metal_graph.glimmer_decode_kernels()
+        say(std.json.encode(specs))
+        return 0
+    }
+    if args.len()==2 && args[0]=="compile-tokenizer" { return compile_tokenizer(args[1]) }
+    if !args.is_empty() && args[0]=="check-edits" { return check_edits(args[1..]) }
+    if !args.is_empty() && args[0]=="check-stream" { return check_stream(args[1..]) }
+    if !args.is_empty() && args[0] == "tokenize" { return tokenize(args[1..]) }
+    if !args.is_empty() && args[0] == "generate" {
+        return provide { blood_metal_rt.MetalSys } { native_decode(args[1..]) }
+    }
+    if args.len() > 1 && args[0] == "microbench" {
+        let path = if args.len() > 2 { args[2] } else { "blood-model/kernels/glimmer.metal" }
+        let probes: Vec<blood_model.GlimmerProbe> = []
+        if args.len()>3 && args[3]=="--probe" {
+            let first=if args.len()>5 && args[4]=="--shape" { 6u64 } else { 4u64 }
+            let projection=if first==6 { args[5].clone() } else { "gate" }
+            if args.len()==first || (args.len()-first)%5!=0 { say("--probe requires NAME ROWS TILE_N TILE_M THREADS"); return 2 }
+            let at=first
+            while at<args.len() {
+                probes.push(blood_model.GlimmerProbe {
+                    name:args[at].clone(),projection:projection.clone(),rows:gi_count(args[at+1]),tile_n:gi_count(args[at+2])
+                    tile_m:gi_count(args[at+3]),threads:gi_count(args[at+4])
+                })
+                at+=5
+            }
+        } else if args.len()>4 || (args.len()==4 && args[3]!="--tile") {
+            say("expected --tile or --probe")
+            return 2
+        }
+        let result = try { provide { blood_metal_rt.MetalSys } { blood_model.glimmer_microbench(args[1], path,args.len()>3 && args[3]=="--tile",probes)? } } catch {
+            e => { say(e.message); return 1 }
+        }
+        say(result)
+        return 0
+    }
+    say("blood-inference 0.1.0")
+    say("  generate MODEL_DIR PROMPT [TOKENS] [--draft DRAFT_DIR --block auto|2..16]")
+    say("    [--effort low|medium|high] [--repeat N] [--json] [--ids] [--strict] [--simd] [--base-tiles] [--kernel .metal|.metallib] [--reuse-scales] [--fuse-mlp] [--tile-prefill|--tile-draft|--tile-attention|--ref-attention]")
+    say("    [--trace-prefill]   Include fresh tile positions and GPU times in the JSON result.")
+    say("    [--prompt-list]   Read PROMPT as a JSON file of strings in one resident session. Emits one JSON result per line.")
+    say("    [--prefill-pair gate|attention] combines with --json --ids --cold-prefix --repeat N for paired trials")
+    say("    [--capacity N] [--tile 16..1024, default 256] [--cold-prefix] [--stage-weights] [--stream] [--raw] [--trace]")
+    say("    A draft alone enables M5 Fork on compatible targets. Use --block 16 for linear.")
+    say("    [--branch-rows 0..8 | --adaptive-branch] [--branch-margin 0..64000]    Fork margin in thousandths")
+    say("  graph ROWS [BLOCK]                 Print the logical graph without a GPU")
+    say("  profile MODEL_DIR ROWS [BLOCK DRAFT_DIR] [--stage-weights]    Profile actual Metal dispatches")
+    say("    profile accepts [--kernel .metal|.metallib] [--stage-weights]")
+    say("    graph and profile accept [--ingest] [--capture-taps] [--prefix N] [--branch-rows N --branch-margin N] [--tile-prefill|--tile-draft|--tile-attention]")
+    say("      [--strict] [--simd] [--base-tiles] [--reuse-scales] [--fuse-mlp]")
+    say("  kernels                   Print accepted kernel signatures")
+    say("  audit-kernels [KERNEL_FILE]    Check the registered signatures with Metal reflection")
+    say("  microbench MODEL_DIR [KERNEL_PATH] [--tile | --probe [--shape gate|down|qkv|out] NAME ROWS TILE_N TILE_M THREADS …]")
+    say("  compile-tokenizer MODEL_DIR")
+    say("    [--prompt-list] treats PROMPT as a JSON file of input strings. Outputs one JSON line per generation.")
+    say("  check-edits MODEL_DIR FIXTURES.json     Check cold and edited prompt encodings")
+    say("  tokenize MODEL_DIR TEXT_FILE [REPEATS] [--ids]")
+    if args.is_empty() || args[0] == "--help" { 0 } else { 2 }
+}

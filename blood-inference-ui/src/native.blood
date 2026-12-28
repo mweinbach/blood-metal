@@ -1,0 +1,194 @@
+namespace blood_inference_ui
+
+pub extern service Desktop {
+    fn choose_folder(mut out:[u8]) -> u64 = "bi_choose_folder";
+    fn save_path(filename:[u8], mut out:[u8]) -> u64 = "bi_save_path";
+    fn begin_conversion(project:[u8], mut out:[u8]) -> u64 = "bi_begin_conversion";
+    fn measure_packs(project:[u8],primary:[u8],draft:[u8],library:[u8],mut out:[u8]) -> u64 = "bi_measure_packs";
+    fn poll_conversion(mut out:[u8]) -> u64 = "bi_poll_conversion";
+    fn stop_conversion() = "bi_stop_conversion";
+    fn main_window() -> u64 = "bi_main_window";
+    fn resources(mut out:[u8]) -> u64 = "bi_resources";
+    fn copy_text(text:[u8]) -> i32 = "bi_copy_text";
+    fn edit_prompt(text:[u8], mut out:[u8]) -> u64 = "bi_edit_prompt";
+}
+
+priv fn choose_folder() -> str needs { Desktop } {
+    let path:[u8;4096]=[0;4096]
+    let n=Desktop.choose_folder(mut path)
+    std.text.from_utf8_lossy(path[0..n])
+}
+
+priv fn choose_save(filename:str) -> str needs { Desktop } {
+    let path:[u8;4096]=[0;4096]
+    let n=Desktop.save_path(filename,mut path)
+    std.text.from_utf8_lossy(path[0..n])
+}
+
+priv fn bundled(mut s:Lab) needs { Desktop,std.sys.Fs } {
+    let path:[u8;4096]=[0;4096]
+    let n=Desktop.resources(mut path)
+    if n==0 { return }
+    let res=std.text.from_utf8_lossy(path[0..n])
+    s.kernel="$res/glimmer.metal"
+    let built="$res/glimmer.metallib"
+    let _=try {
+        let check=std.sys.Fs.stat(built)?
+        if check.kind is .File && check.len>0 { s.kernel=built.clone() }
+        true
+    } catch { _ => false }
+    let root=try { std.sys.Fs.read_text("$res/project-path.txt")? } catch { _ => return }
+    s.project=root.clone()
+    s.home="$root/${s.home}"
+    s.folder="$root/${s.folder}"
+    s.assistant="$root/${s.assistant}"
+}
+
+priv fn write_report(mut s:Lab, suggested:str, contents:str) needs { Desktop,std.sys.Fs } {
+    let path=choose_save(suggested)
+    if path.is_empty() { return }
+    try { std.sys.write_text(path,contents)? } catch { _ => { s.issue="Unable to save $path"; return } }
+    s.status="Saved $suggested"
+}
+
+priv fn consume_conversion(mut s:Lab,event:str) needs { std.sys.Fs } {
+    let done=conversion_event(mut s,event)
+    if done {
+        if s.benchmarking {
+            s.pair_mode=true
+            s.show_speed=true
+            scan_models(mut s)
+            if !s.pair_mode { s.issue="The benchmark result does not match both current targets and the assistant." }
+            return
+        }
+        scan_models(mut s)
+        let found=false
+        for m in s.packs {
+            if m.name==s.building {
+                if m.assistant {
+                    s.assistant=m.path.clone(); s.draft=true
+                    if s.width==0 { s.width=1 }
+                } else { s.folder=m.path.clone() }
+                found=true
+                break
+            }
+        }
+        if !found { s.issue="The new folder is missing its verified conversion manifest." }
+    }
+}
+
+priv fn use_desktop(mut s:Lab) needs { Desktop,std.sys.Fs } {
+    let op=s.outside
+    s.outside=.Nothing
+    match op {
+        .Nothing => {}
+        .Rescan => scan_models(mut s)
+        .Benchmark => if s.idle() && !s.loaded {
+            let event:[u8;8192]=[0;8192]
+            let n=Desktop.measure_packs(s.project,s.folder,s.assistant,s.kernel,mut event)
+            if n>0 && n<=8192 { consume_conversion(mut s,std.text.from_utf8_lossy(event[0..n])) }
+        }
+        .BuildModel => if s.idle() && !s.loaded {
+            let event:[u8;8192]=[0;8192]
+            let n=Desktop.begin_conversion(s.project,mut event)
+            if n>0 && n<=8192 { consume_conversion(mut s,std.text.from_utf8_lossy(event[0..n])) }
+        }
+        .CheckBuild => if s.busy is .Converting {
+            let event:[u8;8192]=[0;8192]
+            let n=Desktop.poll_conversion(mut event)
+            if n>0 && n<=8192 { consume_conversion(mut s,std.text.from_utf8_lossy(event[0..n])) }
+        }
+        .StopBuild => if s.busy is .Converting && !s.stopping {
+            s.stopping=true
+            s.status="Stopping"
+            s.build_detail=if s.benchmarking { "Stopping the benchmark worker" } else { "Stopping conversion and releasing temporary storage" }
+            Desktop.stop_conversion()
+        }
+         .ChooseTarget => if s.idle() && !s.loaded {
+            let path=choose_folder()
+            if !path.is_empty() { s.issue=""; s.folder=move path }
+        }
+        .ChooseAssistant => if s.idle() && !s.loaded {
+            let path=choose_folder()
+            if !path.is_empty() {
+                s.issue=""
+                if op is .ChooseTarget { s.folder=move path }
+                else { s.assistant=move path; s.draft=true }
+            }
+        }
+        .CopyOutput => if s.selected<s.runs.len() && !s.runs[s.selected].response.is_empty() {
+            if Desktop.copy_text(s.runs[s.selected].response)==0 { s.issue="Could not copy the response." }
+            else if s.idle() { s.status="Response copied" }
+        }
+        .EditPrompt => {
+            // NSModalResponseCancel returns 0. On acceptance the size is
+            // length + 1 so an intentionally cleared prompt is unambiguous.
+            let scratch:Vec<u8> = Vec.filled(4*1024*1024,0u8)
+            let n=Desktop.edit_prompt(s.prompt,mut scratch)
+            if n>scratch.len()+1 { s.issue="The edited prompt is larger than 4 MiB." }
+            else if n>0 {
+                s.drop_estimate()
+                s.prompt=std.text.from_utf8_lossy(scratch[0..n-1])
+                s.issue=""
+            }
+        }
+        .ExportGraph => if !s.json.is_empty() { write_report(mut s,"blood-graph.json",s.json) }
+        .ExportPrefill => if !s.study.samples.is_empty() {
+            let report=prefill_csv(s.study)
+            write_report(mut s,"blood-prefill.csv",report)
+        }
+        .ExportTiles => if !s.study.samples.is_empty() {
+            let report=prefill_parts_csv(s.study)
+            write_report(mut s,"blood-input-tiles.csv",report)
+        }
+        .ExportRuns => if !s.runs.is_empty() {
+            let report=run_csv(s.runs)
+            write_report(mut s,"blood-runs.csv",report)
+        }
+    }
+}
+
+// Only export a one-level model label. The prefix keeps a local filename
+// from being interpreted as a spreadsheet formula when the CSV is opened.
+priv fn csv_checkpoint(folder:str) -> str {
+    if folder.is_empty() { return "" }
+    let tag=std.text.Builder.new()
+    tag.push_str("\"pack/")
+    let leaf=trim_name(folder)
+    for i in 0..leaf.len() {
+        if leaf.byte(i)=='"' { tag.push_str("\"\"") }
+        else if leaf.byte(i)>=32 { tag.push_byte(leaf.byte(i)) }
+    }
+    tag.push_str("\"")
+    std.text.Builder.finish(move tag)
+}
+
+pub fn prefill_csv(p:PrefillStudy) -> str {
+    let b=std.text.Builder.new()
+    b.push_str("target,assistant,attention,tile,staged,tensor,strict,fused_gate,source,prompt,pass,warmup,reused,tokenizer_hits,encoded_ns,gpu_prefill_ns,first_id_ns,gpu_tps,wall_tps,plan_builds,peak_device_bytes,consistent,thermal_start,thermal_end,low_power_mode,recommended_bytes,arm,first_id_match,capacity\n")
+    for x in p.samples {
+        let t=x.stats
+        let kind=if x.other {p.pair.alternative(p.attention)} else {p.attention}
+        let gate=if x.other {p.pair.gate(p.fused_gate)} else {p.fused_gate}
+        let arm=if x.other {"B"} else {"A"}
+        let source=if p.chat {"playground"} else {"synthetic"}
+        let matched=if p.pair is .Single || !prefill_median(p,x.length).ready || !prefill_median(p,x.length,true).ready { "" } else if prefill_agreement(p,x.length) { "true" } else { "false" }
+        b.push_str("${csv_checkpoint(p.target)},${csv_checkpoint(p.assistant)},${kind.text()},${p.tile},${p.staged},${p.tensor},${p.strict},${gate},$source,${x.length},${x.trial},${x.trial==0},${t.reused},${t.tokenizer_hits},${t.encoded_ns},${t.gpu_prefill_ns},${t.first_ns},${t.gpu_prefill_speed()},${t.prefill_speed()},${t.plan_builds},${t.peak_device_bytes},${x.consistent},${blood_inference.thermal_name(t.thermal_start)},${blood_inference.thermal_name(t.thermal_end)},${t.low_power},${t.recommended_bytes},$arm,$matched,${p.capacity}\n")
+    }
+    std.text.Builder.finish(move b)
+}
+
+/// Export measurements only. Prompts and generated text stay in this window.
+pub fn run_csv(runs:[Run]) -> str {
+    let b=std.text.Builder.new()
+    b.push_str("id,block,limit,effort,prefix_reuse,prompt_tokens,reused_tokens,generated,visible,accepted,proposed,ttft_ns,visible_ns,decode_ns,gpu_decode_ns,decode_tps,total_tps,peak_metal_bytes,completion,target,assistant,tensor,strict,encoded_ns,gpu_prefill_ns,comparison,greedy_ids,graph_hits,graph_builds,graph_evictions,attention_policy,branch_rows,branch_margin,forks,diversions,alternate_matches,alternate_proposals,preloaded,tokenizer_hits,prefilled_tokens,prefill_ns,prefill_tps,gpu_prefill_tps,prefill_chunk,fused_gate,capacity\n")
+    for r in runs {
+        let t=r.stats
+        let k=r.settings
+        let reason=if r.failed { "error" } else if r.cancelled { "cancelled" } else if t.stopped { "eos" } else { "limit" }
+        let parity=if r.parity is .Some(equal) { if equal { "match" } else { "different" } }
+            else if r.comparison>0 && r.index==r.comparison { "baseline" } else { "" }
+        b.push_str("${r.index},${k.width},${k.limit},${k.effort},${k.reuse_prefix},${t.prompt},${t.reused},${t.tokens},${t.visible_tokens},${t.accepted},${t.proposed},${t.first_ns},${t.visible_ns},${t.decode_ns},${t.gpu_decode_ns},${t.decode_speed()},${t.overall_speed()},${t.peak_device_bytes},$reason,${csv_checkpoint(r.folder)},${csv_checkpoint(r.assistant)},${r.tensor},${r.strict},${t.encoded_ns},${t.gpu_prefill_ns},${r.comparison},$parity,${t.plan_hits},${t.plan_builds},${t.plan_evictions},${r.attention.text()},${k.branch_rows},${k.branch_margin},${t.forks},${t.diversions},${t.alternate_matches},${t.alternate_proposals},${r.staged},${t.tokenizer_hits},${t.prefilled},${t.prefill_ns},${t.prefill_speed()},${t.gpu_prefill_speed()},${r.tile_size},${r.fused_gate},${r.capacity}\n")
+    }
+    std.text.Builder.finish(move b)
+}

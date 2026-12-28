@@ -1,0 +1,345 @@
+namespace blood_metal_graph
+
+// Blood tokenizer cache v1, little endian. Only the o200k Split followed by
+// ByteLevel profile can use this path. Keep ordinary JSON parsing authoritative.
+// Never persist an ABI pointer, hash-map slot, platform-dependent hash or prompt.
+priv const BTC_VERSION:u32=1
+priv const BTC_MAX_TOKENS:u64=1048576
+priv const BTC_MAX_PAIRS:u64=4194304
+priv const BTC_MAX_ADDED:u64=65536
+priv const BTC_MAX_PIECE:u64=65536
+pub const TOKENIZER_CACHE_MAX_BYTES:u64=134217728
+
+priv fn btc_error(text:str) -> GraphError { graph_err("tokenizer_cache",text) }
+
+/// Compile an immutable cache using the same parser as the fallback. Requires
+/// exact token IDs and a dense rank table. A model needing any normalization
+/// beyond this explicit profile continues to load from the original source.
+pub fn compile_tokenizer_cache(source:[u8]) -> Vec<u8> fails { GraphError } {
+    let tok=parse_hf_tokenizer_json(source)?
+    if !tok.o200k || !tok.byte_level || !(tok.kind is .Bpe) || !tok.use_pretok_regex ||
+        tok.metaspace || tok.byte_fallback || tok.split_digits_individually || tok.split_isolated ||
+        tok.add_dummy_prefix || tok.prepend_always || tok.strip_leading_space || tok.remove_extra_whitespaces ||
+        !tok.prepend_str.is_empty() || !tok.replace_from.is_empty() || !tok.replace_to.is_empty() ||
+        !tok.end_of_word_suffix.is_empty() || !tok.continuing_subword_prefix.is_empty() ||
+        tok.byte_ids.len()!=256 || tok.merged_ids.len()!=tok.merges.len() {
+        fail btc_error("requires an o200k ByteLevel tokenizer with dense merge ranks and no extra normalization")
+    }
+    let n=tok.vocab.len()
+    let a=tok.added_tokens.len()
+    let ranks=tok.merges.len()
+    if n>BTC_MAX_TOKENS || n<256 || a>BTC_MAX_ADDED || a>n || ranks>BTC_MAX_PAIRS || tok.max_piece_bytes>BTC_MAX_PIECE {
+        fail btc_error("tokenizer exceeds v1 table limits")
+    }
+    let out=std.bytes.Bytes.with_capacity(128+n*12+ranks*12)
+    out.push_str("BTKC")
+    out.push_u32_le(BTC_VERSION)
+    let hash=std.hash.blake3(source)
+    for b in hash { out.push_byte(b) }
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(a.to_u32())
+    out.push_u32_le(ranks.to_u32())
+    let flags:u32=0
+    if tok.ignore_merges { flags|=1 }
+    if tok.byte_level_add_prefix_space { flags|=2 }
+    out.push_u32_le(flags)
+    out.push_u32_le(if tok.unk_id<0 { 0u32 } else { tok.unk_id.to_u32()+1 })
+    for id in 0..n {
+        let piece=tok.vocab[id]
+        if piece.is_empty() || tok.token_to_id.lookup_str(piece)!=.Some(id.to_i32()) {
+            fail btc_error("sparse or duplicate base vocabulary")
+        }
+        out.push_u32_le(piece.len().to_u32())
+        out.push_bytes(piece)
+    }
+    for item in tok.added_tokens {
+        if item.id<0 || item.id.to_u64()>=n || item.content!=tok.vocab[item.id.to_u64()] {
+            fail btc_error("overlapping added token")
+        }
+        let f:u32=0
+        if item.lstrip {f|=1}
+        if item.rstrip {f|=2}
+        if item.single_word {f|=4}
+        if item.normalized {f|=8}
+        if item.special {f|=16}
+        out.push_u32_le(item.id.to_u32())
+        out.push_u32_le(f)
+    }
+    // Serialize in rank order for deterministic builds across map seeds.
+    let pairs:Vec<u64> = []
+    pairs.reserve(ranks)
+    for _ in 0..ranks { pairs.push(0) }
+    let keys=tok.merges.keys_view()
+    for k in keys {
+        let .Some(r)=tok.merges.lookup(k) else { fail btc_error("rank missing") }
+        if r.to_u64()>=ranks { fail btc_error("sparse merge ranks") }
+        pairs[r.to_u64()]=k
+    }
+    for r in 0..ranks {
+        if tok.merged_ids[r]<0 { fail btc_error("missing merge result") }
+        out.push_u64_le(pairs[r])
+        out.push_u32_le(tok.merged_ids[r].to_u32())
+    }
+    if out.len()+32>TOKENIZER_CACHE_MAX_BYTES { fail btc_error("tokenizer cache is too large") }
+    let digest=std.hash.blake3(out)
+    for b in digest { out.push_byte(b) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn btc_word(mut r:std.bytes.Reader) -> u32 fails { GraphError } {
+    let .Some(n)=r.u32_le() else { fail btc_error("truncated integer") }
+    n
+}
+
+pub fn load_tokenizer_cache(data:[u8],source:[u8]) -> Tokenizer fails { GraphError } {
+    btc_read(data,source,false)?
+}
+
+priv fn btc_read(data:[u8],source:[u8],compact:bool) -> Tokenizer fails { GraphError } {
+    if data.len()<92 || data.len()>TOKENIZER_CACHE_MAX_BYTES ||
+       data[0]!='B' || data[1]!='T' || data[2]!='K' || data[3]!='C' {
+        fail btc_error("invalid tokenizer cache")
+    }
+    let end=data.len()-32
+    let hash=std.hash.blake3(data[0..end])
+    for i in 0..32 { if data[end+i]!=hash[i] { fail btc_error("cache checksum mismatch") } }
+    let fingerprint=std.hash.blake3(source)
+    for i in 0..32 { if data[8+i]!=fingerprint[i] { fail btc_error("tokenizer.json has changed") } }
+    let r=std.bytes.Reader.new(data[0..end])
+    let _=r.take(4)
+    if btc_word(mut r)?!=BTC_VERSION { fail btc_error("cache version mismatch") }
+    let _=r.take(32)
+    let n=btc_word(mut r)?.to_u64()
+    let added=btc_word(mut r)?.to_u64()
+    let ranks=btc_word(mut r)?.to_u64()
+    let flags=btc_word(mut r)?
+    let unk=btc_word(mut r)?.to_u64()
+    if n<256 || n>BTC_MAX_TOKENS || ranks>BTC_MAX_PAIRS || added>BTC_MAX_ADDED ||
+       added>n || flags>3 || unk>n || 60+5*n+8*added+12*ranks>end {
+        fail btc_error("implausible table sizes")
+    }
+    let tok=tk_empty(.Bpe,"blood_btk1")
+    tok.o200k=true
+    tok.byte_level=true
+    tok.use_pretok_regex=true
+    tok.byte_level_add_prefix_space=(flags&2)!=0
+    tok.ignore_merges=(flags&1)!=0
+    if unk>0 { tok.unk_id=(unk-1).to_i32() }
+    if compact {
+        btc_runtime(mut tok,mut r,n,added,ranks)?
+        return move tok
+    }
+    tok.vocab.reserve(n)
+    tok.token_to_id=Map.with_capacity(n)
+    for id in 0..n {
+        let len=btc_word(mut r)?.to_u64()
+        if len==0 || len>BTC_MAX_PIECE { fail btc_error("invalid token size") }
+        let .Some(raw)=r.take(len) else { fail btc_error("short vocabulary") }
+        let text=try { std.bytes.to_str(raw)? } catch { _ => fail btc_error("malformed token UTF-8") }
+        if tok.token_to_id.contains_str(text) { fail btc_error("duplicate token") }
+        tok.token_to_id.insert(text.clone(),id.to_i32())
+        tok.vocab.push(move text)
+    }
+    for _ in 0..added {
+        let id=btc_word(mut r)?.to_u64()
+        let mode=btc_word(mut r)?
+        if id>=n || mode>31 || !tok.verbatim_by_id.insert(id.to_i32()) { fail btc_error("invalid special token record") }
+        if (mode&16)!=0 { let _=tok.added_by_id.insert(id.to_i32()) }
+        tok.added_tokens.push(SpecialToken {
+            id:id.to_i32(),content:tok.vocab[id].clone()
+            lstrip:(mode&1)!=0,rstrip:(mode&2)!=0,single_word:(mode&4)!=0
+            normalized:(mode&8)!=0,special:(mode&16)!=0
+        })
+    }
+    tok.merges=Map.with_capacity(ranks)
+    tok.merged_ids.reserve(ranks)
+    for i in 0..ranks {
+        let .Some(pair)=r.u64_le() else { fail btc_error("truncated merge") }
+        let id=btc_word(mut r)?.to_u64()
+        let a=pair>>32
+        let b=pair&0xffffffff
+        if a>=n || b>=n || id>=n || tok.merges.contains(pair) ||
+           tok.vocab[id].len()!=tok.vocab[a].len()+tok.vocab[b].len() ||
+           !tok.vocab[id].starts_with(tok.vocab[a]) || !tok.vocab[id].ends_with(tok.vocab[b]) {
+            fail btc_error("invalid BPE merge")
+        }
+        tok.merges.insert(pair,i.to_u32())
+        tok.merged_ids.push(id.to_i32())
+    }
+    if r.remaining()!=0 { fail btc_error("unexpected trailing bytes") }
+    tk_autodetect_from_added(mut tok)
+    tk_finalize(mut tok)
+    if tok.byte_ids.len()!=256 { fail btc_error("incomplete byte alphabet") }
+    move tok
+}
+
+/// A read-only inference view. The editable Tokenizer retains its public
+/// maps and vocabulary, including for callers loading the regular BTKC cache.
+/// Only this wrapper may hold the packed rank index and shared byte arena
+/// in place of the ordinary string vocabulary and merge dictionary.
+pub struct InferenceTokenizer {
+    priv inner:Tokenizer
+    // One previous request, scoped to this particular immutable vocabulary.
+    // Only explicit prefix reuse opts into retaining prompt text.
+    priv prompt_source:str=""
+    priv prompt_tokens:Vec<i32>=[]
+}
+
+pub fn InferenceTokenizer.from_tokenizer(move tok:Tokenizer) -> InferenceTokenizer {
+    InferenceTokenizer { inner:move tok }
+}
+
+pub fn load_inference_tokenizer_cache(data:[u8],source:[u8]) -> InferenceTokenizer fails { GraphError } {
+    let tok=btc_read(data,source,true)?
+    InferenceTokenizer.from_tokenizer(move tok)
+}
+
+/// Call once before encoding. An overlay changing the ordinary vocabulary
+/// must be applied through the full reader, which retains the original text
+/// for every token. Reject unsupported changes before modifying this index.
+pub fn InferenceTokenizer.configure(mut t:InferenceTokenizer,config:str,generation:str) fails { GraphError } {
+    t.forget_prompt()
+    if !config.is_empty() {
+        if !t.inner.compact_ranks.is_empty() {
+            let root=parse_json(config)?
+            for key in ["bos_token","eos_token","pad_token","unk_token"] {
+                let .Some(val)=root.get(key) else {continue}
+                if val.is_null() {continue}
+                if val is .Arr(list) {
+                    for spec in list { btc_check_role(t.inner,spec,key)? }
+                } else {btc_check_role(t.inner,val,key)?}
+            }
+        }
+        apply_tokenizer_config_json(mut t.inner,config)?
+    }
+    if !generation.is_empty() { apply_generation_config_json(mut t.inner,generation)? }
+}
+
+/// Drop the CPU-side prompt on reset or when disabling request reuse.
+pub fn InferenceTokenizer.forget_prompt(mut t:InferenceTokenizer) {
+    t.prompt_source=""
+    t.prompt_tokens=[]
+}
+
+pub struct EncodedPrompt {
+    pub ids:Vec<i32>
+    /// Reused tokenizer IDs. KV hits are a separate measurement.
+    pub reused:u64=0
+}
+
+/// A newline followed by a letter or number cannot continue whitespace,
+/// a punctuation suffix or an optional word prefix. A single ASCII space
+/// between two letters/numbers must instead start a new isolated span.
+/// Combining marks (class 7) belong to both the punctuation and letter
+/// alternatives, so they cannot prove the boundary. Inspect the complete
+/// Unicode scalars on both sides, not raw token bytes.
+priv fn tk_prompt_break(s:str,offset:u64) -> bool {
+    let b=s.byte(offset)
+    let after=tk_o200k_newline(s.byte(offset-1))
+    if !after && b!=32 { return false }
+    let (c,_)=tk_o200k_at(s,offset+if after {0u64}else{1})
+    if c==0 || c==7 || c==16 { return false }
+    if after { return true }
+    let p=offset-1
+    while p>0 && (s.byte(p)&0xc0)==0x80 { p-=1 }
+    let (a,_)=tk_o200k_at(s,p)
+    a!=0 && a!=7 && a!=16
+}
+
+/// Find a proven segmentation boundary inside the common prefix. Do not
+/// assume a BPE token boundary alone is stable. The last regex match can
+/// change after an edit, even when many input bytes match (whitespace and
+/// uncased letter runs are particularly problematic).
+priv fn tk_prompt_cut(t:InferenceTokenizer, text:str) -> (u64,u64) {
+    let prior=t.prompt_source
+    let both=std.num.min(prior.len(),text.len())
+    let common:u64=0
+    while common<both && prior.byte(common)==text.byte(common) {common+=1}
+    if common==0 {return (0,0)}
+    let offset=prior.len()
+    let n=t.prompt_tokens.len()
+    while n!=0 {
+        let id=t.prompt_tokens[n-1]
+        let pos=id.to_u64()
+        if offset<=common {
+            // Delimited control words contain no interior '<' or '>'.
+            // No new control can therefore change a completed marker.
+            if t.inner.verbatim_by_id.contains(id) { return (offset,n) }
+            // Allow four bytes for a complete right-hand scalar and a full
+            // delimiter guard against a marker completed by the edit.
+            if offset!=0 && common>=offset+std.num.max(5u64,t.inner.special_limit) &&
+               tk_prompt_break(prior,offset) {
+                return (offset,n)
+            }
+        }
+        let lo=t.inner.decoded_offsets[pos]&0x7fffffff
+        let hi=t.inner.decoded_offsets[pos+1]&0x7fffffff
+        if hi<lo || (hi-lo).to_u64()>offset {return (0,0)}
+        offset-=(hi-lo).to_u64()
+        n-=1
+    }
+    (0,0)
+}
+
+/// Encode a complete raw request without implicit BOS/EOS insertion. Unlike
+/// encode(), this may retain ONE bounded prompt per inference worker. Exact
+/// hits skip all splitting and merging. Edited prompts reuse only a proven
+/// stable prefix. The regular tokenizer remains the fallback for overlays,
+/// non-byte vocabularies and tokenizers with context-sensitive normalization.
+pub fn InferenceTokenizer.encode_prompt(mut t:InferenceTokenizer,text:str,reuse:bool) -> EncodedPrompt {
+    if !reuse || text.is_empty() || text.len()>4194304 || t.inner.compact_ranks.is_empty() ||
+       !t.inner.o200k || !t.inner.replace_from.is_empty() || t.inner.remove_extra_whitespaces ||
+       t.inner.byte_level_add_prefix_space {
+        t.forget_prompt()
+        return EncodedPrompt { ids:t.inner.encode(text,false,false) }
+    }
+    if text==t.prompt_source {
+        return EncodedPrompt {ids:t.prompt_tokens.clone(),reused:t.prompt_tokens.len()}
+    }
+    let (cut,kept)=tk_prompt_cut(t,text)
+    let ids:Vec<i32>=[]
+    if cut==0 {
+        ids=t.inner.encode(text,false,false)
+    } else {
+        let suffix:view str=text[cut..]
+        let tail=t.inner.encode(suffix,false,false)
+        // The retained request is being replaced. Reuse its ID buffer
+        // instead of appending the whole verified prefix one ID at a time.
+        ids=move t.prompt_tokens
+        t.prompt_tokens=[]
+        ids.truncate(kept)
+        ids.reserve(kept+tail.len())
+        for id in tail {ids.push(id)}
+    }
+    if ids.len()<=1048576 {
+        t.prompt_tokens=ids.clone()
+        t.prompt_source=text.clone()
+    } else { t.forget_prompt() }
+    EncodedPrompt {ids:move ids,reused:kept}
+}
+
+pub fn InferenceTokenizer.encode(t:InferenceTokenizer,s:str,bos:bool,eos:bool) -> Vec<i32> {
+    t.inner.encode(s,bos,eos)
+}
+pub fn InferenceTokenizer.encode_ordinary(t:InferenceTokenizer,s:str) -> Vec<i32> {
+    t.inner.encode_ordinary(s)
+}
+pub fn InferenceTokenizer.is_eos(t:InferenceTokenizer,id:i32) -> bool { t.inner.is_eos(id) }
+pub fn InferenceTokenizer.decode(t:InferenceTokenizer,ids:[i32],skip:bool) -> str { t.inner.decode(ids,skip) }
+pub fn InferenceTokenizer.decode_stream(t:InferenceTokenizer,id:i32,mut tail:Vec<u8>,skip:bool) -> str {
+    t.inner.decode_stream(id,mut tail,skip)
+}
+
+pub trait TokenText {
+    fn text_for(t:Self,ids:[i32],skip:bool) -> str
+    fn text_chunk(t:Self,id:i32,mut tail:Vec<u8>,skip:bool) -> str
+}
+
+impl TokenText for Tokenizer {
+    fn text_for(t:Self,ids:[i32],skip:bool) -> str { t.decode(ids,skip) }
+    fn text_chunk(t:Self,id:i32,mut tail:Vec<u8>,skip:bool) -> str { t.decode_stream(id,mut tail,skip) }
+}
+impl TokenText for InferenceTokenizer {
+    fn text_for(t:Self,ids:[i32],skip:bool) -> str { t.decode(ids,skip) }
+    fn text_chunk(t:Self,id:i32,mut tail:Vec<u8>,skip:bool) -> str { t.decode_stream(id,mut tail,skip) }
+}

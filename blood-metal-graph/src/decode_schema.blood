@@ -1,0 +1,407 @@
+namespace blood_metal_graph
+
+/// Logical kernel arguments. One affine matrix consumes two Metal buffer
+/// indices (codes, then affine coefficients), every other field consumes one.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DecodeField {
+    Read
+    Write
+    ReadWrite
+    Vector
+    Dense
+    Affine
+}
+
+@derive(std.Json)
+pub struct DecodeKernel {
+    pub name: str
+    pub signature: Vec<DecodeField>
+    pub words: u64 = 0
+    /// Zero means the dispatch can select its own SIMD-group multiple.
+    pub threads: u64 = 0
+    /// Slot 7 is reserved for the per-round device state. It is distinct
+    /// from the inline per-operation constants following the inputs.
+    pub control: bool = false
+}
+
+/// Number of consecutive Metal buffer arguments occupied by this logical field.
+pub fn DecodeField.metal_count(field:DecodeField) -> u64 {
+    if field is .Affine { 2 } else { 1 }
+}
+
+/// Number of physical arguments excluding the constants and control buffers.
+pub fn DecodeKernel.buffer_count(spec:DecodeKernel) -> u64 {
+    let n:u64=0
+    for field in spec.signature { n+=field.metal_count() }
+    n
+}
+
+/// Catch incompatible aliases before allocating a Metal device. Signatures
+/// that share an entry point may make individual writes optional. All variants
+/// must bind identical constant blocks and agree on the control argument.
+pub fn validate_decode_kernels(specs:[DecodeKernel]) fails { GraphError } {
+    for i in 0..specs.len() {
+        let spec=specs[i]
+        let n=spec.buffer_count()
+        if spec.name.is_empty() || spec.words>1024 ||
+           spec.threads>1024 || spec.threads%32!=0 {
+            fail graph_err("decode_kernel","invalid kernel declaration at $i '${spec.name}'")
+        }
+        if n>7 || (n==7 && spec.words>0) {
+            fail graph_err("decode_kernel","'${spec.name}' overlaps Metal control slot 7")
+        }
+        if spec.write_mask()==0 {
+            fail graph_err("decode_kernel","'${spec.name}' has no writable graph output")
+        }
+        for j in 0..i {
+            let other=specs[j]
+            if other.name!=spec.name { continue }
+            if n!=other.buffer_count() || spec.words!=other.words || spec.control!=other.control {
+                fail graph_err("decode_kernel","conflicting Metal layouts for '${spec.name}' at $j and $i")
+            }
+            if other.signature==spec.signature && other.threads==spec.threads {
+                fail graph_err("decode_kernel","duplicate declaration for '${spec.name}' at $j and $i")
+            }
+        }
+    }
+}
+
+/// The writable slots of this particular signature after matrix expansion.
+/// Use only the low 7 bits for a valid decoder. The final slot is read-only.
+pub fn DecodeKernel.write_mask(spec:DecodeKernel) -> u64 {
+    let pos:u64=0
+    let mask:u64=0
+    for slot in spec.signature {
+        if slot is .Write || slot is .ReadWrite { mask |= 1u64<<pos }
+        pos+=slot.metal_count()
+    }
+    mask
+}
+
+
+
+pub fn DecodeBinding.field(b:DecodeBinding) -> DecodeField {
+    match b.storage {
+        .Vector => .Vector
+        .Dense => .Dense
+        .Affine => .Affine
+        .Buffer => match b.access {
+            .Read => .Read
+            .Write => .Write
+            .ReadWrite => .ReadWrite
+        }
+    }
+}
+
+pub fn DecodeOp.buffer_count(op:DecodeOp) -> u64 {
+    let n:u64=0
+    for b in op.inputs { n+=b.field().metal_count() }
+    n
+}
+
+/// Record an operation with explicit output and resource effects. Verify once
+/// at the program boundary, so several disjoint views can be built together.
+pub fn DecodeProgram.dispatch(
+    mut plan: DecodeProgram, layer: i32, stage: str, kernel: str,
+    move args: Vec<DecodeBinding>, move constants: Vec<u32>,
+    gx: u64, gy: u64, threads: u64,
+) {
+    plan.ops.push(DecodeOp {
+        kernel: kernel.clone()
+        stage: stage.clone()
+        layer
+        inputs: move args
+        constants: move constants
+        groups_x: gx
+        groups_y: gy
+        threads
+    })
+}
+
+priv fn dec_compatible(spec: DecodeKernel, op: DecodeOp) -> bool {
+    if op.inputs.len()!=spec.signature.len() || op.constants.len()!=spec.words ||
+       (spec.threads!=0 && op.threads!=spec.threads) { return false }
+    for i in 0..op.inputs.len() {
+        if op.inputs[i].field()!=spec.signature[i] { return false }
+    }
+    true
+}
+
+/// Kernels with optional output taps may list more than one legal signature.
+/// Reject an unknown or mismatched entry before specializing constants or
+/// handing any unsafe binding to a runtime.
+pub fn DecodeProgram.check_kernels(plan:DecodeProgram, specs:[DecodeKernel]) fails { GraphError } {
+    validate_decode_kernels(specs)?
+    for i in 0..plan.ops.len() {
+        let op=plan.ops[i]
+        let found=false
+        let ok=false
+        for spec in specs {
+            if spec.name!=op.kernel { continue }
+            found=true
+            if dec_compatible(spec,op) { ok=true; break }
+        }
+        if !found { fail graph_err("decode_kernel","unregistered kernel '${op.kernel}' at $i '${op.stage}'") }
+        if !ok {
+            fail graph_err("decode_kernel","'${op.kernel}' at $i '${op.stage}' has incompatible arguments, constants or thread count")
+        }
+    }
+}
+
+/// The list is also available on a CPU-only host for graph tooling and CI.
+pub fn glimmer_decode_kernels() -> Vec<DecodeKernel> {
+    let registry:Vec<DecodeKernel> = []
+    for name in ["blood_mv4_2","blood_mv4_m4","blood_mv4_m8","blood_mv4_m16",
+                 "blood_mv8_2","blood_mv8_m4","blood_mv8_m8","blood_mv8_m16",
+                 "blood_tensor4_32","blood_tensor8_32","blood_fragment4_32","blood_fragment4_mv"] {
+        registry.push(DecodeKernel { name:name.clone(), signature:[.Affine,.Read,.Write], words:5 })
+    }
+    registry.push(DecodeKernel { name:"blood_fragment3_32",signature:[.Affine,.Read,.Write],words:5 })
+    for bits in [3u64,4] {
+        for n in [16u64,32] {
+            registry.push(DecodeKernel { name:"blood_prefill${bits}_$n",signature:[.Affine,.Read,.Write],words:5 })
+            registry.push(DecodeKernel { name:"blood_swiglu${bits}_$n",signature:[.Affine,.Read,.Write],words:5 })
+            registry.push(DecodeKernel { name:"blood_swiglu${bits}_stream_$n",signature:[.Affine,.Read,.Write],words:5 })
+        }
+        registry.push(DecodeKernel { name:"blood_prefill${bits}_stream_32",signature:[.Affine,.Read,.Write],words:5,threads:64 })
+        registry.push(DecodeKernel { name:"blood_fragment${bits}_stream",signature:[.Affine,.Read,.Write],words:5 })
+        for parts in [4u64,8] {
+            registry.push(DecodeKernel { name:"blood_fragment${bits}_k$parts",signature:[.Affine,.Read,.Write],words:5,threads:parts*32 })
+        }
+        registry.push(DecodeKernel { name:"blood_fragment${bits}_vec",signature:[.Affine,.Read,.Write],words:5 })
+    }
+    for suffix in ["fragment3_lanes_vec","fragment3_lanes_32","fragment3_lanes_stream",
+                   "prefill3_lanes_16","prefill3_lanes_32","prefill3_lanes_stream_32","swiglu3_lanes_16","swiglu3_lanes_32",
+                   "swiglu3_lanes_stream_16","swiglu3_lanes_stream_32",
+                   "fragment3_lanes_k4","fragment3_lanes_k8"] {
+        let threads:u64=if suffix.ends_with("_k4") {128} else if suffix.ends_with("_k8") {256}
+                    else if suffix=="prefill3_lanes_stream_32" {64} else {0}
+        registry.push(DecodeKernel {name:"blood_$suffix",signature:[.Affine,.Read,.Write],words:5,threads})
+    }
+    for part in ["quad256","out256"] {
+        let threads:u64=if part=="out256" {256} else {128}
+        registry.push(DecodeKernel { name:"blood_fragment4_$part",signature:[.Affine,.Read,.Write],words:5,threads })
+    }
+    registry.push(DecodeKernel { name:"glimmer_embed",control:true,signature:[.Affine,.Read,.Write],words:3,threads:256 })
+    for rms in ["glimmer_norm","glimmer_norm_reference"] {
+        registry.push(DecodeKernel { name:rms.clone(),signature:[.Read,.Read,.Read,.Vector,.Write,.Read],words:2,threads:256 })
+        for data in [DecodeField.Read,DecodeField.Write] {
+            registry.push(DecodeKernel { name:rms.clone(),signature:[.ReadWrite,.Read,.Vector,.Vector,.Write,data],words:2,threads:256 })
+        }
+    }
+    registry.push(DecodeKernel { name:"glimmer_qk",control:true,signature:[.ReadWrite,.Write],words:2,threads:64 })
+    for name in ["glimmer_attention","glimmer_attention_vec","glimmer_attention_pair"] {
+        registry.push(DecodeKernel { name:name.clone(),control:true,signature:[.Read,.Read,.Write],words:2 })
+    }
+    // Prompt stripes use four FP32 online softmax accumulators per head.
+    registry.push(DecodeKernel { name:"glimmer_attention_prompt",control:true,signature:[.Read,.Read,.Write],words:2,threads:128 })
+    // The tiled kernels share the cache ABI but have different grid
+    // dimensions. Each entry fixes its SIMD group count and scratch layout.
+    for name in ["glimmer_attention_tile","dflash_attention_tile"] {
+        registry.push(DecodeKernel {name:name.clone(),control:true,signature:[.Read,.Read,.Write],words:2,threads:128})
+    }
+    registry.push(DecodeKernel {name:"glimmer_attention_ingest",control:true,signature:[.Read,.Read,.Write],words:2,threads:64})
+    registry.push(DecodeKernel { name:"glimmer_swiglu",signature:[.Read,.Write],threads:128 })
+    registry.push(DecodeKernel { name:"glimmer_partial_max",signature:[.Read,.Write],words:1,threads:256 })
+    registry.push(DecodeKernel { name:"glimmer_token",signature:[.Read,.Write],words:1,threads:256 })
+    registry.push(DecodeKernel { name:"glimmer_qk_branch",control:true,signature:[.ReadWrite,.Write,.Read],words:2,threads:64 })
+    registry.push(DecodeKernel { name:"glimmer_attention_branch",control:true,signature:[.Read,.Read,.Write,.Read],words:2 })
+    registry.push(DecodeKernel { name:"dflash_branch",control:true,signature:[.Dense,.Dense,.Read,.Read,.ReadWrite,.Write],words:3,threads:512 })
+    registry.push(DecodeKernel { name:"glimmer_verify_branch",control:true,signature:[.Read,.ReadWrite,.Read],threads:32 })
+    registry.push(DecodeKernel { name:"glimmer_move_branch",control:true,signature:[.Read,.ReadWrite,.ReadWrite],words:2,threads:128 })
+    registry.push(DecodeKernel { name:"glimmer_commit",control:true,signature:[.Read,.ReadWrite],words:1,threads:32 })
+    registry.push(DecodeKernel { name:"dflash_rms",signature:[.Read,.Vector,.Write],threads:256 })
+    registry.push(DecodeKernel { name:"dflash_coeff",signature:[.Dense,.Read,.Write],words:1,threads:128 })
+    registry.push(DecodeKernel { name:"dflash_coeff_mpp",signature:[.Dense,.Read,.Write],words:1,threads:256 })
+    for output in [DecodeField.Write,DecodeField.ReadWrite] {
+        registry.push(DecodeKernel { name:"dflash_conv",signature:[.Read,.Read,.Dense,output],words:1,threads:128 })
+        registry.push(DecodeKernel { name:"dflash_qk",control:true,signature:[.ReadWrite,.Vector,.Vector,output],words:3,threads:64 })
+    }
+    for name in ["dflash_attention","dflash_attention_pair"] {
+        registry.push(DecodeKernel { name:name.clone(),control:true,signature:[.Read,.Read,.Write],words:2 })
+    }
+    registry.push(DecodeKernel { name:"dflash_swiglu",signature:[.Read,.Write],threads:128 })
+    registry.push(DecodeKernel { name:"dflash_rank",signature:[.Dense,.Read,.Write],words:1,threads:32 })
+    registry.push(DecodeKernel { name:"dflash_shortlist",signature:[.Read,.Write],threads:32 })
+    registry.push(DecodeKernel { name:"dflash_merge",signature:[.Read,.Write],threads:256 })
+    registry.push(DecodeKernel { name:"dflash_choose",control:true,signature:[.Dense,.Dense,.Read,.Read,.ReadWrite],words:1,threads:512 })
+    move registry
+}
+
+/// Check both the interface contract and the inferred packed projection views.
+/// Static and layout-resolved programs must obey the same storage dimensions.
+pub fn DecodeProgram.check_glimmer_kernels(plan:DecodeProgram) fails { GraphError } {
+    let registry=glimmer_decode_kernels()
+    plan.check_kernels(registry)?
+    for i in 0..plan.ops.len() {
+        let op=plan.ops[i]
+        if op.kernel.ends_with("_branch") {
+            let select=op.kernel=="dflash_branch"
+            let verify=op.kernel=="glimmer_verify_branch"
+            let compact=op.kernel=="glimmer_move_branch"
+            let spin=op.kernel=="glimmer_qk_branch"
+            if plan.rows!=16 || plan.context<16 || plan.context>1048576 {
+                fail graph_err("decode_kernel","branch requires one full tile at $i")
+            }
+            let end=op.inputs[op.inputs.len()-1]
+            if !compact && (end.slot!=GL_TOKENS || end.byte_offset!=256 || end.byte_count!=GL_FORK_BYTES) {
+                fail graph_err("decode_kernel","missing branch metadata at $i")
+            }
+            if select && (op.constants[0]!=15 || op.constants[1]<1 || op.constants[1]>8 ||
+               op.constants[2]>64000 || op.groups_x!=1 || op.groups_y!=1 ||
+               op.inputs[2].byte_count!=15*256*2 || op.inputs[3].byte_count!=15*16*8 ||
+               op.inputs[4].slot!=GL_IDS || op.inputs[4].byte_count<(plan.context.to_u64()+16)*4) {
+                fail graph_err("decode_kernel","bad branch proposal shape at $i")
+            }
+            if spin && (op.groups_x!=17 || op.groups_y!=16 || op.constants[0]<16 ||
+               op.constants[0]>plan.context || op.constants[1]>1 || op.inputs[0].slot!=GL_QKV ||
+               op.inputs[0].byte_count!=16*8704*2 || op.inputs[1].slot!=GL_KV ||
+               op.inputs[1].byte_count!=op.constants[0].to_u64()*1024) {
+                fail graph_err("decode_kernel","bad branch rotary projection at $i")
+            }
+            if verify && (op.groups_x!=1 || op.groups_y!=1 || op.inputs[0].slot!=GL_IDS ||
+               op.inputs[0].byte_count<(plan.context.to_u64()+16)*4 ||
+               op.inputs[1].slot!=GL_TOKENS || op.inputs[1].byte_offset!=0 || op.inputs[1].byte_count!=256) {
+                fail graph_err("decode_kernel","bad branch verification at $i")
+            }
+            if compact {
+                let global=op.constants[0].to_u64()
+                let local=op.constants[1].to_u64()
+                if op.groups_x!=117 || op.groups_y!=1 || global!=plan.context.to_u64() ||
+                   local<16 || local>global || local>3072 || (local<global && local<2064) ||
+                   op.inputs[0].slot!=GL_TOKENS || op.inputs[0].byte_count!=256 ||
+                   op.inputs[1].slot!=GL_KV || op.inputs[1].byte_count!=(13*global+39*local)*1024 ||
+                   op.inputs[2].slot!=GL_TAPS || op.inputs[2].byte_count!=16*5*6656*2 ||
+                   op.inputs[0].byte_offset!=0 || op.inputs[1].byte_offset!=0 || op.inputs[2].byte_offset!=0 {
+                    fail graph_err("decode_kernel","bad alternate KV or feature move at $i")
+                }
+            }
+        }
+        if op.kernel=="dflash_coeff_mpp" || op.kernel=="dflash_coeff" {
+            let m=op.constants[0].to_u64()
+            let columns:u64=if op.kernel=="dflash_coeff_mpp" { 32 } else { 4 }
+            if m==0 || m>16 || op.groups_x!=1664/columns || op.groups_y!=1 ||
+               op.inputs[0].rows!=1664 || op.inputs[0].cols!=6656 ||
+               op.inputs[1].byte_count!=m*6656*2 || op.inputs[2].byte_count!=m*1664*2 {
+                fail graph_err("decode_kernel","incompatible assistant coefficient shape at $i")
+            }
+        }
+        if op.kernel=="dflash_qk" || op.kernel.starts_with("dflash_attention") {
+            let kv=if op.kernel=="dflash_qk" { op.inputs[3] } else { op.inputs[1] }
+            let ring=op.constants[0].to_u64()
+            if op.layer<0 || op.layer>=5 || ring<16 || ring>plan.context.to_u64() ||
+               ring>3072 || (ring<plan.context.to_u64() && ring<2064) ||
+               plan.slots.len()<=GL_DRAFT_KV || kv.slot!=GL_DRAFT_KV ||
+               kv.byte_offset!=op.layer.to_u64()*ring*4096 || kv.byte_count!=ring*4096 ||
+               plan.slots[GL_DRAFT_KV].bytes!=5*ring*4096 {
+                fail graph_err("decode_kernel","bad assistant KV layer or ring width at $i")
+            }
+        }
+        if op.kernel.starts_with("dflash_attention") {
+            let tiled=op.kernel=="dflash_attention_tile"
+            let heads=if tiled {8u64} else if op.kernel=="dflash_attention_pair" {16} else {32}
+            let m=op.constants[1].to_u64()
+            if op.groups_y!=if tiled {(m+3)/4} else {m} || (tiled && op.threads!=128) {
+                fail graph_err("decode_kernel","bad draft attention tile grid at $i")
+            }
+            let ring=op.constants[0].to_u64()
+            if op.threads<32 || op.threads>256 || op.threads%32!=0 || op.groups_x!=heads || m<2 || m>16 ||
+               ring<m || op.inputs[0].byte_count!=m*6144*2 ||
+               op.inputs[1].byte_count!=ring*4096 || op.inputs[2].byte_count!=m*4096*2 {
+                fail graph_err("decode_kernel","bad bidirectional attention or proposal ring at $i")
+            }
+        }
+        if op.kernel.starts_with("glimmer_attention") {
+            let compact=op.kernel=="glimmer_attention_ingest"
+            let tiled=compact || op.kernel=="glimmer_attention_tile"
+            let heads=if tiled {2u64} else if op.kernel=="glimmer_attention_prompt" {8} else if op.kernel=="glimmer_attention_pair" || op.kernel=="glimmer_attention_branch" {16} else {32}
+            if (compact && op.threads!=64) || (tiled && !compact && op.threads!=128) {
+                fail graph_err("decode_kernel","bad target attention tile grid at $i")
+            }
+            let m=op.groups_y
+            let ring=op.constants[0].to_u64()
+            if op.threads<32 || op.threads>256 || op.threads%32!=0 || op.groups_x!=heads || m>1024 || m==0 ||
+               ring<m || ring>1048576 || op.constants[1]>1 || op.inputs[0].byte_count!=m*8704*2 ||
+               op.inputs[1].byte_count!=ring*1024 || op.inputs[2].byte_count!=m*4096*2 {
+                fail graph_err("decode_kernel","bad grouped attention or ring views at $i")
+            }
+        }
+        if !op.kernel.starts_with("blood_") { continue }
+        let a=op.inputs[0]
+        let cols=op.constants[0].to_u64()
+        let rows=op.constants[1].to_u64()
+        let count=op.constants[2].to_u64()
+        let gate=op.kernel.starts_with("blood_swiglu")
+        let frag=gate || op.kernel.starts_with("blood_fragment") || op.kernel.starts_with("blood_prefill")
+        let q3=op.kernel.starts_with("blood_swiglu3_") || op.kernel.starts_with("blood_fragment3_") || op.kernel.starts_with("blood_prefill3_")
+        // Unresolved checkpoints have a zero bit width. A resolved operation
+        // must match the exact byte widths of the selected streaming kernel.
+        let bits=op.constants[4]
+        let group=op.constants[3].to_u64()
+        if bits!=0 && ((group!=32 && group!=64 && group!=128 && group!=256) || cols%group!=0) {
+            fail graph_err("decode_kernel","bad affine group at $i")
+        }
+        if (q3 && (bits!=3 || cols%64!=0)) || (!q3 && bits==3) ||
+           (frag && !q3 && bits!=4) || (frag && a.first_row%16!=0) {
+            fail graph_err("decode_kernel","fragment encoding and kernel do not match at $i")
+        }
+        if gate {
+            let tile=if op.kernel.ends_with("_16") {16u64} else {32}
+            // Reusing one affine scale over four 16-channel slices would
+            // silently decode the adjacent group with the wrong bias at G32.
+            if op.kernel.contains("_stream_") && (group<64 || group%64!=0 || cols%64!=0) {
+                fail graph_err("decode_kernel","bad streaming SwiGLU group at $i")
+            }
+            if rows!=39936 || cols!=6656 || a.source!=0 || a.first_row!=0 || op.threads<32 ||
+               op.threads>256 || op.threads%32!=0 || op.groups_x!=(rows+op.threads-1)/op.threads ||
+               op.groups_y!=(count+tile-1)/tile {
+                fail graph_err("decode_kernel","bad gate/up epilogue grid at $i")
+            }
+        }
+        if op.kernel.starts_with("blood_prefill") {
+            if op.kernel.ends_with("_stream_32") &&
+               (op.threads!=64 || count<=16 || (count<=32 && (rows!=39936 || cols!=6656)) || group<64 || group%64!=0 || cols%64!=0 || a.source!=0) {
+                fail graph_err("decode_kernel","prompt scale reuse violates group or row alignment at $i")
+            }
+            let nt=if op.kernel.ends_with("_16") {16u64} else {32}
+            let span=nt*(op.threads/32)
+            if span==0 || op.groups_x!=(rows+span-1)/span || op.groups_y!=(count+31)/32 ||
+               rows%16!=0 {
+                fail graph_err("decode_kernel","bad prefill tile grid at $i")
+            }
+        }
+
+
+        if op.kernel=="blood_fragment3_32" || op.kernel=="blood_fragment4_32" || op.kernel=="blood_fragment3_lanes_32" {
+            if op.threads==0 || op.groups_x!=(rows+op.threads-1)/op.threads || op.groups_y!=(count+15)/16 {
+                fail graph_err("decode_kernel","bad cooperative fragment grid at $i")
+            }
+        }
+        if op.kernel.ends_with("_stream") || op.kernel.ends_with("_quad256") || op.kernel.ends_with("_out256") {
+            let single=op.kernel.ends_with("_stream")
+            let span=if single { 64u64 } else { 256 }
+            let width=if single { op.threads } else { 32u64 }
+            if width==0 || width%32!=0 || count>32 || group==0 || group%span!=0 || cols%span!=0 ||
+               rows%32!=0 || op.groups_x!=(rows+width-1)/width || op.groups_y!=(count+15)/16 {
+                fail graph_err("decode_kernel","scale reuse crosses an affine group or has the wrong grid at $i")
+            }
+        }
+        if op.kernel.ends_with("_k4") || op.kernel.ends_with("_k8") {
+            if op.groups_x!=rows/32 || rows%32!=0 || op.groups_y!=(count+15)/16 ||
+               cols%(16*(op.threads/32))!=0 || a.first_row%16!=0 {
+                fail graph_err("decode_kernel","split-K grid does not match the matrix or workgroup at $i")
+            }
+        }
+        if op.kernel.ends_with("_vec") {
+            let step=op.threads/2
+            if step==0 || op.groups_x!=(rows+step-1)/step || op.groups_y!=count || a.first_row%16!=0 {
+                fail graph_err("decode_kernel","bad fragment vector grid at $i")
+            }
+        }
+        if a.cols.to_u64()!=cols || a.rows.to_u64()!=rows || cols%32!=0 ||
+           count==0 || count>1024 || op.inputs[1].byte_count!=cols*count*2 ||
+           op.inputs[2].byte_count!=rows*count*(if gate {1} else {2}) {
+            fail graph_err("decode_kernel","incompatible packed projection dimensions at $i '${op.stage}'")
+        }
+    }
+}

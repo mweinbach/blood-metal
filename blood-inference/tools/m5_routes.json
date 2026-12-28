@@ -1,0 +1,36 @@
+{
+  "schema": "blood.m5.routes.v1",
+  "shape": [
+    52,
+    6656,
+    19968,
+    202048
+  ],
+  "profiles": {
+    "balanced": {
+      "samples": 921,
+      "activation_sha256": "72f7524ccde8cd0603649113e4a43510edb1f15715cefd2ce7fc52ef57848c5a",
+      "payload_bytes": 14359641088,
+      "calibration_mse": 0.007848547665796755,
+      "gate": "ccbccbcccbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "down": "aabaaabbbbbbbbbaaaaaabbbbbbbbbabbbbbabbbbbbbbbbbbbba"
+    },
+    "compact": {
+      "samples": 921,
+      "activation_sha256": "72f7524ccde8cd0603649113e4a43510edb1f15715cefd2ce7fc52ef57848c5a",
+      "payload_bytes": 13958843392,
+      "calibration_mse": 0.010262255333490641,
+      "gate": "ccccccccccccccccbbbbbbbbbbbbbbbbbbbbbbbbbbbbccbcbbcc",
+      "down": "ccbccbcccbbbbbbbabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc"
+    },
+    "small": {
+      "samples": 921,
+      "activation_sha256": "72f7524ccde8cd0603649113e4a43510edb1f15715cefd2ce7fc52ef57848c5a",
+      "payload_bytes": 13499898880,
+      "calibration_mse": 0.01577872418072966,
+      "gate": "cccccccccccccccccccccccccacaaaacaaaccccccccccccccccc",
+      "down": "cccccaccccccccacdadaaaaaaaaaaaaaaaaaaaaaaaaaaaacaacc"
+    }
+  },
+  "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+}

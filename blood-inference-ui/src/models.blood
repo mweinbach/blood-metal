@@ -1,0 +1,353 @@
+namespace blood_inference_ui
+
+/// The library reads only small conversion manifests. Validation of every
+/// tensor, the layout and the tokenizer stays in the inference worker.
+pub struct ModelPack {
+    pub path:str
+    pub name:str
+    pub assistant:bool
+    pub conversion:str
+    pub fragment:bool
+    pub mixed:bool=false
+    pub lanes:bool=false
+    pub group:u64
+    pub bytes:u64
+    pub quality:str="—"
+    pub samples:u64=0
+    pub suite:str=""
+    pub test_key:str=""
+    pub kl:Option<u64> = .None
+    pub timing:Option<PackTiming> = .None
+    pub manifest_crc32:u64=0
+}
+
+priv fn read_metadata(path:str) -> Option<blood_metal_graph.JsonVal> needs { std.sys.Fs } {
+    let info=try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    if !(info.kind is .File) || info.len>1048576 { return .None }
+    let data=try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let doc=try { blood_metal_graph.parse_json_bytes(data)? } catch { _ => return .None }
+    .Some(move doc)
+}
+
+pub fn model_pack(home:str,name:str,doc:blood_metal_graph.JsonVal) -> Option<ModelPack> {
+    let .Some(network)=doc.get_str("network") else { return .None }
+    if network!="glimmer1.5" && network!="dflash2" { return .None }
+    let .Some(conversion)=doc.get_str("conversion") else { return .None }
+    let .Some(bytes)=doc.get_u64("file_bytes") else { return .None }
+    let .Some(group)=doc.get_u64("group") else { return .None }
+    if bytes==0 || group==0 { return .None }
+    let fmt=doc.get_str("layout") ?? "affine-pair-v1"
+    let mixed=fmt=="apple-fragment16-q3q4-v1" || fmt=="apple-fragment16-q3q4-v2"
+    let fragment=mixed || fmt=="apple-fragment16-q4-v1"
+    if !fragment && fmt!="affine-pair-v1" { return .None }
+    .Some(ModelPack {
+        path:"$home/$name",name:name.clone(),assistant:network=="dflash2",conversion:move conversion
+        fragment,mixed,lanes:fmt=="apple-fragment16-q3q4-v2",group,bytes
+    })
+}
+
+pub fn ModelPack.attach_score(mut m:ModelPack,doc:blood_metal_graph.JsonVal) {
+    let .Some(label)=doc.get_str("model") else { return }
+    let .Some(teacher)=doc.get_str("teacher") else { return }
+    let .Some(tokens)=doc.get_u64("tokens") else { return }
+    let .Some(frac)=doc.get_f64("top1") else { return }
+    if m.assistant || label!=m.name || tokens==0 || !(frac>=0.0 && frac<=1.0) { return }
+    m.suite=if teacher=="bf16-expanded" { "Expanded" } else if teacher=="bf16-probs" { "Short" } else { return }
+    m.test_key=doc.get_str("fixtures_sha256") ?? ""
+    m.kl=.None
+    if doc.get_f64("kl") is .Some(kl) && kl>=0.0 && kl<=1000.0 {
+        m.kl=.Some((kl*1000000.0+0.5).to_u64())
+    }
+    m.samples=tokens
+    m.quality="${decimal1((frac*1000.0+0.5).to_u64())}%"
+}
+
+priv fn scan_models(mut s:Lab) needs { std.sys.Fs } {
+    s.packs.clear()
+    let entries=try { std.sys.Fs.list(s.home)? } catch { _ => return }
+    for e in entries {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        let path="${s.home}/${e.name}"
+        let .Some(doc)=read_metadata("$path/blood.json") else { continue }
+        let .Some(m)=model_pack(s.home,e.name,doc) else { continue }
+        let file=try { std.sys.Fs.stat("$path/model.safetensors")? } catch { _ => continue }
+        if !(file.kind is .File) || file.len!=m.bytes { continue }
+        let raw=try { std.sys.Fs.read("$path/blood.json")? } catch { _ => continue }
+        if raw.len()>1048576 { continue }
+        let crc=library_crc(raw)
+        m.manifest_crc32=crc
+        if !m.assistant {
+            for suite in ["quality","expanded"] {
+                if read_metadata("${s.home}/../results/$suite-${e.name}.json") is .Some(score) &&
+                   score.get_u64("manifest_crc32")==.Some(crc) && score.get_u64("file_bytes")==.Some(m.bytes) {
+                    m.attach_score(score)
+                }
+            }
+            if read_metadata("${s.home}/../results/timing-${e.name}.json") is .Some(report) {
+                m.timing=match_timing(m,report,crc)
+            }
+        }
+        s.packs.push(move m)
+    }
+    remove_stale_timings(mut s)
+    s.pair_available=false
+    if read_metadata("${s.home}/../results/lab-latest.json") is .Some(pair) {
+        s.pair_available=match_pair(mut s,pair,s.pair_mode)
+    }
+    if !s.pair_available { s.pair_mode=false }
+}
+
+/// File collection order is unspecified. Only validate the assistant after
+/// the complete library is known, so rescans also catch replaced draft packs.
+pub fn remove_stale_timings(mut s:Lab) {
+    for i in 0..s.packs.len() {
+        let .Some(measurement)=s.packs[i].timing else {continue}
+        let ok=false
+        for draft in s.packs {
+            if draft.assistant && draft.name==measurement.assistant &&
+               measurement.draft_crc32==.Some(draft.manifest_crc32) { ok=true;break }
+        }
+        if !ok { s.packs[i].timing=.None }
+    }
+}
+
+pub fn choose_pack(mut s:Lab,id:u64) {
+    if !s.idle() || s.loaded || id>=s.packs.len() { return }
+    if s.packs[id].assistant {
+        s.assistant=s.packs[id].path.clone()
+        s.draft=true
+        if s.width==0 { s.width=1 }
+    } else { s.folder=s.packs[id].path.clone() }
+    s.issue=""
+    s.tab=.Playground
+}
+
+/// A picker can outlive its original view. Only accept its own progress
+/// events and require a complete, locally published folder before selection.
+pub fn conversion_event(mut s:Lab,event:str) -> bool {
+    let doc=try { blood_metal_graph.parse_json(event)? } catch { _ => return false }
+    let .Some(stage)=doc.get_str("stage") else { return false }
+    let model=doc.get_str("model") ?? ""
+    let detail=doc.get_str("detail") ?? ""
+    if stage=="started" || stage=="benchmark" {
+        if !s.idle() || s.loaded || model.is_empty() { return false }
+        s.busy=.Converting
+        s.issue=""
+        s.benchmarking=stage=="benchmark"
+        s.status=if s.benchmarking { "Preparing comparison" } else { "Inspecting" }
+        s.build_detail=detail.clone()
+        s.stopping=false
+        s.progress=0
+        s.building=model.clone()
+        s.tab=.Models
+    } else if !(s.busy is .Converting) {
+        if stage=="error" && s.idle() { s.issue=detail.clone() }
+        return false
+    } else if model!=s.building { return false }
+    if stage=="ready" || stage=="error" || stage=="cancelled" {
+        s.busy=.Idle
+        s.stopping=false
+        if stage=="ready" {
+            s.status=if s.benchmarking { "Comparison verified" } else { "Model ready" }
+            s.progress=100
+            return true
+        }
+        if stage=="error" { s.issue=detail.clone(); s.status=if s.benchmarking { "Benchmark failed" } else { "Conversion failed" } }
+        else { s.status="Cancelled" }
+        return false
+    }
+    if s.stopping { return false }
+    let pc=doc.get_f64("percent") ?? 0.0
+    if pc>=0.0 && pc<=100.0 { s.progress=std.num.max(s.progress,pc.to_u64()) }
+    s.build_detail=detail.clone()
+    s.status=if s.benchmarking { "Benchmark · ${s.progress}%" } else { "Converting · ${s.progress}%" }
+    false
+}
+
+/// Compare only results measured at exactly the same held-out positions.
+/// Truncate the library by fit family, never by a favorable score. An
+/// untested pack keeps its row in the library and gets no made-up bar.
+pub fn matched_packs(s:Lab) -> Vec<u64> {
+    let ids:Vec<u64>=[]
+    let identity=""
+    let count:u64=0
+    for m in s.packs {
+        if m.name=="target-m5" && m.samples>0 && m.suite=="Expanded" {
+            identity=m.test_key.clone()
+            count=m.samples
+        }
+    }
+    if identity.is_empty() || count==0 { return ids }
+    for i in 0..s.packs.len() {
+        let m=s.packs[i]
+        if m.assistant || m.samples!=count || m.suite!="Expanded" || m.test_key!=identity || m.kl is .None { continue }
+        if m.name!="target-m5" && !m.conversion.starts_with("bf16-m5-") { continue }
+        ids.push(i)
+    }
+    ids
+}
+
+priv fn kl_text(micro:u64) -> str {
+    let n=(micro+50)/100
+    let f=10000+n%10000
+    let s="$f"
+    let tail:view str=s[1..]
+    "${n/10000}.$tail"
+}
+
+priv fn model_scores(s:Lab,mut v:ui.View<Action>) {
+    let ids=matched_packs(s)
+    if ids.len()<2 { return }
+    let max_size:u64=1
+    let max_kl:u64=1
+    for i in ids {
+        max_size=std.num.max(max_size,s.packs[i].bytes)
+        max_kl=std.num.max(max_kl,s.packs[i].kl ?? 0)
+    }
+    let ref=s.packs[ids[0]]
+    let span=std.num.max(110.0f32,(v.width()-535.0)/2.0)
+    v.col("tradeoffs",ui.Box {gap:9.0,style:pane(mut v,PANEL,true,10.0),pad:ui.Insets.xy(18.0,14.0)}) { mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:11.0}) {mut v =>
+            title(mut v,"heading","Precision comparison")
+            faint(mut v,"suite","Same ${ref.samples} held-out positions  ·  BF16 reference")
+            spacer(mut v)
+            bar(mut v,"size",10.0,6.0,SKY,3.0)
+            faint(mut v,"weights","Weight size")
+            bar(mut v,"loss",10.0,6.0,MINT,3.0)
+            faint(mut v,"kl","KL divergence ↓")
+        }
+        let list=v.open_scroll("chart",ui.Box {h:size(std.num.min(192.0f32,ids.len().to_f32()*24.0)),gap:2.0})
+        for i in ids {
+            let m=s.packs[i]
+            let loss=m.kl ?? 0
+            let active=m.path==s.folder
+            let item=v.open_row_at("pack",i,ui.Box {h:size(22.0),align:.Center,gap:12.0})
+            let title_text=if m.name=="target-m5" { "Published Q4" } else { m.name.clone() }
+            fixed_text(mut v,"label",title_text,176.0,12.5,if active {ACCENT} else {INK},ui.FACE_MEDIUM)
+            v.row("storage",ui.Box {w:size(span),style:pane(mut v,EDGE,false,3.0)}) {mut v =>
+                bar(mut v,"fill",span*m.bytes.to_f32()/max_size.to_f32(),7.0,SKY,3.0)
+            }
+            let tenth=(m.bytes+5000000)/10000000
+            let formatted="${tenth/100}.${(tenth/10)%10}${tenth%10} GB"
+            fixed_text(mut v,"bytes",formatted,95.0,12.0,SUB,ui.FACE_MONO)
+            v.row("divergence",ui.Box {w:size(span),style:pane(mut v,EDGE,false,3.0)}) {mut v =>
+                if loss>0 { bar(mut v,"fill",std.num.max(1.0f32,span*loss.to_f32()/max_kl.to_f32()),7.0,MINT,3.0) }
+            }
+            fixed_text(mut v,"loss",kl_text(loss),75.0,12.0,SUB,ui.FACE_MONO)
+            fixed_text(mut v,"top1",m.quality,60.0,12.0,INK,ui.FACE_MEDIUM)
+            v.end(move item)
+        }
+        v.end(move list)
+    }
+}
+
+priv fn models_page(s:Lab,mut v:ui.View<Action>) {
+    let n=s.packs.len()
+    let targets:u64=0
+    for m in s.packs { if !m.assistant { targets+=1 } }
+    let can=s.idle() && !s.loaded
+    let wide=v.width()>1050.0
+    let timed=timed_packs(s)
+    let can_chart=wide && v.height()>770.0 && !(s.busy is .Converting)
+    let speed=can_chart && timed.len()>1 && s.show_speed
+    v.row("heading",ui.Box {align:.Center,gap:12.0}) {mut v =>
+        title(mut v,"title","Local models")
+        if wide { faint(mut v,"totals","$targets targets    /    ${n-targets} assistants") }
+        spacer(mut v)
+        if s.pair_available && can_chart && s.show_speed {
+            button(mut v,"scope",if s.pair_mode { "Library" } else { "Last pair" },size(91.0),34.0,false,s.idle(),.TogglePair)
+        }
+        if can_chart && timed.len()>1 {
+            button(mut v,"chart",if speed { "Show precision" } else { "Show speed" },size(127.0),34.0,false,true,.TimingChart)
+        }
+        if s.loaded { button(mut v,"unload","Unload model",size(128.0),34.0,false,s.idle(),.Unload) }
+        if !s.loaded && !(s.busy is .Converting) {
+            button(mut v,"measure","Benchmark…",size(125.0),34.0,false,can && targets>1 && targets<n,.Host {task:.Benchmark})
+            button(mut v,"build","Convert…",size(125.0),34.0,true,can,.Host {task:.BuildModel})
+        }
+        button(mut v,"scan","Refresh",size(91.0),34.0,false,true,.Host { task:.Rescan })
+    }
+    if s.busy is .Converting {
+        v.row("processing",ui.Box {align:.Center,h:size(67.0),pad:ui.Insets.xy(16.0,8.0),gap:16.0,
+            style:pane(mut v,ELEVATED,true,10.0)}) {mut v =>
+            fixed_text(mut v,"percent","${s.progress}%",64.0,20.0,MINT,ui.FACE_MONO)
+            v.col("message",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                word(mut v,"model",s.building,13.5,INK,ui.FACE_MEDIUM)
+                v.text_box("detail",s.build_detail,.Fill,size(19.0),ink(mut v,12.5,SUB))
+            }
+            button(mut v,"stop","Cancel",size(87.0),32.0,false,!s.stopping,.Host {task:.StopBuild})
+        }
+    }
+    if speed { model_rates(s,timed,mut v) }
+    else if can_chart { model_scores(s,mut v) }
+    if n==0 {
+        v.col("empty",ui.Box {h:.Fill,gap:13.0,justify:.Center,align:.Center}) {mut v =>
+            title(mut v,"title","No packed models found")
+            faint(mut v,"hint","Save a Blood pack in the models directory, then refresh.")
+            button(mut v,"open","Browse in Playground",size(189.0),36.0,true,true,.Page {tab:.Playground})
+        }
+    } else {
+        v.col("library",ui.Box {h:.Fill,style:pane(mut v,PANEL,true,10.0),gap:4.0,pad:ui.Insets.xy(15.0,12.0)}) {mut v =>
+            v.row("header",ui.Box {gap:12.0,align:.Center,h:size(27.0),pad:ui.Insets.xy(9.0,0.0)}) {mut v =>
+                v.text_box("name","Checkpoint",.Fill,.Hug,ink(mut v,12.0,DIM))
+                fixed_text(mut v,"kind","Role",102.0)
+                if wide { fixed_text(mut v,"recipe","Conversion",123.0) }
+                fixed_text(mut v,"layout","Layout",96.0)
+                fixed_text(mut v,"storage","Weights",84.0)
+                fixed_text(mut v,"reference","Top-1 / tokens",113.0)
+                v.spacer("end",size(104.0),size(1.0))
+            }
+            rule(mut v,"split")
+            let compact=n>7 && can_chart && v.height()>=850.0
+            let list=v.open_scroll("packs",ui.Box {h:.Fill,gap:if compact {2.0} else {4.0}})
+            for i in 0..n {
+                let m=s.packs[i]
+                let active=if m.assistant { s.draft && m.path==s.assistant } else { m.path==s.folder }
+                let row=v.open_row_at("pack",i,ui.Box {
+                    h:size(if compact {36.0} else {46.0}),align:.Center,gap:12.0,pad:ui.Insets.xy(9.0,0.0)
+                    style:pane(mut v,if active {ELEVATED} else {PANEL},false,6.0)
+                })
+                v.text_box("name",m.name,.Fill,size(19.0),ink(mut v,13.0,INK,ui.FACE_MEDIUM))
+                fixed_text(mut v,"kind",if m.assistant {"DFlash-2"} else {"Glimmer 1.5"},102.0,12.0,if m.assistant {INDIGO} else {SUB})
+                if wide { fixed_text(mut v,"recipe",m.conversion,123.0) }
+                fixed_text(mut v,"layout",if m.lanes {"M5 · Q3/4 v2"} else if m.mixed {"M5 · Q3/4"} else if m.fragment {"M5 · ${m.group}"} else {"Row · ${m.group}"},96.0,12.0,if m.fragment {SKY} else {SUB})
+                fixed_text(mut v,"storage","${size_gb(m.bytes)} GB",84.0,12.0,INK,ui.FACE_MONO)
+                let score=if m.samples==0 { "—" } else { "${m.quality} / ${m.samples}" }
+                fixed_text(mut v,"quality",score,113.0,12.0,SUB,ui.FACE_MONO)
+                if active {
+                    fixed_text(mut v,"state",if s.loaded {"Loaded"} else {"Selected"},104.0,12.5,MINT,ui.FACE_MEDIUM)
+                } else {
+                    button(mut v,"select",if m.assistant {"Use draft"} else {"Use target"},size(104.0),30.0,false,can,.UsePack {id:i})
+                }
+                v.end(move row)
+            }
+            v.end(move list)
+        }
+        v.row("footer",ui.Box {align:.Center,gap:16.0}) {mut v =>
+            if speed {
+                let fork=s.packs[timed[0]].timing is .Some(t) && t.branch_rows>0
+                let label=if fork { "Fork" } else { "Block 16" }
+                faint(mut v,"hint","$label vs. target, median first-token latency and acceptance. IDs matched within each checkpoint.")
+            }
+            else { faint(mut v,"hint","Top-1 shows agreement with BF16 and sample size. Compare models on the same test set.") }
+            spacer(mut v)
+            link(mut v,"open","Playground",.Page {tab:.Playground},true)
+        }
+    }
+    v.text_box("path",s.home,.Fill,.Hug,ink(mut v,11.5,DIM,ui.FACE_MONO))
+}
+
+/// Prefer the current local builds when available. Explicit paths from the
+/// caller take precedence, including paths outside the model library.
+pub fn pick_defaults(mut s:Lab,keep_target:bool,keep_draft:bool) {
+    let ready=false
+    for pack in s.packs {
+        if !keep_target && !pack.assistant && pack.fragment {
+            if pack.name=="m5-balanced" || (!ready && pack.name=="target-m5") {
+                s.folder=pack.path.clone()
+                ready=true
+            }
+        }
+        if !keep_draft && pack.assistant && pack.name=="m5-dflash-qat" && pack.fragment { s.assistant=pack.path.clone() }
+    }
+}

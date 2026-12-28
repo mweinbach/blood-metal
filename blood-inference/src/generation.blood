@@ -1,0 +1,366 @@
+namespace blood_inference
+
+/// The CLI and desktop use a single token budget and the same greedy verifier.
+/// Width 0 decodes target-only. Width 1 means auto and widths 2..16 are fixed.
+pub struct DecodeSettings {
+    pub limit: u64 = 256
+    pub width: u32 = 1
+    pub effort: str = "low"
+    pub reuse_prefix: bool = true
+    pub raw: bool = false
+    pub date: str = ""
+    /// Switch between the linear and two-path full tiles from observed acceptance.
+    pub auto_branch:bool=false
+    pub branch_rows:u32=0
+    pub branch_margin:u32=blood_metal_graph.GLIMMER_BRANCH_MARGIN
+}
+
+@derive(Copy,Eq,Show,std.Json)
+pub struct GenerationStats {
+    pub prompt: u64 = 0
+    pub reused: u64 = 0
+    pub encoded_ns: u64 = 0
+    pub tokenizer_hits:u64=0
+    pub first_ns: u64 = 0
+    pub visible_ns: u64 = 0
+    /// Number of newly evaluated rows. Never includes an existing KV prefix.
+    pub prefilled:u64=0
+    /// Updated after every prompt tile. Includes encoding and plan construction.
+    pub prefill_ns:u64=0
+    pub gpu_prefill_ns: u64 = 0
+    pub gpu_decode_ns: u64 = 0
+    pub decode_ns: u64 = 0
+    pub tokens: u64 = 0
+    pub visible_tokens: u64 = 0
+    pub accepted: u64 = 0
+    pub proposed: u64 = 0
+    pub rounds: u64 = 0
+    pub path_rounds:u64=0
+    pub forks:u64=0
+    pub diversions:u64=0
+    pub alternate_matches:u64=0
+    pub alternate_proposals:u64=0
+    pub solo_steps: u64 = 0
+    pub plan_hits: u64 = 0
+    pub plan_builds: u64 = 0
+    pub plan_evictions: u64 = 0
+    pub peak_device_bytes: u64 = 0
+    pub recommended_bytes:u64=0
+    pub thermal_start:u64=0
+    pub thermal_end:u64=0
+    pub low_power:bool=false
+    pub max_prefix: u32 = 0
+    pub stopped: bool = false
+}
+
+/// Record the conditions outside the measured interval. These describe
+/// two snapshots of the host, without inferring clocks or GPU temperature.
+pub fn GenerationStats.environment(mut t:GenerationStats,begin:u64,end:u64,budget:u64) {
+    t.thermal_start=begin&7
+    t.thermal_end=end&7
+    t.low_power=(begin&8)!=0 || (end&8)!=0
+    t.recommended_bytes=budget
+}
+
+pub fn thermal_name(value:u64) -> str {
+    match value {
+        1 => "Nominal"
+        2 => "Fair"
+        3 => "Serious"
+        4 => "Critical"
+        _ => "Unknown"
+    }
+}
+
+pub fn GenerationStats.prefill_speed(stats:GenerationStats) -> f64 {
+    if stats.prefill_ns==0 { return 0.0 }
+    stats.prefilled.to_f64()*1e9/stats.prefill_ns.to_f64()
+}
+
+pub fn GenerationStats.gpu_prefill_speed(stats:GenerationStats) -> f64 {
+    if stats.gpu_prefill_ns==0 { return 0.0 }
+    stats.prefilled.to_f64()*1e9/stats.gpu_prefill_ns.to_f64()
+}
+
+pub fn GenerationStats.decode_speed(stats: GenerationStats) -> f64 {
+    if stats.tokens<=1 || stats.decode_ns==0 { return 0.0 }
+    (stats.tokens-1).to_f64()*1e9/stats.decode_ns.to_f64()
+}
+
+pub fn GenerationStats.overall_speed(stats: GenerationStats) -> f64 {
+    if stats.tokens==0 || stats.decode_ns+stats.first_ns==0 { return 0.0 }
+    stats.tokens.to_f64()*1e9/(stats.decode_ns+stats.first_ns).to_f64()
+}
+
+pub fn GenerationStats.acceptance(stats: GenerationStats) -> f64 {
+    if stats.proposed==0 { return 0.0 }
+    stats.accepted.to_f64()/stats.proposed.to_f64()
+}
+
+@derive(Copy,Eq,Show,std.Json)
+pub struct DecodePoint {
+    pub time_ns: u64
+    pub elapsed_ns: u64
+    pub gpu_ns: u64
+    pub total: u64
+    pub width: u32
+    pub emitted: u32
+    pub kept: u32
+}
+
+pub struct TextUpdate {
+    pub delta: str
+    pub processed: u64
+    pub stats: GenerationStats
+    pub finished: bool
+    /// Final digest is for in-memory A/B checks only. No intermediate text or
+    /// private recipient payload crosses the worker boundary.
+    pub fingerprint: Option<[u8;32]> = .None
+    pub point: Option<DecodePoint> = .None
+}
+
+pub struct Generation {
+    pub settings: DecodeSettings
+    pub stats: GenerationStats
+    pub done: bool = false
+    pub output_ids: Vec<i32> = []
+    pub trace: bool = false
+    pub trace_round: Option<blood_model.GlimmerRound> = .None
+    priv policy: blood_model.GlimmerPolicy = blood_model.GlimmerPolicy {}
+    priv render: blood_model.GlimmerStream = blood_model.GlimmerStream.new()
+    priv prompt_ids: Vec<u32>
+    priv raw_pending: Vec<u8> = []
+    priv anchor: u32 = 0
+    priv prompt_done: u64 = 0
+    priv prior_hits:u64
+    priv prior_builds:u64
+    priv prior_evictions:u64
+    priv clock: std.time.Timer
+    priv base_gpu_ns: u64
+    priv last_ns: u64 = 0
+}
+
+/// Render one prompt exactly as it will enter the model. Count mode
+/// deliberately uses the immutable encoder, leaving an edited prefix warm.
+pub fn inference_request_text(user:str,settings:DecodeSettings) -> str fails { blood_model.ModelError } {
+    if user.trim().is_empty() { fail blood_model.model_err("enter a prompt") }
+    if settings.raw { return user.clone() }
+    blood_model.glimmer_dated_chat_text(user,settings.effort,settings.date)?
+}
+
+pub fn inference_prompt_count(
+    tok:blood_metal_graph.InferenceTokenizer,user:str,settings:DecodeSettings
+) -> u64 fails { blood_model.ModelError } {
+    let text=inference_request_text(user,settings)?
+    let ids=tok.encode(text,false,false)
+    ids.len()
+}
+
+pub fn generation_begin(
+    mut session:blood_model.GlimmerSession, mut tok:blood_metal_graph.InferenceTokenizer,
+    user:str, cfg:DecodeSettings,
+) -> Generation needs { std.sys.Clock, blood_metal_rt.MetalSys } fails { blood_model.ModelError } {
+    if cfg.limit<1 || cfg.limit>session.options.capacity.to_u64() || cfg.width>16 {
+        fail blood_model.model_err("invalid token budget or verification width")
+    }
+    if cfg.width!=0 && !session.has_assistant() { fail blood_model.model_err("load DFlash-2 before enabling proposals") }
+    if cfg.branch_rows>0 && cfg.width!=1 && cfg.width!=16 {
+        fail blood_model.model_err("forked speculation needs auto or 16 positions")
+    }
+    if cfg.auto_branch && (cfg.width!=1 || cfg.branch_rows>0 || !session.one_tile_draft() || session.options.tile_target) {
+        fail blood_model.model_err("adaptive branching requires Auto and a tuned target with paired attention")
+    }
+    session.configure_branch(cfg.branch_rows,cfg.branch_margin)?
+    let clock=std.time.Timer.start()
+    let text=inference_request_text(user,cfg)?
+    let ids: Vec<u32> = []
+    let encoded=tok.encode_prompt(text,cfg.reuse_prefix)
+    ids.reserve(encoded.ids.len())
+    for token in encoded.ids {
+        if token<0 || token.to_u32()>=blood_metal_graph.GLIMMER_VOCAB { fail blood_model.model_err("invalid prompt token") }
+        ids.push(token.to_u32())
+    }
+    if ids.is_empty() || ids.len()+cfg.limit>session.options.capacity.to_u64() {
+        fail blood_model.model_err("Input uses ${ids.len()} tokens and output reserves ${cfg.limit}. The loaded context holds ${session.options.capacity}.")
+    }
+    let cached=session.start_request(ids,cfg.reuse_prefix)?
+    let info=GenerationStats {
+        prompt:ids.len(), reused:cached, encoded_ns:clock.elapsed_ns(),tokenizer_hits:encoded.reused
+        peak_device_bytes:session.device_memory()
+    }
+    Generation {
+        settings:cfg.clone()
+        clock
+        stats:info
+        prompt_ids:move ids
+        prompt_done:cached
+        policy:blood_model.GlimmerPolicy { one_tile:session.one_tile_draft() }
+        prior_hits:session.cache.hits,prior_builds:session.cache.builds,prior_evictions:session.cache.evictions
+        base_gpu_ns:session.gpu_ns
+    }
+}
+
+/// Advance at most one prefill tile or one verification round. The caller can
+/// cancel between updates. Elapsed time includes the real CPU and GPU gaps.
+pub fn Generation.step(
+    mut run:Generation, mut session:blood_model.GlimmerSession, tok:blood_metal_graph.InferenceTokenizer,
+) -> TextUpdate needs { std.sys.Clock, blood_metal_rt.MetalSys } fails { blood_model.ModelError } {
+    if run.done { fail blood_model.model_err("generation has already stopped") }
+    let before=session.gpu_ns
+    let limit=run.settings.limit
+    let start=run.output_ids.len()
+    let width=0u32
+    let matched=0u32
+    run.trace_round=.None
+    if run.prompt_done<run.prompt_ids.len() {
+        // Align restored prefixes to the cold graph's tile boundaries.
+        // Otherwise one changed ID can move an entire matrix across the
+        // split-K threshold, changing BF16 rounding in the stored keys.
+        let tile=session.options.tile.to_u64()
+        let end=std.num.min(run.prompt_done+(tile-run.prompt_done%tile),run.prompt_ids.len())
+        if end<run.prompt_ids.len() { session.ingest(run.prompt_ids[run.prompt_done..end],run.prompt_ids.len()-end)? }
+        else { run.anchor=session.finish_prompt(run.prompt_ids[run.prompt_done..end])? }
+        run.prompt_done=end
+        run.stats.prefilled=end-run.stats.reused
+        run.stats.gpu_prefill_ns=session.gpu_ns-run.base_gpu_ns
+        run.stats.prefill_ns=run.clock.elapsed_ns()
+        if end==run.prompt_ids.len() {
+            run.output_ids.push(run.anchor.to_i32())
+            run.stats.first_ns=run.stats.prefill_ns
+        }
+    } else if start==0 {
+        // An identical safe prefix has already produced the first
+        // prediction. Leave prefilled and GPU prefill time at zero.
+        run.anchor=session.replay_id()?
+        run.output_ids.push(run.anchor.to_i32())
+        run.stats.prefill_ns=run.clock.elapsed_ns()
+        run.stats.first_ns=run.stats.prefill_ns
+    } else {
+        let remaining=limit-start
+        let cap=if run.settings.width==1 { run.policy.choose(remaining) } else { run.settings.width }
+        width=std.num.min(cap,remaining.to_u32())
+        if width>=2 {
+            if run.settings.auto_branch {
+                let budget=if run.policy.use_branch(width) { blood_metal_graph.GLIMMER_BRANCH_ROWS } else { 0u32 }
+                if budget!=session.options.branch_rows {
+                    session.configure_branch(budget,run.settings.branch_margin)?
+                }
+            }
+            if session.options.branch_enabled(width) { run.stats.path_rounds+=1 }
+            let r=session.speculate(run.anchor,width)?
+            run.policy.observe(width,r.accepted,r.gpu_ns)
+            run.stats.rounds+=1
+            run.stats.proposed+=width.to_u64()-1
+            for j in 0..r.accepted.to_u64()+1 {
+                run.anchor=r.predictions[j]
+                run.output_ids.push(run.anchor.to_i32())
+                if j<r.accepted.to_u64() { matched+=1 }
+                if blood_model.glimmer_stop(run.anchor.to_i32()) || tok.is_eos(run.anchor.to_i32()) { break }
+            }
+            if r.fork!=0 {
+                run.stats.forks+=1
+                run.stats.alternate_proposals+=(width-r.primary).to_u64()
+            }
+            if r.diverted && matched>=r.fork {
+                run.stats.diversions+=1
+                run.stats.alternate_matches+=(matched-r.fork+1).to_u64()
+            }
+            run.stats.accepted+=matched.to_u64()
+            run.stats.max_prefix=std.num.max(run.stats.max_prefix,matched)
+            if run.trace { run.trace_round=.Some(move r) }
+        } else {
+            width=1
+            run.anchor=session.forward([run.anchor],false)?[0]
+            run.output_ids.push(run.anchor.to_i32())
+            run.stats.solo_steps+=1
+            run.policy.solo()
+        }
+    }
+    let count=run.output_ids.len()
+    let added=std.text.Builder.new()
+    for id in run.output_ids[start..] {
+        if run.settings.raw {
+            added.push_str(tok.decode_stream(id,mut run.raw_pending,true))
+            run.stats.visible_tokens+=1
+        } else {
+            added.push_str(run.render.push(tok,id))
+            run.stats.visible_tokens=run.render.answer_tokens
+        }
+        if blood_model.glimmer_stop(id) || tok.is_eos(id) { run.stats.stopped=true }
+    }
+    if count==limit || run.stats.stopped {
+        run.done=true
+        if run.settings.raw { added.push_str(blood_metal_graph.finish_token_stream(mut run.raw_pending)) }
+        else { added.push_str(run.render.finish()) }
+    }
+    let text=std.text.Builder.finish(move added)
+    let t=run.clock.elapsed_ns()
+    if !text.is_empty() && run.stats.visible_ns==0 { run.stats.visible_ns=t }
+    run.stats.plan_hits=session.cache.hits-run.prior_hits
+    run.stats.plan_builds=session.cache.builds-run.prior_builds
+    run.stats.plan_evictions=session.cache.evictions-run.prior_evictions
+    run.stats.tokens=count
+    run.stats.peak_device_bytes=std.num.max(run.stats.peak_device_bytes,session.device_memory())
+    let point: Option<DecodePoint> = .None
+    if start>0 {
+        run.stats.decode_ns=t-run.stats.first_ns
+        run.stats.gpu_decode_ns=session.gpu_ns-run.base_gpu_ns-run.stats.gpu_prefill_ns
+        point=.Some(DecodePoint {
+            time_ns:run.stats.decode_ns, elapsed_ns:t-run.last_ns, gpu_ns:session.gpu_ns-before
+            total:count,width,emitted:(count-start).to_u32(),kept:matched
+        })
+    }
+    run.last_ns=t
+    let fingerprint:Option<[u8;32]> = .None
+    if run.done {
+        let bytes=std.bytes.Bytes.with_capacity(count*4)
+        for id in run.output_ids { bytes.push_u32_le(id.to_u32()) }
+        fingerprint=.Some(std.hash.blake3(bytes))
+    }
+    TextUpdate { delta:move text, processed:run.prompt_done, stats:run.stats, finished:run.done, point,fingerprint }
+}
+
+/// One completed target ingestion, with absolute prompt positions. A prefix
+/// hit contributes no points. GPU submissions include the assistant capture
+/// policy on that pass and the final row includes vocabulary selection.
+@derive(Copy,Eq,std.Json)
+pub struct IngestTile {
+    pub start:u64
+    pub end:u64
+    pub gpu_ns:u64
+    pub elapsed_ns:u64
+    pub builds:u64
+    pub hits:u64
+    pub terminal:bool
+}
+
+pub fn GenerationStats.ingest_since(t:GenerationStats,prev:GenerationStats) -> Option<IngestTile> {
+    if t.prompt!=prev.prompt || t.reused!=prev.reused || t.reused>t.prompt ||
+       t.prefilled<=prev.prefilled || t.prefilled>t.prompt-t.reused ||
+       t.gpu_prefill_ns<prev.gpu_prefill_ns || t.prefill_ns<prev.prefill_ns ||
+       t.plan_builds<prev.plan_builds || t.plan_hits<prev.plan_hits {
+        return .None
+    }
+    let end=t.reused+t.prefilled
+    .Some(IngestTile {
+        start:t.reused+prev.prefilled,end,terminal:end==t.prompt
+        gpu_ns:t.gpu_prefill_ns-prev.gpu_prefill_ns,elapsed_ns:t.prefill_ns-prev.prefill_ns
+        builds:t.plan_builds-prev.plan_builds,hits:t.plan_hits-prev.plan_hits
+    })
+}
+
+test "tile trace excludes KV reuse and later decode updates" {
+    let prev=GenerationStats {prompt:600,reused:400,plan_builds:1}
+    let next=GenerationStats {prompt:600,reused:400,prefilled:112,plan_builds:2,plan_hits:3,
+                              gpu_prefill_ns:170000000,prefill_ns:173000000}
+    let tail=GenerationStats {prompt:600,reused:400,prefilled:200,plan_builds:2,plan_hits:5,
+                              gpu_prefill_ns:325000000,prefill_ns:332000000}
+    assert next.ingest_since(prev) is .Some(IngestTile {start:400,end:512,gpu_ns:170000000,elapsed_ns:173000000,builds:1,hits:3,terminal:false})
+    assert tail.ingest_since(next) is .Some(IngestTile {start:512,end:600,gpu_ns:155000000,elapsed_ns:159000000,builds:0,hits:2,terminal:true})
+    assert tail.ingest_since(tail) is .None
+    assert prev.ingest_since(next) is .None
+    next.reused=0
+    assert tail.ingest_since(next) is .None
+    next.prefilled=601
+    assert next.ingest_since(GenerationStats {prompt:600}) is .None
+}

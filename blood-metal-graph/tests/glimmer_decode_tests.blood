@@ -1,0 +1,166 @@
+namespace blood_metal_graph
+
+test "Glimmer verify and prefill lower to the same layer schedule" {
+    let opt = GlimmerOptions { capture: true }
+    let verify = glimmer_target_program(opt,8,true)?
+    let prefill = glimmer_target_program(opt,32,false)?
+    assert verify.ops.len() == 52*9+5
+    assert prefill.ops.len() == verify.ops.len()
+    let global: u64 = 0
+    let local: u64 = 0
+    let taps: u64 = 0
+    for op in verify.ops {
+        if op.stage == "Global attention" { global += 1 }
+        if op.stage == "Window attention" { local += 1 }
+        if op.kernel == "glimmer_norm" && op.constants[1]<5 { taps+=1 }
+    }
+    assert global == 13
+    assert local == 39
+    assert taps == 5
+    assert verify.ops[verify.ops.len()-3].constants[2] == 8
+    assert prefill.ops[prefill.ops.len()-3].constants[2] == 1
+    assert verify.ops[verify.ops.len()-1].dependencies == [verify.ops.len()-2]
+    assert verify.slots[GL_KV].bytes == (13*8192+39*2560)*1024
+    assert verify.slots[GL_DRAFT_KV].bytes == 5*2560*4096
+    let small=GlimmerOptions {tile:128}
+    let previous=glimmer_target_program(small,1,false)?
+    assert previous.slots[GL_KV].bytes==(13*8192+39*2176)*1024
+}
+
+test "Glimmer decode graph rejects bad tile, oversized verify and invalid views" {
+    let opt = GlimmerOptions { capture: true }
+    assert (try glimmer_target_program(opt,17,true)).is_err()
+    assert (try glimmer_target_program(opt,0,false)).is_err()
+    let p = glimmer_target_program(opt,1,false)?
+    p.ops[2].inputs[2].byte_count = 1024*1024*1024
+    assert (try p.verify()).is_err()
+}
+
+test "decode program catches an uninitialized read and slot conflicts" {
+    let p = DecodeProgram {
+        name: "custom"
+        rows: 1
+        context: 4096
+        slots: [DecodeSlot { label:"custom", bytes: 64 }]
+        ops: [DecodeOp {
+            kernel:"custom_kernel"
+            stage:"Custom operator"
+            layer:0
+            inputs:[DecodeBinding.buffer(0,.Read,0,64)]
+            groups_x:1
+        }]
+    }
+    assert (try p.verify()).is_err()
+    p.ops[0].inputs[0].access = .Write
+    p.verify()?
+    p.ops[0].inputs.push(DecodeBinding.buffer(0,.Read,64,16))
+    assert (try p.verify()).is_err()
+}
+
+test "DFlash-2 uses five KV-only views, ten dynamic convolutions, and one target commit" {
+    let options = GlimmerOptions { capture: true }
+    let p = glimmer_dflash_program(options,3,8,true)?
+    let context: u64 = 0
+    let convolution: u64 = 0
+    let verify: u64 = 0
+    let commit: u64 = 0
+    for op in p.ops {
+        if op.stage == "Context KV" {
+            context += 1
+            assert op.inputs[0].rows == 2048
+            assert op.inputs[0].first_row == 4096
+            assert op.inputs[0].parent_rows == 6144
+            assert op.constants[2] == 3
+        }
+        if op.kernel == "dflash_conv" { convolution += 1 }
+        if op.kernel == "glimmer_commit" { commit += 1 }
+        if op.kernel == "glimmer_token" { verify += 1 }
+    }
+    assert context == 5
+    assert convolution == 20
+    assert verify == 1
+    assert commit == 1
+    assert p.context_rows == 3
+    assert p.ops[p.ops.len()-1].kernel == "glimmer_commit"
+    let context_only = glimmer_dflash_program(options,128,0,false)?
+    assert context_only.ops.len() == 12
+    assert (try glimmer_dflash_program(options,0,8,true)).is_err()
+    assert (try glimmer_dflash_program(options,8,17,true)).is_err()
+    assert (try glimmer_dflash_program(GlimmerOptions { capture: false },1,8,true)).is_err()
+}
+
+test "DFlash can resume a projected prefix without reading stale target features" {
+    let opt=GlimmerOptions {capture:true}
+    for tile in [16u32,256,512,1024] {
+        opt.tile=tile
+        for capacity in [1024u32,2183,4096,16384] {
+            opt.capacity=capacity
+            let slots=opt.window_slots().to_u64()
+            let p=glimmer_dflash_resume_program(opt,16)?
+            assert p.context_rows==0 && p.rows==16
+            assert p.slots[GL_DRAFT_KV].bytes==5*slots*4096
+            assert p.ops.len()+12==glimmer_dflash_program(opt,1,16,true)?.ops.len()
+            let heads=0u64
+            for i in 0..p.ops.len() {
+                let op=p.ops[i].clone()
+                assert op.stage!="Context KV"
+                if op.kernel=="dflash_qk" {
+                    assert op.constants==[slots.to_u32(),0,16]
+                    p.ops[i].constants[0]-=1
+                    assert (try p.check_glimmer_kernels()).is_err()
+                    p.ops[i].constants[0]+=1
+                    heads+=1
+                }
+                if op.kernel=="dflash_attention_pair" {
+                    assert op.constants==[slots.to_u32(),16]
+                    p.ops[i].inputs[1].byte_offset+=4096
+                    assert (try p.check_glimmer_kernels()).is_err()
+                    p.ops[i].inputs[1].byte_offset-=4096
+                    heads+=1
+                }
+            }
+            assert heads==10
+            p.check_glimmer_kernels()?
+        }
+    }
+    assert (try glimmer_dflash_resume_program(opt,0)).is_err()
+    assert (try glimmer_dflash_resume_program(opt,1)).is_err()
+    assert (try glimmer_dflash_resume_program(GlimmerOptions {},16)).is_err()
+}
+
+test "Glimmer ingest ends at the last KV write and preserves every prompt tap" {
+    for capture in [false,true] {
+        for rows in [1u32,128,256,511] {
+            let o=GlimmerOptions {tile:512,capture}
+            let stub=glimmer_ingest_program(o,rows)?
+            let full=glimmer_target_program(o,rows,false)?
+            assert stub.name=="Glimmer ingest" && stub.ops.len()+10==full.ops.len()
+            let last=stub.ops[stub.ops.len()-1]
+            assert last.layer==51 && last.kernel=="glimmer_qk"
+            let count=0u64
+            let taps=0u64
+            let bytes=0u64
+            for i in 0..stub.ops.len() {
+                let op=stub.ops[i]
+                assert op.kernel==full.ops[i].kernel && op.stage==full.ops[i].stage
+                assert op.dependencies==full.ops[i].dependencies
+                assert op.order_after==full.ops[i].order_after
+                assert op.constants==full.ops[i].constants
+                if op.kernel=="glimmer_qk" {
+                    let kv=op.inputs[1]
+                    assert kv.slot==GL_KV && kv.access is .Write && kv.byte_offset==bytes
+                    bytes+=kv.byte_count
+                    count+=1
+                }
+                if op.kernel=="glimmer_norm" && op.constants[1]<5 { taps+=1 }
+                for arg in op.inputs {
+                    if arg.storage is .Buffer { assert arg.slot!=GL_LOGITS && arg.slot!=GL_TOKENS }
+                }
+            }
+            assert taps==if capture {5u64} else {0u64}
+            assert bytes==stub.slots[GL_KV].bytes && count==52
+        }
+    }
+    assert (try glimmer_ingest_program(GlimmerOptions {},0)).is_err()
+    assert (try glimmer_ingest_program(GlimmerOptions {tile:64},65)).is_err()
+}

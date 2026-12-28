@@ -107,8 +107,17 @@ pub fn inspect_safetensors_mmap(
     dev: blood_metal_rt.Device,
     path: str,
 ) -> (blood_metal_graph.SafeTensorsHeader, blood_metal_rt.Buffer, u64) needs { blood_metal_rt.MetalSys } fails { ModelError } {
-    let (buf, logical_len) = try { blood_metal_rt.Buffer.from_mmap_ro(dev, path)? } catch {
-        e => fail wrap_metal_err("mmap safetensors '$path'", e)
+    inspect_safetensors_ro(dev,path,false)?
+}
+
+pub fn inspect_safetensors_ro(
+    dev:blood_metal_rt.Device,path:str,staged:bool
+) -> (blood_metal_graph.SafeTensorsHeader,blood_metal_rt.Buffer,u64) needs { blood_metal_rt.MetalSys } fails {ModelError} {
+    let (buf, logical_len) = try {
+        if staged { blood_metal_rt.Buffer.from_staged_ro(dev,path)? }
+        else { blood_metal_rt.Buffer.from_mmap_ro(dev,path)? }
+    } catch {
+        e => fail wrap_metal_err("read safetensors '$path'",e)
     }
     errdefer { blood_metal_rt.Buffer.release(move buf) }
     if logical_len < 8 {
@@ -938,6 +947,44 @@ pub fn load_safetensors_weights_into_session(
     report
 }
 
+/// Inference can discard the mutable BPE merge dictionary. Keep the regular
+/// API for callers inspecting or editing a full tokenizer and for other models.
+pub fn load_inference_tokenizer(path:str) -> blood_metal_graph.InferenceTokenizer needs { std.sys.Fs } fails {ModelError} {
+    let cache=std.path.join(path,"tokenizer.btk")
+    let packed=try {
+        let info=std.sys.Fs.stat(cache)?
+        if info.len<=blood_metal_graph.TOKENIZER_CACHE_MAX_BYTES && info.kind is .File {
+            std.sys.Fs.read(cache)?
+        } else { [] }
+    } catch { _=>[] }
+    if !packed.is_empty() {
+        let source=try {std.sys.Fs.read(std.path.join(path,"tokenizer.json"))?} catch {_=>[]}
+        let cached:Option<blood_metal_graph.InferenceTokenizer>=try { .Some(blood_metal_graph.load_inference_tokenizer_cache(packed,source)?) } catch { _=>.None }
+        if move cached is .Some(t) {
+            for name in ["tokenizer_config.json","generation_config.json"] {
+                let file=std.path.join(path,name)
+                if !(try { std.sys.Fs.exists(file)? } catch { _=>false }) { continue }
+                let text=try { std.sys.Fs.read_text(file)? } catch { _=>fail model_err("cannot read $file as UTF-8") }
+                if text.is_empty() { fail model_err("empty $name") }
+                let ok=try {
+                    if name=="tokenizer_config.json" { t.configure(text,"")? }
+                    else { t.configure("",text)? }
+                    true
+                } catch { _=> false }
+                if !ok {
+                    // Some configs turn an ordinary piece into a special
+                    // token. Use the full vocabulary, with the same overlay.
+                    let regular=load_tokenizer_from_path(path)?
+                    return blood_metal_graph.InferenceTokenizer.from_tokenizer(move regular)
+                }
+            }
+            return move t
+        }
+    }
+    let tok=load_tokenizer_from_path(path)?
+    blood_metal_graph.InferenceTokenizer.from_tokenizer(move tok)
+}
+
 /// Loads a `Tokenizer` from a `.model` (SentencePiece protobuf), `.json` (Hugging Face
 /// `tokenizer.json`), or model directory (preferring `tokenizer.json` over `tokenizer.model`,
 /// and applying `tokenizer_config.json` / `generation_config.json` when present alongside).
@@ -952,8 +999,23 @@ pub fn load_tokenizer_from_path(path: str) -> blood_metal_graph.Tokenizer needs 
         let has_tm = try { std.sys.Fs.exists(tm)? } catch { std.sys.IoError { .. } => false }
         let tok = if has_tj {
             let raw = try { std.sys.Fs.read(tj)? } catch { e => fail wrap_io_err("read tokenizer '$tj'", e) }
-            try { blood_metal_graph.parse_hf_tokenizer_json(raw)? } catch {
-                e => fail wrap_graph_err("parse tokenizer '$tj'", e)
+            // An optional table cache only covers tokenizer.json. Keep the
+            // companion settings live below, even when the cache hits.
+            let cache=std.path.join(path,"tokenizer.btk")
+            let packed=try {
+                let info=std.sys.Fs.stat(cache)?
+                if info.len<=blood_metal_graph.TOKENIZER_CACHE_MAX_BYTES && info.kind is .File {
+                    std.sys.Fs.read(cache)?
+                } else { [] }
+            } catch { _=>[] }
+            let cached:Option<blood_metal_graph.Tokenizer> = if packed.is_empty() { .None } else {
+                try { .Some(blood_metal_graph.load_tokenizer_cache(packed,raw)?) } catch { _=>.None }
+            }
+            if move cached is .Some(t) { move t }
+            else {
+                try { blood_metal_graph.parse_hf_tokenizer_json(raw)? } catch {
+                    e => fail wrap_graph_err("parse tokenizer '$tj'", e)
+                }
             }
         } else if has_tm {
             let raw = try { std.sys.Fs.read(tm)? } catch { e => fail wrap_io_err("read tokenizer '$tm'", e) }

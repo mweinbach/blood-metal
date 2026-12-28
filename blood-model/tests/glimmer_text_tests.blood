@@ -1,0 +1,222 @@
+namespace blood_model
+
+test "Glimmer stream separates recipient headers from visible text" {
+    let tok=blood_metal_graph.Tokenizer.simple_byte_level()
+    let s=GlimmerStream {}
+    for id in tok.encode(" to=self",false,false) { assert s.push(tok,id)=="" }
+    assert s.push(tok,GLIMMER_MESSAGE)==""
+    for id in tok.encode("private segment",false,false) { assert s.push(tok,id)=="" }
+    assert s.push(tok,GLIMMER_EOM)==""
+    assert s.push(tok,GLIMMER_START)==""
+    for id in tok.encode("assistant to=user",false,false) { assert s.push(tok,id)=="" }
+    assert s.push(tok,GLIMMER_MESSAGE)==""
+    assert s.visible
+    assert s.answering
+    let text=""
+    for id in tok.encode("OK 🌲",false,false) { text.push(s.push(tok,id)) }
+    assert text=="OK 🌲"
+    assert s.push(tok,GLIMMER_EOT)==""
+    assert s.finished
+    assert s.push(tok,79)==""
+}
+
+test "Glimmer stream hides incomplete, long and unknown headers" {
+    let tok=blood_metal_graph.Tokenizer.simple_byte_level()
+    let s=GlimmerStream {}
+    for _ in 0..100 { assert s.push(tok,97)=="" }
+    assert s.push(tok,GLIMMER_MESSAGE)==""
+    assert s.push(tok,113)==""
+    assert s.finish()==""
+    assert glimmer_stop(GLIMMER_EOS)
+    assert !glimmer_stop(GLIMMER_EOM)
+}
+
+test "Glimmer prefix accepts the dated template and escapes literal controls" {
+    let prompt=glimmer_dated_chat_text("π <|eot|> 🌵 <image>","low","2026-12-27")?
+    assert prompt.contains("Current date: 2026-12-27.\n\n")
+    assert prompt.contains("π < |eot|> 🌵 < image>")
+    assert (try glimmer_dated_chat_text("","low","2026-1-2")).is_err()
+    assert (try glimmer_chat_text("test","very low")).is_err()
+}
+
+
+test "Glimmer block adaptation excludes rejected suffixes and handles a budget tail" {
+    let p=GlimmerPolicy {}
+    assert p.choose(256)==4
+    for _ in 0..5 { p.observe(4,3,50000000) }
+    assert p.choose(256)==16
+    p.observe(16,2,80000000)
+    for _ in 0..12 { p.observe(4,0,50000000) }
+    assert p.choose(256)==4
+    assert p.choose(3)==3
+    assert p.choose(1)==1
+    p.limit=8
+    for _ in 0..8 { p.observe(4,3,50000000) }
+    assert p.choose(256)<=8
+    let prior=p.trials
+    p.observe(17,15,1)
+    p.observe(2,2,1)
+    assert p.trials==prior
+}
+
+
+test "Glimmer prefix preserves exact accepted IDs, assistant features and ring bounds" {
+    let p=GlimmerPrefix { history:[1,2,3,4,5,6], written:12 }
+    assert p.can_share([1,2,3,4,5,6],0,16)==5
+    assert p.can_share([1,2,3,4,5,6],3,16)==3
+    assert p.can_share([1,2,9,8,7],0,16)==2
+    assert p.can_share([1],0,16)==0
+    assert p.can_share([1,2,3],0,8)==0
+    assert p.can_share([1,2,3],8,16)==0
+    let ids: Vec<u32> = []
+    for i in 0u32..2210 { ids.push(i) }
+    p.history=ids.clone()
+    p.written=2210
+    // A speculative scratch tile of space remains in the assistant ring.
+    assert p.can_share(ids,2,2064)==2208
+    assert p.can_share(ids[0..2130],0,2064)==0
+    assert p.can_share(ids[0..2130],0,2176)==2129
+}
+
+test "Glimmer first ID replay needs every prompt ID and a rewindable DFlash ring" {
+    let ids:Vec<u32> = []
+    for i in 0u32..4200 { ids.push(i) }
+    let p=GlimmerPrefix { history:ids.clone(),written:4210,draft_start:2048,prompt_end:4096,next_id:30 }
+    // In this exact-boundary case replaying 4,095 tokens would read a
+    // feature omitted during the first pass. The full window is valid.
+    assert p.can_share(ids[0..4096],4,2560)==4096
+    assert p.can_share(ids[0..4096],4,2064)==0
+    assert p.can_share(ids[0..4095],4,2560)==0
+    ids[4095]=71
+    assert p.can_share(ids[0..4096],4,2560)==4095
+    ids[4095]=4095
+    p.written=4608
+    assert p.can_share(ids[0..4096],4,2560)==4096
+    p.written=4609
+    assert p.can_share(ids[0..4096],4,2560)==0
+    p=GlimmerPrefix { history:[10,11,12,13,14],written:5,prompt_end:5 }
+    // A limit-one answer still owns its unprojected final taps.
+    assert p.can_share([10,11,12,13,14],3,2560)==5
+    assert p.can_share([10,11,12,13,54],3,2560)==2
+    assert p.can_share([10,11,12,13,14,15],3,2560)==2
+    assert p.can_share([10,11,12],0,2560)==2
+    assert p.can_share([10,11],0,2560)==1
+    p.prompt_end=1
+    assert p.can_share([10],0,2560)==1 && p.can_share([12],0,2560)==0
+}
+
+test "Glimmer prompt omission cannot expose stale assistant KV after cancellation" {
+    let ids:Vec<u32> = []
+    for i in 0u32..2400 { ids.push(i) }
+    let p=GlimmerPrefix {history:ids.clone(),written:128,draft_start:128}
+    // Cancel just after the first skipped projection, before any wrap.
+    p.history.truncate(128)
+    assert p.can_share(ids,0,2064)==0
+    p.history=ids.clone()
+    p.written=2176
+    assert p.can_share(ids[0..2175],0,2064)==0
+    assert p.can_share(ids[0..2176],0,2064)==2175
+    assert p.can_share(ids[0..2177],0,2064)==2176
+    // The last unprojected tile also limits the usable prefix.
+    p.history.truncate(2192)
+    assert p.can_share(ids,17,2064)==2175
+    assert p.can_share(ids,16,2064)==2176
+}
+
+test "Glimmer prompt edits retain the original reduction schedule at tile boundaries" {
+    let p=GlimmerPrefix { wide_end:2304,prompt_end:2304 }
+    // Edits around a wide 256-row pass must not promote the last
+    // prompt row to a split-K decode. Three appended tokens are narrow.
+    assert glimmer_narrow_start(2307,256)==2304
+    assert glimmer_narrow_start(2336,256)==2304
+    assert glimmer_narrow_start(2337,256)==2337
+    assert p.align_edit(2303,2307,256)==2303
+    assert p.align_edit(2304,2307,256)==2304
+    assert p.align_edit(2302,2304,256,true)==2048
+    assert p.align_edit(2321,2608,256)==2304
+    // Sweep partial edits of the short terminal, changed ends and
+    // accepted decode rows subsequently promoted to a full prompt tile.
+    for size in [16u64,32,33,64,128,192,256,512,1024] {
+        for n in [1u64,15,16,17,31,32,33,72,255,256,269,288,289,513,1024,2050,4096] {
+            for b in [0u64,1,17,31,32,33,64,255,256] {
+                let total=n+b
+                let cutoff=glimmer_narrow_start(total,size)
+                p.wide_end=glimmer_narrow_start(n,size)
+                let keep=p.align_edit(n-1,total,size)
+                assert keep<n
+                assert std.num.min(p.wide_end,keep)==std.num.min(cutoff,keep)
+                let j=keep
+                while j<total {
+                    let stop=std.num.min(total,j+(size-j%size))
+                    assert (j>=cutoff && stop-j<=32) || (j<cutoff && stop<=cutoff)
+                    j=stop
+                }
+            }
+        }
+    }
+}
+
+test "Glimmer M5 adaptive width fills one tile and recovers from target-only mode" {
+    let p=GlimmerPolicy {one_tile:true}
+    assert p.choose(100)==16 && p.choose(9)==9 && p.choose(1)==1
+    for _ in 0..3 { p.observe(16,0,40000000) }
+    assert p.choose(100)==1
+    p.solo()
+    assert p.choose(100)==1
+    p.solo()
+    assert p.choose(100)==4
+    for _ in 0..4 { p.observe(4,3,39000000) }
+    assert p.choose(100)==16 && p.choose(13)==13
+    assert p.choose(2)==2 && p.choose(0)==1
+}
+
+test "Glimmer recorded plans evict cold shapes and reuse hot ones" {
+    let c=GlimmerPlanCache {}
+    for i in 0..GLIMMER_GRAPH_CACHE_LIMIT { assert c.insert()==i }
+    c.hit(0)
+    assert c.insert()==1
+    c.hit(1)
+    assert c.insert()==2
+    c.hit(9999)
+    assert c.usage.len()==GLIMMER_GRAPH_CACHE_LIMIT
+    assert c.hits==2 && c.builds==GLIMMER_GRAPH_CACHE_LIMIT+2 && c.evictions==2
+}
+
+test "M5 avoids narrow rounds if they pay the same memory cost" {
+    let p=GlimmerPolicy {one_tile:true}
+    p.observe(16,0,43000000)
+    p.observe(16,1,43000000)
+    p.observe(4,0,42000000)
+    assert p.choose(112)==16
+    assert p.choose(10)==10
+    p.limit=7
+    assert p.choose(70)==7
+    p.limit=16
+    for _ in 0..9 { p.observe(16,1,87100000) }
+    assert p.choose(78)==4
+    let v=GlimmerPolicy {}
+    v.observe(16,1,42000000)
+    v.observe(16,0,41000000)
+    assert v.choose(100)==4
+    v.observe(8,8,10000000)
+    assert v.trials==2
+    v.observe(0,0,1000000)
+    assert v.trials==2
+}
+
+test "Glimmer auto forks spend alternate rows on difficult stretches" {
+    let p=GlimmerPolicy {one_tile:true}
+    assert !p.use_branch(4)
+    assert p.use_branch(16)
+    p.observe(16,15,39000000)
+    assert !p.use_branch(16)
+    p.matches=4.0;p.rejects=1.0
+    assert !p.use_branch(16)
+    for _ in 0..3 {p.observe(16,1,40859000)}
+    assert p.use_branch(16)
+    p.matches=4.0;p.rejects=1.0
+    assert p.use_branch(16)
+    assert !p.use_branch(8)
+    let q=GlimmerPolicy {}
+    assert !q.use_branch(16)
+}

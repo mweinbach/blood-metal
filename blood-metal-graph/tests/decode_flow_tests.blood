@@ -1,0 +1,42 @@
+namespace blood_metal_graph
+
+priv fn sample_fork() -> DecodeProgram {
+    let p=DecodeProgram {name:"Sibling paths",rows:1,context:1,slots:[]}
+    for i in 0..5u64 {
+        p.ops.push(DecodeOp {kernel:"step-$i",stage:"Step $i",layer:1,inputs:[],groups_x:1})
+    }
+    p.ops[1].dependencies=[0]
+    p.ops[2].dependencies=[0]
+    p.ops[2].order_after=[1]
+    p.ops[3].dependencies=[1,2]
+    p.ops[4].order_after=[3]
+    move p
+}
+
+test "flow shows actual value consumers separately from reuse constraints" {
+    let p=sample_fork()
+    let uses=p.successors(0,false)
+    let after=p.successors(1,true)
+    assert uses.len()==2 && uses[0]==1 && uses[1]==2
+    assert after.len()==1 && after[0]==2
+    assert p.successors(4,true).is_empty()
+    assert p.successors(std.u64.MAX,false).is_empty()
+    let time=[3u64,8,6,3,2]
+    let values=p.longest_chain(time,false)?
+    let ordered=p.longest_chain(time)?
+    assert values.cost_ns==14 && values.ids.len()==3 && values.ids[1]==1
+    assert ordered.cost_ns==22 && ordered.ids.len()==5
+    for i in 0..5 { assert ordered.ids[i]==i }
+}
+
+test "chain walks enforce time vector, edge ordering and bounded sums" {
+    let p=sample_fork()
+    assert (try p.longest_chain([1u64])).is_err()
+    assert (try p.longest_chain([std.u64.MAX,1,1,1,1])).is_err()
+    let t=[3u64,8,6,3,2]
+    p.ops[3].order_after=[4]
+    assert (try p.longest_chain(t)).is_err()
+    p.ops[3].order_after=[]
+    p.ops[3].dependencies=[3]
+    assert (try p.longest_chain(t,false)).is_err()
+}

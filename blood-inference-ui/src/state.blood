@@ -1,0 +1,552 @@
+namespace blood_inference_ui
+
+@derive(Copy,Eq)
+pub enum Tab { Playground, Graph, Runs, Models }
+@derive(Copy,Eq)
+pub enum Operation { Idle, Converting, Loading, Releasing, Decoding, Measuring, Switching, Counting, CheckingOutput, Profiling, Validating }
+@derive(Copy,Eq)
+pub enum Outside { Nothing, BuildModel, Benchmark, CheckBuild, StopBuild, Rescan, ChooseTarget, ChooseAssistant, CopyOutput, ExportRuns, ExportPrefill, ExportTiles, ExportGraph, EditPrompt }
+@derive(Copy,Eq)
+pub enum RunMetric { Decode, Prompt, First }
+@derive(Copy,Eq)
+pub enum TileMode { Reference, Prefill, Proposal, Both }
+
+pub fn TileMode.text(m:TileMode) -> str {
+    match m {
+        .Reference => "SIMD groups"
+        .Prefill => "Prefill tiles"
+        .Proposal => "Draft tiles"
+        .Both => "Target + draft tiles"
+    }
+}
+
+pub enum Action {
+    Close, Tick, Open, Run, Compare, Profile, Audit, Unload, Cancel
+    PrefillPage { show:bool }
+    SweepLength { count:u64 }
+    Context { tokens:u32 }
+    Trials { count:u64 }
+    StartSweep
+    MeasureChat
+    CheckContinuation
+    CountTokens
+    PairKernels { kind:PrefillPair }
+    UseSchedule { other:bool }
+    SweepMetric { first:bool }
+    InspectTiles
+    Page { tab:Tab }
+    Width { size:u32 }
+    TwoPaths
+    Effort { label:str }
+    SetLimit { text:str }
+    Prompt { text:str }
+    Clear, Example, Reuse, Draft, Strict, Tensors, StageWeights, FuseGate
+    ChooseTiles { mode:TileMode }
+    TimingChart, TogglePair, InputChart { enabled:bool }
+    FlowChart
+    OrderingEdges
+    Host { task:Outside }
+    ProfileMode { rows:u32, block:u32, ingest:bool }
+    ProfilePrefix { count:u32 }
+    TileSize { rows:u32 }
+    UsePack { id:u64 }
+    SelectOp { id:u64 }
+    PickRun { id:u64 }
+    ShowRun { id:u64 }
+    ChartBy { metric:RunMetric }
+    Repeat { id:u64 }
+    Discard, Dismiss
+}
+
+@derive(Copy)
+pub struct PromptPoint {
+    pub total:u64
+    pub tokens:u64
+    pub gpu_ns:u64
+}
+
+pub struct Run {
+    pub index:u64
+    pub folder:str
+    pub assistant:str
+    pub prompt:str
+    pub settings:blood_inference.DecodeSettings
+    pub stats:blood_inference.GenerationStats = blood_inference.GenerationStats {}
+    pub response:str=""
+    pub points:Vec<blood_inference.DecodePoint> = []
+    pub tiles:Vec<PromptPoint> = []
+    pub cancelled:bool=false
+    pub tile_size:u32=blood_metal_graph.GLIMMER_PROMPT_TILE
+    pub capacity:u32=8192
+    pub staged:bool=false
+    pub fused_gate:bool=false
+    pub tensor:bool=true
+    pub strict:bool=false
+    pub attention:TileMode=.Reference
+    pub failed:bool=false
+    pub processed:u64=0
+    pub fingerprint:Option<[u8;32]> = .None
+    pub comparison:u64=0
+    pub compare_paths:bool=false
+    pub parity:Option<bool> = .None
+    pub speedup:str=""
+}
+
+pub struct Lab {
+    pub headless:bool=false
+    pub qa:bool=false
+    pub shots:str=""
+    pub tab:Tab=.Playground
+    pub busy:Operation=.Idle
+    pub loaded:bool=false
+    pub status:str="No model loaded"
+    pub issue:str=""
+    pub pending:Option<Request> = .None
+    pub outside:Outside=.Nothing
+    pub cancelling:bool=false
+    pub stopping:bool=false
+    pub home:str=".blood-inference/models"
+    pub project:str="."
+    pub building:str=""
+    pub progress:u64=0
+    pub build_detail:str=""
+    pub packs:Vec<ModelPack> = []
+    pub show_speed:bool=false
+    pub run_metric:RunMetric=.Decode
+    pub prefill_tab:bool=false
+    pub prefill_first:bool=false
+    pub focus_tiles:bool=false
+    pub prefill_max:u64=4096
+    pub prefill_chat:bool=false
+    pub prefill_trials:u64=3
+    pub prefill_pair:PrefillPair=.Single
+    pub study:PrefillStudy=PrefillStudy {}
+    pub input_chart:bool=false
+    pub benchmarking:bool=false
+    pub pair_available:bool=false
+    pub pair_mode:bool=false
+    pub folder:str=".blood-inference/models/target-m5"
+    pub assistant:str=".blood-inference/models/draft-m5"
+    pub kernel:str="blood-model/kernels/glimmer.metal"
+    pub device:str=""
+    pub weights:u64=0
+    pub workspace:u64=0
+    pub model_ns:u64=0
+    pub tokenizer_ns:u64=0
+    pub draft:bool=true
+    pub tile_size:u32=blood_metal_graph.GLIMMER_PROMPT_TILE
+    pub capacity:u32=8192
+    pub staged:bool=false
+    pub fused_gate:bool=false
+    pub tensor:bool=true
+    pub strict:bool=false
+    pub attention:TileMode=.Reference
+    pub width:u32=16
+    pub alternate:bool=true
+    pub limit:str="256"
+    pub reuse:bool=true
+    pub effort:str="low"
+    pub prompt:str=""
+    pub prompt_revision:u64=0
+    pub prompt_tokens:u64=0
+    pub count_ns:u64=0
+    pub count:u64=0
+    pub runs:Vec<Run> = []
+    pub selected:u64=0
+    pub sample:Option<blood_model.GlimmerSample> = .None
+    pub json:str=""
+    pub chosen:u64=0
+    pub kernels:Vec<blood_model.GlimmerKernelAudit> = []
+    pub data_sum:u64=0
+    pub order_sum:u64=0
+    pub chain_ids:Vec<u64>=[]
+    pub data_ids:Vec<u64>=[]
+    pub flow:bool=false
+    pub ordering:bool=false
+    pub prior:u32=0
+    pub ingest:bool=false
+    pub rows:u32=1
+    pub block:u32=16
+}
+
+pub fn supported_context(cap:u32) -> bool {
+    cap==8192 || cap==16384 || cap==32768 || cap==65536 || cap==131072
+}
+
+pub fn Lab.select_context(mut s:Lab,cap:u32) {
+    if !s.idle() || s.loaded || !supported_context(cap) { return }
+    s.capacity=cap
+    if s.prefill_max>=cap.to_u64() {s.prefill_max=cap.to_u64()-1}
+    if s.prior+1024>cap {s.prior=4096}
+}
+
+pub fn Lab.accepts_prefill(s:Lab,n:u64) -> bool {
+    (n==1024 || n==4096 || n==8191 || n==s.capacity.to_u64()-1) && n<s.capacity.to_u64()
+}
+
+pub fn Lab.idle(s:Lab) -> bool { s.busy is .Idle }
+pub fn Lab.running(s:Lab) -> bool { s.busy is .Decoding }
+
+pub fn width_name(n:u32) -> str {
+    if n==0 { return "Target" }
+    if n==1 { return "Auto" }
+    "$n"
+}
+
+pub fn Lab.start(mut s:Lab, move req:Request, job:Operation, title:str) {
+    s.pending=.Some(move req)
+    s.busy=job
+    s.stopping=false
+    s.issue=""
+    s.status=title.clone()
+}
+
+pub fn Lab.supports_paths(s:Lab) -> bool {
+    s.draft && !s.strict && !(s.attention is .Both)
+}
+
+pub fn Lab.toggle_staging(mut s:Lab) {
+    if !s.loaded && s.idle() { s.staged=!s.staged }
+}
+
+pub fn Lab.paths_active(s:Lab) -> bool {
+    s.alternate && s.supports_paths() && s.width==16
+}
+
+pub fn Lab.drop_estimate(mut s:Lab) {
+    s.prompt_revision+=1
+    s.prompt_tokens=0
+    s.count_ns=0
+}
+
+pub fn Lab.available_output(s:Lab) -> u64 {
+    if s.prompt_tokens>=s.capacity.to_u64() {return 0}
+    s.capacity.to_u64()-s.prompt_tokens
+}
+
+pub fn Lab.check_prompt(mut s:Lab) {
+    if !s.idle() || !s.loaded || s.prompt.trim().is_empty() { return }
+    s.start(.CountPrompt {text:s.prompt.clone(),effort:s.effort.clone(),revision:s.prompt_revision},
+            .Counting,"Counting input IDs")
+}
+
+pub fn begin_play(mut s:Lab, compare:bool=false) {
+    if !s.idle() { return }
+    if !s.loaded { s.issue="Load a target model first."; return }
+    if s.prompt.trim().is_empty() { s.issue="Write a prompt to start a run."; return }
+    let limit=try { std.num.parse_u64(s.limit.trim())? } catch { _ => 0u64 }
+    if limit==0 || limit>=s.capacity.to_u64() { s.issue="Output must fit alongside your prompt in ${s.capacity} positions.";return }
+    if s.prompt_tokens>0 && limit>s.available_output() {
+        s.issue="Input uses ${s.prompt_tokens} of ${s.capacity} tokens. You have room for ${s.available_output()} output tokens."
+        return
+    }
+    let cfg=blood_inference.DecodeSettings {
+        limit,width:if s.draft { s.width } else { 0 },effort:s.effort.clone(),reuse_prefix:s.reuse
+    }
+    if compare && !s.draft { s.issue="Load the DFlash-2 assistant to compare decoding modes."; return }
+    if compare { cfg.width=0;cfg.reuse_prefix=false }
+    else if s.paths_active() {cfg.branch_rows=blood_metal_graph.GLIMMER_BRANCH_ROWS}
+    submit_play(mut s,s.prompt.clone(),move cfg,if compare {s.count+1} else {0})
+}
+
+priv fn submit_play(mut s:Lab,move prompt:str,move cfg:blood_inference.DecodeSettings,comparison:u64) {
+    s.count+=1
+    s.runs.push(Run {
+        index:s.count,folder:s.folder.clone(),assistant:if s.draft { s.assistant.clone() } else { "" }
+        prompt:prompt.clone(),settings:cfg.clone(),tensor:s.tensor,strict:s.strict,attention:s.attention,staged:s.staged,fused_gate:s.fused_gate,tile_size:s.tile_size,capacity:s.capacity,comparison,compare_paths:comparison!=0 && s.paths_active()
+    })
+    s.selected=s.runs.len()-1
+    s.tab=.Playground
+    let title=if comparison==0 { "Prefilling" } else if cfg.branch_rows>0 { "Testing forked verification" } else { "Testing ${width_name(cfg.width)}" }
+    s.start(.Generate { prompt:move prompt,settings:move cfg },.Decoding,title)
+}
+
+/// Compare warmed decoding on the same resident weights, with a fresh prefix
+/// for every mode. The original prompt and budget are fixed at enqueue time.
+priv fn advance_compare(mut s:Lab,i:u64) -> bool {
+    let gid=s.runs[i].comparison
+    let first=i
+    while first>0 && s.runs[first-1].comparison==gid { first-=1 }
+    let width=s.runs[i].settings.width
+    if i>first {
+        if s.runs[i].fingerprint is .Some(candidate) && s.runs[first].fingerprint is .Some(reference) {
+            s.runs[i].parity=.Some(candidate==reference)
+        }
+        let ref=s.runs[first].stats.decode_speed()
+        let now=s.runs[i].stats.decode_speed()
+        if ref>0.0 && now>0.0 {
+            s.runs[i].speedup="${decimal1((10.0*now/ref+0.5).to_u64())}×"
+        }
+    }
+    if s.runs[i].settings.branch_rows>0 || (width==1 && !s.runs[first].compare_paths) { return false }
+    let next=s.runs[first].settings.clone()
+    next.width=if width==0 { 4 } else if width==4 || width==1 { 16 } else { 1 }
+    if width==1 { next.branch_rows=blood_metal_graph.GLIMMER_BRANCH_ROWS }
+    let prompt=s.runs[first].prompt.clone()
+    submit_play(mut s,move prompt,move next,gid)
+    true
+}
+
+pub fn receive(mut s:Lab, move news:Notice) {
+    match move news {
+        .Ready { name,weights,workspace,load_ns,tokenizer_ns,assistant,tensors } => {
+            s.sample=.None
+            s.json=""
+            s.device=move name
+            s.loaded=true
+            s.drop_estimate()
+            s.prefill_pair=.Single
+            s.weights=weights
+            s.workspace=workspace
+            s.model_ns=load_ns
+            s.tokenizer_ns=tokenizer_ns
+            s.draft=assistant
+            s.tensor=tensors
+            s.status="Ready"
+        }
+        .Progress { update } => {
+            if !s.running() || s.runs.is_empty() { return }
+            let i=s.runs.len()-1
+            s.runs[i].response.push(update.delta)
+            let was=s.runs[i].stats
+            let next=update.stats
+            if next.prefilled>was.prefilled && next.gpu_prefill_ns>=was.gpu_prefill_ns {
+                s.runs[i].tiles.push(PromptPoint {
+                    total:next.prefilled,tokens:next.prefilled-was.prefilled
+                    gpu_ns:next.gpu_prefill_ns-was.gpu_prefill_ns
+                })
+            }
+            s.runs[i].stats=update.stats
+            s.runs[i].processed=update.processed
+            if update.point is .Some(point) { s.runs[i].points.push(point) }
+            if !update.finished {
+                s.status=if s.stopping { "Stopping" } else if update.stats.tokens==0 { "Prefilling" }
+                    else if update.stats.visible_ns==0 { "Reasoning" } else { "Generating" }
+                return
+            }
+            s.runs[i].fingerprint=update.fingerprint
+            if s.runs[i].comparison>0 && !s.stopping {
+                if advance_compare(mut s,i) { return }
+                s.tab=.Runs
+                s.status="Comparison complete"
+            } else { s.status=if update.stats.stopped { "Complete" } else { "Token limit reached" } }
+        }
+        .ChatShape { tokens,revision,ns } => {
+            if !(s.busy is .Measuring) || !s.study.chat || s.study.revision!=revision || !s.study.lengths.is_empty() {return}
+            if tokens>0 && tokens<s.study.capacity.to_u64() {
+                s.study.lengths.push(tokens)
+                if revision==s.prompt_revision {
+                    s.prompt_tokens=tokens
+                    s.count_ns=ns
+                }
+                s.status="Testing $tokens input tokens"
+            }
+            return
+        }
+        .Ingesting {progress} => {
+            let e=progress
+            if !(s.busy is .Measuring) || e.length==0 || e.done==0 || e.done>=e.length ||
+               e.trial>s.study.trials || e.elapsed_ns==0 || e.gpu_ns==0 || s.stopping ||
+               (e.other && s.study.pair is .Single) { return }
+            s.study.live=.Some(progress)
+            s.status="${e.done} / ${e.length} input tokens"
+            return
+        }
+        .Probe { tokens,trial,stats,first,other,parts } => {
+            if !(s.busy is .Measuring) { return }
+            s.study.live=.None
+            s.study.add(tokens,trial,stats,first,other,parts)
+            let which=if trial==0 { "Warm-up" } else { "Pass $trial of ${s.study.trials}" }
+            let path=if s.study.pair is .Single {""} else if other {"B   ·  "} else {"A   ·  "}
+            s.status="$path$tokens tokens  ·  $which"
+            return
+        }
+        .Counted {tokens,revision,ns} => {
+            if !(s.busy is .Counting) {return}
+            if revision==s.prompt_revision && tokens>0 {
+                s.prompt_tokens=tokens
+                s.count_ns=ns
+                s.status=if tokens>=s.capacity.to_u64() { "Prompt exceeds context" } else {"Input counted"}
+            } else { s.status="Ready" }
+        }
+        .ComparedOutput {check} => {
+            if !(s.busy is .CheckingOutput) {return}
+            s.study.drift=s.study.drift || !check.equal()
+            s.study.check=.Some(check)
+            s.status=if check.equal() {"Output IDs match"} else {"Output IDs differ"}
+        }
+        .UpdatedPrefill { gated,tiled } => {
+            s.fused_gate=gated
+            if s.attention is .Prefill || s.attention is .Reference { s.attention=if tiled {.Prefill} else {.Reference} }
+            s.sample=.None
+            s.json=""
+            s.status="Schedule applied"
+        }
+        .Measured => {
+            s.study.done=true
+            s.status="Prefill measured"
+        }
+        .Checked { report } => {
+            s.status="${report.len()} kernels verified"
+            s.kernels=move report
+        }
+        .Sample { data,json } => {
+            let best:u64=0
+            for i in 0..data.dispatch_ns.len() {
+                if data.dispatch_ns[i]>data.dispatch_ns[best] { best=i }
+            }
+            s.chosen=best
+            s.data_ids.clear()
+            s.chain_ids.clear()
+            s.data_sum=0
+            s.order_sum=0
+            let inputs=try data.program.longest_chain(data.dispatch_ns,false)
+            if inputs is .Ok(chain) {
+                s.data_sum=chain.cost_ns
+                s.data_ids=chain.ids.clone()
+            }
+            let ordered=try data.program.longest_chain(data.dispatch_ns)
+            if ordered is .Ok(critical) {
+                s.order_sum=critical.cost_ns
+                s.chain_ids=critical.ids.clone()
+            }
+            s.status="Profile captured"
+            s.sample=.Some(move data)
+            s.json=move json
+        }
+        .Problem { message,unloaded } => {
+            if s.running() && !s.runs.is_empty() { s.runs[s.runs.len()-1].failed=true }
+            s.issue=move message
+            if unloaded { s.loaded=false }
+            s.status=if s.loaded { "Ready" } else { "Load failed" }
+        }
+        .Released => {
+            s.loaded=false
+            s.drop_estimate()
+            s.status="No model loaded"
+            s.workspace=0
+            s.weights=0
+        }
+        .Cancelled => {
+            if s.running() && !s.runs.is_empty() { s.runs[s.runs.len()-1].cancelled=true }
+            s.status="Stopped"
+        }
+    }
+    s.study.live=.None
+    s.busy=.Idle
+    s.stopping=false
+}
+
+priv fn on(mut s:Lab,move act:Action,mut cmd:ui.Cmds<Action>) {
+    match move act {
+        .Close => cmd.quit()
+        .Tick => if s.busy is .Converting && s.outside is .Nothing { s.outside=.CheckBuild }
+        .Page { tab } => s.tab=tab
+        .Open => {
+            if !s.idle() || s.loaded { return }
+            if s.folder.trim().is_empty() || (s.draft && s.assistant.trim().is_empty()) {
+                s.issue="Choose a packed model folder for each enabled model."
+                return
+            }
+            s.start(.Open {
+                folder:s.folder.clone(),assistant:if s.draft { s.assistant.clone() } else { "" }
+                kernel:s.kernel.clone(),tensor:s.tensor,strict:s.strict,attention:s.attention,staged:s.staged,fused_gate:s.fused_gate,tile:s.tile_size,capacity:s.capacity
+            },.Loading,"Loading weights")
+        }
+        .Run => begin_play(mut s)
+        .Compare => begin_play(mut s,true)
+        .PrefillPage { show } => s.prefill_tab=show
+        .Context {tokens} => s.select_context(tokens)
+        .MeasureChat => if s.idle() {s.prefill_chat=true}
+        .SweepLength { count } => if s.idle() && s.accepts_prefill(count) { s.prefill_max=count;s.prefill_chat=false }
+        .Trials { count } => if s.idle() && (count==1 || count==3 || count==5) { s.prefill_trials=count }
+        .StartSweep => measure_prefill(mut s)
+        .CountTokens => s.check_prompt()
+        .CheckContinuation => start_output_check(mut s)
+        .PairKernels {kind} => if s.idle() && kind.enabled(s) {s.prefill_pair=kind}
+        .UseSchedule {other} => choose_prefill(mut s,other)
+        .SweepMetric { first } => {s.prefill_first=first; s.focus_tiles=false}
+        .InspectTiles => if any_timed_tiles(s.study) {s.focus_tiles=true}
+        .Audit => {
+            if !s.idle() { return }
+            s.kernels.clear()
+            s.start(.Validate {kernel:s.kernel.clone()},.Validating,"Checking shader bindings")
+        }
+        .Profile => {
+            if !s.idle() || !s.loaded { return }
+            s.start(.Inspect {rows:s.rows,prior:s.prior,ingest:s.ingest,block:if s.draft { s.block } else { 0 },branch:s.paths_active() && s.block==16},.Profiling,"Sampling dispatches")
+        }
+        .Unload => if s.idle() && s.loaded { s.start(.Unload,.Releasing,"Unloading") }
+        .Cancel => if s.running() || s.busy is .Measuring || s.busy is .CheckingOutput { s.cancelling=true; s.stopping=true }
+        .Host { task } => s.outside=task
+        .Clear => { s.drop_estimate(); s.prompt=""; s.issue="" }
+        .Example => { s.drop_estimate();s.prompt="Write a Python function to merge two sorted lists in linear time. Include one test." }
+        .Prompt { text } => { s.drop_estimate();s.prompt=move text }
+        .Effort { label } => { s.drop_estimate();s.effort=move label }
+        .SetLimit { text } => s.limit=move text
+        .Width { size } => if s.draft && size<=16 { s.width=size; s.alternate=false }
+        .TwoPaths => if s.supports_paths() { s.alternate=!s.paths_active();s.width=16 }
+        .Draft => if !s.loaded && s.idle() {
+            s.draft=!s.draft
+            if !s.draft {s.alternate=false}
+            if !s.draft && s.attention is .Proposal { s.attention=.Reference }
+        }
+        .StageWeights => s.toggle_staging()
+        .FuseGate => if s.idle() && !s.loaded && s.tensor && !s.strict {s.fused_gate=!s.fused_gate}
+        .Tensors => if !s.loaded && s.idle() {
+            s.tensor=!s.tensor
+            if !s.tensor { s.attention=.Reference;s.fused_gate=false }
+        }
+        .Strict => if !s.loaded && s.idle() {
+            s.strict=!s.strict
+            if s.strict { s.attention=.Reference; s.alternate=false; s.fused_gate=false }
+        }
+        .ChooseTiles {mode} => if !s.loaded && s.idle() && s.tensor && !s.strict {
+            if s.draft || !(mode is .Proposal) { s.attention=mode }
+            if mode is .Both {s.alternate=false}
+        }
+        .Reuse => s.reuse=!s.reuse
+        .Dismiss => s.issue=""
+        .TileSize { rows } => if s.idle() && !s.loaded && (rows==128 || rows==256 || rows==512 || rows==1024) {
+            s.tile_size=rows
+            if s.ingest || s.rows>1 { s.rows=rows }
+        }
+        .ProfilePrefix { count } => if s.idle() && (count==0 || count==1024 || count==4096 || count==s.capacity-1024) { s.prior=count }
+        .ProfileMode { rows,block,ingest } => if s.idle() && rows<=s.tile_size && (!ingest || block==0) {
+            s.rows=rows; s.block=block; s.ingest=ingest
+        }
+        .ChartBy {metric} => s.run_metric=metric
+        .InputChart {enabled} => s.input_chart=enabled
+        .TimingChart => s.show_speed=!s.show_speed
+        .TogglePair => if s.idle() {
+            s.pair_mode=!s.pair_mode
+            s.show_speed=true
+            s.outside=.Rescan
+        }
+        .FlowChart => s.flow=!s.flow
+        .OrderingEdges => s.ordering=!s.ordering
+        .UsePack { id } => choose_pack(mut s,id)
+        .SelectOp { id } => s.chosen=id
+        .PickRun { id } => if id<s.runs.len() { s.selected=id }
+        .ShowRun { id } => if id<s.runs.len() { s.selected=id; s.drop_estimate(); s.prompt=s.runs[id].prompt.clone(); s.tab=.Playground }
+        .Repeat { id } => if s.idle() && id<s.runs.len() {
+            let run=s.runs[id]
+            s.drop_estimate()
+            s.prompt=run.prompt.clone()
+            if !s.loaded {
+                s.select_context(run.capacity)
+                s.tile_size=run.tile_size
+                if s.ingest || s.rows>1 {s.rows=run.tile_size}
+                s.fused_gate=run.fused_gate && s.tensor && !s.strict
+            }
+            s.limit="${run.settings.limit}"
+            s.width=run.settings.width
+            s.alternate=run.settings.branch_rows>0 && s.supports_paths()
+            s.reuse=run.settings.reuse_prefix
+            s.effort=run.settings.effort.clone()
+            s.selected=id
+            s.tab=.Playground
+        }
+        .Discard => if s.idle() { s.runs.clear(); s.selected=0 }
+    }
+}

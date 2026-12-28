@@ -1,0 +1,671 @@
+namespace blood_inference_ui
+
+/// Resident weights, empty prompt caches. Each length has its own untimed
+/// setup pass (trial zero). Keep raw counters for the CSV and compute the
+/// median of each timing separately. Only the worker receives the prompt.
+@derive(Copy,Eq)
+pub enum PrefillPair { Single, Activation, Attention }
+
+/// Vary one graph decision. Draft and verification attention never change.
+pub fn PrefillPair.alternative(choice:PrefillPair,mode:TileMode) -> TileMode {
+    if choice is .Attention {
+        if mode is .Reference { return .Prefill }
+        if mode is .Prefill { return .Reference }
+    }
+    mode
+}
+
+pub fn PrefillPair.gate(choice:PrefillPair,fused:bool) -> bool {
+    if choice is .Activation { !fused } else { fused }
+}
+
+pub fn PrefillPair.enabled(choice:PrefillPair,s:Lab) -> bool {
+    if choice is .Single { return true }
+    if s.strict || !s.tensor { return false }
+    if choice is .Activation { return true }
+    s.attention is .Reference || s.attention is .Prefill
+}
+
+/// The order within a pair reverses after each pass. Alternate the initial
+/// order by shape too. A setup sample still belongs to each individual arm.
+pub fn prefill_alternate(trial:u64,side:u64,index:u64) -> bool {
+    (trial+side+index)%2==1
+}
+
+pub struct PrefillReading {
+    pub length:u64
+    pub trial:u64
+    pub stats:blood_inference.GenerationStats
+    pub consistent:bool
+    pub id:i32=-1
+    pub other:bool=false
+    pub parts:Vec<PromptPoint> = []
+}
+
+/// Ongoing samples stay outside the median and CSV. Long prompt tiles
+/// update the worker's wall clock at most twice a second.
+@derive(Copy,Eq)
+pub struct IngestProgress {
+    pub length:u64
+    pub done:u64
+    pub trial:u64
+    pub other:bool
+    pub elapsed_ns:u64
+    pub gpu_ns:u64
+}
+
+pub struct PrefillStudy {
+    pub live:Option<IngestProgress> = .None
+    // Timing history carries the source kind and edit number, never raw text.
+    pub chat:bool=false
+    pub revision:u64=0
+    pub lengths:Vec<u64>=[]
+    pub trials:u64=3
+    pub samples:Vec<PrefillReading>=[]
+    pub check:Option<ContinuationCheck> = .None
+    pub drift:bool=false
+    pub pair:PrefillPair=.Single
+    pub done:bool=false
+    pub target:str=""
+    pub assistant:str=""
+    pub tile:u32=blood_metal_graph.GLIMMER_PROMPT_TILE
+    pub capacity:u32=8192
+    pub staged:bool=false
+    pub fused_gate:bool=false
+    pub tensor:bool=true
+    pub strict:bool=false
+    pub attention:TileMode=.Reference
+}
+
+pub fn prefill_lengths(end:u64) -> Vec<u64> {
+    let lengths:Vec<u64>=[]
+    for n in [128u64,512,1024,2048,4096] {
+        if n<=end { lengths.push(n) }
+    }
+    if end>4096 {
+        let k=8192u64
+        while k<end && k<131072 {lengths.push(k); k*=2}
+        lengths.push(end)
+    }
+    move lengths
+}
+
+pub fn measure_prefill(mut s:Lab) {
+    if !s.idle() { return }
+    if !s.loaded {s.issue="Load a target in the Playground first.";return}
+    if (s.prefill_trials!=1 && s.prefill_trials!=3 && s.prefill_trials!=5) ||
+       (!s.prefill_chat && !s.accepts_prefill(s.prefill_max)) {
+        s.issue="Choose a prompt length and repeat count."
+        return
+    }
+    if !s.prefill_pair.enabled(s) {
+        s.issue="Use tensor operations with verification in its standard mode to compare prefill."
+        return
+    }
+    if s.prefill_chat && s.prompt.trim().is_empty() {
+        s.issue="Enter a prompt in Playground before choosing Chat."
+        return
+    }
+    if s.prefill_chat && s.prompt_tokens>=s.capacity.to_u64() {
+        s.issue="Leave room for one prediction in the ${s.capacity}-token session."
+        return
+    }
+    s.focus_tiles=false
+    s.study=PrefillStudy {
+        pair:s.prefill_pair,chat:s.prefill_chat,revision:s.prompt_revision
+        lengths:if s.prefill_chat {[]} else {prefill_lengths(s.prefill_max)},trials:s.prefill_trials
+        target:s.folder.clone(),assistant:if s.draft {s.assistant.clone()} else {""}
+        capacity:s.capacity,tile:s.tile_size,staged:s.staged,fused_gate:s.fused_gate,tensor:s.tensor,strict:s.strict,attention:s.attention
+    }
+    s.tab=.Runs
+    s.prefill_tab=true
+    if s.prefill_chat {
+        s.start(.MeasureChat { prompt:s.prompt.clone(),effort:s.effort.clone(),revision:s.prompt_revision,
+                              trials:s.prefill_trials,pair:s.prefill_pair },.Measuring,"Counting formatted prompt")
+    } else {
+        s.start(.Measure {max_tokens:s.prefill_max,trials:s.prefill_trials,pair:s.prefill_pair},.Measuring,"Warming up prefill")
+    }
+}
+
+pub fn PrefillStudy.add(mut p:PrefillStudy,length:u64,trial:u64,stats:blood_inference.GenerationStats,first:i32,other:bool=false,parts:Vec<PromptPoint> = []) {
+    let consistent=length==stats.prompt && length==stats.prefilled &&
+        stats.reused==0 && stats.tokenizer_hits==0 && stats.tokens==1 &&
+        stats.first_ns>0 && stats.gpu_prefill_ns>0 && first>=0 &&
+        trial<=p.trials && (!other || !(p.pair is .Single))
+    if !parts.is_empty() && !prefill_part_totals(parts,length,stats.gpu_prefill_ns) {consistent=false}
+    let setup=trial==0
+    for sample in p.samples {
+        if sample.length!=length || sample.other!=other {continue}
+        if sample.trial==trial {consistent=false}
+        if sample.trial==0 {
+            setup=true
+            if sample.id!=first {consistent=false}
+        }
+    }
+    p.samples.push(PrefillReading { length,trial,stats,consistent:consistent && setup,id:first,other,parts:parts.clone() })
+}
+
+/// Equal initial ID is a useful smoke test. Longer generations and held-out
+/// prompts are still required to establish whether two policies agree.
+pub fn prefill_agreement(p:PrefillStudy,n:u64) -> bool {
+    let left=-1i32
+    let right=-1i32
+    for x in p.samples {
+        if x.length!=n {continue}
+        if !x.consistent {return false}
+        if x.other { right=x.id } else { left=x.id }
+    }
+    left>=0 && left==right
+}
+
+pub fn PrefillStudy.matches(p:PrefillStudy,s:Lab) -> bool {
+    if p.lengths.is_empty() || (p.chat && p.revision!=s.prompt_revision) { return false }
+    if p.pair is .Activation && (p.attention!=s.attention ||
+       (p.strict || !p.tensor)) {return false}
+    if p.pair is .Attention && p.fused_gate!=s.fused_gate {return false}
+    p.done && !(p.pair is .Single) && s.loaded && s.idle() &&
+    s.folder==p.target && s.staged==p.staged && s.tile_size==p.tile && s.capacity==p.capacity &&
+    s.tensor==p.tensor && s.strict==p.strict && p.pair.enabled(s) &&
+    p.assistant==if s.draft {s.assistant.clone()} else {""}
+}
+
+@derive(Copy,Eq)
+pub struct PrefillMedian {
+    pub measured:u64=0
+    pub gpu:u64=0
+    pub first:u64=0
+    pub encoded:u64=0
+    pub low:u64=0
+    pub high:u64=0
+    pub ready:bool=false
+    pub mismatch:bool=false
+}
+
+/// Each experiment has at most five measured repetitions per length.
+priv fn middle(mut a:Vec<u64>) -> u64 {
+    if a.is_empty() { return 0 }
+    for i in 1..a.len() {
+        let t=a[i]
+        let j=i
+        while j>0 && a[j-1]>t { a[j]=a[j-1]; j-=1 }
+        a[j]=t
+    }
+    let lo=a[(a.len()-1)/2]
+    lo+(a[a.len()/2]-lo)/2
+}
+
+pub fn prefill_median(p:PrefillStudy,n:u64,other:bool=false) -> PrefillMedian {
+    let gpu:Vec<u64>=[]
+    let first:Vec<u64>=[]
+    let encoded:Vec<u64>=[]
+    let m=PrefillMedian {}
+    for sample in p.samples {
+        if sample.length!=n || sample.other!=other { continue }
+        if !sample.consistent { m.mismatch=true }
+        if sample.trial==0 { continue }
+        m.measured+=1
+        first.push(sample.stats.first_ns)
+        gpu.push(sample.stats.gpu_prefill_ns)
+        encoded.push(sample.stats.encoded_ns)
+    }
+    if m.measured==0 {return m}
+    m.gpu=middle(mut gpu)
+    m.first=middle(mut first)
+    m.encoded=middle(mut encoded)
+    m.low=first[0]
+    m.high=first[first.len()-1]
+    m.ready=m.measured==p.trials && !m.mismatch
+    m
+}
+
+pub fn choose_prefill(mut s:Lab,other:bool) {
+    let p=s.study
+    if !p.matches(s) {return}
+    for n in p.lengths {
+        if !prefill_median(p,n).ready || !prefill_median(p,n,true).ready {return}
+        if !prefill_agreement(p,n) {
+            s.issue="Predictions changed. Compare full answers before switching schedules."
+            return
+        }
+    }
+    let gated=if other {p.pair.gate(p.fused_gate)} else {p.fused_gate}
+    let mode=if other {p.pair.alternative(p.attention)} else {p.attention}
+    if p.drift && ((p.pair is .Attention && mode is .Prefill) || (p.pair is .Activation && gated)) {
+        s.issue="A longer continuation changed. Keep the reference schedule or start a new study."
+        return
+    }
+    if s.attention==mode && s.fused_gate==gated {return}
+    s.start(.SetPrefill { gated,tiled:mode is .Prefill },.Switching,"Switching prefill kernels")
+}
+
+priv fn prefill_stimulus(tokens:u64) -> str {
+    let b=std.text.Builder.new()
+    b.push_str("A")
+    for _ in 1..tokens { b.push_str(" b") }
+    std.text.Builder.finish(move b)
+}
+
+/// Run the same tokenizer, ingest graph, terminal projection and sampling
+/// as a one-token greedy request. Cancellation is checked between GPU tiles.
+priv fn work_measure(
+    mut session:blood_model.GlimmerSession, mut tok:blood_metal_graph.InferenceTokenizer,
+    max_tokens:u64,trials:u64,pair:PrefillPair,results:std.sync.Channel<Notice>,stop:std.sync.Atomic<bool>,
+    chat:str="",effort:str="low",revision:u64=0,
+) needs { std.sys.Clock,blood_metal_rt.MetalSys } fails { blood_model.ModelError } {
+    let custom=max_tokens==0
+    let cfg=blood_inference.DecodeSettings { raw:!custom,limit:1,width:0,reuse_prefix:false,effort:effort.clone() }
+    let budget=session.recommended_memory()
+    let lengths=prefill_lengths(max_tokens)
+    if custom {
+        let timer=std.time.Timer.start()
+        let tokens=blood_inference.inference_prompt_count(tok,chat,cfg)?
+        if tokens==0 || tokens>=session.options.capacity.to_u64() {
+            fail blood_model.model_err("Input uses $tokens positions. Reserve one prediction inside the ${session.options.capacity}-token context.")
+        }
+        lengths=[tokens]
+        if results.send(.ChatShape {tokens,revision,ns:timer.elapsed_ns()}) is .Err(_) {return}
+    }
+    let sides=if pair is .Single { 1u64 } else { 2u64 }
+    let tiled=session.options.tile_prefill
+    let fuse=session.options.fuse_mlp
+    // Restore even after a cancellation or an invalid sample. The next
+    // chat or graph must start on the exact kernels that were loaded.
+    defer {
+        session.set_prefill(fuse,tiled)
+        tok.forget_prompt()
+    }
+    if (pair is .Activation && !session.can_fuse_prefill()) ||
+       (pair is .Attention && (session.options.tile_target || session.options.tile_draft || !session.options.tensor_ops || session.options.strict_verify)) {
+        fail blood_model.model_err("Choose a Metal fragment target with reference or prefill-only attention to compare these paths.")
+    }
+    for i in 0..lengths.len() {
+        let tokens=lengths[i]
+        let prompt=if custom {chat.clone()} else {prefill_stimulus(tokens)}
+        for trial in 0..(trials+1) {
+            for side in 0..sides {
+                if stop.load(.Acquire) {
+                    let _=results.send(.Cancelled)
+                    return
+                }
+                let other=sides==2 && prefill_alternate(trial,side,i)
+                let gate=if other {pair.gate(fuse)} else {fuse}
+                let tiles=if other && pair is .Attention { !tiled } else {tiled}
+                session.set_prefill(gate,tiles)
+                let before=blood_metal_rt.system_conditions()
+                let run=blood_inference.generation_begin(mut session,mut tok,prompt,cfg)?
+                let parts:Vec<PromptPoint> = []
+                let next_update=500000000u64
+                while !run.done {
+                    if stop.load(.Acquire) {
+                        let _=results.send(.Cancelled)
+                        return
+                    }
+                    let prev=run.stats
+                    let _=run.step(mut session,tok)?
+                    let t=run.stats
+                    if t.ingest_since(prev) is .Some(point) {
+                        parts.push(PromptPoint {total:t.prefilled,tokens:point.end-point.start,gpu_ns:point.gpu_ns})
+                    }
+                    if !run.done && t.prompt>=2048 && t.prefill_ns>=next_update && t.prefilled>0 {
+                        let progress=IngestProgress {length:tokens,done:t.prefilled,trial,other,
+                                                  elapsed_ns:t.prefill_ns,gpu_ns:t.gpu_prefill_ns}
+                        if results.send(.Ingesting {progress}) is .Err(_) { return }
+                        next_update=t.prefill_ns+500000000
+                    }
+                }
+                run.stats.environment(before,blood_metal_rt.system_conditions(),budget)
+                if run.output_ids.len()!=1 || run.stats.prompt!=tokens {
+                    fail blood_model.model_err("Unexpected tokenizer length or prediction count in prefill benchmark")
+                }
+                if results.send(.Probe {tokens,trial,other,stats:run.stats,first:run.output_ids[0],parts:move parts}) is .Err(_) {return}
+            }
+        }
+    }
+    let _=results.send(.Measured)
+}
+
+priv fn sweep_controls(s:Lab,mut v:ui.View<Action>) {
+    v.row("measurement-options",ui.Box {align:.Center,gap:11.0,style:pane(mut v,PANEL,true,9.0),pad:ui.Insets.all(14.0)}) {mut v =>
+        faint(mut v,"ceil","Input")
+        v.row("length",ui.Box {w:size(if s.capacity>8192 {372.0f32} else {304.0f32}),style:pane(mut v,WELL,true,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+            segment(mut v,"fast","1,024",!s.prefill_chat && s.prefill_max==1024,.SweepLength {count:1024})
+            segment(mut v,"mid","4,096",!s.prefill_chat && s.prefill_max==4096,.SweepLength {count:4096})
+            segment(mut v,"max","8,191",!s.prefill_chat && s.prefill_max==8191,.SweepLength {count:8191})
+            if s.capacity>8192 {
+                let top=s.capacity.to_u64()-1
+                segment(mut v,"long","${s.capacity/1024}K−1",!s.prefill_chat && s.prefill_max==top,.SweepLength {count:top})
+            }
+            segment(mut v,"own","Chat",s.prefill_chat,.MeasureChat)
+        }
+        if v.width()>1020.0 { bar(mut v,"divide",1.0,24.0,EDGE) }
+        faint(mut v,"count","Timed passes")
+        v.row("passes",ui.Box {w:size(126.0),style:pane(mut v,WELL,true,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+            segment(mut v,"one","1",s.prefill_trials==1,.Trials {count:1})
+            segment(mut v,"three","3",s.prefill_trials==3,.Trials {count:3})
+            segment(mut v,"five","5",s.prefill_trials==5,.Trials {count:5})
+        }
+        spacer(mut v)
+        if s.busy is .Measuring || s.busy is .CheckingOutput {
+            button(mut v,"stop",if s.stopping { "Stopping…" } else { "Stop" },size(127.0),35.0,true,!s.stopping,.Cancel)
+        } else if !s.loaded {
+            button(mut v,"open","Open Playground",size(148.0),35.0,true,true,.Page {tab:.Playground})
+        } else {
+            button(mut v,"go","Start test",size(123.0),35.0,true,s.idle() && (!s.prefill_chat || !s.prompt.trim().is_empty()),.StartSweep)
+        }
+    }
+}
+
+priv fn measurement_bar(m:PrefillMedian,n:u64,first:bool) -> u64 {
+    if !m.ready {return 0}
+    if first { m.first } else { n*1000000000/m.gpu }
+}
+
+@derive(Copy,Eq)
+pub struct PrefillConditions {
+    pub min_state:u64=0
+    pub max_state:u64=0
+    pub peak:u64=0
+    pub budget:u64=0
+    pub low_power:bool=false
+}
+
+pub fn prefill_conditions(study:PrefillStudy) -> PrefillConditions {
+    let info=PrefillConditions {}
+    for row in study.samples {
+        let t=row.stats
+        for state in [t.thermal_start,t.thermal_end] {
+            if state==0 || state>4 { continue }
+            if info.min_state==0 || state<info.min_state { info.min_state=state }
+            if state>info.max_state { info.max_state=state }
+        }
+        info.low_power=info.low_power || t.low_power
+        info.peak=std.num.max(info.peak,t.peak_device_bytes)
+        if t.recommended_bytes>0 && (info.budget==0 || info.budget>t.recommended_bytes) {
+            info.budget=t.recommended_bytes
+        }
+    }
+    info
+}
+
+pub fn PrefillConditions.bounds(c:PrefillConditions) -> str {
+    let low=blood_inference.thermal_name(c.min_state)
+    if c.max_state==c.min_state { return low }
+    "$low – ${blood_inference.thermal_name(c.max_state)}"
+}
+
+priv fn prefill_environment(study:PrefillStudy,mut v:ui.View<Action>) {
+    let c=prefill_conditions(study)
+    v.row("conditions",ui.Box {align:.Center,gap:10.0}) {mut v =>
+        faint(mut v,"pressure","Thermal state")
+        word(mut v,"reading",c.bounds(),12.0,if c.max_state>=3 {ACCENT} else {INK},ui.FACE_MEDIUM)
+        if c.low_power { word(mut v,"power","Low Power Mode",12.0,ACCENT) }
+        spacer(mut v)
+        faint(mut v,"peak","Peak Metal")
+        word(mut v,"alloc","${size_gb(c.peak)} GB",12.0,if c.budget>0 && c.peak>c.budget {ACCENT} else {INK},ui.FACE_MONO)
+        if c.budget>0 {
+            faint(mut v,"budget","${size_gb(c.budget)} GB recommended")
+        }
+    }
+}
+
+priv fn study_choices(s:Lab,mut v:ui.View<Action>) {
+    if !s.loaded || s.strict || !s.tensor {return}
+    let attention=PrefillPair.Attention.enabled(s)
+    v.row("test-mode",ui.Box {align:.Center,gap:12.0}) {mut v =>
+        faint(mut v,"compare","Compare")
+        v.row("options",ui.Box {w:size(if attention {310.0f32} else {204.0f32}),style:pane(mut v,WELL,true,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+            segment(mut v,"empty","Off",s.prefill_pair is .Single,.PairKernels {kind:.Single})
+            segment(mut v,"activation","SwiGLU",s.prefill_pair is .Activation,.PairKernels {kind:.Activation})
+            if attention { segment(mut v,"tiles","Attention",s.prefill_pair is .Attention,.PairKernels {kind:.Attention}) }
+        }
+        if s.prefill_pair is .Activation {
+            faint(mut v,"help","Test separate and fused gate projections on the same weights.")
+        } else if s.prefill_pair is .Attention {
+            word(mut v,"help","Tiled attention can change predictions.",12.5,SKY)
+        } else {
+            faint(mut v,"help","Pick one operation to change between paired runs.")
+        }
+    }
+}
+
+pub fn prefill_delta(original:u64,candidate:u64,first:bool) -> str {
+    if original==0 || candidate==0 {return "—"}
+    let den=if first { original } else { candidate }
+    let gap=std.num.max(original,candidate)-std.num.min(original,candidate)
+    let tenths=(gap*1000+den/2)/den
+    if tenths==0 {return "0.0%"}
+    let sign=if (original<candidate)==first {"+"} else {"−"}
+    "$sign${decimal1(tenths)}%"
+}
+
+pub fn PrefillStudy.caption(p:PrefillStudy,alt:bool) -> str {
+    if p.pair is .Activation {
+        if alt!=p.fused_gate {return "Fused SwiGLU"}
+        return "Separate SwiGLU"
+    }
+    let mode=if alt {p.pair.alternative(p.attention)} else {p.attention}
+    mode.text()
+}
+
+priv fn comparison_chart(s:Lab,mut v:ui.View<Action>,span:f32,peak:u64) {
+    let p=s.study
+    let first=s.prefill_first
+    let metric=if first { "ms" } else { "tok/s" }
+    let can_apply=p.matches(s)
+    let shared=p.done
+    let complete=p.done
+    for n in p.lengths {
+        if !prefill_agreement(p,n) {shared=false}
+        if !prefill_median(p,n).ready || !prefill_median(p,n,true).ready {complete=false}
+    }
+    v.row("keys",ui.Box {align:.Center,gap:11.0}) {mut v =>
+        pill_dot(mut v,"tint-a",SKY)
+        word(mut v,"a","A   ${p.caption(false)}",13.0,INK,ui.FACE_MEDIUM)
+        pill_dot(mut v,"tint-b",MINT)
+        word(mut v,"b","B   ${p.caption(true)}",13.0,INK,ui.FACE_MEDIUM)
+        spacer(mut v)
+        if can_apply && complete {
+            let using_b=if p.pair is .Activation {p.fused_gate!=s.fused_gate} else {p.attention!=s.attention}
+            button(mut v,"continuation","Check output",size(121.0),31.0,false,!s.prompt.trim().is_empty(),.CheckContinuation)
+            faint(mut v,"live",if using_b {"B loaded"} else {"A loaded"})
+            let to_fast=if p.pair is .Activation {p.pair.gate(s.fused_gate)} else {s.attention is .Reference}
+            button(mut v,"apply",if using_b {"Use A"} else {"Use B"},size(88.0),31.0,false,shared && (!p.drift || !to_fast),.UseSchedule {other:!using_b})
+        }
+    }
+    let width=span+106.0
+    let header=v.open_row("ab-head",ui.Box {align:.Center,gap:10.0})
+    fixed_text(mut v,"length","Tokens",65.0)
+    fixed_text(mut v,"plot",if first {"First ID latency"} else {"Prompt throughput"},width)
+    fixed_text(mut v,"left","A  $metric",92.0)
+    fixed_text(mut v,"right","B  $metric",92.0)
+    fixed_text(mut v,"gain","B vs A",82.0)
+    fixed_text(mut v,"verify","First ID",108.0)
+    v.end(move header)
+    rule(mut v,"axis")
+    for n in p.lengths {
+        let row=v.open_row_at("size",n,ui.Box {align:.Center,gap:10.0,h:size(32.0)})
+        let a=prefill_median(p,n)
+        let b=prefill_median(p,n,true)
+        let both=a.ready && b.ready
+        let x=if first {a.first} else {a.gpu}
+        let y=if first {b.first} else {b.gpu}
+        fixed_text(mut v,"x","$n",65.0,13.0,if both {INK} else {DIM},ui.FACE_MONO)
+        v.col("pair",ui.Box {w:size(width),gap:4.0}) {mut v =>
+            for alt in [false,true] {
+                let m=if alt {b} else {a}
+                let w=measurement_bar(m,n,first).to_f32()/peak.to_f32()
+                v.row(if alt {"variant"} else {"base"},ui.Box {w:size(width),style:pane(mut v,EDGE,false,5.0),align:.Center}) {mut v =>
+                    bar(mut v,"bar",std.num.max(1.0f32,width*w),7.0,if !m.ready {EDGE} else if alt {MINT} else {SKY},4.0)
+                }
+            }
+        }
+        if both {
+            summary_cell(mut v,"a",if first {ms(x)} else {rate(n,x)},92.0)
+            summary_cell(mut v,"b",if first {ms(y)} else {rate(n,y)},92.0)
+            fixed_text(mut v,"gain",prefill_delta(x,y,first),82.0,13.0,if x>y {MINT} else {SUB},ui.FACE_MONO)
+            let same=prefill_agreement(p,n)
+            word(mut v,"id",if same {"Match"} else {"Differs"},12.5,if same {MINT} else {ACCENT})
+        } else {
+            let problem=a.mismatch || b.mismatch
+            let partial=a.measured+b.measured
+            word(mut v,"state",if problem {"Invalid sample"} else if s.busy is .Measuring {"$partial / ${p.trials*2} timed"} else {"Incomplete"},12.0,if problem {ACCENT} else {DIM})
+        }
+        v.end(move row)
+    }
+    rule(mut v,"bottom")
+    if complete && !shared {
+        word(mut v,"drift","Prediction changed. The loaded schedule was restored. Compare longer answers before switching.",12.0,ACCENT)
+    } else if complete {
+        faint(mut v,"note","These first IDs match. Checking or applying a schedule clears the live prompt cache.")
+    }
+    if complete {output_comparison(s,mut v)}
+}
+
+priv fn study_progress(s:Lab,mut v:ui.View<Action>,width:f32) {
+    if !(s.busy is .Measuring) {return}
+    let .Some(now)=s.study.live else {return}
+    let pass=if now.trial==0 {"Warm-up"} else {"Pass ${now.trial}"}
+    let side=if s.study.pair is .Single {""} else if now.other {"B   ·   "} else {"A   ·   "}
+    let w=std.num.max(74.0f32,width-667.0)
+    v.row("tile-progress",ui.Box {align:.Center,gap:12.0}) {mut v =>
+        word(mut v,"stage","$side$pass",12.5,INK,ui.FACE_MEDIUM)
+        v.row("line",ui.Box {w:size(w),style:pane(mut v,EDGE,false,5.0),align:.Center}) {mut v =>
+            bar(mut v,"current",std.num.max(1.0f32,w*now.done.to_f32()/now.length.to_f32()),7.0,if now.other {MINT} else {SKY},4.0)
+        }
+        word(mut v,"rows","${now.done} / ${now.length} tokens",12.5,INK,ui.FACE_MONO)
+        spacer(mut v)
+        faint(mut v,"gpu","${rate(now.done,now.gpu_ns)} GPU tok/s")
+        faint(mut v,"elapsed","${decimal1(now.elapsed_ns/100000000)} s")
+    }
+}
+
+priv fn prefill_page(s:Lab,mut v:ui.View<Action>) {
+    let p=s.study
+    let active=s.busy is .Measuring
+    v.row("bench-title",ui.Box {align:.Center,gap:14.0}) {mut v =>
+        link(mut v,"back","‹  Runs",.PrefillPage {show:false})
+        word(mut v,"title","Prefill by prompt length",21.0,INK,ui.FACE_BOLD)
+        v.describe_heading()
+        spacer(mut v)
+        if !p.samples.is_empty() {
+            button(mut v,"csv","Export CSV",size(118.0),33.0,false,s.idle(),.Host {task:.ExportPrefill})
+        }
+    }
+    word(mut v,"explain",if s.prefill_chat && s.prompt.trim().is_empty() {"Enter a prompt in Playground or select a synthetic token count."}
+        else if s.prefill_chat {"Time the first prediction for your full Playground input. Both prefix caches are off."}
+        else {"Sweep up to the selected length. Each input gets one warm-up before the timed passes."},13.0,SUB)
+    sweep_controls(s,mut v)
+    study_choices(s,mut v)
+    let paired=!(p.pair is .Single)
+    let has=!p.lengths.is_empty()
+    let lengths=if has || active {p.lengths.clone()} else if s.prefill_chat {[]} else {prefill_lengths(s.prefill_max)}
+    let total=lengths.len()*(p.trials+1)*if paired {2u64} else {1u64}
+    let label=if active && total==0 {"Counting chat input"} else if active { "${p.samples.len()} / $total passes" } else if p.done { "Completed" } else if has { "Partial test" } else { "Ready" }
+    let peak=1u64
+    let good=0u64
+    let changed=false
+    for n in lengths {
+        let m=prefill_median(p,n)
+        if m.mismatch {changed=true}
+        if paired {
+            let other=prefill_median(p,n,true)
+            if other.mismatch {changed=true}
+            if other.ready && m.ready { good+=1 }
+            peak=std.num.max(peak,measurement_bar(other,n,s.prefill_first))
+        } else if m.ready { good+=1 }
+        peak=std.num.max(peak,measurement_bar(m,n,s.prefill_first))
+    }
+    let full=v.width()>=984.0
+    let trace=any_timed_tiles(p)
+    let detail=trace && s.focus_tiles
+    let plot_width=v.width()-103.0
+    let span=std.num.max(82.0f32,v.width()-if full {750.0f32} else {642.0f32})
+    let area=v.open_scroll("measurements",ui.Box {h:.Fill,gap:14.0})
+    let box=v.open_col("samples",ui.Box {pad:ui.Insets.all(18.0),style:pane(mut v,PANEL,true,9.0),gap:13.0})
+    v.row("plot",ui.Box {align:.Center,gap:13.0}) {mut v =>
+        v.row("unit",ui.Box {w:size(if trace {304.0} else {209.0}),style:pane(mut v,WELL,true,8.0),pad:ui.Insets.all(3.0),gap:2.0}) {mut v =>
+            segment(mut v,"throughput","GPU tok/s",!s.prefill_first && !detail,.SweepMetric {first:false})
+            segment(mut v,"first","First ID",s.prefill_first && !detail,.SweepMetric {first:true})
+            if trace {segment(mut v,"profile","Per tile",detail,.InspectTiles)}
+        }
+        faint(mut v,"direction",if detail { "GPU tok/s by input position" } else if s.prefill_first { "Lower is faster" } else { "Higher is faster" })
+        spacer(mut v)
+        pill_dot(mut v,"mark",if active {INDIGO} else if p.done && !changed {MINT} else {DIM})
+        word(mut v,"finished",label,12.0,SUB,ui.FACE_MEDIUM)
+    }
+    if has {
+        v.row("study",ui.Box {align:.Center,gap:9.0}) {mut v =>
+            if p.chat {
+                word(mut v,"chat",if s.prompt_revision==p.revision {"Playground"} else {"Previous chat"},12.0,SKY,ui.FACE_MEDIUM)
+            }
+            word(mut v,"model",trim_name(p.target),13.0,INK,ui.FACE_SEMIBOLD)
+            if !p.assistant.is_empty() { faint(mut v,"plus","+  ${trim_name(p.assistant)}") }
+            spacer(mut v)
+            faint(mut v,"tile","${p.capacity/1024}K   ·   ${p.tile} per tile   ·   ${p.attention.text()}   ·   ${if p.fused_gate { "Fused" } else { "Separate" }}   ·   ${p.trials} timed")
+        }
+    }
+    study_progress(s,mut v,if full {span+750.0} else {span+642.0})
+    if detail {prefill_path(s,mut v,plot_width)}
+    if paired { comparison_chart(s,mut v,span,peak) }
+    else {
+    let header=v.open_row("headings",ui.Box {align:.Center,gap:10.0})
+    fixed_text(mut v,"length","Tokens",65.0)
+    fixed_text(mut v,"measure",if s.prefill_first { "First ID (ms)" } else { "Prompt throughput" },span)
+    fixed_text(mut v,"gpu","GPU tok/s",86.0)
+    fixed_text(mut v,"wall","Wall tok/s",84.0)
+    fixed_text(mut v,"time","First ID (ms)",103.0)
+    if full { fixed_text(mut v,"encode","Encode (ms)",98.0) }
+    fixed_text(mut v,"spread","Range (ms)",140.0)
+    v.end(move header)
+    rule(mut v,"axis")
+    for n in lengths {
+        let row=v.open_row_at("size",n,ui.Box {align:.Center,gap:10.0,h:size(28.0)})
+        let m=prefill_median(p,n)
+        let w=measurement_bar(m,n,s.prefill_first).to_f32()/peak.to_f32()
+        fixed_text(mut v,"x","$n",65.0,13.0,if m.ready {INK} else {DIM},ui.FACE_MONO)
+        v.row("track",ui.Box {w:size(span),style:pane(mut v,EDGE,false,6.0),align:.Center}) {mut v =>
+            if m.ready {
+                bar(mut v,"value",std.num.max(1.0f32,span*w),11.0,if s.prefill_first {SKY} else {MINT},5.0)
+            } else { bar(mut v,"empty",1.0,11.0,EDGE) }
+        }
+        if m.ready {
+            summary_cell(mut v,"rate",rate(n,m.gpu),86.0,!s.prefill_first)
+            summary_cell(mut v,"throughput",rate(n,m.first),84.0)
+            summary_cell(mut v,"ms",ms(m.first),103.0,s.prefill_first)
+            if full { summary_cell(mut v,"encode",ms(m.encoded),98.0) }
+            summary_cell(mut v,"spread",if m.low==m.high {ms(m.low)} else {"${ms(m.low)} – ${ms(m.high)}"},140.0)
+        } else {
+            let detail=if m.mismatch { "Output or cache counters changed" }
+                else if active && m.measured>0 { "${m.measured} / ${p.trials} timed passes" }
+                else if active { "Waiting for samples" }
+                else if m.measured>0 { "Incomplete" } else { "—" }
+            word(mut v,"state",detail,12.0,if m.mismatch {ACCENT} else {DIM})
+        }
+        v.end(move row)
+    }
+    rule(mut v,"bottom")
+    }
+    if p.chat && p.revision!=s.prompt_revision && has && !active {
+        word(mut v,"stale","The Playground prompt or effort changed. Rerun Chat to compare the new input.",12.0,ACCENT)
+    }
+    if changed { word(mut v,"warn","Inconsistent samples are excluded. Export the raw CSV for details.",12.0,ACCENT) }
+    else if active {
+        word(mut v,"job","$good of ${lengths.len()} lengths measured. You can stop at the next prompt tile.",12.0,SUB)
+    } else {
+        if !paired { faint(mut v,"note","Medians exclude warm-up. Range shows the fastest and slowest time to the first ID at each length.") }
+    }
+    if !p.samples.is_empty() { prefill_environment(p,mut v) }
+    if trace && !detail {prefill_path(s,mut v,plot_width)}
+    v.end(move box)
+    v.col("notes",ui.Box {pad:ui.Insets.all(16.0),gap:8.0,style:pane(mut v,SIDE,true,9.0)}) {mut v =>
+        title(mut v,"plain","Reading the results")
+        word(mut v,"gpu","GPU counts prefill work. Wall time includes encoding, submission, graph setup and the first prediction.",12.5,SUB)
+        word(mut v,"fixture",if (has && p.chat) || (!has && s.prefill_chat) { "Chat includes effort and control IDs. CSV omits your prompt and the prediction." }
+            else { "Numeric lengths use repeated text. Chat times the current Playground input, including its headers." },12.5,SUB)
+        if paired {
+            faint(mut v,"order","A uses the loaded settings. B changes one operation. The order reverses after every pass.")
+        }
+        word(mut v,"session",if s.loaded { "Starting a test replaces these measurements and clears the live prompt cache." } else { "Load a model in Playground to start a test." },12.5,if s.loaded {DIM} else {MINT})
+    }
+    v.end(move area)
+}

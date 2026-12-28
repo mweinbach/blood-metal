@@ -1,0 +1,169 @@
+namespace blood_inference_ui
+
+/// Validate disjoint input coverage and time deltas before plotting any of
+/// the captured segments. The counters belong to prefill submissions only.
+pub fn prefill_part_totals(parts:[PromptPoint],length:u64,ns:u64) -> bool {
+    let n=0u64
+    let dt=0u64
+    for t in parts {
+        if t.total<=n || t.total>length || t.tokens!=t.total-n || t.gpu_ns==0 ||
+           dt>ns || t.gpu_ns>ns-dt {return false}
+        n=t.total
+        dt+=t.gpu_ns
+    }
+    n>0 && n==length && dt==ns
+}
+
+/// Keep the actual x extent of a partial last tile. Merge neighboring
+/// measurements as tokens / sum(time), never the average of their rates.
+pub fn prompt_plot_bins(points:[PromptPoint],limit:u64=128) -> Vec<PromptPoint> {
+    let copy:Vec<PromptPoint> = []
+    if limit==0 || points.is_empty() {return move copy}
+    let width=(points.len()+limit-1)/limit
+    let start=0u64
+    while start<points.len() {
+        let stop=std.num.min(start+width,points.len())
+        let ns=0u64
+        let count=0u64
+        for j in start..stop {
+            count+=points[j].tokens
+            ns+=points[j].gpu_ns
+        }
+        copy.push(PromptPoint {total:points[stop-1].total,tokens:count,gpu_ns:ns})
+        start=stop
+    }
+    move copy
+}
+
+priv fn plot_segments(points:[ui.canvas.Pt],mut c:ui.canvas.Ctx,tint:u32) {
+    let left=0.0f32
+    let last=0.0f32
+    for point in points {
+        if left>0.0 {stroke(mut c,left,last,left,point.y,1.25,tint)}
+        stroke(mut c,left,point.y,point.x,point.y,2.0,tint)
+        left=point.x
+        last=point.y
+    }
+}
+
+priv fn path_points(points:[PromptPoint],rows:u64,width:f32,scale:f32) -> Vec<ui.canvas.Pt> {
+    let result:Vec<ui.canvas.Pt> = []
+    for point in points {
+        let x=width*point.total.to_f32()/rows.to_f32()
+        let y=89.0f32-tile_speed(point).to_f32()*scale
+        result.push(ui.canvas.Pt {x,y})
+    }
+    move result
+}
+
+priv fn segment_label(label:str,points:[PromptPoint]) -> str {
+    if points.is_empty() {return "$label   pending"}
+    let a=tile_speed(points[0])
+    let b=tile_speed(points[points.len()-1])
+    "$label   $a → $b"
+}
+
+pub fn any_timed_tiles(study:PrefillStudy) -> bool {
+    for part in study.samples {
+        if part.trial>0 && part.consistent && part.parts.len()>=2 {return true}
+    }
+    false
+}
+
+/// A per-length median can combine different launches. Plot a specific
+/// timed pass so all segments on a curve come from the same request.
+priv fn prefill_path(s:Lab,mut v:ui.View<Action>,available:f32) {
+    let p=s.study
+    let n=0u64
+    let trial=0u64
+    let left=p.samples.len()
+    let right=left
+    for i in 0..p.samples.len() {
+        let t=p.samples[i]
+        if !t.consistent || t.trial==0 || t.parts.len()<2 || t.length<n {continue}
+        if t.length>n || t.trial>trial {
+            left=p.samples.len()
+            right=left
+            n=t.length
+            trial=t.trial
+        }
+        if t.trial==trial {
+            if t.other {right=i} else {left=i}
+        }
+    }
+    if n==0 {return}
+    let a:Vec<PromptPoint> = []
+    let b:Vec<PromptPoint> = []
+    if left<p.samples.len() {a=prompt_plot_bins(p.samples[left].parts)}
+    if right<p.samples.len() {b=prompt_plot_bins(p.samples[right].parts)}
+    let peak=0u64
+    for point in a {peak=std.num.max(peak,tile_speed(point))}
+    for point in b {peak=std.num.max(peak,tile_speed(point))}
+    peak=std.num.max(100u64,(peak+99)/100*100)
+    let w=std.num.max(90.0f32,available-92.0f32)
+    let scale=86.0f32/peak.to_f32()
+    let path_a=path_points(a,n,w,scale)
+    let path_b=path_points(b,n,w,scale)
+    rule(mut v,"progress-line")
+    let paired=!(p.pair is .Single)
+    v.row("context-intro",ui.Box {align:.Center,gap:12.0}) {mut v =>
+        word(mut v,"header","Speed across the prompt",14.0,INK,ui.FACE_SEMIBOLD)
+        faint(mut v,"which","$n tokens   ·   Pass $trial")
+        spacer(mut v)
+        word(mut v,"a",segment_label(if paired {"A"} else {"GPU"},a),12.0,SKY,ui.FACE_MONO)
+        if paired {word(mut v,"b",segment_label("B",b),12.0,MINT,ui.FACE_MONO)}
+        if v.width()>900.0 {faint(mut v,"units","GPU tok/s")}
+    }
+    v.row("segments",ui.Box {gap:11.0,align:.Center}) {mut v =>
+        v.col("y-axis",ui.Box {w:size(46.0),h:size(96.0)}) {mut v =>
+            for i in 0..3 {
+                fixed_text(mut v,"level-$i","${peak*(2-i)/2}",46.0,11.0,DIM,ui.FACE_MONO)
+                if i<2 {v.spacer("gap-$i",size(1.0),.Fill)}
+            }
+        }
+        v.canvas_static("curves",ui.Size {w,h:92.0}) {mut c =>
+            for j in 0..3 {
+                let y=3.0+43.0*j.to_f32()
+                stroke(mut c,0.0,y,w,y,1.0,EDGE)
+            }
+            for j in 1..4 {
+                let x=w*j.to_f32()/4.0
+                stroke(mut c,x,3.0,x,89.0,1.0,EDGE)
+            }
+            plot_segments(path_a,mut c,SKY)
+            plot_segments(path_b,mut c,MINT)
+        }
+        v.describe_image("GPU throughput per fresh tile, from the first input position to the last. No warm-up data.")
+    }
+    v.row("across",ui.Box {align:.Center,gap:12.0,pad:ui.Insets {left:57.0}}) {mut v =>
+        faint(mut v,"start","0")
+        spacer(mut v)
+        faint(mut v,"axis","Input position   ·   Last tile includes the first prediction")
+        spacer(mut v)
+        faint(mut v,"end","$n")
+    }
+    v.row("intervals",ui.Box {align:.Center,gap:9.0}) {mut v =>
+        faint(mut v,"method","First → last plotted interval. Adjacent tiles share a bin on long prompts.")
+        spacer(mut v)
+        button(mut v,"tile-data","Tile CSV",size(96.0),30.0,false,s.idle(),.Host {task:.ExportTiles})
+    }
+}
+
+/// Separate long-form table for kernel tuning. Keep pass zero so start-up
+/// effects are visible and keep both arms in the order actually executed.
+pub fn prefill_parts_csv(p:PrefillStudy) -> str {
+    let out=std.text.Builder.new()
+    out.push_str("request,source,arm,attention,fused_gate,tile,capacity,prompt_tokens,trial,warmup,consistent,start,end_exclusive,rows,gpu_ns,gpu_tps,terminal\n")
+    for i in 0..p.samples.len() {
+        let t=p.samples[i]
+        let source=if p.chat {"playground"} else {"synthetic"}
+        let attention=if t.other {p.pair.alternative(p.attention)} else {p.attention}
+        let gated=if t.other {p.pair.gate(p.fused_gate)} else {p.fused_gate}
+        let arm=if t.other {"B"} else {"A"}
+        for part in t.parts {
+            let start=if part.total>=part.tokens {part.total-part.tokens} else {0u64}
+            out.push_str("${i+1},$source,$arm,${attention.text()},$gated,${p.tile},${p.capacity},${t.length},${t.trial},${t.trial==0},${t.consistent},$start,${part.total},${part.tokens},${part.gpu_ns},${rate(part.tokens,part.gpu_ns)},${part.total==t.length}\n")
+        }
+    }
+    std.text.Builder.finish(move out)
+}

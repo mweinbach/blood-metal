@@ -1,0 +1,127 @@
+namespace blood_model
+
+/// Exact token-prefix cache. Written includes rejected speculative rows, while
+/// committed includes only live IDs. Once a sliding ring overwrites its oldest
+/// cell, rewinding to a short prefix is no longer legal even with identical IDs.
+pub struct GlimmerPrefix {
+    pub history: Vec<u32> = []
+    pub written: u64 = 0
+    /// First draft position with complete context. An interrupted long
+    /// prompt may have omitted features that a shorter request would need.
+    pub draft_start: u64 = 0
+    /// Only set by the terminal prompt pass. Check the live history and
+    /// sliding rings before using this greedy prediction again.
+    pub prompt_end: u64 = 0
+    /// Exclusive end of the uninterrupted span of full-K target projections.
+    pub wide_end:u64=0
+    /// Cold full-K boundary for the prompt in flight.
+    pub wide_goal:u64=0
+    pub next_id: u32 = 0
+}
+
+/// Return the first row belonging to the final narrow, split-K tile.
+/// A warm edit must use the same FP32 reduction tree as the cold prompt.
+pub fn glimmer_narrow_start(length:u64,tile:u64) -> u64 {
+    if tile<=32 { return 0 }
+    let rem=length%tile
+    if rem>32 { length } else { length-rem }
+}
+
+/// Each completed target verification uses the short reduction. Accepted
+/// IDs can extend the historical text but cannot silently become wide GEMM
+/// inputs when the next prompt grows across a row threshold.
+pub fn GlimmerPrefix.align_edit(
+    cache:GlimmerPrefix, shared:u64, length:u64, tile:u64, conservative:bool=false,
+) -> u64 {
+    if tile==0 || shared==0 || shared>=length { return shared }
+    if conservative {
+        // Alternate attention and scalar verification schedules also depend
+        // on the absolute tile shape. Re-record a partial tail in full.
+        let trusted=std.num.min(shared,cache.prompt_end)
+        return trusted-trusted%tile
+    }
+    let next_wide=glimmer_narrow_start(length,tile)
+    let n=shared
+    if next_wide!=cache.wide_end {
+        n=std.num.min(n,std.num.min(next_wide,cache.wide_end))
+    }
+    // A short edit inside the wide span uses an unsplit 16-row MMA.
+    // The changed suffix is aligned to the original terminal tile.
+    n
+}
+
+pub fn GlimmerPrefix.can_share(
+    cache: GlimmerPrefix, next: [u32], unprojected: u32, ring: u64, tile:u64=0, conservative:bool=false,
+) -> u64 {
+    if next.is_empty() || unprojected.to_u64()>cache.history.len() || ring==0 { return 0 }
+    let ready=cache.history.len()-unprojected.to_u64()
+    // A request can reuse the last ID only if that exact input already
+    // produced a prediction. A pending projection is usable only when
+    // every tap still belongs to this same complete prompt (limit one).
+    let complete=next.len()==cache.prompt_end &&
+        (ready>=next.len() || next.len()==cache.history.len())
+    let max_share=if complete { next.len() } else { std.num.min(next.len()-1,ready) }
+    let n: u64=0
+    while n<max_share && cache.history[n]==next[n] { n+=1 }
+    if n<next.len() && n>ready { n=ready }
+    n=cache.align_edit(n,next.len(),tile,conservative)
+    let keep=std.num.min(n,blood_metal_graph.GLIMMER_WINDOW.to_u64())
+    // Old draft taps must be valid when the *next proposal* starts.
+    // While replaying edits only the target reads context, so a prompt
+    // that will fill the entire window may skip the older projections.
+    // speculate() independently checks readiness if prefill is interrupted.
+    let needed=std.num.min(next.len(),blood_metal_graph.GLIMMER_WINDOW.to_u64())
+    if n<=cache.draft_start || next.len()-needed<cache.draft_start { return 0 }
+    if cache.written>ring && n-keep<cache.written-ring { return 0 }
+    n
+}
+
+/// Start a fresh request with the longest safe prefix. No full KV copy or
+/// global memory clear is necessary. All later reads stop at the new cursor.
+pub fn GlimmerSession.start_request(mut s: GlimmerSession, ids: [u32], reuse: bool) -> u64 fails { ModelError } {
+    if ids.is_empty() || ids.len()>s.options.capacity.to_u64() {
+        fail model_err("invalid request length")
+    }
+    let ring=s.options.window_slots().to_u64()
+    let shared=if reuse && s.prefix.history.len()==s.committed.to_u64() {
+        s.prefix.can_share(ids,s.pending_features,ring,s.options.tile.to_u64(),
+            s.options.strict_verify || s.options.tile_prefill || s.options.tile_target)
+    } else { 0u64 }
+    if shared==0 { s.prefix.written=0; s.prefix.draft_start=0 }
+    if shared!=s.prefix.prompt_end { s.prefix.prompt_end=0 }
+    if shared!=ids.len() || shared!=s.committed.to_u64() { s.pending_features=0 }
+    s.prefix.wide_end=std.num.min(shared,s.prefix.wide_end)
+    s.prefix.wide_goal=glimmer_narrow_start(ids.len(),s.options.tile.to_u64())
+    s.prefix.history.truncate(shared)
+    s.committed=shared.to_u32()
+    shared
+}
+
+pub fn GlimmerSession.reset(mut s: GlimmerSession) {
+    s.prefix.prompt_end=0
+    s.prefix.wide_end=0
+    s.prefix.wide_goal=0
+    s.prefix.history.clear()
+    s.prefix.written=0
+    s.prefix.draft_start=0
+    s.committed=0
+    s.pending_features=0
+}
+
+/// Remember only the first target prediction. The committed KV already
+/// contains all rows needed by the next round. No generated text is stored.
+pub fn GlimmerSession.finish_prompt(mut s:GlimmerSession, ids:[u32]) -> u32 needs { blood_metal_rt.MetalSys } fails { ModelError } {
+    let id=s.forward(ids,false)?[0]
+    s.prefix.prompt_end=s.committed.to_u64()
+    s.prefix.next_id=id
+    id
+}
+
+pub fn GlimmerSession.replay_id(s:GlimmerSession) -> u32 fails { ModelError } {
+    if s.committed==0 || s.prefix.prompt_end!=s.committed.to_u64() {
+        fail model_err("missing cached first prediction")
+    }
+    s.prefix.next_id
+}
+
+pub fn GlimmerSession.has_assistant(s: GlimmerSession) -> bool { s.headers.len()==2 }

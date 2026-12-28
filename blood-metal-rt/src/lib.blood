@@ -27,7 +27,10 @@ pub struct MetalError {
 }
 
 /// Low-level C-ABI bindings to `src/metal_shim.m`.
-pub extern service MetalSys {
+/// Independent sessions may run on separate threads. The handle and
+/// residency registries are locked in the shim, errors and timings are
+/// thread-local. Keep a given encoder and its resources on one owner.
+pub shareable extern service MetalSys {
     fn release(handle: u64) = "bm_release";
     fn last_error(mut out: [u8]) -> u64 = "bm_last_error";
     fn create_default_device() -> u64 = "bm_create_default_device";
@@ -38,6 +41,8 @@ pub extern service MetalSys {
     fn new_library_source(dev: u64, src: [u8], lang_ver_raw: u64) -> u64 = "bm_new_library_source";
     fn new_library_file(dev: u64, path: [u8]) -> u64 = "bm_new_library_file";
     fn new_function(lib: u64, name: [u8]) -> u64 = "bm_new_function";
+    fn reflect_compute_layout(dev:u64,func:u64,mut result:[u64]) -> i32 = "bm_reflect_compute_layout";
+
     fn new_compute_pipeline(dev: u64, func: u64) -> u64 = "bm_new_compute_pipeline";
     fn compute_pipeline_max_threads(pso: u64) -> u64 = "bm_compute_pipeline_max_threads";
     fn compute_pipeline_static_tg_mem(pso: u64) -> u64 = "bm_compute_pipeline_static_tg_mem";
@@ -91,8 +96,10 @@ pub extern service MetalSys {
     fn dispatch_compute_grid_ex(queue: u64, pso: u64, bufs: [u64], slots: [u64], texs: [u64], tslots: [u64], tg_mem_bytes: u64, tg_mem_slot: u64, gx: u64, gy: u64, gz: u64, tx: u64, ty: u64, tz: u64, use_handles: [u64], use_usages: [u64]) -> i32 = "bm_dispatch_compute_grid_ex";
     fn queue_submit_render_pass(queue: u64, color_cfg: [u64], color_clear: [f32], depth_cfg: [u64], depth_clear: f64, pass_cfg: [u64], ops: [u64], mut out_gpu_ns: [u64]) -> i32 = "bm_queue_submit_render_pass";
     fn queue4_submit_render_pass(q4: u64, color_cfg: [u64], color_clear: [f32], depth_cfg: [u64], depth_clear: f64, pass_cfg: [u64], ops: [u64], mut out_gpu_ns: [u64]) -> i32 = "bm_queue4_submit_render_pass";
+    fn new_buffer_staged_ro(dev: u64, path: [u8], mut out_logical_len: [u64]) -> u64 = "bm_new_buffer_staged_ro";
     fn new_buffer_mmap_ro(dev: u64, path: [u8], mut out_logical_len: [u64]) -> u64 = "bm_new_buffer_mmap_ro";
     fn buffer_fill_zero(buf: u64, offset: u64, len: u64) -> i32 = "bm_buffer_fill_zero";
+    fn system_conditions() -> u64 = "bm_system_conditions";
     fn device_recommended_max_working_set_size(dev: u64) -> u64 = "bm_device_recommended_max_working_set_size";
     fn device_max_buffer_length(dev: u64) -> u64 = "bm_device_max_buffer_length";
     fn device_current_allocated_size(dev: u64) -> u64 = "bm_device_current_allocated_size";
@@ -2912,6 +2919,17 @@ pub fn Buffer.from_mmap_ro(d: Device, path: str) -> (Buffer, u64) needs { MetalS
     (Buffer { handle: h }, logical[0])
 }
 
+/// Copy a checkpoint directly into shared Metal storage with bounded
+/// concurrent reads. This uses anonymous memory until release. Only use it
+/// when the machine has room for the whole model and its scratch buffers.
+/// The same read-only binding restrictions apply as for from_mmap_ro.
+pub fn Buffer.from_staged_ro(d:Device,path:str) -> (Buffer,u64) needs { MetalSys } fails { MetalError } {
+    let bytes:[u64;1]=[0]
+    let h=MetalSys.new_buffer_staged_ro(d.handle,path,mut bytes)
+    if h==0 { fail last_error("failed to load shared read-only Metal buffer") }
+    (Buffer {handle:h},bytes[0])
+}
+
 pub fn Buffer.write_u16s(mut b: Buffer, offset: u64, values: [u16]) needs { MetalSys } fails { MetalError } {
     if values.len() > std.u64.MAX / 2 {
         fail MetalError { message: "u16 slice byte length overflow" }
@@ -2970,6 +2988,12 @@ pub fn Buffer.fill_zero(mut b: Buffer, offset: u64, len: u64) needs { MetalSys }
 
 pub fn Device.mmap_buffer_ro(d: Device, path: str) -> (Buffer, u64) needs { MetalSys } fails { MetalError } {
     Buffer.from_mmap_ro(d, path)?
+}
+
+/// Snapshot of NSProcessInfo for measurements. The low three bits are
+/// 0 unknown, 1 nominal, 2 fair, 3 serious, 4 critical. Bit 3 is Low Power Mode.
+pub fn system_conditions() -> u64 needs { MetalSys } {
+    MetalSys.system_conditions()
 }
 
 pub fn Device.recommended_max_working_set_size(d: Device) -> u64 needs { MetalSys } {

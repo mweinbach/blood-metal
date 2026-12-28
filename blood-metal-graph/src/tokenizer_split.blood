@@ -1,0 +1,146 @@
+namespace blood_metal_graph
+
+// The o200k split used by Glimmer. Only select this scanner for the matching
+// checkpoint regex. A different "Split" must not inherit these rules by name.
+priv fn tk_o200k_pattern(rx: str) -> bool {
+    let prefix = "[^\\r\\n\\p{L}\\p{N}]?"
+    let upper = "[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]"
+    let lower = "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]"
+    let ext = "(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    let tail = "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+    rx == "$prefix$upper*$lower+$ext|$prefix$upper+$lower*$ext|$tail"
+}
+
+// Class bits: 1 upper/title, 2 lower, 3 uncased letters, 7 combining
+// marks (members of both runs but also legal prefixes), 8 numbers, 16 space.
+priv fn tk_o200k_class(cp: u32) -> u32 {
+    if cp < 128 {
+        if cp >= 97 && cp <= 122 { return 2 }
+        if cp >= 65 && cp <= 90 { return 1 }
+        if cp >= 48 && cp <= 57 { return 8 }
+        if cp == 32 || (cp >= 9 && cp <= 13) { return 16 }
+        return 0
+    }
+    // Most pages in the Unicode property table are constant. Restrict
+    // the search to this page, including transitions at either boundary.
+    if cp>0x10ffff { return 0 }
+    let page=(cp>>8).to_u64()
+    let lo=TK_UCD_PAGE[page].to_u64()
+    let hi=TK_UCD_PAGE[page+1].to_u64()+1
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1
+        if (TK_UCD[mid] >> 5) <= cp { lo = mid } else { hi = mid }
+    }
+    TK_UCD[lo] & 31
+}
+
+priv fn tk_o200k_at(text: str, pos: u64) -> (u32, u64) {
+    if pos >= text.len() { return (0, 0) }
+    let b = text.byte(pos)
+    if b < 128 { return (tk_o200k_class(b.to_u32()), 1) }
+    let (cp, n) = tk_decode_utf8_at(text, pos)
+    (tk_o200k_class(cp), n)
+}
+
+priv fn tk_o200k_suffix(s: str, at: u64) -> u64 {
+    if at + 1 >= s.len() || s.byte(at) != 39 { return at }
+    let x = std.text.ascii_lower(s.byte(at + 1))
+    if x == 's' || x == 't' || x == 'm' || x == 'd' { return at + 2 }
+    if at + 2 >= s.len() { return at }
+    let y = std.text.ascii_lower(s.byte(at + 2))
+    if ((x == 'r' || x == 'v') && y == 'e') || (x == 'l' && y == 'l') {
+        return at + 3
+    }
+    // Unicode simple folding of the long s.
+    if s.byte(at + 1) == 0xC5 && s.byte(at + 2) == 0xBF { return at + 3 }
+    at
+}
+
+priv fn tk_o200k_word(s: str, start: u64) -> u64 {
+    // A contiguous ASCII word is extremely common in source code. Consume
+    // its upper and lower runs without scalar decoding. If the word enters
+    // Unicode, resume the complete regex from its start so the backtracking
+    // rule for marks and uncased characters still applies.
+    let p = start
+    while p < s.len() && s.byte(p)>='A' && s.byte(p)<='Z' { p+=1 }
+    while p < s.len() && s.byte(p)>='a' && s.byte(p)<='z' { p+=1 }
+    if p==s.len() || s.byte(p)<128 {
+        return if p==start {start} else {tk_o200k_suffix(s,p)}
+    }
+    p=start
+    let both = start
+    while p < s.len() {
+        let (cls, width) = tk_o200k_at(s, p)
+        if (cls & 1) == 0 { break }
+        p += width
+        if (cls & 2) != 0 { both = p }
+    }
+    let upper_end = p
+    while p < s.len() {
+        let (cls, width) = tk_o200k_at(s, p)
+        if (cls & 2) == 0 { break }
+        p += width
+    }
+    // The first alternative greedily consumes upper* lower+. If it ran
+    // out of lower-case letters, it backs up to the last overlapping
+    // mark or uncased letter before falling through to upper+ lower*.
+    if p == upper_end && both > start { p = both }
+    if p == start { start } else { tk_o200k_suffix(s, p) }
+}
+
+priv fn tk_o200k_newline(b: u8) -> bool { b == 10 || b == 13 }
+
+/// Next isolated UTF-8 span. Every arm advances. No vector of spans or
+/// backtracking regex is needed, even on a megabyte of trailing whitespace.
+priv fn tk_o200k_next(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let (cls, w) = tk_o200k_at(s, start)
+    let b = s.byte(start)
+    let non_letter = cls == 0 || cls == 7 || cls == 16
+    if non_letter && !tk_o200k_newline(b) && start + w < n {
+        let end = tk_o200k_word(s, start + w)
+        if end > start + w { return end }
+    }
+    if (cls & 3) != 0 {
+        let end = tk_o200k_word(s, start)
+        if end > start { return end }
+    }
+
+    if cls == 8 {
+        let p = start + w
+        for _ in 0..2 {
+            let (kind, width) = tk_o200k_at(s, p)
+            if kind != 8 { break }
+            p += width
+        }
+        return p
+    }
+
+    // Optional ASCII space, then punctuation, then slash or line endings.
+    let p = if b == 32 { start + 1 } else { start }
+    let begin_punct = p
+    while p < n {
+        let (kind, width) = tk_o200k_at(s, p)
+        if kind != 0 && kind != 7 { break }
+        p += width
+    }
+    if p != begin_punct {
+        while p < n && (tk_o200k_newline(s.byte(p)) || s.byte(p) == '/') { p += 1 }
+        return p
+    }
+
+    p = start
+    let prev = start
+    let newline = start
+    while p < n {
+        let (kind, width) = tk_o200k_at(s, p)
+        if kind != 16 { break }
+        prev = p
+        p += width
+        if tk_o200k_newline(s.byte(prev)) { newline = p }
+    }
+    if newline > start { return newline }
+    // \\s+(?!\\S) leaves one space for the next piece before a non-space.
+    if p < n && prev > start { return prev }
+    if p > start { p } else { start + w }
+}

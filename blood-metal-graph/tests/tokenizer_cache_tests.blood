@@ -1,0 +1,325 @@
+namespace blood_metal_graph
+
+// Every byte is a real piece. Leave special IDs outside the base alphabet
+// and exercise a two-stage BPE merge without bundling a checkpoint fixture.
+priv fn fixture_cache_json() -> str {
+    let pre = "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]+[\\\\p{Ll}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]}"
+    let tok=Tokenizer.simple_byte_level()
+    let b=std.text.Builder.new()
+    b.push_str("{\"pre_tokenizer\":$pre,\"model\":{\"type\":\"BPE\",\"vocab\":{")
+    for i in 0..256 {
+        let s=tok.vocab[i]
+        let piece=if s=="\"" { "\\\"" } else if s=="\\" { "\\\\" } else { s.clone() }
+        b.push_str("\"$piece\":$i,")
+    }
+    b.push_str("\"ab\":256,\"abc\":257},\"merges\":[[\"a\",\"b\"],[\"ab\",\"c\"]],\"ignore_merges\":true},")
+    b.push_str("\"added_tokens\":[{\"id\":258,\"content\":\"<|x|>\",\"special\":true,\"single_word\":false,\"normalized\":false,\"lstrip\":false,\"rstrip\":false}]}")
+    std.text.Builder.finish(move b)
+}
+
+test "tokenizer cache preserves ranks, special IDs and split UTF-8" {
+    let json=fixture_cache_json()
+    let src=std.bytes.of_str(json)
+    let packed=compile_tokenizer_cache(src)?
+    assert packed==compile_tokenizer_cache(src)?
+    let tok=load_tokenizer_cache(packed,src)?
+    let ref=parse_hf_tokenizer_json(src)?
+    assert tok.encode("abc<|x|>ab", false, false)==[257,258,256]
+    assert tok.decode([257,258,256],true)=="abcab"
+    assert tok.decode([257,258,256],false)=="abc<|x|>ab"
+    let tail: Vec<u8> = []
+    assert tok.decode_stream(240,mut tail,false)==""
+    assert tok.decode_stream(159,mut tail,false)==""
+    assert tok.decode_stream(140,mut tail,false)==""
+    assert tok.decode_stream(177,mut tail,false)=="🌱"
+    for s in ["abc","  日本語! 🍂\n","abc<|x|>a","abcdabc","🙂 12345"] {
+        let ids=tok.encode(s,false,false)
+        assert ids==ref.encode(s,false,false)
+        assert tok.decode(ids,false)==s
+        assert tok.encode_ordinary(s)==ref.encode_ordinary(s)
+    }
+}
+
+test "tokenizer cache rejects stale, partial and corrupt data" {
+    let json=fixture_cache_json()
+    let src=std.bytes.of_str(json)
+    let packed=compile_tokenizer_cache(src)?
+    assert (try load_tokenizer_cache(packed,std.bytes.of_str("{}"))).is_err()
+    assert (try load_tokenizer_cache(packed[0..20],src)).is_err()
+    assert (try load_tokenizer_cache(packed[0..packed.len()-1],src)).is_err()
+    packed[101]^=1
+    assert (try load_tokenizer_cache(packed,src)).is_err()
+    assert (try load_inference_tokenizer_cache(packed,src)).is_err()
+    assert (try compile_tokenizer_cache(std.bytes.of_str("{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}"))).is_err()
+}
+
+test "tokenizer cache validates merge results and vocabulary bounds after checksum" {
+    let json=fixture_cache_json()
+    let src=std.bytes.of_str(json)
+    let packed=compile_tokenizer_cache(src)?
+    let end=packed.len()-32
+    // The final record must yield 'abc', not the byte at slot zero.
+    for i in 0..4 { packed[end-4+i]=0 }
+    let hash=std.hash.blake3(packed[0..end])
+    for i in 0..32 { packed[end+i]=hash[i] }
+    assert (try load_tokenizer_cache(packed,src)).is_err()
+    assert (try load_inference_tokenizer_cache(packed,src)).is_err()
+    for i in 0..4 { packed[40+i]=255 }
+    let digest=std.hash.blake3(packed[0..end])
+    for i in 0..32 { packed[end+i]=digest[i] }
+    assert (try load_tokenizer_cache(packed,src)).is_err()
+    assert (try load_inference_tokenizer_cache(packed,src)).is_err()
+}
+
+test "o200k byte alphabet covers every code unit and keeps companion overrides" {
+    let src=fixture_cache_json()
+    let tok=parse_hf_tokenizer_json(std.bytes.of_str(src))?
+    let ids: Vec<i32> = []
+    let bytes: Vec<u8> = []
+    for i in 0..256 {
+        ids.push(i.to_i32())
+        bytes.push(i.to_u8())
+    }
+    assert tok.decode(ids,false)==std.text.from_utf8_lossy(bytes)
+    apply_tokenizer_config_json(mut tok,"{\"pad_token\":\"abc\",\"eos_token\":\"<|x|>\",\"add_bos_token\":true}")?
+    assert tok.pad_id==257
+    assert tok.is_eos(258)
+    assert tok.add_bos_token
+}
+
+test "o200k memo handles collisions and returns exact fresh IDs per segment" {
+    let src=fixture_cache_json()
+    let tok=parse_hf_tokenizer_json(std.bytes.of_str(src))?
+    let text=std.text.Builder.new()
+    let ids: Vec<i32> = []
+    // These words share a length and their first two and last two bytes.
+    for i in 0..240 {
+        let segment=if i%2==0 { " abcxbc 🌱 abc\n" } else { " abyxbc 🌵 abc\n" }
+        text.push_str(segment)
+        for id in tok.encode_ordinary(segment) { ids.push(id) }
+    }
+    let long=std.text.Builder.finish(move text)
+    assert long.len()>=2048
+    assert tok.encode_ordinary(long)==ids
+    assert tok.decode(ids,false)==long
+}
+
+
+test "decoder tables honor later overrides and invalid input" {
+    let src=std.bytes.of_str(fixture_cache_json())
+    let tok=load_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+    assert tok.decode([-1,256,999999,258],false)=="ab<|x|>"
+    // Byte 32 is stored as the visible glyph Ġ. A verbatim override must
+    // bypass the cached byte range and skip_special has to be up to date.
+    assert tok.decode([32,65,32],false)==" A "
+    apply_tokenizer_config_json(mut tok,"{\"bos_token\":{\"content\":\"Ġ\",\"special\":true}}")?
+    assert tok.decode([32,65,32],false)=="ĠAĠ"
+    assert tok.decode([32,65,32],true)=="A"
+    let buf:Vec<u8> = []
+    assert tok.decode_stream(32,mut buf,true)==""
+    assert tok.decode_stream(32,mut buf,false)=="Ġ"
+    let cases:Vec<Vec<i32>> = [[240,159,153,130],[244,144,128,128],[224,234,154,160],[225,128,65,193]]
+    for ids in cases {
+        let all=std.text.Builder.new()
+        for id in ids {
+            all.push_str(tok.decode_stream(id,mut buf,false))
+            assert buf.len()<=3
+        }
+        all.push_str(finish_token_stream(mut buf))
+        assert tok.decode(ids,false)==std.text.Builder.finish(move all)
+    }
+}
+
+test "o200k repeated bytes use leftmost merges and respect nonmonotone pair ranks" {
+    let src=fixture_cache_json()
+    let plain=src.replace("\"ab\":256,\"abc\":257","\"aa\":256,\"aaaa\":257,\"aaa\":259")
+    for rules in [
+        "[[\"a\",\"a\"],[\"aa\",\"aa\"],[\"aa\",\"a\"]]",
+        "[[\"aa\",\"a\"],[\"a\",\"a\"],[\"aa\",\"aa\"]]",
+        "[[\"aa\",\"aa\"],[\"a\",\"a\"],[\"aa\",\"a\"]]",
+    ] {
+        let json=plain.replace("[[\"a\",\"b\"],[\"ab\",\"c\"]]",rules)
+        let tok=parse_hf_tokenizer_json(std.bytes.of_str(json))?
+        let part="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        for n in 22..part.len() {
+            let s:view str=part[0..n]
+            let want:Vec<i32> = []
+            tk_bpe_encode(tok, s, mut want)
+            assert tok.encode(s,false,false)==want
+            assert tok.decode(want,false)==s
+        }
+    }
+}
+
+
+test "short-stack BPE chooses the leftmost minimum and only updates adjacent ranks" {
+    let src=std.bytes.of_str(fixture_cache_json())
+    let tok=load_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+    let folded:Vec<i32> = []
+    let heap:Vec<i32> = []
+    tok.ignore_merges=false
+    for n in 2..13 {
+        // Every possible sequence through length 6, plus words that
+        // repeatedly alternate a match, a miss and a new neighbor.
+        let patterns=if n<7 {1u64<<(n*2)} else {257u64}
+        for seed in 0..patterns {
+            let text=std.text.Builder.new()
+            let x=seed
+            for _ in 0..n {
+                text.push_str(match x&3 {0=>"a",1=>"b",2=>"c",_=>"!"})
+                x=x>>2
+            }
+            let s=std.text.Builder.finish(move text)
+            folded.clear()
+            heap.clear()
+            tk_few_bytes(tok,s,0,s.len(),mut folded)
+            let mapped=tk_bytes_to_gpt2_str(s,0,s.len(),tok.byte_to_cp)
+            tk_bpe_encode(tok,mapped,mut heap)
+            assert folded==heap
+        }
+    }
+}
+
+test "o200k direct word index falls back on misses and respects overrides" {
+    let src=std.bytes.of_str(fixture_cache_json())
+    let tok=load_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+    assert !tok.byte_words.is_empty()
+    assert tk_word_id(tok,"ab")==.Some(256)
+    assert tk_word_id(tok,"abc")==.Some(257)
+    assert tk_word_id(tok,"abcd") is .None
+    assert tk_word_id(tok,"<|x|>") is .None
+    assert tok.encode_ordinary("ab") == [256]
+    apply_tokenizer_config_json(mut tok,"{\"bos_token\":{\"content\":\"abc\",\"special\":true}}")?
+    assert tok.decode([257],true)==""
+    assert tok.verbatim_by_id.contains(257)
+}
+
+
+test "compact BPE index retains complete merge results in the heap and on small inputs" {
+    let json=fixture_cache_json()
+    let src=std.bytes.of_str(json)
+    let packed=compile_tokenizer_cache(src)?
+    let active=load_inference_tokenizer_cache(packed,src)?
+    let reference=load_tokenizer_cache(packed,src)?
+    for text in ["abc","abcabcabcabcabcabcabca","aababcabbbbbbbcccccccccc","<|x|>abc 17 kg 🌱\n","é한글\r\n","abcdefgh abc"] {
+        let ids=reference.encode(text,false,false)
+        assert active.encode(text,false,false)==ids
+        assert active.encode_ordinary(text)==reference.encode_ordinary(text)
+        assert active.decode(ids,true)==reference.decode(ids,true)
+        assert active.decode(ids,false)==text
+    }
+    active.configure("{\"eos_token\":\"<|x|>\"}","")?
+    assert active.is_eos(258)
+    assert (try load_inference_tokenizer_cache(packed,std.bytes.of_str("stale"))).is_err()
+}
+
+test "compact config overlays reject changed skip semantics before mutation" {
+    let src=std.bytes.of_str(fixture_cache_json())
+    let frozen=compile_tokenizer_cache(src)?
+    let t=load_inference_tokenizer_cache(frozen,src)?
+    assert (try t.configure("{\"pad_token\":\"abc\"}","")).is_err()
+    assert (try t.configure("{\"eos_token\":{\"content\":\"b\",\"special\":true}}","")).is_err()
+    t.configure("","{\"eos_token_id\":[257,258]}")?
+    assert t.is_eos(257) && t.is_eos(258)
+    assert t.decode([257,258],true)=="abc"
+    assert t.decode([257,258],false)=="abc<|x|>"
+    assert (try t.configure("","{\"eos_token_id\":[259]}")).is_err()
+}
+
+test "compact prompt cache invalidates changed text only at stable boundaries" {
+    let json=fixture_cache_json()
+    let src=std.bytes.of_str(json)
+    let tok=load_inference_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+    let first="abc abc 123 abc \n<|x|>22 ab🌱"
+    let batch=tok.encode_prompt(first,true)
+    assert batch.reused==0 && batch.ids==tok.encode(first,false,false)
+    let hot=tok.encode_prompt(first,true)
+    assert hot.reused==batch.ids.len() && hot.ids==batch.ids
+    let edit="abc abc 123 abc \n<|x|>23 ab🌵"
+    let patched=tok.encode_prompt(edit,true)
+    assert patched.reused>0 && patched.reused<batch.ids.len()
+    assert patched.ids==tok.encode(edit,false,false)
+    let cold=tok.encode_prompt(first,false)
+    assert cold.reused==0 && cold.ids==batch.ids
+    assert tok.encode_prompt(first,true).reused==0
+    tok.configure("","{\"eos_token_id\":[257]}")?
+    assert tok.encode_prompt(first,true).reused==0
+    let body="alpha abc abc def ghi jkl mnop qrs xyz ab"
+    let _=tok.encode_prompt(body,true)
+    let written=tok.encode_prompt("${body}c",true)
+    assert written.reused>0 && written.ids==tok.encode("${body}c",false,false)
+    tok.forget_prompt()
+    assert tok.encode_prompt(body,true).reused==0
+}
+
+test "compact prompt edits preserve suffix merges, control markers and UTF-8" {
+    let src=std.bytes.of_str(fixture_cache_json())
+    let tok=load_inference_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+    let prefixes=["ab","abc  ","AC\u{0301}X","abc <|x","abc <|x|>","αβ🌱","  \r\n   ","C'est A","12345","a 🌱中"]
+    for prefix in prefixes {
+        for suffix in ["","bc","3","|>🌱ab","  a","\r\n","\u{0301}d","abcABC","<|x|>abc","🌲"] {
+            let s="abc abc prefix abc abc abc abc abc $prefix$suffix"
+            let enc=tok.encode_prompt(s,true)
+            assert enc.ids==tok.encode(s,false,false)
+            assert tok.decode(enc.ids,false)==s
+        }
+    }
+    let plain=InferenceTokenizer.from_tokenizer(Tokenizer.simple_byte_level())
+    let ids=plain.encode("abc",false,false)
+    for _ in 0..2 {
+        let miss=plain.encode_prompt("abc",true)
+        assert miss.reused==0 && miss.ids==ids
+    }
+}
+
+test "inference prefix reuse spans non-Latin letters, digits and separated code lines" {
+    let src=std.bytes.of_str(fixture_cache_json())
+    let tok=load_inference_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+    for first in ["東京 大阪今日の駅", "Ωμέγα μέτωποζ", "123٤ ٤۵۶٧٨٩012", "let _=0\nreturn ret", "中\r\nΤάξη"] {
+        tok.forget_prompt()
+        let _=tok.encode_prompt(first,true)
+        let edit="${first}bc"
+        let again=tok.encode_prompt(edit,true)
+        assert again.reused>0 && again.ids==tok.encode(edit,false,false)
+        assert tok.decode(again.ids,false)==edit
+    }
+    for left in ["b","A","אב","€\r\n","a\u{0301}"," ☘","\u{FE0F}","____","\u{0300}\u{0301}"] {
+        for gap in [" ","\n","\r"," \t","/\n","\u{00a0}","<|x|>"] {
+            for right in ["中","ᄀ","β","9","\u{0300}","\u{200d}","😀","\r"] {
+                let seed="abcdef012345$left$gap${right}abc abc"
+                let _=tok.encode_prompt(seed,true)
+                let next="${seed}42🌯"
+                assert tok.encode_prompt(next,true).ids==tok.encode(next,false,false)
+            }
+        }
+    }
+}
+
+test "dense ranks keep heap order for interleaved, overlapping and preempted pairs" {
+    let fixture=fixture_cache_json()
+    let more=fixture.replace("\"ab\":256,\"abc\":257","\"ab\":256,\"abc\":257,\"abab\":259,\"aab\":260,\"bc\":261,\"aa\":262,\"aabc\":263")
+    for rules in [
+        "[[\"a\",\"b\"],[\"ab\",\"c\"],[\"ab\",\"ab\"],[\"a\",\"ab\"],[\"b\",\"c\"],[\"a\",\"a\"],[\"a\",\"abc\"]]",
+        "[[\"a\",\"ab\"],[\"ab\",\"c\"],[\"a\",\"b\"],[\"a\",\"a\"],[\"b\",\"c\"],[\"a\",\"abc\"]]",
+        "[[\"ab\",\"c\"],[\"a\",\"a\"],[\"a\",\"b\"],[\"b\",\"c\"],[\"a\",\"abc\"]]",
+        "[[\"a\",\"abc\"],[\"ab\",\"c\"],[\"a\",\"b\"],[\"a\",\"ab\"],[\"a\",\"a\"]]",
+    ] {
+        let json=more.replace("[[\"a\",\"b\"],[\"ab\",\"c\"]]",rules)
+        let src=std.bytes.of_str(json)
+        let ref=parse_hf_tokenizer_json(src)?
+        let tok=load_tokenizer_cache(compile_tokenizer_cache(src)?,src)?
+        for piece in ["ab","abc","aaab","aabc","aabbcc","ababac","cbabb","aaabaabcabc","zyx"] {
+            let builder=std.text.Builder.new()
+            for _ in 0..289 { builder.push_str(piece) }
+            let long=std.text.Builder.finish(move builder)
+            for n in [254u64,255,256,257,258,411,577,long.len()] {
+                let s:view str=long[0..n]
+                let expected:Vec<i32> = []
+                tk_bpe_encode(ref,s,mut expected)
+                assert tok.encode(s,false,false)==expected
+                assert ref.encode(s,false,false)==expected
+                assert tok.decode(expected,false)==s
+            }
+        }
+    }
+}
